@@ -1,14 +1,13 @@
-//! Auto-split from `encode_frame` (frame graph pass).
+//! Scene upload prep: resolve slots' meshes, sync dirty rows, rebuild the
+//! group 0 bind groups and plan the frame's draw groups.
 
-use deerpunk_engine_common::material::ShaderId;
+use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec};
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
-use crate::draw_list::SkinnedDrawListView;
 use crate::frame::context::FrameCtx;
-use crate::gpu_scene::{SceneGeoGpu, SceneMetaGpu, SceneRecord, SceneSlot, SCENE_FLAG_TRANSPARENT};
+use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
 use crate::render_profile::lap_ms;
 use crate::renderer::{Renderer, SceneUploadStats, FRAME_UNIFORM_RING};
-use crate::snapshot::SkinnedMeshDraw;
 
 macro_rules! render_scope {
     ($label:literal) => {
@@ -18,40 +17,19 @@ macro_rules! render_scope {
     };
 }
 
-impl Renderer {
-    /// Push this frame's skinned draws as transient scene slots (`j → slot`).
-    /// They come once the cull ran; `GpuScene::begin_frame` drops them at frame start.
-    fn push_skinned_slots(&mut self, ctx: &mut FrameCtx<'_>) {
-        render_scope!("render/push_skinned_slots");
-        self.skinned_slots.clear();
-        let skinned = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry);
-        for j in 0..skinned.len() {
-            let sd: &SkinnedMeshDraw = skinned.get(j);
-            let transparent = ctx
-                .shaders
-                .get(sd.shader_id)
-                .is_some_and(|def| def.mesh_transparent());
-            let rec = SceneRecord {
-                mesh: sd.mesh,
-                shader_id: sd.shader_id,
-                material_id: sd.material_id,
-                uniform_aux: 0,
-                layer_mask: sd.layer_mask,
-                model: sd.model_mat,
-                bounds: sd.world_bounds,
-                entity_id: sd.entity_id,
-                flags: if transparent {
-                    SCENE_FLAG_TRANSPARENT
-                } else {
-                    0
-                },
-                bins: &[],
-            };
-            let slot = self.scene.push_transient(rec);
-            self.skinned_slots.push(slot);
-        }
+/// Vertex layout a slot's mesh is uploaded with: the registry shader's
+/// `#@vertex` spec, or the plain position/normal/uv layout for the built-in
+/// terrain splat pass (its shader id is the sentinel, not a registry entry).
+fn slot_vertex_layout(ctx: &FrameCtx<'_>, shader_id: ShaderId) -> Option<VertexLayoutSpec> {
+    if shader_id == SHADER_TERRAIN_SPLAT {
+        return Some(VertexLayoutSpec::legacy_basic());
     }
+    ctx.shaders
+        .get(shader_id)
+        .map(|def| def.mesh_vertex_layout().clone())
+}
 
+impl Renderer {
     /// First GPU resolution of every live slot whose mesh was never resolved.
     /// Entries whose shader is not registered are skipped (no vertex layout).
     fn resolve_unresolved_slots(&mut self, ctx: &mut FrameCtx<'_>) {
@@ -59,17 +37,15 @@ impl Renderer {
         let slots: Vec<SceneSlot> = self
             .scene
             .live_slots()
-            .chain(self.scene.transient_slots())
             .filter(|&slot| self.scene.entry(slot).gpu_handle.is_none())
             .collect();
         for slot in slots {
             let entry = self.scene.entry(slot);
-            let Some(shader) = ctx.shaders.get(entry.shader_id) else {
+            let Some(layout) = slot_vertex_layout(ctx, entry.shader_id) else {
                 continue;
             };
             let mesh = entry.mesh;
-            let layout = shader.mesh_vertex_layout();
-            let handle = self.mesh_for_draw(&mesh, layout);
+            let handle = self.mesh_for_draw(&mesh, &layout);
             self.scene.resolve(slot, handle);
         }
     }
@@ -117,12 +93,11 @@ impl Renderer {
     /// spanned by the `render/get_meshes_to_upload` zone only.
     fn get_meshes_to_upload_into(
         &mut self,
-        ctx: &FrameCtx<'_>,
         ids: &mut Vec<(MeshHandle, ShaderId)>,
         to_upload: &mut Vec<(MeshHandle, ShaderId)>,
     ) {
         render_scope!("render/get_meshes_to_upload");
-        self.scene_mesh_ids_into(ctx, ids);
+        self.scene_mesh_ids_into(ids);
         to_upload.clear();
         for (mesh, shader_id) in ids.drain(..) {
             if self.mesh_needs_gpu_upload(mesh) {
@@ -133,14 +108,13 @@ impl Renderer {
         }
     }
 
-    /// Unique registry handles referenced by the persistent scene and this
-    /// frame's skinned draws.
+    /// Unique registry handles referenced by the scene's slots.
     ///
     /// Chunk face splits repeat the same handle. The id list is deduped with epoch
     /// marks (no hashing, no per-frame allocation) into the caller-owned scratch.
     /// Visibility is the GPU cull's job, so every live slot's mesh must be on
     /// the GPU — the cull may make any of it visible.
-    fn scene_mesh_ids_into(&mut self, ctx: &FrameCtx<'_>, ids: &mut Vec<(MeshHandle, ShaderId)>) {
+    fn scene_mesh_ids_into(&mut self, ids: &mut Vec<(MeshHandle, ShaderId)>) {
         render_scope!("render/scene_mesh_ids");
         ids.clear();
         self.visible_seen_epoch += 1;
@@ -157,18 +131,6 @@ impl Renderer {
                 ids.push((entry.mesh, entry.shader_id));
             }
         }
-        let skinned = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry);
-        for j in 0..skinned.len() {
-            let sd = skinned.get(j);
-            let idx = sd.mesh.idx() as usize;
-            if marks.len() <= idx {
-                marks.resize(idx + 1, 0);
-            }
-            if marks[idx] != epoch {
-                marks[idx] = epoch;
-                ids.push((sd.mesh, sd.shader_id));
-            }
-        }
     }
 
     /// Upload scene meshes before the mesh pass; re-resolve their slots when
@@ -176,20 +138,20 @@ impl Renderer {
     pub(in crate::renderer) fn prepare_mesh_uploads(&mut self, ctx: &mut FrameCtx<'_>) {
         let mut ids = std::mem::take(&mut self.visible_ids_scratch);
         let mut to_upload = std::mem::take(&mut self.upload_list_scratch);
-        self.get_meshes_to_upload_into(ctx, &mut ids, &mut to_upload);
+        self.get_meshes_to_upload_into(&mut ids, &mut to_upload);
         // Registry mesh → fresh GPU region for the meshes uploaded this pass.
         let mut fresh: Vec<(MeshHandle, crate::mesh_allocator::MeshHandle)> = Vec::new();
         for (mesh, shader_id) in to_upload.drain(..) {
-            let Some(shader) = ctx.shaders.get(shader_id) else {
+            let Some(layout) = slot_vertex_layout(ctx, shader_id) else {
                 continue;
             };
-            let handle = self.mesh_for_draw(&mesh, shader.mesh_vertex_layout());
+            let handle = self.mesh_for_draw(&mesh, &layout);
             fresh.push((mesh, handle));
         }
         if !fresh.is_empty() {
             // Slots referencing a re-uploaded mesh still point at the old
             // region; re-resolve them (resolve is a no-op when unchanged).
-            for slot in 0..self.scene.transient_base() {
+            for slot in 0..self.scene.slot_high_water() {
                 if !self.scene.is_live(slot) {
                     continue;
                 }
@@ -208,20 +170,19 @@ impl Renderer {
     }
 
     pub(crate) fn pass_upload_prep(&mut self, ctx: &mut FrameCtx<'_>) {
+        // SceneSync may have interned new terrain families during this frame's
+        // extract: learn their textures before the mesh pass draws them.
+        self.absorb_terrain_families();
         if !self.upload_prepped {
             self.upload_prepped = true;
-            // a. This frame's skinned draws become transient scene slots.
-            self.push_skinned_slots(ctx);
-            // b. Resolve every live slot that has no GPU handle yet.
+            // a. Resolve every live slot that has no GPU handle yet.
             self.resolve_unresolved_slots(ctx);
-            // c. Record what this sync uploads, then upload it.
+            // b. Record what this sync uploads, then upload it.
             let (dirty_meta, dirty_geo) = self.scene.dirty_bytes();
-            let transient = self.scene.transient_slots().len() as u32;
             self.scene_upload_stats = SceneUploadStats {
                 slots: self.scene.slot_count() as u32,
-                transient,
-                meta_bytes: dirty_meta + transient as usize * size_of::<SceneMetaGpu>(),
-                geo_bytes: dirty_geo + transient as usize * size_of::<SceneGeoGpu>(),
+                meta_bytes: dirty_meta,
+                geo_bytes: dirty_geo,
             };
             self.scene_sync_and_bind();
             self.upload_sprites(ctx.snapshot);
@@ -237,10 +198,10 @@ impl Renderer {
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
         }
-        // Per-frame draw plan over the persistent geos. A rebuild writes each
-        // geo's command index into the mirror; sync it so the GPU `scene_geo`
-        // array matches the plan before this camera's cull dispatch. Stable
-        // scenes reuse the plan and queue nothing (the sync is then a no-op).
+        // Per-frame draw plan over the geos. A rebuild writes each geo's
+        // command index into the mirror; sync it so the GPU `scene_geo` array
+        // matches the plan before this camera's cull dispatch. Stable scenes
+        // reuse the plan and queue nothing (the sync is then a no-op).
         self.cull_groups.build(&mut self.scene);
         self.scene_sync_and_bind();
     }

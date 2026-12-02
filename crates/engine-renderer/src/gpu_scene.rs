@@ -9,8 +9,8 @@
 //!
 //! [`GpuScene`] keeps the CPU mirror the cull / batch / upload helpers read and
 //! tracks changed rows as dirty ranges; [`GpuScene::sync_gpu`] uploads only
-//! those. Persistent slots live as long as their object does. Transient slots
-//! live one frame: the skinned draws, pushed once the cull ran.
+//! those. Slots live as long as their object does — statics, skinned meshes
+//! (`SCENE_FLAG_SKINNED`, palette in `aux`) and terrain splats alike.
 
 use std::collections::HashMap;
 
@@ -28,6 +28,39 @@ pub type SceneSlot = u32;
 pub const SCENE_FLAG_HIDDEN: u32 = 1 << 0;
 /// Slot draws in the transparent stream (depth write off).
 pub const SCENE_FLAG_TRANSPARENT: u32 = 1 << 1;
+/// Slot is a skinned mesh: skinned vertex layout, bone palette in `aux`,
+/// one bind family per palette.
+pub const SCENE_FLAG_SKINNED: u32 = 1 << 2;
+
+/// Scene slot shader sentinel: the built-in terrain splat pass
+/// (`ShaderSources.terrain_splat`, private group 1 per splat material).
+/// Registry shader ids are small indices, so the top of the range is free.
+pub const SHADER_TERRAIN_SPLAT: ShaderId = u32::MAX;
+
+/// Kind bits of a packed [`SceneRecord::family`]: what a group's draws need
+/// bound per slot beyond the pass-constant groups.
+pub const FAMILY_KIND_SHIFT: u32 = 30;
+/// Shared texture-set family: group 1/2 are pass-constant, nothing per slot.
+/// All static slots share it.
+pub const FAMILY_STATIC: u32 = 0;
+/// Skinned family: key = bone palette handle; the mesh pass binds that
+/// palette's skinned group 0 before the group's multi-draw.
+pub const FAMILY_SKINNED: u32 = 1 << FAMILY_KIND_SHIFT;
+/// Terrain splat family: key = interned splat material id (`renderer/features/terrain_splat.rs`);
+/// the mesh pass binds the material's five splat textures as group 1.
+pub const FAMILY_TERRAIN: u32 = 2 << FAMILY_KIND_SHIFT;
+
+/// Kind of a packed family: `0` static, `1` skinned, `2` terrain splat.
+#[inline]
+pub fn family_kind(family: u32) -> u32 {
+    family >> FAMILY_KIND_SHIFT
+}
+
+/// Key below the kind bits: palette handle / splat material id.
+#[inline]
+pub fn family_key(family: u32) -> u32 {
+    family & !(3u32 << FAMILY_KIND_SHIFT)
+}
 
 /// Initial `scene_meta` capacity in slots; doubles when full.
 const META_INITIAL: u32 = 1024;
@@ -52,12 +85,11 @@ pub struct SceneMetaGpu {
     pub material_data: [u32; 4],
     /// World-space AABB; what the cull tests.
     pub bounds_min: [f32; 3],
-    /// Submitter data reserved for a later stage (bone palette index).
+    /// Family payload: skinned slots carry the bone palette handle here;
+    /// `0` for statics.
     pub aux: u32,
     pub bounds_max: [f32; 3],
     /// Geos of this slot: `scene_geo[face_geo_start..face_geo_start + face_geo_count]`.
-    /// Mirror rows of transient slots keep an index into their own arena;
-    /// [`GpuScene::sync_gpu`] writes them with this global one.
     pub face_geo_start: u32,
     pub face_geo_count: u32,
     /// `render_layer` mask: which cameras may draw the slot.
@@ -136,6 +168,9 @@ pub struct SceneRecord<'a> {
     pub entity_id: u64,
     /// `SCENE_FLAG_*` bits other than `HIDDEN`.
     pub flags: u32,
+    /// Packed per-slot bind family ([`FAMILY_STATIC`] / [`FAMILY_SKINNED`] /
+    /// [`FAMILY_TERRAIN`]); part of the mesh pass's group key.
+    pub family: u32,
     /// Index ranges the slot draws. Empty = the whole mesh, face 0.
     pub bins: &'a [SceneBin],
 }
@@ -147,6 +182,8 @@ pub struct SceneEntry {
     /// Registry mesh: source of the vertex / index bytes.
     pub mesh: MeshHandle,
     pub shader_id: ShaderId,
+    /// Packed per-slot bind family (see [`SceneRecord::family`]).
+    pub family: u32,
     pub entity_id: u64,
     /// GPU handle the geos were resolved with. `None` until the first resolve,
     /// so the mesh pass re-resolves when a mesh is re-uploaded elsewhere.
@@ -180,7 +217,7 @@ impl SlotAllocator {
         self.free.push(slot);
     }
 
-    /// One past the highest persistent id; transient slots start here.
+    /// One past the highest id ever handed out.
     pub fn high_water(&self) -> u32 {
         self.high_water
     }
@@ -243,10 +280,8 @@ impl<'a> IntoIterator for &'a DirtyRanges {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SceneStats {
     pub persistent_slots: u32,
-    pub transient_slots: u32,
-    /// Index ranges of the persistent arena.
+    /// Index ranges of the arena.
     pub geos: u32,
-    pub transient_geos: u32,
     /// Rows the GPU arrays hold; they double when full.
     pub meta_capacity: u32,
     pub geo_capacity: u32,
@@ -267,18 +302,13 @@ struct SceneGpu {
 /// The scene: CPU mirror, dirty tracking and the GPU arrays.
 #[derive(Default)]
 pub struct GpuScene {
-    /// Persistent slots by id; `None` = freed.
+    /// Slots by id; `None` = freed.
     slots: Vec<Option<SceneEntry>>,
-    /// Persistent geos; a persistent entry's `face_geo_start` indexes here.
+    /// Geos; a slot's `face_geo_start` indexes here.
     geos: Vec<SceneGeo>,
     /// Freed geo ranges by record count, reused by later inserts.
     free_geo: HashMap<u32, Vec<u32>>,
     allocator: SlotAllocator,
-    /// Per-frame slots, ids right above the persistent ones.
-    transient: Vec<SceneEntry>,
-    /// Geos of the transient entries, one each. Indexed by the transient
-    /// entries' local `face_geo_start`, whatever the persistent arena holds.
-    transient_geos: Vec<SceneGeo>,
     dirty_meta: DirtyRanges,
     dirty_geo: DirtyRanges,
     /// Changes whenever anything the cull reads (bounds, layers, geos, slot set) moved.
@@ -312,9 +342,7 @@ impl GpuScene {
     pub fn stats(&self) -> SceneStats {
         SceneStats {
             persistent_slots: self.slot_count() as u32,
-            transient_slots: self.transient.len() as u32,
             geos: self.geos.len() as u32,
-            transient_geos: self.transient_geos.len() as u32,
             meta_capacity: self.gpu.as_ref().map_or(0, |gpu| gpu.meta_capacity),
             geo_capacity: self.gpu.as_ref().map_or(0, |gpu| gpu.geo_capacity),
             clear_epoch: self.clear_epoch,
@@ -331,19 +359,14 @@ impl GpuScene {
         self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 
-    /// Alive persistent slot ids.
+    /// Alive slot ids.
     pub fn live_slots(&self) -> impl Iterator<Item = SceneSlot> + '_ {
         (0..self.allocator.high_water()).filter(|&slot| self.slots[slot as usize].is_some())
     }
 
-    /// Transient slot ids of this frame.
-    pub fn transient_slots(&self) -> std::ops::Range<SceneSlot> {
-        self.transient_base()..self.slot_high_water()
-    }
-
-    /// One past the highest slot id a frame may reference.
+    /// One past the highest slot id ever handed out (freed ids included).
     pub fn slot_high_water(&self) -> u32 {
-        self.transient_base() + self.transient.len() as u32
+        self.allocator.high_water()
     }
 
     /// `(meta bytes, geo bytes)` of persistent rows waiting for the next [`Self::sync_gpu`].
@@ -354,13 +377,12 @@ impl GpuScene {
         )
     }
 
-    /// The persistent geo arena: persistent geos are the head of the GPU
-    /// `scene_geo` array, so its indices double as GPU array indices.
+    /// The geo arena: its indices double as GPU `scene_geo` array indices.
     pub fn persistent_geos(&self) -> &[SceneGeo] {
         &self.geos
     }
 
-    /// Persistent geo count; the GPU cull dispatch covers exactly this many.
+    /// Geo count; the GPU cull dispatch covers exactly this many.
     pub fn persistent_geo_count(&self) -> usize {
         self.geos.len()
     }
@@ -381,9 +403,6 @@ impl GpuScene {
     }
 
     pub fn is_live(&self, slot: SceneSlot) -> bool {
-        if slot >= self.transient_base() {
-            return ((slot - self.transient_base()) as usize) < self.transient.len();
-        }
         self.slots
             .get(slot as usize)
             .is_some_and(|entry| entry.is_some())
@@ -392,12 +411,16 @@ impl GpuScene {
     /// Mirror of a live slot. Panics on a slot that was never created or was removed.
     pub fn entry(&self, slot: SceneSlot) -> &SceneEntry {
         assert!(self.is_live(slot), "scene slot {slot} is not live");
-        self.entry_unchecked(slot)
+        self.slots[slot as usize]
+            .as_ref()
+            .expect("checked by is_live")
     }
 
     pub fn entry_mut(&mut self, slot: SceneSlot) -> &mut SceneEntry {
         assert!(self.is_live(slot), "scene slot {slot} is not live");
-        self.entry_unchecked_mut(slot)
+        self.slots[slot as usize]
+            .as_mut()
+            .expect("checked by is_live")
     }
 
     /// Geos of a live slot, one per face bin.
@@ -405,36 +428,7 @@ impl GpuScene {
         let entry = self.entry(slot);
         let start = entry.meta.face_geo_start as usize;
         let count = entry.meta.face_geo_count as usize;
-        let arena = if slot < self.transient_base() {
-            &self.geos
-        } else {
-            &self.transient_geos
-        };
-        &arena[start..start + count]
-    }
-
-    /// First persistent slot id; transient ids start here.
-    pub fn transient_base(&self) -> u32 {
-        self.allocator.high_water()
-    }
-
-    fn entry_unchecked(&self, slot: SceneSlot) -> &SceneEntry {
-        if slot >= self.transient_base() {
-            return &self.transient[(slot - self.transient_base()) as usize];
-        }
-        self.slots[slot as usize]
-            .as_ref()
-            .expect("checked by is_live")
-    }
-
-    fn entry_unchecked_mut(&mut self, slot: SceneSlot) -> &mut SceneEntry {
-        let base = self.transient_base();
-        if slot >= base {
-            return &mut self.transient[(slot - base) as usize];
-        }
-        self.slots[slot as usize]
-            .as_mut()
-            .expect("checked by is_live")
+        &self.geos[start..start + count]
     }
 
     fn build_entry(&self, rec: SceneRecord<'_>, geo_start: u32, geo_count: u32) -> SceneEntry {
@@ -443,7 +437,7 @@ impl GpuScene {
                 model: rec.model,
                 material_data: [rec.material_id, rec.uniform_aux, self.fullbright, 0],
                 bounds_min: rec.bounds.min.to_array(),
-                aux: 0,
+                aux: family_key(rec.family),
                 bounds_max: rec.bounds.max.to_array(),
                 face_geo_start: geo_start,
                 face_geo_count: geo_count,
@@ -453,6 +447,7 @@ impl GpuScene {
             },
             mesh: rec.mesh,
             shader_id: rec.shader_id,
+            family: rec.family,
             entity_id: rec.entity_id,
             gpu_handle: None,
         }
@@ -481,11 +476,8 @@ impl GpuScene {
         }
     }
 
-    /// Add a persistent slot. Its geos stay unresolved until the mesh pass
-    /// resolves them. `None` (after an error log) for an invalid mesh handle.
-    ///
-    /// Comes before a frame's transients: a new id moves the base they are
-    /// numbered from.
+    /// Add a slot. Its geos stay unresolved until the mesh pass resolves them.
+    /// `None` (after an error log) for an invalid mesh handle.
     pub fn insert(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
         if !rec.mesh.is_valid() {
             log::error!(
@@ -494,10 +486,6 @@ impl GpuScene {
             );
             return None;
         }
-        debug_assert!(
-            self.transient.is_empty(),
-            "persistent inserts come before a frame's transients"
-        );
         let bins = Self::bins_of(&rec);
         let count = bins.len() as u32;
         let start = match self.free_geo.get_mut(&count).and_then(Vec::pop) {
@@ -554,10 +542,10 @@ impl GpuScene {
         shader_id: ShaderId,
         transparent: bool,
     ) -> bool {
-        if slot >= self.transient_base() || !self.is_live(slot) {
+        if !self.is_live(slot) {
             return false;
         }
-        let entry = self.entry_unchecked_mut(slot);
+        let entry = self.entry_mut(slot);
         entry.meta.material_data[0] = material_id;
         if entry.shader_id != shader_id {
             entry.shader_id = shader_id;
@@ -576,6 +564,18 @@ impl GpuScene {
         }
         self.dirty_meta.mark(slot, 1);
         true
+    }
+
+    /// New per-slot bind family (skinned palette / splat material). The cull
+    /// plan re-keys the slot's geos on the epoch bump; the row's `aux` payload
+    /// follows the family key.
+    pub fn update_family(&mut self, slot: SceneSlot, family: u32) -> bool {
+        self.edit_persistent(slot, |entry| {
+            entry.family = family;
+            entry.meta.aux = family_key(family);
+        })
+        .map(|_| self.epoch += 1)
+        .is_some()
     }
 
     /// Hidden slots are never listed as visible, so this moves the cull epoch.
@@ -599,24 +599,21 @@ impl GpuScene {
             return;
         }
         self.fullbright = fullbright;
-        for slot in 0..self.transient_base() {
+        let high_water = self.allocator.high_water();
+        for slot in 0..high_water {
             if let Some(entry) = self.slots[slot as usize].as_mut() {
                 entry.meta.material_data[2] = self.fullbright;
             }
         }
-        // Transients go up whole every frame: no dirty range for them.
-        for entry in &mut self.transient {
-            entry.meta.material_data[2] = self.fullbright;
-        }
-        self.dirty_meta.mark(0, self.transient_base());
+        self.dirty_meta.mark(0, high_water);
     }
 
-    /// Remove a persistent slot. Its id and geo range are reused by later
-    /// inserts. The mirror's geo rows are emptied right away (and queued for
-    /// the GPU): the GPU cull walks the arena by index, so a dead range must
-    /// hold no command until a later insert refills it.
+    /// Remove a slot. Its id and geo range are reused by later inserts. The
+    /// mirror's geo rows are emptied right away (and queued for the GPU): the
+    /// GPU cull walks the arena by index, so a dead range must hold no command
+    /// until a later insert refills it.
     pub fn remove(&mut self, slot: SceneSlot) -> bool {
-        if slot >= self.transient_base() || !self.is_live(slot) {
+        if !self.is_live(slot) {
             return false;
         }
         let entry = self.slots[slot as usize]
@@ -635,59 +632,22 @@ impl GpuScene {
         true
     }
 
-    /// Drop every persistent slot (scene teardown).
+    /// Drop every slot (scene teardown).
     pub fn clear(&mut self) {
         self.slots.clear();
         self.geos.clear();
         self.free_geo.clear();
         self.allocator = SlotAllocator::default();
-        self.transient.clear();
-        self.transient_geos.clear();
         self.dirty_meta.clear();
         self.dirty_geo.clear();
         self.epoch += 1;
         self.clear_epoch += 1;
     }
 
-    /// Forget last frame's transient slots.
-    pub fn begin_frame(&mut self) {
-        self.transient.clear();
-        self.transient_geos.clear();
-    }
-
-    /// Add a slot that lives until the next [`Self::begin_frame`]; it draws
-    /// exactly one index range (`bins` empty or one bin). `None` for an invalid
-    /// mesh handle. Transients come from render-stage draws, once the cull ran:
-    /// they are no cull input and leave [`Self::epoch`] alone.
-    pub fn push_transient(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
-        if !rec.mesh.is_valid() {
-            log::error!(
-                "[scene] transient refused: invalid mesh handle (entity {:#x})",
-                rec.entity_id
-            );
-            return None;
-        }
-        let bins = Self::bins_of(&rec);
-        assert_eq!(
-            bins.len(),
-            1,
-            "a transient slot draws exactly one index range"
-        );
-        let slot = self.slot_high_water();
-        // Mirror rows index their own arena; `sync_gpu` writes the GPU row
-        // with its index into the one `scene_geo` array.
-        let geo_start = self.transient_geos.len() as u32;
-        self.transient_geos
-            .push(Self::geo_of(&bins[0], rec.shader_id, slot));
-        self.transient.push(self.build_entry(rec, geo_start, 1));
-        Some(slot)
-    }
-
     /// Fill the geos of `slot` from the GPU `handle`. A no-op when they were
     /// already resolved with it, so callers may resolve every frame.
     pub fn resolve(&mut self, slot: SceneSlot, handle: GpuMeshHandle) {
-        let persistent = slot < self.transient_base();
-        let entry = self.entry_unchecked_mut(slot);
+        let entry = self.entry_mut(slot);
         if entry.gpu_handle == Some(handle) {
             return;
         }
@@ -696,15 +656,10 @@ impl GpuScene {
         let count = entry.meta.face_geo_count as usize;
         let shader_id = entry.shader_id;
 
-        let arena = if persistent {
-            &mut self.geos
-        } else {
-            &mut self.transient_geos
-        };
         // A zero ↔ non-zero count transition adds or drops a draw: the cull's
         // slot set moved, so its epoch does too.
         let mut drawable_changed = false;
-        for geo in &mut arena[start..start + count] {
+        for geo in &mut self.geos[start..start + count] {
             let resolved = resolve_geo(
                 geo.first_index,
                 geo.index_count,
@@ -716,19 +671,17 @@ impl GpuScene {
             drawable_changed |= (geo.gpu.index_count == 0) != (resolved.index_count == 0);
             geo.gpu = resolved;
         }
-        if persistent {
-            self.dirty_geo.mark(start as u32, count as u32);
-            if drawable_changed {
-                self.epoch += 1;
-            }
+        self.dirty_geo.mark(start as u32, count as u32);
+        if drawable_changed {
+            self.epoch += 1;
         }
     }
 
-    /// Upload dirty persistent rows and all transient rows, recreating the GPU
-    /// arrays (and re-uploading the whole mirror into them) when they are full.
+    /// Upload dirty rows, recreating the GPU arrays (and re-uploading the whole
+    /// mirror into them) when they are full.
     pub fn sync_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let need_meta = self.slot_high_water().max(1);
-        let need_geo = (self.geos.len() + self.transient_geos.len()).max(1) as u32;
+        let need_geo = (self.geos.len() as u32).max(1);
         let full = self
             .gpu
             .as_ref()
@@ -759,7 +712,7 @@ impl GpuScene {
                 geo_capacity,
             });
             self.generation += 1;
-            self.dirty_meta.mark(0, self.transient_base());
+            self.dirty_meta.mark(0, self.slot_high_water());
             self.dirty_geo.mark(0, self.geos.len() as u32);
         }
         let gpu = self.gpu.as_ref().expect("ensured above");
@@ -779,23 +732,6 @@ impl GpuScene {
         }
         self.dirty_meta.clear();
         self.dirty_geo.clear();
-
-        if !self.transient.is_empty() {
-            let base = self.transient_base();
-            let rows = self.transient.iter().map(|entry| SceneMetaGpu {
-                face_geo_start: entry.meta.face_geo_start + self.geos.len() as u32,
-                ..entry.meta
-            });
-            Self::write_rows(queue, &gpu.meta, base, rows, &mut self.upload_scratch);
-            let rows = self.transient_geos.iter().map(|geo| geo.gpu);
-            Self::write_rows(
-                queue,
-                &gpu.geo,
-                self.geos.len() as u32,
-                rows,
-                &mut self.upload_scratch,
-            );
-        }
     }
 
     /// `scene_meta`, bound as `mesh_uniform_slots` (group 0, binding 0). Empty
@@ -831,17 +767,17 @@ impl GpuScene {
             .hiz_state
     }
 
-    /// Apply `edit` to a persistent row and queue it. `None` for any other slot:
-    /// transients are immutable after submission.
+    /// Apply `edit` to a row and queue it for the next [`Self::sync_gpu`].
+    /// `None` for a slot that is not live.
     fn edit_persistent<T>(
         &mut self,
         slot: SceneSlot,
         edit: impl FnOnce(&mut SceneEntry) -> T,
     ) -> Option<T> {
-        if slot >= self.transient_base() || !self.is_live(slot) {
+        if !self.is_live(slot) {
             return None;
         }
-        let out = edit(self.entry_unchecked_mut(slot));
+        let out = edit(self.entry_mut(slot));
         self.dirty_meta.mark(slot, 1);
         Some(out)
     }
@@ -942,8 +878,17 @@ mod tests {
             bounds: Aabb::from_min_max(glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)),
             entity_id: 42,
             flags: 0,
+            family: FAMILY_STATIC,
             bins,
         }
+    }
+
+    /// A skinned mob record: palette handle 5 in a skinned family.
+    fn skinned_record(bins: &[SceneBin]) -> SceneRecord<'_> {
+        let mut rec = record(bins);
+        rec.flags = SCENE_FLAG_SKINNED;
+        rec.family = FAMILY_SKINNED | 5;
+        rec
     }
 
     fn gpu_handle(idx_offset: u32, idx_count: u32) -> GpuMeshHandle {
@@ -1035,16 +980,6 @@ mod tests {
         // Freed ids come back before new ones are handed out.
         assert_eq!(scene.insert(record(&[])), Some(b));
 
-        // Transients sit above every persistent id and vanish with the frame.
-        let t = scene.push_transient(record(&[])).unwrap();
-        assert_eq!(t, scene.transient_base());
-        assert_eq!(scene.slot_high_water(), t + 1);
-        assert_eq!(scene.transient_slots(), t..t + 1);
-        assert!(scene.is_live(t));
-        scene.begin_frame();
-        assert!(!scene.is_live(t));
-        assert_eq!(scene.slot_high_water(), scene.transient_base());
-
         let before = scene.clear_epoch();
         scene.clear();
         assert_eq!(scene.clear_epoch(), before + 1);
@@ -1054,17 +989,37 @@ mod tests {
     }
 
     #[test]
-    fn transient_slots_are_immutable_and_invalid_meshes_are_refused() {
+    fn invalid_meshes_are_refused() {
         let mut scene = GpuScene::new();
-        let t = scene.push_transient(record(&[])).unwrap();
-        assert!(!scene.update_aux(t, 1));
-        assert!(!scene.set_hidden(t, true));
-        assert!(!scene.remove(t));
         let mut bad = record(&[]);
         bad.mesh = MeshHandle::INVALID;
         assert!(scene.insert(bad).is_none());
-        assert!(scene.push_transient(bad).is_none());
         assert_eq!(scene.slot_count(), 0);
+    }
+
+    /// A skinned slot carries its flag and palette (`aux`); a palette change
+    /// re-keys the family and queues the row.
+    #[test]
+    fn skinned_family_tracks_the_palette() {
+        let mut scene = GpuScene::new();
+        let slot = scene.insert(skinned_record(&three_bins())).unwrap();
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_SKINNED, 0);
+        assert_eq!(scene.entry(slot).family, FAMILY_SKINNED | 5);
+        assert_eq!(scene.entry(slot).meta.aux, 5);
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+        let epoch = scene.epoch();
+
+        // Palette change: family + aux move, the plan rebuilds on the epoch.
+        assert!(scene.update_family(slot, FAMILY_SKINNED | 9));
+        assert_eq!(scene.entry(slot).family, FAMILY_SKINNED | 9);
+        assert_eq!(scene.entry(slot).meta.aux, 9);
+        assert!(scene.epoch() > epoch);
+        assert_eq!(scene.dirty_bytes(), (128, 0), "the meta row is queued");
+
+        // Back to the shared static family: aux clears with it.
+        assert!(scene.update_family(slot, FAMILY_STATIC));
+        assert_eq!(scene.entry(slot).meta.aux, 0);
     }
 
     #[test]
@@ -1086,13 +1041,8 @@ mod tests {
         // A slot created afterwards picks the flag up too.
         let late = scene.insert(record(&[])).unwrap();
         assert_eq!(scene.entry(late).meta.material_data[2], 1);
-        // A transient picks it up as well, and is never a queued persistent row.
-        let transient = scene.push_transient(record(&[])).unwrap();
-        assert_eq!(scene.entry(transient).meta.material_data[2], 1);
         scene.dirty_meta.clear();
         scene.set_fullbright(false);
-        assert_eq!(scene.entry(transient).meta.material_data[2], 0);
-        // The four persistent meta rows; the transient row is not among them.
         assert_eq!(scene.dirty_bytes().0, 4 * 128);
     }
 
@@ -1177,10 +1127,6 @@ mod tests {
         assert_eq!(scene.dirty_bytes(), (0, 64));
         // Out of range: refused.
         assert!(!scene.set_geo_cmd_index(scene.persistent_geo_count() as u32, 0));
-        // Transient geos live in their own arena, never in `set_geo_cmd_index`.
-        let t = scene.push_transient(record(&[])).unwrap();
-        assert_eq!(scene.geos(t)[0].gpu.slot, t);
-        assert_eq!(scene.geos(t)[0].gpu.cmd_index, 0);
     }
 
     #[test]
@@ -1251,8 +1197,8 @@ mod tests {
         // A third shader, an opaque one: the flag follows it.
         assert!(scene.update_material(slot, 6, 12, false));
         assert_eq!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
-        let transient = scene.push_transient(record(&[])).unwrap();
-        assert!(!scene.update_material(transient, 6, 12, false));
+        // The family is untouched by a material update.
+        assert_eq!(scene.entry(slot).family, FAMILY_STATIC);
     }
 
     #[test]
@@ -1260,50 +1206,5 @@ mod tests {
     fn reading_a_dead_slot_panics() {
         let scene = GpuScene::new();
         let _ = scene.entry(0);
-    }
-
-    /// Regression: transient rows once stored a global `scene_geo` index while
-    /// the mirror indexed `transient_geos` with it, so the last N transients
-    /// overran the arena whenever N persistent geos existed.
-    #[test]
-    fn transient_geos_index_their_own_arena() {
-        let mut scene = GpuScene::new();
-        let persistent = scene.insert(record(&three_bins())).unwrap();
-        // Two persistent slots: six geos ahead of the transients in the GPU array.
-        let _late = scene.insert(record(&three_bins())).unwrap();
-        let t0 = scene.push_transient(record(&[])).unwrap();
-        let t1 = scene.push_transient(record(&[])).unwrap();
-
-        scene.resolve(persistent, gpu_handle(200, 12));
-        scene.resolve(t0, gpu_handle(500, 12));
-        scene.resolve(t1, gpu_handle(700, 12));
-        assert_eq!(scene.geos(t0)[0].gpu.first_index, 500);
-        assert_eq!(scene.geos(t1)[0].gpu.first_index, 700);
-        assert_eq!(scene.entry(t0).meta.face_geo_start, 0);
-        assert_eq!(scene.entry(t1).meta.face_geo_start, 1);
-        // Persistent rows are the head of the GPU array: their index is as-is.
-        assert_eq!(scene.entry(persistent).meta.face_geo_start, 0);
-    }
-
-    #[test]
-    #[should_panic(expected = "persistent inserts come before a frame's transients")]
-    fn persistent_insert_under_live_transients_panics() {
-        let mut scene = GpuScene::new();
-        let _ = scene.push_transient(record(&[])).unwrap();
-        let _ = scene.insert(record(&[]));
-    }
-
-    /// Transients come from render-stage draws, after the cull ran. They must
-    /// not keep the visibility cache from hitting on a frame where nothing moved.
-    #[test]
-    fn transients_are_no_cull_input() {
-        let mut scene = GpuScene::new();
-        let epoch = scene.epoch();
-        let transient = scene.push_transient(record(&[])).unwrap();
-        assert!(scene.is_live(transient));
-        assert_eq!(scene.epoch(), epoch);
-        scene.begin_frame();
-        assert!(!scene.is_live(transient));
-        assert_eq!(scene.epoch(), epoch);
     }
 }

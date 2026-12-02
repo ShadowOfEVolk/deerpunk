@@ -1,7 +1,7 @@
 # Mesh draw slot (`instance_index`) — required
 
-Static mesh shaders must read per-draw data from **`mesh_uniform_slots[@builtin(instance_index)]`**, not slot `0`.  
-The static scene draws exclusively through **`multi_draw_indexed_indirect`**: the GPU cull writes one command per visible scene geo with `first_instance` = scene slot, so a shader without the draw slot has no per-object data and gets no scene slots.
+Mesh shaders must read per-draw data from **`mesh_uniform_slots[@builtin(instance_index)]`**, not slot `0`.  
+The scene draws exclusively through **`multi_draw_indexed_indirect`**: the GPU cull writes one command per visible scene geo (statics, skinned and terrain splat slots alike) with `first_instance` = scene slot, so a shader without the draw slot has no per-object data and gets no scene slots.
 
 Reference implementation: **ohmyblock** `gamedir/shaders/inc/mesh_uniform_slot.wgsl` (included from `voxel.wgsl`, `voxel_fluid.wgsl`, …).
 
@@ -37,4 +37,4 @@ Pass **`draw_slot`** to the fragment stage (`@location`, flat) if the FS reads `
 
 ## Verification
 
-After the shader fix, check `r_speeds` `scene visible/candidates` (GPU cull counters), `indirect_batches` / `indirect_commands` (one indirect call per `(stream, shader, buffer)` group) and lower DIP.
+After the shader fix, check `r_speeds` `scene visible/candidates` (GPU cull counters), `indirect_batches` / `indirect_commands` / `submitted(arena)` (one indirect call per `(stream, shader, buffer, family)` group) and lower DIP.

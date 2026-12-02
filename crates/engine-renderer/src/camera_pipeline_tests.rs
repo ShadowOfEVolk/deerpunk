@@ -3,7 +3,6 @@ use glam::{Quat, Vec3};
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
 use deerpunk_engine_common::components::{ColorLoad, DepthAttachment, DepthLoad, DepthTargetId};
 
-use crate::cull::CullScratch;
 use crate::snapshot::{cam_features, CameraDefinition, RenderScene, RenderTarget, SkyDraw};
 
 /// Overlay layer bit (game-defined convention; bit 1).
@@ -12,8 +11,8 @@ const OVERLAY_DEPTH: DepthTargetId = DepthTargetId(1);
 
 /// A world camera and an overlay camera (own layer, near plane and depth).
 fn test_scene_two_cameras() -> RenderScene {
-    let mut geo = crate::snapshot::SceneGeometry::default();
-    geo.sky = Some(SkyDraw {
+    let mut render_scene = RenderScene::new();
+    render_scene.sky = Some(SkyDraw {
         scene_sun: [0.0, 0.0, 1.0, 1.0],
         sun_dir: [0.0, 0.0, 1.0],
         camera_pos: [0.0; 3],
@@ -21,10 +20,8 @@ fn test_scene_two_cameras() -> RenderScene {
         sky_color: [0.5, 0.6, 0.7],
         zenith: [0.2, 0.4, 0.8],
     });
-    geo.refresh_cull_serial();
 
     let eye = Vec3::new(8.0, -20.0, 10.0);
-    let mut render_scene = RenderScene::new();
     render_scene.push_camera(CameraDefinition {
         position: eye.to_array(),
         rotation: Quat::IDENTITY,
@@ -53,7 +50,6 @@ fn test_scene_two_cameras() -> RenderScene {
         depth: DepthAttachment::owned(OVERLAY_DEPTH),
         dirty: true,
     });
-    render_scene.set_geometry(geo);
     render_scene
 }
 
@@ -68,11 +64,10 @@ fn camera_definition_carries_order_and_features() {
 
 #[test]
 fn snapshots_carry_per_camera_layers_and_mesh_clip_matrix() {
-    // Static slot visibility is the GPU cull's job now; the snapshot carries
-    // what the cull dispatch needs (layer mask, camera matrices) per camera.
+    // Slot visibility is the GPU cull's job; the snapshot carries what the
+    // cull dispatch needs (layer mask, camera matrices) per camera.
     let scene = test_scene_two_cameras();
-    let mut scratch = CullScratch::new();
-    let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+    let snaps = scene.build_snapshots(16.0 / 9.0);
     assert_eq!(snaps.len(), 2);
     assert_eq!(snaps[0].layer_mask, RENDER_LAYER_WORLD);
     assert_eq!(snaps[1].layer_mask, OVERLAY_LAYER);
@@ -87,11 +82,40 @@ fn snapshots_carry_per_camera_layers_and_mesh_clip_matrix() {
     );
 }
 
+/// Every camera snapshot shares the frame's palettes and lights by `Arc`.
+#[test]
+fn snapshots_share_palettes_and_lights_without_cloning() {
+    let mut scene = test_scene_two_cameras();
+    scene
+        .bone_palettes
+        .push(crate::snapshot::BonePaletteUpload {
+            handle: 3,
+            matrices: vec![[[1.0, 0.0, 0.0, 0.0]; 4]; 2],
+        });
+    scene.point_lights.push(crate::snapshot::PointLightDraw {
+        position: [1.0, 2.0, 3.0],
+        color: [1.0, 1.0, 1.0],
+        intensity: 1.0,
+        range: 10.0,
+    });
+
+    let snaps = scene.build_snapshots(16.0 / 9.0);
+    assert!(std::sync::Arc::ptr_eq(
+        &snaps[0].bone_palettes,
+        &snaps[1].bone_palettes
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &snaps[0].point_lights,
+        &snaps[1].point_lights
+    ));
+    assert_eq!(snaps[0].bone_palettes[0].handle, 3);
+    assert_eq!(snaps[0].sky.is_some(), scene.sky.is_some());
+}
+
 #[test]
 fn snapshot_camera_pos_matches_definition_not_remapped() {
     let scene = test_scene_two_cameras();
-    let mut scratch = CullScratch::new();
-    let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+    let snaps = scene.build_snapshots(16.0 / 9.0);
     assert_eq!(snaps[0].camera_pos, scene.cameras[0].position);
     assert_eq!(snaps[1].camera_pos, scene.cameras[1].position);
 }
@@ -103,8 +127,7 @@ fn overlay_camera_has_own_depth_and_loads_color() {
     // (b) own a separate depth target so its different near plane never corrupts
     // the world depth buffer. The world camera clears color and owns the world depth.
     let scene = test_scene_two_cameras();
-    let mut scratch = CullScratch::new();
-    let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+    let snaps = scene.build_snapshots(16.0 / 9.0);
 
     // World camera (order 0).
     assert_eq!(snaps[0].color_load, ColorLoad::Clear);
@@ -118,57 +141,4 @@ fn overlay_camera_has_own_depth_and_loads_color() {
     assert_ne!(snaps[1].depth.target, snaps[0].depth.target);
     assert_eq!(snaps[1].depth.load, DepthLoad::Clear(1.0));
     assert_eq!(snaps[1].pass_mask, cam_features::DEFAULT_OVERLAY);
-}
-
-#[test]
-fn skinned_cull_keeps_matching_layer_and_visible_bounds() {
-    // The skinned draw list keeps its small CPU test until the GPU scene
-    // covers skinned slots: a world-layer draw in front of the camera is
-    // kept, an off-layer or behind-camera draw is dropped.
-    let mut scene = test_scene_two_cameras();
-    scene.geometry.skinned_mesh_draws = vec![
-        // In front (camera at y = -20 looks toward +y), world layer.
-        skinned(
-            RENDER_LAYER_WORLD,
-            crate::aabb::Aabb::from_min_max(Vec3::splat(-2.0), Vec3::splat(2.0)),
-        ),
-        // Behind the camera, matching layer.
-        skinned(
-            RENDER_LAYER_WORLD,
-            crate::aabb::Aabb::from_min_max(
-                Vec3::new(8.0, -44.0, -2.0),
-                Vec3::new(12.0, -40.0, 2.0),
-            ),
-        ),
-        // In front, overlay layer only.
-        skinned(
-            OVERLAY_LAYER,
-            crate::aabb::Aabb::from_min_max(Vec3::splat(-1.0), Vec3::splat(1.0)),
-        ),
-    ];
-    scene.geometry.refresh_cull_serial();
-
-    let mut scratch = CullScratch::new();
-    let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
-    assert_eq!(snaps[0].visible_skinned, vec![0]);
-    // The overlay camera sees only the overlay draw (and it is in range).
-    assert_eq!(snaps[1].visible_skinned, vec![2]);
-}
-
-fn skinned(layer_mask: u32, bounds: crate::aabb::Aabb) -> crate::snapshot::SkinnedMeshDraw {
-    crate::snapshot::SkinnedMeshDraw {
-        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle::from_parts(1, 1),
-        model_mat: [
-            [1.0, 0.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
-        ],
-        layer_mask,
-        material_id: 1,
-        shader_id: 1,
-        bone_buffer: 0,
-        world_bounds: bounds,
-        entity_id: 7,
-    }
 }

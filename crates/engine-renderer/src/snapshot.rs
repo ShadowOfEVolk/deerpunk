@@ -9,43 +9,18 @@ use std::sync::Arc;
 
 use tiny_skia::Pixmap;
 
-use crate::aabb::Aabb;
-use crate::cull::{cull_skinned_indices, CullCamera, CullScratch};
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
 
 pub use deerpunk_engine_common::material::ShaderId;
 pub use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 pub use deerpunk_engine_common::MeshTexture;
 
-/// Skinned mesh draw — [`bone_buffer`] indexes [`RenderSnapshot::bone_palettes`].
-#[derive(Clone)]
-pub struct SkinnedMeshDraw {
-    pub mesh: MeshHandle,
-    pub model_mat: [[f32; 4]; 4],
-    pub layer_mask: u32,
-    pub material_id: u32,
-    pub shader_id: ShaderId,
-    pub bone_buffer: u32,
-    pub world_bounds: Aabb,
-    pub entity_id: u64,
-}
-
-/// Column-major `Mat4` bone palette for one [`SkinnedMeshDraw::bone_buffer`].
+/// Bone palette of one scene skinned slot: matrices for the palette handle
+/// (`handle`), uploaded per frame from the bone buffer pool.
 #[derive(Clone)]
 pub struct BonePaletteUpload {
     pub handle: u32,
     pub matrices: Vec<[[f32; 4]; 4]>,
-}
-
-/// Один draw-вызов террейна со сплат-маппингом.
-#[derive(Clone)]
-pub struct TerrainSplatDraw {
-    pub mesh: MeshHandle,
-    pub model_mat: [[f32; 4]; 4],
-    pub layers: [MeshTexture; 4],
-    pub splat_map: MeshTexture,
-    pub sun_dir: [f32; 4],
-    pub ambient: [f32; 4],
 }
 
 /// Текстура-источник для примитива (`Instance.tex`).
@@ -225,11 +200,8 @@ pub struct RenderSnapshot {
     pub camera_pos: [f32; 3],
     /// Camera render-layer mask the mesh pass's GPU cull tests slots against.
     pub layer_mask: u32,
-    pub skinned_mesh_draws: Vec<SkinnedMeshDraw>,
-    pub skinned_geometry_indices: Vec<u32>,
+    /// Bone palettes of this frame's skinned scene slots (`fill_bone_palettes`).
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
-    /// Террейн со сплат-маппингом.
-    pub terrain_splat_draws: Vec<TerrainSplatDraw>,
     /// Forward point lights (capped by renderer).
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
     /// Фоновое небо (если задано — рисуется перед 3D-сценой).
@@ -257,10 +229,7 @@ impl RenderSnapshot {
             hud: Vec::new(),
             particles: Default::default(),
             layer_mask: RENDER_LAYER_WORLD,
-            skinned_mesh_draws: Vec::new(),
-            skinned_geometry_indices: Vec::new(),
             bone_palettes: Vec::new().into(),
-            terrain_splat_draws: Vec::new(),
             point_lights: Vec::new().into(),
             sky: None,
             debug_draw: Vec::new(),
@@ -352,7 +321,7 @@ pub struct CameraDefinition {
     pub near: f32,
     pub far: f32,
     pub target: RenderTarget,
-    /// Slot [`layer mask`](crate::gpu_scene::SceneMetaGpu) / skinned layer must overlap this mask.
+    /// Slot [`layer mask`](crate::gpu_scene::SceneMetaGpu) must overlap this mask.
     pub layer_mask: u32,
     /// Sort key for surface targets (lower first).
     pub order: u8,
@@ -408,26 +377,7 @@ pub struct PointLightDraw {
     pub range: f32,
 }
 
-/// Геометрия сцены — всё что можно рендерить (shared; each camera culls by layer).
-#[derive(Clone, Default)]
-pub struct SceneGeometry {
-    pub skinned_mesh_draws: Vec<SkinnedMeshDraw>,
-    pub bone_palettes: Vec<BonePaletteUpload>,
-    pub terrain_splat_draws: Vec<TerrainSplatDraw>,
-    pub sky: Option<SkyDraw>,
-    pub point_lights: Vec<PointLightDraw>,
-    /// Hash of skinned draw keys/bounds; bump via [`Self::refresh_cull_serial`].
-    pub cull_serial: u64,
-}
-
-impl SceneGeometry {
-    /// Recompute [`Self::cull_serial`] once per extract (O(n); cull uses O(1) compare).
-    pub fn refresh_cull_serial(&mut self) {
-        self.cull_serial = crate::cull::scene_geometry_cull_serial(self);
-    }
-}
-
-/// Собранный снапшот одной камеры: матрицы + индексы в [`RenderScene::geometry`].
+/// Собранный снапшот одной камеры: матрицы + per-frame shared data.
 #[derive(Clone)]
 pub struct CameraRenderSnapshot {
     pub view: glam::Mat4,
@@ -437,8 +387,6 @@ pub struct CameraRenderSnapshot {
     pub inv_view_proj_sky: glam::Mat4,
     /// World eye — same as [`CameraDefinition::position`] from extract (transform hierarchy).
     pub camera_pos: [f32; 3],
-    /// Indices into `geometry.skinned_mesh_draws` the camera's CPU test kept.
-    pub visible_skinned: Vec<u32>,
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
     pub sky: Option<SkyDraw>,
@@ -457,7 +405,11 @@ pub struct CameraRenderSnapshot {
 
 pub struct RenderScene {
     pub cameras: Vec<CameraDefinition>,
-    pub geometry: SceneGeometry,
+    /// Bone palettes of this frame's skinned scene slots — per-frame matrices,
+    /// filled by the client after the scene sync (`fill_bone_palettes`).
+    pub bone_palettes: Vec<BonePaletteUpload>,
+    pub sky: Option<SkyDraw>,
+    pub point_lights: Vec<PointLightDraw>,
     pub clear: [f32; 4],
     pub game_time: f32,
 }
@@ -466,7 +418,9 @@ impl RenderScene {
     pub fn new() -> Self {
         Self {
             cameras: Vec::new(),
-            geometry: SceneGeometry::default(),
+            bone_palettes: Vec::new(),
+            sky: None,
+            point_lights: Vec::new(),
             clear: [0.1, 0.1, 0.15, 1.0],
             game_time: 0.0,
         }
@@ -476,36 +430,29 @@ impl RenderScene {
         self.cameras.push(cam);
     }
 
-    pub fn set_geometry(&mut self, geo: SceneGeometry) {
-        self.geometry = geo;
-    }
-
-    /// Для каждой камеры строит CameraRenderSnapshot (матрицы + skinned-индексы).
+    /// Для каждой камеры строит CameraRenderSnapshot (матрицы + shared data).
     pub fn build_snapshots(
         &self,
         aspect: f32,
-        scratch: &mut CullScratch,
     ) -> Vec<CameraRenderSnapshot> {
         let mut out = Vec::new();
-        self.build_snapshots_into(aspect, scratch, &mut out);
+        self.build_snapshots_into(aspect, &mut out);
         out
     }
 
     pub fn build_snapshots_into(
         &self,
         aspect: f32,
-        scratch: &mut CullScratch,
         out: &mut Vec<CameraRenderSnapshot>,
     ) {
-        scratch.reset_build_timing();
         out.clear();
         out.reserve(self.cameras.len());
         // Shared per frame (refcounted): every camera snapshot points at the same
         // palettes/lights instead of cloning the vectors per camera.
         let bone_palettes: std::sync::Arc<[BonePaletteUpload]> =
-            std::sync::Arc::from(self.geometry.bone_palettes.as_slice());
+            std::sync::Arc::from(self.bone_palettes.as_slice());
         let point_lights: std::sync::Arc<[PointLightDraw]> =
-            std::sync::Arc::from(self.geometry.point_lights.as_slice());
+            std::sync::Arc::from(self.point_lights.as_slice());
         for cam in &self.cameras {
             let view = cam.view_matrix();
             let projection = cam.projection_matrix(aspect);
@@ -513,21 +460,6 @@ impl RenderScene {
             let view_proj =
                 deerpunk_engine_common::coord::view_proj_world_mesh_clip(projection, cam.rotation);
 
-            let cull_serial = self.geometry.cull_serial;
-            let frustum_start = std::time::Instant::now();
-            let _ = cull_skinned_indices(
-                &self.geometry.skinned_mesh_draws,
-                &CullCamera {
-                    view_proj: view_proj_cull,
-                    layer_mask: cam.layer_mask,
-                },
-                cull_serial,
-                scratch,
-            );
-            let visible_skinned = std::mem::take(&mut scratch.visible_skinned);
-            scratch.last_frustum_ms += frustum_start.elapsed().as_secs_f32() * 1000.0;
-
-            let assemble_start = std::time::Instant::now();
             let inv_view_proj = view_proj_cull.inverse();
             let inv_view_proj_sky =
                 deerpunk_engine_common::coord::inv_view_proj_sky_at_origin(view, projection);
@@ -538,10 +470,9 @@ impl RenderScene {
                 inv_view_proj,
                 inv_view_proj_sky: glam::Mat4::from_cols_array_2d(&inv_view_proj_sky),
                 camera_pos: cam.position,
-                visible_skinned,
                 bone_palettes: bone_palettes.clone(),
                 point_lights: point_lights.clone(),
-                sky: self.geometry.sky,
+                sky: self.sky,
                 clear: self.clear,
                 color_load: cam.color_load,
                 game_time: self.game_time,
@@ -551,7 +482,6 @@ impl RenderScene {
                 pass_mask: cam.pass_mask,
                 depth: cam.depth,
             };
-            scratch.last_assemble_ms += assemble_start.elapsed().as_secs_f32() * 1000.0;
             out.push(snap);
         }
     }

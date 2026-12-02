@@ -32,7 +32,7 @@ pub fn apply_compose(scene: &mut RenderScene, io: &SkySceneCompose) {
     if io.wrote == 0 {
         return;
     }
-    scene.geometry.sky = Some(SkyDraw {
+    scene.sky = Some(SkyDraw {
         scene_sun: io.scene_sun,
         sun_dir: io.sun_dir,
         camera_pos: io.camera_pos,

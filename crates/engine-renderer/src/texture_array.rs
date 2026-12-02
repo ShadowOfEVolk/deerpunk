@@ -254,6 +254,16 @@ impl TextureArrayPool {
         class.layer_views.get(&slot)
     }
 
+    /// [`Self::layer_view`] without creating: for taking several views at
+    /// once (pre-create them with `layer_view` first).
+    pub fn peek_layer_view(&self, slot: u32) -> Option<&wgpu::TextureView> {
+        let class = self.classes.get(slot_class(slot) as usize)?;
+        if slot_layer(slot) >= class.used {
+            return None;
+        }
+        class.layer_views.get(&slot)
+    }
+
     fn class_index(&self, width: u32, height: u32) -> Option<usize> {
         self.classes
             .iter()

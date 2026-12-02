@@ -24,12 +24,13 @@ use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
 use crate::frame::context::FrameCtx;
-use crate::mesh_allocator::SKINNED_MESH_VERTEX_SIZE;
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
 use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
 
 pub(crate) mod features;
+
+pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 
 mod capture;
 pub mod frame;
@@ -197,8 +198,8 @@ pub(crate) struct DepthRing {
 
 pub struct ShaderSources {
     pub sprite: String,
-    /// GPU skinned mesh pass (`mesh_skinned.wgsl`).
-    pub mesh_skinned: String,
+    /// Built-in terrain splat pass (`terrain_splat.wgsl`), the pipeline of
+    /// terrain splat scene slots.
     pub terrain_splat: String,
     pub sky: String,
     pub cloud: String,
@@ -267,18 +268,6 @@ pub(crate) struct MeshVertex {
 }
 
 const _: () = assert!(size_of::<MeshVertex>() == crate::mesh_allocator::MESH_VERTEX_SIZE as usize);
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct SkinnedMeshVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    uv: [f32; 2],
-    joints: [u32; 4],
-    weights: [f32; 4],
-}
-
-const _: () = assert!(size_of::<SkinnedMeshVertex>() == SKINNED_MESH_VERTEX_SIZE as usize);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -437,13 +426,11 @@ impl VramUsage {
     }
 }
 
-/// What the last `upload_prep` sync uploaded into the scene buffers.
-/// `slots` / `transient` are row counts; the byte fields are the rows queued
-/// for that sync (dirty persistent rows plus every transient row).
+/// What the last `upload_prep` sync uploaded into the scene buffers. The byte
+/// fields are the dirty rows queued for that sync.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SceneUploadStats {
     pub slots: u32,
-    pub transient: u32,
     pub meta_bytes: usize,
     pub geo_bytes: usize,
 }
@@ -509,9 +496,22 @@ pub struct Renderer {
     frame_uniform_ring: u8,
     skinned_mesh_globals_bg_layout: wgpu::BindGroupLayout,
     skinned_mesh_pipeline_layout: wgpu::PipelineLayout,
-    skinned_mesh_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     bone_gpu_bufs: HashMap<u32, wgpu::Buffer>,
     skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_UNIFORM_RING]>,
+    /// Group 1 of terrain splat pipelines: five layer textures + splat map + sampler.
+    terrain_splat_bg_layout: wgpu::BindGroupLayout,
+    /// Pipeline layout of terrain splat pipelines (group 0 = mesh globals,
+    /// group 1 = the family's splat textures, group 2 = lights).
+    terrain_splat_pipeline_layout: wgpu::PipelineLayout,
+    terrain_splat_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// Linear repeat sampler the splat textures sample through.
+    terrain_splat_sampler: wgpu::Sampler,
+    /// Family key → splat textures; `terrain_families` reports new keys.
+    terrain_splat_keys: HashMap<u32, TerrainSplatKey>,
+    /// `(family key, albedo array generation)` → the family's group 1.
+    terrain_splat_bgs: HashMap<(u32, u64), wgpu::BindGroup>,
+    /// Splat material → family id interning (`SceneSync` reports slots through it).
+    pub terrain_families: crate::renderer::features::terrain_splat::TerrainFamilies,
     mesh_pipeline_layout: wgpu::PipelineLayout,
     /// Group 1 of every mesh pipeline: material SSBO + one texture array per size class.
     texture_set_bg_layout: wgpu::BindGroupLayout,
@@ -623,9 +623,6 @@ pub struct Renderer {
     mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool,
     /// Persistent scene storage every mesh draw reads (slots, bounds, geos).
     pub scene: crate::gpu_scene::GpuScene,
-    /// Scene slots of this frame's skinned draws, by draw index (`j → slot`;
-    /// `None` when the slot was refused). Rebuilt each frame in `upload_prep`.
-    skinned_slots: Vec<Option<crate::gpu_scene::SceneSlot>>,
     /// What the last `upload_prep` sync uploaded (`r_speeds`).
     scene_upload_stats: SceneUploadStats,
     /// Per-frame draw plan over the persistent geos (see
@@ -660,9 +657,6 @@ pub struct Renderer {
     pending_prep_ui_ms: f32,
     pending_prep_snapshot_ms: f32,
     pending_prep_cull_ms: f32,
-    pending_prep_cull_frustum_ms: f32,
-    pending_prep_cull_assemble_ms: f32,
-    pending_prep_cull_gather_ms: f32,
     pending_prep_audio_ms: f32,
     pending_extract_gpu: crate::render_profile::SceneExtractGpuStats,
     pending_game_frame_ui_ms: Option<f32>,
@@ -1004,6 +998,55 @@ impl Renderer {
                 immediate_size: 0,
             });
 
+        // Terrain splat family: private group 1 = four layer textures + splat
+        // map (plain `texture_2d` views of the albedo arrays) + a linear sampler.
+        let terrain_splat_bg_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain splat bg layout"),
+                entries: &{
+                    let mut entries = Vec::with_capacity(6);
+                    for binding in 0..5 {
+                        entries.push(wgpu::BindGroupLayoutEntry {
+                            binding,
+                            visibility: wgpu::ShaderStages::FRAGMENT,
+                            ty: wgpu::BindingType::Texture {
+                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                view_dimension: wgpu::TextureViewDimension::D2,
+                                multisampled: false,
+                            },
+                            count: None,
+                        });
+                    }
+                    entries.push(wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    });
+                    entries
+                },
+            });
+        let terrain_splat_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain splat pipeline layout"),
+                bind_group_layouts: &[
+                    Some(&mesh_globals_bg_layout),
+                    Some(&terrain_splat_bg_layout),
+                    Some(&lights_bg_layout),
+                ],
+                immediate_size: 0,
+            });
+        let terrain_splat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("terrain splat sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+
         // Nearest texels (pixel atlases / voxels); mip chain still used for LOD (linear between mips).
         let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("repeat nearest + mip linear"),
@@ -1321,9 +1364,15 @@ impl Renderer {
             frame_uniform_ring: 0,
             skinned_mesh_globals_bg_layout,
             skinned_mesh_pipeline_layout,
-            skinned_mesh_pipelines: HashMap::new(),
             bone_gpu_bufs: HashMap::new(),
             skinned_mesh_globals_bgs: HashMap::new(),
+            terrain_splat_bg_layout,
+            terrain_splat_pipeline_layout,
+            terrain_splat_pipelines: HashMap::new(),
+            terrain_splat_sampler,
+            terrain_splat_keys: HashMap::new(),
+            terrain_splat_bgs: HashMap::new(),
+            terrain_families: Default::default(),
             mesh_pipeline_layout,
             texture_set_bg_layout,
             texture_set_bg: None,
@@ -1397,7 +1446,6 @@ impl Renderer {
             mesh_allocators,
             mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool::default(),
             scene: crate::gpu_scene::GpuScene::new(),
-            skinned_slots: Vec::new(),
             scene_upload_stats: SceneUploadStats::default(),
             cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
             gpu_cull,
@@ -1418,9 +1466,6 @@ impl Renderer {
             pending_prep_ui_ms: 0.0,
             pending_prep_snapshot_ms: 0.0,
             pending_prep_cull_ms: 0.0,
-            pending_prep_cull_frustum_ms: 0.0,
-            pending_prep_cull_assemble_ms: 0.0,
-            pending_prep_cull_gather_ms: 0.0,
             pending_prep_audio_ms: 0.0,
             pending_extract_gpu: crate::render_profile::SceneExtractGpuStats::default(),
             pending_game_frame_ui_ms: None,
@@ -1497,12 +1542,6 @@ impl Renderer {
         self.pending_prep_audio_ms = audio_ms;
         self.pending_prep_snapshot_ms = cull_ms + audio_ms;
         self.pending_prep_ms = ui_ms + cull_ms + audio_ms;
-    }
-
-    pub fn note_cull_detail(&mut self, frustum_ms: f32, assemble_ms: f32, gather_ms: f32) {
-        self.pending_prep_cull_frustum_ms = frustum_ms;
-        self.pending_prep_cull_assemble_ms = assemble_ms;
-        self.pending_prep_cull_gather_ms = gather_ms;
     }
 
     /// Material GPU resolve stats from [`RenderExtractor`] (`r_loggpu`).
@@ -2022,8 +2061,8 @@ impl Renderer {
     pub fn reload_shader_sources(&mut self, sources: ShaderSources) {
         self.shaders = sources;
         self.pipelines.clear();
-        self.skinned_mesh_pipelines.clear();
         self.shader_mesh_pipelines.clear();
+        self.terrain_splat_pipelines.clear();
         self.sky.clear_pipelines();
         self.debug_pipeline = None;
         self.debug_pipeline_occluded = None;
@@ -2136,7 +2175,6 @@ impl Renderer {
         let encoder = self.encode_compose(
             std::slice::from_ref(snapshot),
             snapshot,
-            None,
             &hdr_view,
             format,
             Some(&surface_view),
@@ -2152,7 +2190,6 @@ impl Renderer {
         &mut self,
         cameras: &[RenderSnapshot],
         post: &RenderSnapshot,
-        geometry: Option<&crate::snapshot::SceneGeometry>,
         shaders: &ShaderRegistry,
     ) -> Result<(), FrameError> {
         self.process_lum_readback();
@@ -2207,7 +2244,6 @@ impl Renderer {
         let encoder = self.encode_compose(
             cameras,
             post,
-            geometry,
             &hdr_view,
             format,
             Some(&surface_view),
@@ -2222,7 +2258,6 @@ impl Renderer {
         &mut self,
         cameras: &[RenderSnapshot],
         post: &RenderSnapshot,
-        geometry: Option<&crate::snapshot::SceneGeometry>,
         game_frame_fn: Option<extern "C" fn(*mut std::ffi::c_void)>,
         game_frame_ctx: *mut std::ffi::c_void,
         gamelib_ui_render: Option<deerpunk_engine_ffi::GamelibUiRenderFn>,
@@ -2320,7 +2355,6 @@ impl Renderer {
         let encoder = self.encode_compose(
             cameras,
             post,
-            geometry,
             &hdr_view,
             format,
             Some(&surface_view),
@@ -2341,7 +2375,6 @@ impl Renderer {
         &mut self,
         cameras: &[RenderSnapshot],
         post: &RenderSnapshot,
-        geometry: Option<&crate::snapshot::SceneGeometry>,
         view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
         surface_view: Option<&wgpu::TextureView>,
@@ -2364,9 +2397,6 @@ impl Renderer {
         prof.prep_ui_ms = self.pending_prep_ui_ms;
         prof.prep_snapshot_ms = self.pending_prep_snapshot_ms;
         prof.prep_cull_ms = self.pending_prep_cull_ms;
-        prof.prep_cull_frustum_ms = self.pending_prep_cull_frustum_ms;
-        prof.prep_cull_assemble_ms = self.pending_prep_cull_assemble_ms;
-        prof.prep_cull_gather_ms = self.pending_prep_cull_gather_ms;
         prof.prep_audio_ms = self.pending_prep_audio_ms;
         prof.extract_gpu = self.pending_extract_gpu;
         self.frame_mesh_gpu_uploads = 0;
@@ -2376,13 +2406,9 @@ impl Renderer {
         let primary = cameras.first().unwrap_or(post);
         prof.sprite_instances = primary.instances.len() as u32;
         prof.hud_instances = post.hud.len() as u32;
-        // Skinned draws only: the static draws are GPU commands, counted in
-        // `mesh_stats.indirect_commands` during the passes (added below).
-        prof.mesh_draws = cameras
-            .iter()
-            .map(|c| crate::draw_list::skinned_draw_count(c, geometry))
-            .sum();
-        prof.terrain_draws = primary.terrain_splat_draws.len() as u32;
+        // Every draw is an arena command in a batch group; the passes count
+        // them below (`mesh_stats.indirect_commands`).
+        prof.mesh_draws = 0;
         prof.point_lights = primary.point_lights.len() as u32;
         prof.width = frame_width();
         prof.height = frame_height();
@@ -2418,7 +2444,6 @@ impl Renderer {
             };
             let mut frame_ctx = FrameCtx {
                 snapshot: cam,
-                geometry,
                 hdr_view: view,
                 hdr_format: self.hdr.format,
                 surface_format: format,
@@ -2442,7 +2467,6 @@ impl Renderer {
         {
             let mut frame_ctx = FrameCtx {
                 snapshot: post,
-                geometry,
                 hdr_view: view,
                 hdr_format: self.hdr.format,
                 surface_format: format,
@@ -2465,9 +2489,8 @@ impl Renderer {
         }
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        // Static draws are GPU commands: this frame's issued candidates join
-        // the skinned count.
-        prof.mesh_draws += prof.mesh_stats.indirect_commands;
+        // Every mesh draw is an arena command in a batch group.
+        prof.mesh_draws = prof.mesh_stats.indirect_commands;
         // GPU cull counters of the last completed readback (one frame of
         // latency, like the occlusion queries this replaces).
         if let Some((candidates, visible, occluded)) = self.gpu_cull.last_stats() {
@@ -2475,9 +2498,7 @@ impl Renderer {
             prof.scene_visible = visible;
             prof.scene_occluded = occluded;
         }
-        let visible_instances = primary.instances.len() as u32
-            + prof.mesh_draws
-            + primary.terrain_splat_draws.len() as u32;
+        let visible_instances = primary.instances.len() as u32 + prof.mesh_draws;
         prof.speeds_hud = FrameSpeedsHud {
             dip_count: draw_acc.dip_count,
             shader_bind: draw_acc.shader_bind,
@@ -2509,7 +2530,6 @@ impl Renderer {
         self.render_to_surface_compose_with_game_frame(
             std::slice::from_ref(snapshot),
             snapshot,
-            None,
             game_frame_fn,
             game_frame_ctx,
             gamelib_ui_render,
@@ -2931,18 +2951,12 @@ impl Renderer {
         prof.prep_ui_ms = self.pending_prep_ui_ms;
         prof.prep_snapshot_ms = self.pending_prep_snapshot_ms;
         prof.prep_cull_ms = self.pending_prep_cull_ms;
-        prof.prep_cull_frustum_ms = self.pending_prep_cull_frustum_ms;
-        prof.prep_cull_assemble_ms = self.pending_prep_cull_assemble_ms;
-        prof.prep_cull_gather_ms = self.pending_prep_cull_gather_ms;
         prof.prep_audio_ms = self.pending_prep_audio_ms;
         prof.extract_gpu = self.pending_extract_gpu;
         self.frame_mesh_gpu_uploads = 0;
         self.frame_mesh_gpu_cached = 0;
         prof.sprite_instances = snapshot.instances.len() as u32;
         prof.hud_instances = snapshot.hud.len() as u32;
-        // Skinned draws only: static candidates are added after the passes.
-        prof.mesh_draws = crate::draw_list::skinned_draw_count(snapshot, None);
-        prof.terrain_draws = snapshot.terrain_splat_draws.len() as u32;
         prof.point_lights = snapshot.point_lights.len() as u32;
         prof.width = frame_width();
         prof.height = frame_height();
@@ -2974,7 +2988,6 @@ impl Renderer {
 
         let mut frame_ctx = FrameCtx {
             snapshot,
-            geometry: None,
             hdr_view: view,
             hdr_format: self.hdr.format,
             surface_format: format,
@@ -2999,16 +3012,13 @@ impl Renderer {
         );
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        prof.mesh_draws += prof.mesh_stats.indirect_commands;
+        prof.mesh_draws = prof.mesh_stats.indirect_commands;
         if let Some((candidates, visible, occluded)) = self.gpu_cull.last_stats() {
             prof.scene_candidates = candidates;
             prof.scene_visible = visible;
             prof.scene_occluded = occluded;
         }
-        let visible_instances = snapshot.instances.len() as u32
-            + prof.mesh_draws
-            + snapshot.skinned_mesh_draws.len() as u32
-            + snapshot.terrain_splat_draws.len() as u32;
+        let visible_instances = snapshot.instances.len() as u32 + prof.mesh_draws;
         prof.speeds_hud = FrameSpeedsHud {
             dip_count: draw_acc.dip_count,
             shader_bind: draw_acc.shader_bind,

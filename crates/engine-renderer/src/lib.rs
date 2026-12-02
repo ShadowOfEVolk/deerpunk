@@ -2,10 +2,8 @@ mod aabb;
 pub mod asset_inventory;
 pub mod bind_log;
 pub mod bone_gpu;
-mod cull;
 mod cvars;
 pub mod debug_draw;
-mod draw_list;
 pub mod font;
 mod frustum;
 pub mod gamelib_profile;
@@ -13,6 +11,7 @@ pub mod gpu;
 pub mod gpu_scene;
 pub mod renderer;
 pub use renderer::frame;
+pub use renderer::{TerrainFamilies, TerrainSplatKey};
 pub mod host_ui;
 pub mod material_allocator;
 pub mod material_store;
@@ -65,7 +64,6 @@ pub fn profile_begin_frame() {
 
 pub use aabb::Aabb;
 pub use asset_inventory::{AssetEntry, AssetKind};
-pub use cull::{mesh_local_bounds, scene_geometry_cull_serial, world_bounds, CullScratch};
 pub use debug_draw::{DebugColor, DebugDraw, DebugPrimitive};
 pub use font::{
     build_font_atlas, push_char, push_text, push_text_centered_shadow, push_text_shadow,
@@ -74,15 +72,14 @@ pub use font::{
 pub use frustum::Frustum;
 pub use gpu::Gpu;
 pub use gpu_scene::{
-    DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu, SceneMetaGpu, SceneRecord,
-    SceneSlot, SlotAllocator, SCENE_FLAG_HIDDEN, SCENE_FLAG_TRANSPARENT,
+    family_kind, family_key, DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu,
+    SceneMetaGpu, SceneRecord, SceneSlot, SlotAllocator, FAMILY_KIND_SHIFT, FAMILY_SKINNED,
+    FAMILY_STATIC, FAMILY_TERRAIN, SCENE_FLAG_HIDDEN, SCENE_FLAG_SKINNED, SCENE_FLAG_TRANSPARENT,
+    SHADER_TERRAIN_SPLAT,
 };
 pub use material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 pub use mesh_alloc_debug::{BufferView, MeshAllocReport, SideView};
-pub use mesh_allocator::{
-    MeshBufferPool, MeshHandle, SlabMeshAllocator, MESH_INDEX_SIZE, MESH_VERTEX_SIZE,
-    SKINNED_MESH_VERTEX_SIZE,
-};
+pub use mesh_allocator::{MeshBufferPool, MeshHandle, SlabMeshAllocator, MESH_INDEX_SIZE, MESH_VERTEX_SIZE};
 pub use mesh_gpu_pool::MeshGpuPool;
 pub use render_profile::{
     FrameDrawAccum, FrameSpeedsHud, GraphNodeTiming, MeshEncodeStats, MeshShaderBin,
@@ -93,8 +90,8 @@ pub use renderer::{
     ShaderSources, SurfaceTexture, VramUsage, HOST_UI_ENABLED,
 };
 pub use snapshot::{
-    cam_features, rgba_u8, rgba_u8_4, CameraDefinition, CameraRenderSnapshot, Instance,
-    MeshTexture, PointLightDraw, RenderScene, RenderSnapshot, RenderTarget, SceneGeometry, Shape,
+    cam_features, rgba_u8, rgba_u8_4, BonePaletteUpload, CameraDefinition, CameraRenderSnapshot,
+    Instance, MeshTexture, PointLightDraw, RenderScene, RenderSnapshot, RenderTarget, Shape,
     SkyDraw, TexSel,
 };
 pub use text_util::{

@@ -1095,7 +1095,7 @@ impl Host {
         if level >= 3 {
             let eg = &p.extract_gpu;
             lines.push(format!(
-                "extract sync {:.2} (unchanged {}) body {:.2} post {:.2} mat {:.2}  scene ins {} upd {} del {} slots {} skinned {}",
+                "extract sync {:.2} (unchanged {}) body {:.2} post {:.2} mat {:.2}  scene ins {} upd {} del {} slots {} skinned {} terrain {}",
                 eg.sync_world_ms,
                 eg.sync_world_unchanged,
                 eg.extractor_ms,
@@ -1106,11 +1106,12 @@ impl Host {
                 eg.scene_removes,
                 eg.scene_slots,
                 eg.skinned_draws,
+                eg.terrain_draws,
             ));
             let up = renderer.scene_upload_stats();
             lines.push(format!(
-                "scene slots: {} (+{} transient)  upload {}+{} B",
-                up.slots, up.transient, up.meta_bytes, up.geo_bytes
+                "scene slots: {}  upload {}+{} B",
+                up.slots, up.meta_bytes, up.geo_bytes
             ));
             lines.push(format!(
                 "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}",
@@ -1121,10 +1122,6 @@ impl Host {
                 p.sprite_instances,
                 p.hud_instances,
                 p.point_lights
-            ));
-            lines.push(format!(
-                "snap skinned-cull {:.2} assemble {:.2} pack {:.2} ms",
-                p.prep_cull_frustum_ms, p.prep_cull_assemble_ms, p.prep_cull_gather_ms,
             ));
             lines.push(format!(
                 "scene total→visible {}/{} hiz-occluded {} (GPU cull, 1 frame lag)",
@@ -1153,16 +1150,20 @@ impl Host {
         if level >= 4 {
             let m = &p.mesh_stats;
             lines.push(format!(
-                "mesh: batches={} cmds={} submitted(skinned)={}",
+                "mesh: batches={} cmds={} submitted(arena)={}",
                 m.indirect_batches, m.indirect_commands, m.draws_submitted
             ));
             let (layers, classes) = renderer.texture_array_stats();
             lines.push(format!("tex arrays: {layers} layers/{classes} classes"));
             for bin in &m.shader_bins {
-                let path = registry
-                    .path_for_id(bin.shader_id)
-                    .unwrap_or("?")
-                    .to_string();
+                let path = if bin.shader_id == deerpunk_engine_renderer::gpu_scene::SHADER_TERRAIN_SPLAT {
+                    "internal://terrain_splat".to_string()
+                } else {
+                    registry
+                        .path_for_id(bin.shader_id)
+                        .unwrap_or("?")
+                        .to_string()
+                };
                 lines.push(format!(
                     "  id={} draws={} tris~{}  {}",
                     bin.shader_id, bin.draws, bin.tris, path

@@ -13,5 +13,6 @@ pub mod prep;
 pub mod sky;
 pub mod sprites;
 pub mod surface;
+pub mod terrain_splat;
 pub mod texture_set;
 pub mod transparent;

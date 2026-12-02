@@ -4,7 +4,7 @@
 //! The frame flow (wired by the mesh pass):
 //!
 //! 1. [`CommandGroups::build`] groups the persistent geos of the CPU mirror by
-//!    `(stream, shader, buffer)`, assigns every geo its command index and
+//!    `(stream, shader, buffer, family)`, assigns every geo its command index and
 //!    queues moved mirror rows through [`GpuScene::set_geo_cmd_index`].
 //! 2. `GpuScene::sync_gpu` uploads the dirty rows, so the GPU `scene_geo`
 //!    array carries the same `slot` / `cmd_index` the plan assigned.
@@ -90,14 +90,20 @@ const _: () = assert!(std::mem::size_of::<CullParams>() == 112);
 const _: () = assert!(std::mem::offset_of!(CullParams, viewport_w) == 92);
 const _: () = assert!(std::mem::offset_of!(CullParams, hiz_mips) == 100);
 
-/// One `(stream, shader, buffer)` batch of the plan: a contiguous command run
-/// in the arena the mesh pass draws with one `multi_draw_indexed_indirect`.
+/// One `(stream, shader, buffer, family)` batch of the plan: a contiguous
+/// command run in the arena the mesh pass draws with one
+/// `multi_draw_indexed_indirect`. The family is the per-slot bind a draw needs
+/// beyond the pass-constant groups ([`crate::gpu_scene::FAMILY_STATIC`] and
+/// friends); the mesh pass binds the family's group before the group's
+/// multi-draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandGroup {
     /// Shader id the group's geos batch under (`SceneGeoGpu::batch_key`).
     pub shader: u32,
     /// GPU slab the group's geos draw from.
     pub buffer_id: u32,
+    /// Packed per-slot bind family (palette / splat material).
+    pub family: u32,
     /// First command index of the group in the arena.
     pub cmd_offset: u32,
     /// Commands of the group; the GPU zeroes the culled ones.
@@ -113,22 +119,22 @@ pub struct CommandGroup {
 
 /// Per-frame draw plan over the persistent geos of the CPU mirror.
 ///
-/// Groups are sorted by `(stream, shader, buffer)`: the opaque groups are one
-/// contiguous prefix (a run), the transparent groups the suffix run. A geo's
-/// command index is its offset inside its stream's run, assigned in the geo's
-/// arena order — stable while group membership is. Rebuilt only when the
-/// scene's [`GpuScene::epoch`] moved; every frame otherwise reuses the plan
-/// with no allocation.
+/// Groups are sorted by `(stream, shader, buffer, family)`: the opaque groups
+/// are one contiguous prefix (a run), the transparent groups the suffix run.
+/// A geo's command index is its offset inside its stream's run, assigned in
+/// the geo's arena order — stable while group membership is. Rebuilt only
+/// when the scene's [`GpuScene::epoch`] moved; every frame otherwise reuses
+/// the plan with no allocation.
 #[derive(Debug, Default)]
 pub struct CommandGroups {
-    /// Sorted by `(stream, shader, buffer)`; see [`Self::run`].
+    /// Sorted by `(stream, shader, buffer, family)`; see [`Self::run`].
     groups: Vec<CommandGroup>,
     /// Groups before the transparent run.
     opaque_groups: usize,
     /// Command index per persistent geo, arena-indexed; `u32::MAX` = no command.
     cmd_indices: Vec<u32>,
-    /// `(stream, shader, buffer)` → first-touch group index (build scratch).
-    keys: HashMap<(u32, u32, u32), u32>,
+    /// `(stream, shader, buffer, family)` → first-touch group index (build scratch).
+    keys: HashMap<(u32, u32, u32, u32), u32>,
     /// Group records in first-touch order, then sorted in place (build scratch).
     scratch: Vec<GroupScratch>,
     /// Sorted order of `scratch` by key (build scratch).
@@ -141,7 +147,7 @@ pub struct CommandGroups {
 
 #[derive(Debug)]
 struct GroupScratch {
-    key: (u32, u32, u32),
+    key: (u32, u32, u32, u32),
     cmd_count: u32,
     /// Sum of the group's geos' index ranges (candidate indices).
     index_count: u64,
@@ -176,7 +182,7 @@ impl CommandGroups {
             }
             let slot = geo.gpu.slot;
             let stream = u32::from(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT != 0);
-            let key = (stream, geo.gpu.batch_key, geo.gpu.buffer_id);
+            let key = (stream, geo.gpu.batch_key, geo.gpu.buffer_id, scene.entry(slot).family);
             let next = self.scratch.len() as u32;
             let group = *self.keys.entry(key).or_insert(next);
             if group == next {
@@ -193,7 +199,7 @@ impl CommandGroups {
             self.per_geo_group[gi] = group;
         }
 
-        // The runs sort by (stream, shader, buffer); offsets are prefix sums.
+        // The runs sort by (stream, shader, buffer, family); offsets are prefix sums.
         self.order.clear();
         self.order.extend(0..self.scratch.len());
         self.order.sort_unstable_by_key(|&i| self.scratch[i].key);
@@ -219,6 +225,7 @@ impl CommandGroups {
             self.groups.push(CommandGroup {
                 shader: key.1,
                 buffer_id: key.2,
+                family: key.3,
                 cmd_offset,
                 cmd_count,
                 index_count,
@@ -246,7 +253,7 @@ impl CommandGroups {
         }
     }
 
-    /// The full plan, sorted by `(stream, shader, buffer)`.
+    /// The full plan, sorted by `(stream, shader, buffer, family)`.
     pub fn groups(&self) -> &[CommandGroup] {
         &self.groups
     }
@@ -666,11 +673,6 @@ impl GpuCull {
         &self.arenas[ring_index].buffer
     }
 
-    /// Command capacity of an arena slot.
-    pub fn arena_commands(&self, ring_index: usize) -> u32 {
-        self.arenas[ring_index].commands
-    }
-
     /// Version of an arena slot's buffers (bumped on recreation); part of the
     /// transparent sort's bind group cache keys.
     pub(crate) fn arena_generation(&self, ring_index: usize) -> u64 {
@@ -893,8 +895,16 @@ mod tests {
             ),
             entity_id: 42,
             flags,
+            family: crate::gpu_scene::FAMILY_STATIC,
             bins,
         }
+    }
+
+    /// Record in a non-static family (skinned palette / terrain splat id).
+    fn family_record(shader: u32, flags: u32, family: u32, bins: &[SceneBin]) -> SceneRecord<'_> {
+        let mut rec = record(shader, flags, bins);
+        rec.family = family;
+        rec
     }
 
     fn handle(buffer_id: u32, idx_offset: u32, idx_count: u32) -> GpuMeshHandle {
@@ -972,6 +982,7 @@ mod tests {
                 CommandGroup {
                     shader: 7,
                     buffer_id: 2,
+                    family: 0,
                     cmd_offset: 0,
                     cmd_count: 2,
                     index_count: 130,
@@ -980,6 +991,7 @@ mod tests {
                 CommandGroup {
                     shader: 7,
                     buffer_id: 3,
+                    family: 0,
                     cmd_offset: 2,
                     cmd_count: 1,
                     index_count: 100,
@@ -988,6 +1000,7 @@ mod tests {
                 CommandGroup {
                     shader: 7,
                     buffer_id: 2,
+                    family: 0,
                     cmd_offset: 3,
                     cmd_count: 1,
                     index_count: 100,
@@ -1087,6 +1100,77 @@ mod tests {
         plan.build(&mut scene);
         assert!(plan.groups().is_empty());
         assert_eq!(scene.dirty_bytes(), dirty_before);
+    }
+
+    /// Families join the group key: statics share family 0, a skinned palette
+    /// and a terrain splat material are groups of their own — sorted after the
+    /// same `(stream, shader, buffer)` prefix, so binds change as little as
+    /// possible. A family change re-keys the slot into another group.
+    #[test]
+    fn families_group_skinned_and_terrain_slots() {
+        use crate::gpu_scene::{FAMILY_SKINNED, FAMILY_STATIC, FAMILY_TERRAIN, SHADER_TERRAIN_SPLAT};
+
+        let mut scene = GpuScene::new();
+        // Two statics (family 0) and one skinned slot on the same shader and
+        // slab, then a terrain splat slot under the built-in shader sentinel.
+        let a = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(a, handle(2, 0, 100));
+        let b = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(b, handle(2, 100, 100));
+        let mob = scene
+            .insert(family_record(7, crate::gpu_scene::SCENE_FLAG_SKINNED, FAMILY_SKINNED | 3, &one_bin()))
+            .unwrap();
+        scene.resolve(mob, handle(2, 200, 100));
+        let other_palette = scene
+            .insert(family_record(7, 0, FAMILY_SKINNED | 4, &one_bin()))
+            .unwrap();
+        scene.resolve(other_palette, handle(2, 300, 100));
+        let ground = scene
+            .insert(family_record(SHADER_TERRAIN_SPLAT, 0, FAMILY_TERRAIN | 1, &one_bin()))
+            .unwrap();
+        scene.resolve(ground, handle(2, 400, 100));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+
+        // Arena order a, b, mob, other_palette, ground; all opaque. Families
+        // sort last: the shared statics take commands 0..2, each palette its
+        // own group, the terrain splat its own (shader differs anyway).
+        let groups = plan.groups();
+        assert_eq!(groups.len(), 4);
+        assert_eq!(
+            groups.iter().map(|g| (g.shader, g.family)).collect::<Vec<_>>(),
+            &[
+                (7, FAMILY_STATIC),
+                (7, FAMILY_SKINNED | 3),
+                (7, FAMILY_SKINNED | 4),
+                (SHADER_TERRAIN_SPLAT, FAMILY_TERRAIN | 1),
+            ]
+        );
+        assert_eq!(groups.iter().map(|g| g.cmd_count).collect::<Vec<_>>(), &[2, 1, 1, 1]);
+        // All groups here are in the opaque run (run base 0): a geo's command
+        // index is its offset inside the run, in arena order.
+        assert_eq!(plan.cmd_indices(), &[0, 1, 2, 3, 4]);
+
+        // Stable rebuild: same plan, nothing queued.
+        let dirty = scene.dirty_bytes();
+        plan.build(&mut scene);
+        assert_eq!(scene.dirty_bytes(), dirty);
+
+        // A palette change re-keys the slot into the other palette's group.
+        let epoch_before = scene.epoch();
+        assert!(scene.update_family(mob, FAMILY_SKINNED | 4));
+        assert!(scene.epoch() > epoch_before);
+        plan.build(&mut scene);
+        let groups = plan.groups();
+        assert_eq!(groups.len(), 3, "palettes 3 and 4 merged with 3 gone");
+        assert_eq!(
+            groups.iter().map(|g| g.family).collect::<Vec<_>>(),
+            &[FAMILY_STATIC, FAMILY_SKINNED | 4, FAMILY_TERRAIN | 1]
+        );
+        // mob's geo moved into the palette-4 group: a, b, other_palette, mob,
+        // ground in arena order, still one opaque run.
+        assert_eq!(plan.cmd_indices(), &[0, 1, 2, 3, 4]);
     }
 
     #[test]

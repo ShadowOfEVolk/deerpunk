@@ -14,7 +14,7 @@ use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
-use deerpunk_engine_renderer::snapshot::{RenderScene, RenderSnapshot, RenderTarget};
+use deerpunk_engine_renderer::snapshot::{BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget};
 use deerpunk_engine_renderer::ScreenSprite;
 
 use crate::camera_compose::pack_surface_camera;
@@ -27,7 +27,6 @@ pub struct GamelibSkyPayload {
     pub zenith: [f32; 3],
     pub sun_glow: f32,
 }
-use deerpunk_engine_renderer::CullScratch;
 use deerpunk_ui::{UiDirAssets, UiRuntime};
 use std::collections::HashMap;
 
@@ -149,7 +148,6 @@ pub struct ClientEngine {
     procedural_sky: bool,
     /// Latest Hosek payload from gamelib (`set_gamelib_sky` FFI).
     gamelib_sky: Option<GamelibSkyPayload>,
-    cull_scratch: CullScratch,
     dead_scene_slots: Vec<deerpunk_engine_common::scene_submit::SceneSlot>,
     /// Per-frame surface cameras (sorted by `order`) for compose.
     camera_build_scratch: Vec<deerpunk_engine_renderer::snapshot::CameraRenderSnapshot>,
@@ -236,7 +234,6 @@ impl ClientEngine {
             network: ClientNet::default(),
             procedural_sky: false,
             gamelib_sky: None,
-            cull_scratch: CullScratch::new(),
             dead_scene_slots: Vec::new(),
             camera_build_scratch: Vec::new(),
             camera_compose_scratch: Vec::new(),
@@ -273,7 +270,6 @@ impl ClientEngine {
         &mut self,
         cameras: &[RenderSnapshot],
         post: &RenderSnapshot,
-        geometry: Option<&deerpunk_engine_renderer::snapshot::SceneGeometry>,
         game_frame_fn: Option<extern "C" fn(*mut std::ffi::c_void)>,
         game_frame_ctx: *mut std::ffi::c_void,
         delta_time: f32,
@@ -286,7 +282,6 @@ impl ClientEngine {
             if let Err(e) = self.renderer.render_to_surface_compose_with_game_frame(
                 cameras,
                 post,
-                geometry,
                 game_frame_fn,
                 game_frame_ctx,
                 gamelib_ui_render,
@@ -296,7 +291,7 @@ impl ClientEngine {
             }
         } else if let Err(e) =
             self.renderer
-                .render_to_surface_compose(cameras, post, geometry, &self.shader_registry)
+                .render_to_surface_compose(cameras, post, &self.shader_registry)
         {
             self.handle_surface_frame_error(e);
         }
@@ -1091,9 +1086,6 @@ impl ClientEngine {
     ) -> RenderScene {
         let mut extract_gpu = deerpunk_engine_renderer::SceneExtractGpuStats::default();
 
-        // First scene call of the frame: forget last frame's transient slots so
-        // the ones alive at encode time are exactly this frame's submits.
-        self.renderer.scene.begin_frame();
         self.sweep_dead_scene_slots();
         self.renderer.bind_mesh_registry(meshes);
         if let Some(ext) = self.extractor.as_ref() {
@@ -1124,6 +1116,7 @@ impl ClientEngine {
                     &self.renderer.gpu.queue,
                     &self.shader_registry,
                     &mut extract_gpu,
+                    &mut self.renderer.terrain_families,
                     draw_world,
                 )
             })
@@ -1210,6 +1203,7 @@ impl ClientEngine {
                 .collect()
         };
         self.renderer.scene.insert(deerpunk_engine_renderer::SceneRecord {
+            family: deerpunk_engine_renderer::gpu_scene::FAMILY_STATIC,
             mesh,
             shader_id,
             material_id,
@@ -1312,22 +1306,24 @@ impl ClientEngine {
         self.bone_buffers.write(handle, mats)
     }
 
+    /// Matrices of every palette a live skinned scene slot references — the
+    /// per-frame part of skinned animation (slot rows themselves are diffed).
     fn fill_bone_palettes(&mut self, scene: &mut RenderScene) {
-        use deerpunk_engine_renderer::snapshot::BonePaletteUpload;
         use std::collections::HashSet;
         let mut seen = HashSet::new();
-        scene.geometry.bone_palettes.clear();
-        for draw in &scene.geometry.skinned_mesh_draws {
-            if draw.bone_buffer == 0 || !seen.insert(draw.bone_buffer) {
+        scene.bone_palettes.clear();
+        for slot in self.renderer.scene.live_slots() {
+            let entry = self.renderer.scene.entry(slot);
+            if entry.meta.flags & deerpunk_engine_renderer::gpu_scene::SCENE_FLAG_SKINNED == 0 {
                 continue;
             }
-            let handle = BoneBufferHandle(draw.bone_buffer);
-            if let Some(mats) = self.bone_buffers.matrices(handle) {
+            let palette = entry.meta.aux;
+            if palette == 0 || !seen.insert(palette) {
+                continue;
+            }
+            if let Some(mats) = self.bone_buffers.matrices(BoneBufferHandle(palette)) {
                 let matrices = mats.iter().map(|m| m.to_cols_array_2d()).collect();
-                scene.geometry.bone_palettes.push(BonePaletteUpload {
-                    handle: draw.bone_buffer,
-                    matrices,
-                });
+                scene.bone_palettes.push(BonePaletteUpload { handle: palette, matrices });
             }
         }
     }
@@ -1747,17 +1743,11 @@ impl ClientEngine {
         let snap_start = std::time::Instant::now();
         let aspect = w as f32 / h as f32;
         if let Some(s) = scene.as_ref() {
-            s.build_snapshots_into(
-                aspect,
-                &mut self.cull_scratch,
-                &mut self.camera_build_scratch,
-            );
+            s.build_snapshots_into(aspect, &mut self.camera_build_scratch);
         } else {
             self.camera_build_scratch.clear();
         }
         let build_snap_ms = snap_start.elapsed().as_secs_f32() * 1000.0;
-        let frustum_ms = self.cull_scratch.last_frustum_ms;
-        let assemble_ms = self.cull_scratch.last_assemble_ms;
         deerpunk_engine_renderer::gamelib_profile::zone_end();
 
         let mut surface_indices: Vec<usize> = self
@@ -1798,7 +1788,6 @@ impl ClientEngine {
         // gamelib UI build — are drained by the host trampoline right after it.
         self.flush_screen_sprites();
 
-        let mut gather_ms = 0.0f32;
         let _ = prep_start;
 
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.present");
@@ -1806,16 +1795,14 @@ impl ClientEngine {
         if !surface_indices.is_empty() {
             self.camera_compose_scratch.clear();
             deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.present.gather");
-            if let Some(sc) = scene {
+            {
                 for (i, &cam_idx) in surface_indices.iter().enumerate() {
                     let cam = &self.camera_build_scratch[cam_idx];
-                    let gather_start = std::time::Instant::now();
                     let mut snap = RenderSnapshot::new(cam.color_load);
-                    pack_surface_camera(sc, cam, &mut snap);
+                    pack_surface_camera(cam, &mut snap);
                     // Instanced particles: every surface camera draws the frame
                     // packed at extract time.
                     snap.particles = self.particles.packed_frame();
-                    gather_ms += gather_start.elapsed().as_secs_f32() * 1000.0;
                     if i == 0 {
                         snap.debug_draw = std::mem::take(&mut self.pending_debug_draw.primitives);
                     }
@@ -1824,13 +1811,11 @@ impl ClientEngine {
             }
             deerpunk_engine_renderer::gamelib_profile::zone_end();
             // Take the compose scratch (rebuilt from scratch next frame) instead of
-            // cloning every snapshot; the post camera is just `cameras[0]`, and the
-            // scene geometry is borrowed straight from the caller's `RenderScene`.
+            // cloning every snapshot; the post camera is just `cameras[0]`.
             let cameras = std::mem::take(&mut self.camera_compose_scratch);
             self.render_surface_frame(
                 &cameras,
                 &cameras[0],
-                scene.map(|s| &s.geometry),
                 game_frame_fn,
                 game_frame_ctx,
                 delta_time,
@@ -1839,22 +1824,12 @@ impl ClientEngine {
             self.camera_compose_scratch = cameras;
             rendered_surface = true;
         }
-        self.renderer
-            .note_cull_detail(frustum_ms, assemble_ms, gather_ms);
-        deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.present.scratch");
-        for snap in self.camera_build_scratch.drain(..) {
-            if snap.visible_skinned.capacity() > self.cull_scratch.visible_skinned.capacity() {
-                self.cull_scratch.visible_skinned = snap.visible_skinned;
-            }
-        }
-        deerpunk_engine_renderer::gamelib_profile::zone_end();
         if !rendered_surface {
             let snapshot =
                 RenderSnapshot::new(deerpunk_engine_common::components::ColorLoad::Clear);
             self.render_surface_frame(
                 std::slice::from_ref(&snapshot),
                 &snapshot,
-                None,
                 game_frame_fn,
                 game_frame_ctx,
                 delta_time,
@@ -2002,7 +1977,6 @@ impl ClientEngine {
 
         for name in [
             "sprite",
-            "mesh_skinned",
             "terrain_splat",
             "sky",
             "cloud",
@@ -2129,7 +2103,6 @@ fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> Shader
 
     ShaderSources {
         sprite: load_wgsl_required(rm, shader_dir, "sprite", no_defines),
-        mesh_skinned: load_wgsl_required(rm, shader_dir, "mesh_skinned", no_defines),
         terrain_splat: load_wgsl_required(rm, shader_dir, "terrain_splat", no_defines),
         sky: load_wgsl_required(rm, shader_dir, "sky", no_defines),
         cloud: load_wgsl_required(rm, shader_dir, "cloud", no_defines),

@@ -1,4 +1,7 @@
-//! Static mesh pass, then skinned mesh pass.
+//! Scene mesh pass: one render pass per stream (opaque, transparent), one
+//! `multi_draw_indexed_indirect` per `CommandGroup`. The family selects the
+//! pipeline and the per-slot binds: statics use the shared texture set, skinned
+//! slots their palette's group 0, terrain splats their material's group 1.
 
 use std::collections::HashMap;
 
@@ -8,8 +11,8 @@ use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
 use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
-use crate::draw_list::SkinnedDrawListView;
 use crate::frame::context::FrameCtx;
+use crate::gpu_scene::{family_kind, family_key};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
@@ -18,12 +21,48 @@ use crate::renderer::features::gpu_cull::{
 };
 use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
-    SkinnedMeshVertex, ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING, MAX_POINT_LIGHTS,
+    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING, MAX_POINT_LIGHTS,
 };
 use crate::shader_registry::ShaderRegistry;
 
-/// `(shader_id, transparent)`: what selects a static mesh pipeline.
-type MeshPipelineKey = (u32, bool);
+/// What the pass binds per family beyond the pass-constant groups (group 2
+/// lights; group 1 texture set for every non-terrain family).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FamilyBind {
+    /// Shared group 0 (scene meta + view), texture set at group 1.
+    Static,
+    /// Palette's skinned group 0 (scene meta + bones + view), texture set.
+    Skinned(u32),
+    /// Shared group 0, the splat material's five textures at group 1.
+    Terrain(u32),
+}
+
+impl FamilyBind {
+    fn of(group: &CommandGroup) -> Self {
+        match family_kind(group.family) {
+            1 => Self::Skinned(family_key(group.family)),
+            2 => Self::Terrain(family_key(group.family)),
+            _ => Self::Static,
+        }
+    }
+
+    /// Pipeline cache key of a group's family + shader: `(kind, shader,
+    /// transparent)`; terrain draws with the one built-in splat pipeline.
+    fn pipeline_key(self, shaders: &ShaderRegistry, shader_id: ShaderId) -> (u32, u32, bool) {
+        match self {
+            Self::Static => (0, shader_id, shader_transparent(shaders, shader_id)),
+            Self::Skinned(_) => (1, shader_id, shader_transparent(shaders, shader_id)),
+            Self::Terrain(_) => (2, 0, false),
+        }
+    }
+}
+
+/// Transparent flag of a scene shader, as the pipeline cache keys it.
+fn shader_transparent(shaders: &ShaderRegistry, shader_id: u32) -> bool {
+    shaders
+        .get(shader_id)
+        .is_some_and(|def| def.mesh_transparent())
+}
 
 macro_rules! render_scope {
     ($label:literal) => {
@@ -31,13 +70,6 @@ macro_rules! render_scope {
         let _render_profile =
             crate::profile_active().then(|| crate::gamelib_profile::zone_scope($label));
     };
-}
-
-fn static_mesh_pipeline_key(shaders: &ShaderRegistry, shader_id: u32) -> MeshPipelineKey {
-    let transparent = shaders
-        .get(shader_id)
-        .is_some_and(|def| def.mesh_transparent());
-    (shader_id, transparent)
 }
 
 fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> wgpu::LoadOp<f32> {
@@ -171,19 +203,19 @@ impl Renderer {
         // 1. Nothing to draw: still close the mesh timer. The plan's group
         //    counts are a function of the scene, not of the camera: an empty
         //    scene draws nothing for every camera.
-        let skinned_count = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry).len();
         let opaque_groups = self.cull_groups.run(STREAM_OPAQUE).len();
         let transparent_groups = self.cull_groups.run(STREAM_TRANSPARENT).len();
-        if opaque_groups + transparent_groups == 0 && skinned_count == 0 {
+        if opaque_groups + transparent_groups == 0 {
             ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
             return;
         }
 
         // 2. Upload view and scene lights once for both passes; per-slot rows
         //    live in the scene's persistent buffers (upload_prep keeps them fresh).
+        //    Bone palettes of the frame's skinned slots go up here too.
         self.prepare_mesh_frame(ctx);
 
-        // 3. Depth target. The first static pass applies the camera load; later
+        // 3. Depth target. The first stream pass applies the camera load; later
         //    passes load the result.
         let depth_view = {
             render_scope!("ensure_depth");
@@ -195,11 +227,12 @@ impl Renderer {
         let ring = self.frame_uniform_ring as usize;
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
 
-        // 4. Opaque stream: one render pass, one indirect call per group.
-        let mut static_drew = false;
+        // 4. Opaque stream (statics, skinned, terrain splat): one render pass,
+        //    one indirect call per group.
+        let mut drew = false;
         if opaque_groups > 0 {
             render_scope!("encode_static_mesh_pass");
-            self.encode_static_stream_pass(
+            self.encode_group_stream_pass(
                 ctx,
                 encoder,
                 &depth_view,
@@ -209,19 +242,18 @@ impl Renderer {
                 arena_slot,
                 &mut shader_bins,
             );
-            static_drew = true;
+            drew = true;
         }
 
-        // 5. Transparent stream: blends over everything opaque (static and
-        //    skinned earlier frames aside — same relative order as before).
+        // 5. Transparent stream: blends over everything opaque.
         if transparent_groups > 0 && self.draw_transparent {
             render_scope!("encode_transparent_mesh_pass");
-            let transparent_depth_load = if static_drew {
+            let transparent_depth_load = if drew {
                 wgpu::LoadOp::Load
             } else {
                 depth_load
             };
-            self.encode_static_stream_pass(
+            self.encode_group_stream_pass(
                 ctx,
                 encoder,
                 &depth_view,
@@ -231,17 +263,6 @@ impl Renderer {
                 arena_slot,
                 &mut shader_bins,
             );
-            static_drew = true;
-        }
-
-        // 6. Skinned geometry. Load color and depth when a static pass already ran.
-        if skinned_count > 0 {
-            let skinned_depth_load = if static_drew {
-                wgpu::LoadOp::Load
-            } else {
-                depth_load
-            };
-            self.encode_skinned_mesh_pass(ctx, encoder, &depth_view, skinned_depth_load);
         }
 
         ctx.prof.mesh_stats.mesh_for_draw_ms = lap_ms(ctx.lap);
@@ -308,13 +329,14 @@ impl Renderer {
             .write_buffer(&self.lights_bufs[ring], 0, bytemuck::bytes_of(&lights));
     }
 
-    /// One stream of the static scene (opaque or transparent): one render
-    /// pass, one `multi_draw_indexed_indirect` per `CommandGroup` — pipeline
-    /// per shader, vertex + index buffer per `buffer_id`. The commands were
-    /// written by this camera's cull dispatch into the arena at `arena_slot`;
-    /// the GPU zeroes culled commands, so every candidate is issued at the
-    /// cost of a single indirect call per group.
-    pub(in crate::renderer) fn encode_static_stream_pass(
+    /// One stream of the scene (opaque or transparent): one render pass, one
+    /// `multi_draw_indexed_indirect` per `CommandGroup` — pipeline per
+    /// `(family kind, shader)`, vertex + index buffer per `buffer_id`, the
+    /// family's group 0/1 binds before the call. The commands were written by
+    /// this camera's cull dispatch into the arena at `arena_slot`; the GPU
+    /// zeroes culled commands, so every candidate is issued at the cost of a
+    /// single indirect call per group.
+    pub(in crate::renderer) fn encode_group_stream_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
@@ -343,22 +365,76 @@ impl Renderer {
         pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
         crate::bind_log::group(1, "texture set");
 
-        let mut last_pipeline: Option<MeshPipelineKey> = None;
-        let mut globals_bound = false;
+        let mut last_pipeline: Option<(u32, u32, bool)> = None;
         // 0 is the reserved invalid buffer id, so the first draw always binds.
         let mut bound_buffer = 0u32;
+        // `None` until the family's groups were bound (a pipeline switch can
+        // invalidate them, so it resets this).
+        let mut bound_family: Option<FamilyBind> = None;
         let mut stats = StaticDrawStats { bins: shader_bins };
 
         {
             render_scope!("work");
             for group in &groups {
-                self.bind_static_state(
-                    ctx,
-                    &mut pass,
-                    group.shader,
-                    &mut last_pipeline,
-                    &mut globals_bound,
-                );
+                let family = FamilyBind::of(group);
+                let pipe_key = family.pipeline_key(ctx.shaders, group.shader);
+                if last_pipeline != Some(pipe_key) {
+                    let pipeline = match family {
+                        FamilyBind::Static => self.ensure_shader_mesh_pipeline(
+                            ctx.shaders,
+                            group.shader,
+                            ctx.hdr_format,
+                            false,
+                        ),
+                        FamilyBind::Skinned(_) => self.ensure_shader_mesh_pipeline(
+                            ctx.shaders,
+                            group.shader,
+                            ctx.hdr_format,
+                            true,
+                        ),
+                        FamilyBind::Terrain(_) => self.ensure_terrain_splat_pipeline(ctx.hdr_format),
+                    };
+                    ctx.draw_acc.note_pipeline();
+                    pass.set_pipeline(pipeline);
+                    last_pipeline = Some(pipe_key);
+                    bound_family = None;
+                }
+                if bound_family != Some(family) {
+                    ctx.draw_acc.note_bind();
+                    match family {
+                        FamilyBind::Static => {
+                            let globals_bg = self.mesh_globals_bgs[ring]
+                                .as_ref()
+                                .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass");
+                            pass.set_bind_group(0, globals_bg, &[]);
+                            crate::bind_log::group(0, "scene_globals");
+                            pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+                            crate::bind_log::group(1, "texture set");
+                        }
+                        FamilyBind::Skinned(palette) => {
+                            let bone_bg = &self
+                                .skinned_mesh_globals_bgs
+                                .get(&palette)
+                                .expect("bone palette missing — upload bone_palettes before draw")
+                                [ring];
+                            pass.set_bind_group(0, bone_bg, &[]);
+                            crate::bind_log::group(0, "skinned_globals");
+                            pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+                            crate::bind_log::group(1, "texture set");
+                        }
+                        FamilyBind::Terrain(_) => {
+                            let globals_bg = self.mesh_globals_bgs[ring]
+                                .as_ref()
+                                .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass");
+                            pass.set_bind_group(0, globals_bg, &[]);
+                            crate::bind_log::group(0, "scene_globals");
+                            let splat_bg = self.ensure_terrain_splat_bg(group.family);
+                            pass.set_bind_group(1, &splat_bg, &[]);
+                            crate::bind_log::group(1, "terrain splat");
+                        }
+                    }
+                    bound_family = Some(family);
+                }
                 if bound_buffer != group.buffer_id {
                     ctx.draw_acc.note_vertex_buffer();
                     pass.set_vertex_buffer(
@@ -383,244 +459,18 @@ impl Renderer {
                 ctx.prof.mesh_stats.indirect_commands += group.cmd_count;
                 ctx.prof.mesh_index_count += group.index_count;
                 stats.record(ctx, group.shader, group.cmd_count, group.index_count);
+                if family_kind(group.family) == 2 {
+                    ctx.prof.terrain_draws += group.cmd_count;
+                }
             }
         }
 
         drop(pass);
         crate::bind_log::end_pass();
     }
-
-    /// Pipeline for `shader_id` plus group 0. Groups 1 (texture set) and 2
-    /// (lights) are pass-constant and bound once when the pass opens.
-    fn bind_static_state(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-        shader_id: ShaderId,
-        last_pipeline: &mut Option<MeshPipelineKey>,
-        globals_bound: &mut bool,
-    ) {
-        let pipe_key = static_mesh_pipeline_key(ctx.shaders, shader_id);
-        if *last_pipeline != Some(pipe_key) {
-            let pipeline =
-                self.ensure_shader_mesh_pipeline(ctx.shaders, shader_id, ctx.hdr_format, false);
-            ctx.draw_acc.note_pipeline();
-            pass.set_pipeline(pipeline);
-            *last_pipeline = Some(pipe_key);
-        }
-        if !*globals_bound {
-            let globals_bg = self.mesh_globals_bgs[self.frame_uniform_ring as usize]
-                .as_ref()
-                .expect(
-                    "scene group 0 bind group missing — upload_prep must run before the mesh pass",
-                );
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(0, globals_bg, &[]);
-            crate::bind_log::group(0, "scene_globals");
-            *globals_bound = true;
-        }
-    }
-
-    pub(in crate::renderer) fn draw_mesh_range(
-        &self,
-        ctx: &mut FrameCtx<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-        handle: crate::mesh_allocator::MeshHandle,
-        first_index: u32,
-        count: u32,
-        instance: u32,
-    ) {
-        ctx.draw_acc.note_vertex_buffer();
-        pass.set_vertex_buffer(
-            0,
-            self.mesh_pool
-                .vertex_buffer(handle.buffer_id)
-                .slice(self.mesh_pool.vertex_byte_range(handle)),
-        );
-        ctx.draw_acc.note_index_buffer();
-        pass.set_index_buffer(
-            self.mesh_pool
-                .index_buffer(handle.buffer_id)
-                .slice(self.mesh_pool.index_byte_range(handle)),
-            wgpu::IndexFormat::Uint32,
-        );
-        pass.draw_indexed(first_index..first_index + count, 0, instance..instance + 1);
-        ctx.draw_acc.note_draw_indexed(count);
-        ctx.prof.mesh_index_count += count as u64;
-    }
-
-    /// Skinned draws in their own pass so group 0 can be the bone palette.
-    /// `first_instance` of each draw is its transient scene slot.
-    pub(in crate::renderer) fn encode_skinned_mesh_pass(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-        depth_view: &wgpu::TextureView,
-        depth_load: wgpu::LoadOp<f32>,
-    ) {
-        ctx.draw_acc.note_pass();
-        crate::bind_log::begin_pass();
-        let mut pass = begin_geometry_pass(
-            encoder,
-            "skinned mesh pass",
-            ctx.hdr_view,
-            depth_view,
-            depth_load,
-        );
-        ctx.draw_acc.note_bind();
-        pass.set_bind_group(2, &self.lights_bgs[self.frame_uniform_ring as usize], &[]);
-        crate::bind_log::group(2, "lights");
-        ctx.draw_acc.note_bind();
-        pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
-        crate::bind_log::group(1, "texture set");
-
-        // One view for the whole pass; draws are read by reference, not cloned.
-        let skinned = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry);
-        let count = skinned.len();
-        let mut last_shader: Option<ShaderId> = None;
-        for j in 0..count {
-            let Some(&slot) = self.skinned_slots.get(j).and_then(|s| s.as_ref()) else {
-                continue;
-            };
-            let Some(handle) = self.scene.entry(slot).gpu_handle else {
-                continue;
-            };
-            let sd = skinned.get(j);
-            if !self.draw_transparent
-                && ctx
-                    .shaders
-                    .get(sd.shader_id)
-                    .is_some_and(|d| d.mesh_transparent())
-            {
-                continue;
-            }
-            if last_shader != Some(sd.shader_id) {
-                let pipeline =
-                    self.ensure_skinned_draw_pipeline(ctx.shaders, sd.shader_id, ctx.hdr_format);
-                ctx.draw_acc.note_pipeline();
-                pass.set_pipeline(&pipeline);
-                last_shader = Some(sd.shader_id);
-            }
-            if handle.idx_count == 0 {
-                continue;
-            }
-            let bone_bg = &self
-                .skinned_mesh_globals_bgs
-                .get(&sd.bone_buffer)
-                .expect("bone palette missing — upload bone_palettes before draw")
-                [self.frame_uniform_ring as usize];
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(0, bone_bg, &[]);
-            self.draw_mesh_range(ctx, &mut pass, handle, 0, handle.idx_count, slot);
-            ctx.prof.mesh_stats.tris_drawn += handle.idx_count as u64;
-            ctx.prof.mesh_stats.draws_submitted += 1;
-        }
-        crate::bind_log::end_pass();
-    }
 }
 
 impl Renderer {
-    pub(in crate::renderer) fn skinned_mesh_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
-        wgpu::VertexBufferLayout {
-            array_stride: size_of::<SkinnedMeshVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    offset: 0,
-                    format: wgpu::VertexFormat::Float32x3,
-                    shader_location: 0,
-                },
-                wgpu::VertexAttribute {
-                    offset: 12,
-                    format: wgpu::VertexFormat::Float32x3,
-                    shader_location: 1,
-                },
-                wgpu::VertexAttribute {
-                    offset: 24,
-                    format: wgpu::VertexFormat::Float32x2,
-                    shader_location: 2,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
-                    format: wgpu::VertexFormat::Uint32x4,
-                    shader_location: 3,
-                },
-                wgpu::VertexAttribute {
-                    offset: 48,
-                    format: wgpu::VertexFormat::Float32x4,
-                    shader_location: 4,
-                },
-            ],
-        }
-    }
-
-    pub(in crate::renderer) fn ensure_skinned_mesh_pipeline(
-        &mut self,
-        format: wgpu::TextureFormat,
-    ) -> &wgpu::RenderPipeline {
-        if !self.skinned_mesh_pipelines.contains_key(&format) {
-            assert!(
-                !self.shaders.mesh_skinned.is_empty(),
-                "ShaderSources.mesh_skinned missing (load mesh_skinned.wgsl)"
-            );
-            let shader = self
-                .gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("mesh_skinned"),
-                    source: wgpu::ShaderSource::Wgsl(self.shaders.mesh_skinned.clone().into()),
-                });
-            let p = self
-                .gpu
-                .device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("skinned mesh pipeline"),
-                    layout: Some(&self.skinned_mesh_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        buffers: &[Some(Self::skinned_mesh_vertex_layout())],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        polygon_mode: if self.wireframe {
-                            wgpu::PolygonMode::Line
-                        } else {
-                            wgpu::PolygonMode::Fill
-                        },
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
-                        stencil: wgpu::StencilState::default(),
-                        bias: wgpu::DepthBiasState::default(),
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-            self.skinned_mesh_pipelines.insert(format, p);
-        }
-        self.skinned_mesh_pipelines.get(&format).unwrap()
-    }
-
     pub(in crate::renderer) fn ensure_skinned_bone_bind_group(
         &mut self,
         handle: u32,
@@ -813,25 +663,6 @@ impl Renderer {
             self.shader_mesh_pipelines.insert(key, p);
         }
         self.shader_mesh_pipelines.get(&key).unwrap()
-    }
-
-    /// Skinned draws: material shader when registered as skinned, else built-in `mesh_skinned.wgsl`.
-    pub(in crate::renderer) fn ensure_skinned_draw_pipeline(
-        &mut self,
-        shaders: &ShaderRegistry,
-        shader_id: ShaderId,
-        format: wgpu::TextureFormat,
-    ) -> wgpu::RenderPipeline {
-        if shader_id != 0 {
-            if let Some(def) = shaders.get(shader_id) {
-                if def.uses_skinned_mesh_vertex() {
-                    return self
-                        .ensure_shader_mesh_pipeline(shaders, shader_id, format, true)
-                        .clone();
-                }
-            }
-        }
-        self.ensure_skinned_mesh_pipeline(format).clone()
     }
 
     pub fn mesh_retain(&mut self, content_id: u64, allocator_id: u32) {

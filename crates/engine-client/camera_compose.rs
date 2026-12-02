@@ -1,15 +1,9 @@
 //! CPU-side camera stack: cull, gather, compose packing.
 
-use deerpunk_engine_renderer::snapshot::{
-    cam_features, CameraRenderSnapshot, RenderScene, RenderSnapshot,
-};
+use deerpunk_engine_renderer::snapshot::{cam_features, CameraRenderSnapshot, RenderSnapshot};
 
 /// Build one surface [`RenderSnapshot`] from a culled [`CameraRenderSnapshot`].
-pub fn pack_surface_camera(
-    scene: &RenderScene,
-    cam: &CameraRenderSnapshot,
-    out: &mut RenderSnapshot,
-) {
+pub fn pack_surface_camera(cam: &CameraRenderSnapshot, out: &mut RenderSnapshot) {
     out.clear = cam.clear;
     out.color_load = cam.color_load;
     out.depth = cam.depth;
@@ -29,14 +23,6 @@ pub fn pack_surface_camera(
     out.point_lights = cam.point_lights.clone();
     out.instances.clear();
     out.hud.clear();
-    out.skinned_geometry_indices.clear();
-    out.skinned_geometry_indices
-        .clone_from(&cam.visible_skinned);
-    out.terrain_splat_draws.clear();
-    if cam.pass_mask & cam_features::TERRAIN != 0 {
-        out.terrain_splat_draws
-            .clone_from(&scene.geometry.terrain_splat_draws);
-    }
 }
 #[cfg(test)]
 mod tests {
@@ -44,9 +30,8 @@ mod tests {
     use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
     use deerpunk_engine_common::components::{ColorLoad, DepthAttachment, DepthTargetId};
     use deerpunk_engine_renderer::snapshot::{
-        CameraDefinition, RenderTarget, SceneGeometry, SkyDraw,
+        CameraDefinition, RenderScene, RenderTarget, SkyDraw,
     };
-    use deerpunk_engine_renderer::CullScratch;
     use glam::{Quat, Vec3};
 
     /// Overlay layer bit (game-defined convention; bit 1). The engine only knows bit 0
@@ -56,8 +41,8 @@ mod tests {
 
     /// A world camera and an overlay camera (different near plane / layer).
     fn scene_with_two_cameras() -> RenderScene {
-        let mut geo = SceneGeometry::default();
-        geo.sky = Some(SkyDraw {
+        let mut scene = RenderScene::new();
+        scene.sky = Some(SkyDraw {
             scene_sun: [0.0, 0.0, 1.0, 1.0],
             sun_dir: [0.0, 0.0, 1.0],
             camera_pos: [0.0; 3],
@@ -67,7 +52,6 @@ mod tests {
         });
 
         let eye = Vec3::new(8.0, -20.0, 10.0);
-        let mut scene = RenderScene::new();
         scene.push_camera(CameraDefinition {
             position: eye.to_array(),
             rotation: Quat::from_rotation_z(0.0),
@@ -96,15 +80,13 @@ mod tests {
             depth: DepthAttachment::owned(OVERLAY_DEPTH),
             dirty: true,
         });
-        scene.set_geometry(geo);
         scene
     }
 
     #[test]
     fn build_snapshots_carry_layers_and_orders_per_camera() {
         let scene = scene_with_two_cameras();
-        let mut scratch = CullScratch::new();
-        let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+        let snaps = scene.build_snapshots(16.0 / 9.0);
         assert_eq!(snaps.len(), 2);
         // Static slot filtering moved to the GPU cull; the snapshot carries
         // the camera's layer for it plus its matrices.
@@ -124,28 +106,26 @@ mod tests {
     #[test]
     fn pack_respects_layer_and_pass_features() {
         let scene = scene_with_two_cameras();
-        let mut scratch = CullScratch::new();
-        let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+        let snaps = scene.build_snapshots(16.0 / 9.0);
 
         let mut world_out = RenderSnapshot::new(ColorLoad::Clear);
-        pack_surface_camera(&scene, &snaps[0], &mut world_out);
+        pack_surface_camera(&snaps[0], &mut world_out);
         assert_eq!(world_out.layer_mask, RENDER_LAYER_WORLD);
         assert!(world_out.sky.is_some() || snaps[0].sky.is_some());
         assert_eq!(world_out.pass_mask, cam_features::WORLD_DEFAULT);
 
         let mut stack_out = RenderSnapshot::new(ColorLoad::Load);
-        pack_surface_camera(&scene, &snaps[1], &mut stack_out);
+        pack_surface_camera(&snaps[1], &mut stack_out);
         assert_eq!(stack_out.layer_mask, OVERLAY_LAYER);
         assert!(stack_out.sky.is_none());
         assert_eq!(stack_out.pass_mask, cam_features::DEFAULT_OVERLAY);
-        assert!(stack_out.terrain_splat_draws.is_empty());
+        assert!(stack_out.bone_palettes.is_empty());
     }
 
     #[test]
     fn snapshot_camera_pos_matches_definition() {
         let scene = scene_with_two_cameras();
-        let mut scratch = CullScratch::new();
-        let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+        let snaps = scene.build_snapshots(16.0 / 9.0);
         assert_eq!(snaps[0].camera_pos, scene.cameras[0].position);
         assert_eq!(snaps[1].camera_pos, scene.cameras[1].position);
     }
@@ -158,17 +138,16 @@ mod tests {
         // buffer => no z-fight between different near planes.
         use deerpunk_engine_common::components::{DepthLoad, DepthTargetId};
         let scene = scene_with_two_cameras();
-        let mut scratch = CullScratch::new();
-        let snaps = scene.build_snapshots(16.0 / 9.0, &mut scratch);
+        let snaps = scene.build_snapshots(16.0 / 9.0);
 
         let mut world_out = RenderSnapshot::new(ColorLoad::Clear);
-        pack_surface_camera(&scene, &snaps[0], &mut world_out);
+        pack_surface_camera(&snaps[0], &mut world_out);
         assert_eq!(world_out.depth.target, DepthTargetId(0));
         assert_eq!(world_out.depth.load, DepthLoad::Clear(1.0));
         assert_eq!(world_out.color_load, ColorLoad::Clear);
 
         let mut overlay_out = RenderSnapshot::new(ColorLoad::Load);
-        pack_surface_camera(&scene, &snaps[1], &mut overlay_out);
+        pack_surface_camera(&snaps[1], &mut overlay_out);
         assert_eq!(overlay_out.depth.target, OVERLAY_DEPTH);
         assert_eq!(overlay_out.depth.load, DepthLoad::Clear(1.0));
         assert_eq!(overlay_out.color_load, ColorLoad::Load);

@@ -63,13 +63,10 @@ pub(crate) struct SurfaceFacts {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SceneFacts {
     pub slots: u32,
-    pub transient: u32,
     pub upload_meta_bytes: u64,
     pub upload_geo_bytes: u64,
     pub persistent_slots: u32,
-    pub transient_slots: u32,
     pub geos: u32,
-    pub transient_geos: u32,
     pub meta_capacity: u32,
     pub geo_capacity: u32,
     pub clear_epoch: u64,
@@ -188,13 +185,10 @@ pub(crate) fn build_rows(snap: &FactsSnapshot) -> Vec<FactRow> {
     if let Some(scene) = &snap.scene {
         for (key, v) in [
             ("slots", f64::from(scene.slots)),
-            ("transient", f64::from(scene.transient)),
             ("upload_meta_bytes", scene.upload_meta_bytes as f64),
             ("upload_geo_bytes", scene.upload_geo_bytes as f64),
             ("persistent_slots", f64::from(scene.persistent_slots)),
-            ("transient_slots", f64::from(scene.transient_slots)),
             ("geos", f64::from(scene.geos)),
-            ("transient_geos", f64::from(scene.transient_geos)),
             ("meta_capacity", f64::from(scene.meta_capacity)),
             ("geo_capacity", f64::from(scene.geo_capacity)),
             ("clear_epoch", scene.clear_epoch as f64),
@@ -315,13 +309,10 @@ pub(crate) fn gather(ctx: &InspectorRpcCtx<'_>) -> FactsSnapshot {
         let stats = r.scene.stats();
         snap.scene = Some(SceneFacts {
             slots: upload.slots,
-            transient: upload.transient,
             upload_meta_bytes: upload.meta_bytes as u64,
             upload_geo_bytes: upload.geo_bytes as u64,
             persistent_slots: stats.persistent_slots,
-            transient_slots: stats.transient_slots,
             geos: stats.geos,
-            transient_geos: stats.transient_geos,
             meta_capacity: stats.meta_capacity,
             geo_capacity: stats.geo_capacity,
             clear_epoch: stats.clear_epoch,
@@ -360,13 +351,6 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "prep_ui_ms", p.prep_ui_ms);
     push_scalar(&mut scalars, "prep_snapshot_ms", p.prep_snapshot_ms);
     push_scalar(&mut scalars, "prep_cull_ms", p.prep_cull_ms);
-    push_scalar(&mut scalars, "prep_cull_frustum_ms", p.prep_cull_frustum_ms);
-    push_scalar(
-        &mut scalars,
-        "prep_cull_assemble_ms",
-        p.prep_cull_assemble_ms,
-    );
-    push_scalar(&mut scalars, "prep_cull_gather_ms", p.prep_cull_gather_ms);
     push_scalar(&mut scalars, "prep_audio_ms", p.prep_audio_ms);
     push_scalar(&mut scalars, "game_frame_ui_ms", p.game_frame_ui_ms);
     push_scalar(&mut scalars, "surface_acquire_ms", p.surface_acquire_ms);
@@ -408,6 +392,7 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     );
     push_scalar(&mut scalars, "extract_gpu_skinned_draws", g.skinned_draws);
     push_scalar(&mut scalars, "extract_gpu_terrain_draws", g.terrain_draws);
+    push_scalar(&mut scalars, "extract_gpu_scene_slots", g.scene_slots);
     push_scalar(&mut scalars, "extract_gpu_resolve_ms", g.resolve_ms);
     push_scalar(&mut scalars, "extract_gpu_extractor_ms", g.extractor_ms);
     push_scalar(&mut scalars, "extract_gpu_scene_inserts", g.scene_inserts);
@@ -530,13 +515,10 @@ mod tests {
             }),
             scene: Some(SceneFacts {
                 slots: 128,
-                transient: 4,
                 upload_meta_bytes: 20480,
                 upload_geo_bytes: 4096,
-                persistent_slots: 124,
-                transient_slots: 4,
+                persistent_slots: 128,
                 geos: 512,
-                transient_geos: 8,
                 meta_capacity: 256,
                 geo_capacity: 1024,
                 clear_epoch: 2,

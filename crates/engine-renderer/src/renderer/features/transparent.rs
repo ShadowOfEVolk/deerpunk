@@ -920,6 +920,7 @@ mod tests {
             ),
             entity_id: 42,
             flags,
+            family: 0,
             bins,
         }
     }

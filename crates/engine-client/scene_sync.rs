@@ -1,15 +1,25 @@
-//! ECS → GpuScene diff sync for `Mesh3D` statics.
+//! ECS → GpuScene diff sync for `Mesh3D` statics, `SkinnedMesh3D` slots and
+//! terrain splats.
 //!
 //! One persistent scene slot per `WorldTransformComponent + Mesh3D +
-//! DrawMaterial` entity. The query has no `!MeshDrawHidden` filter on purpose:
-//! a hidden entity keeps its slot and its scene row only gains
-//! [`SCENE_FLAG_HIDDEN`]. Each frame compares every entity against the values
-//! its slot was built from and touches only changed rows — a frame where
-//! nothing moved writes nothing to the scene.
+//! DrawMaterial` entity (statics), one per `WorldTransformComponent +
+//! SkinnedMesh3D + DrawMaterial` entity (skinned: the slot flags
+//! [`SCENE_FLAG_SKINNED`], `aux` = the bone palette handle, one bind family
+//! per palette), and one per `WorldTransformComponent + Mesh3D +
+//! TerrainSplatMaterial` entity (terrain splat: the built-in
+//! [`SHADER_TERRAIN_SPLAT`] pass, one bind family per splat material).
+//!
+//! No query filters `MeshDrawHidden` on purpose: a hidden entity keeps its
+//! slot and its scene row only gains [`SCENE_FLAG_HIDDEN`]. Each frame
+//! compares every entity against the values its slot was built from and
+//! touches only changed rows — a frame where nothing moved writes nothing to
+//! the scene.
 
 use std::collections::{HashMap, HashSet};
 
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
+use deerpunk_engine_common::components::terrain_splat::TerrainSplatMaterial;
+use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::{MeshDrawHidden, WorldTransformComponent};
 use deerpunk_engine_common::material::DrawMaterial;
 use deerpunk_engine_common::material::{MaterialHandle, ShaderId};
@@ -17,12 +27,102 @@ use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::world::{ComponentId, EntityId, QueryId, World};
 use deerpunk_engine_renderer::gpu_scene::{
-    GpuScene, SceneRecord, SceneSlot, SCENE_FLAG_TRANSPARENT,
+    GpuScene, SceneRecord, SceneSlot, FAMILY_SKINNED, FAMILY_STATIC, SCENE_FLAG_SKINNED,
+    SCENE_FLAG_TRANSPARENT, SHADER_TERRAIN_SPLAT,
 };
 use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::{Aabb, SceneExtractGpuStats};
+use deerpunk_engine_renderer::{TerrainFamilies, TerrainSplatKey};
+
+/// World bounds of a mesh component with the shared baked-bounds cache.
+trait BakedBounds: Copy {
+    fn mesh(&self) -> MeshHandle;
+    fn local_bounds(&self) -> ([f32; 3], [f32; 3]);
+    fn fresh_world(
+        &self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+    ) -> Option<([f32; 3], [f32; 3])>;
+    fn set_local_bounds(self, min: [f32; 3], max: [f32; 3]) -> Self;
+    fn has_local_bounds(&self) -> bool;
+    fn bake_world(
+        &mut self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+        world_min: [f32; 3],
+        world_max: [f32; 3],
+    );
+}
+
+impl BakedBounds for Mesh3D {
+    fn mesh(&self) -> MeshHandle {
+        self.mesh
+    }
+    fn local_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (self.bounds_min, self.bounds_max)
+    }
+    fn fresh_world(
+        &self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+    ) -> Option<([f32; 3], [f32; 3])> {
+        Mesh3D::fresh_world(self, pos, rot, scale)
+    }
+    fn set_local_bounds(self, min: [f32; 3], max: [f32; 3]) -> Self {
+        Mesh3D::set_local_bounds(self, min, max)
+    }
+    fn has_local_bounds(&self) -> bool {
+        Mesh3D::has_local_bounds(self)
+    }
+    fn bake_world(
+        &mut self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+        world_min: [f32; 3],
+        world_max: [f32; 3],
+    ) {
+        Mesh3D::bake_world(self, pos, rot, scale, world_min, world_max)
+    }
+}
+
+impl BakedBounds for SkinnedMesh3D {
+    fn mesh(&self) -> MeshHandle {
+        self.mesh
+    }
+    fn local_bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (self.bounds_min, self.bounds_max)
+    }
+    fn fresh_world(
+        &self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+    ) -> Option<([f32; 3], [f32; 3])> {
+        SkinnedMesh3D::fresh_world(self, pos, rot, scale)
+    }
+    fn set_local_bounds(self, min: [f32; 3], max: [f32; 3]) -> Self {
+        SkinnedMesh3D::set_local_bounds(self, min, max)
+    }
+    fn has_local_bounds(&self) -> bool {
+        SkinnedMesh3D::has_local_bounds(self)
+    }
+    fn bake_world(
+        &mut self,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        scale: [f32; 3],
+        world_min: [f32; 3],
+        world_max: [f32; 3],
+    ) {
+        SkinnedMesh3D::bake_world(self, pos, rot, scale, world_min, world_max)
+    }
+}
 
 /// Values one persistent slot was built from; the diff source for [`SceneSync`].
 #[derive(Clone)]
@@ -41,6 +141,74 @@ struct SyncedSlot {
     hidden: bool,
 }
 
+/// One skinned entity's current sync inputs (pure data; the diff is unit-tested).
+#[derive(Clone)]
+struct SkinnedInput {
+    model: [[f32; 4]; 4],
+    bounds: Aabb,
+    mesh: MeshHandle,
+    material: MaterialHandle,
+    material_row: u32,
+    shader_id: ShaderId,
+    layer_mask: u32,
+    bone_buffer: u32,
+    hidden: bool,
+}
+
+/// Mirror of one synced skinned slot.
+#[derive(Clone)]
+struct SyncedSkinned {
+    slot: SceneSlot,
+    stamp: u64,
+    input: SkinnedInput,
+}
+
+/// What syncing one skinned entity must do to its slot (pure; unit-tested):
+/// `Insert` when no slot exists, `Recreate` when the geos or the group key's
+/// shader/layer parts change, `Update` fields in place otherwise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SkinnedAction {
+    Insert,
+    Recreate,
+    Update {
+        transform: bool,
+        palette: bool,
+        material: bool,
+        hidden: Option<bool>,
+    },
+}
+
+/// The diff decision for one skinned entity against its synced slot.
+fn skinned_action(prev: Option<&SkinnedInput>, cur: &SkinnedInput) -> SkinnedAction {
+    let Some(prev) = prev else {
+        return SkinnedAction::Insert;
+    };
+    if prev.mesh != cur.mesh || prev.shader_id != cur.shader_id || prev.layer_mask != cur.layer_mask
+    {
+        return SkinnedAction::Recreate;
+    }
+    SkinnedAction::Update {
+        transform: prev.model != cur.model || prev.bounds != cur.bounds,
+        palette: prev.bone_buffer != cur.bone_buffer,
+        material: prev.material != cur.material || prev.material_row != cur.material_row,
+        hidden: (prev.hidden != cur.hidden).then_some(cur.hidden),
+    }
+}
+
+/// Mirror of one synced terrain splat slot.
+#[derive(Clone)]
+struct SyncedTerrain {
+    slot: SceneSlot,
+    stamp: u64,
+    model: [[f32; 4]; 4],
+    bounds: Aabb,
+    mesh: MeshHandle,
+    layer_mask: u32,
+    /// Interned splat material (the packed [`FAMILY_TERRAIN`] family).
+    family: u32,
+    hidden: bool,
+}
+
 /// Per-frame inputs for [`SceneSync::sync`]; one struct to keep the call sane.
 pub struct SceneSyncFrame<'a> {
     pub world: &'a World,
@@ -52,13 +220,22 @@ pub struct SceneSyncFrame<'a> {
     pub queue: &'a wgpu::Queue,
     pub shaders: &'a ShaderRegistry,
     pub stats: &'a mut SceneExtractGpuStats,
+    /// Terrain splat material → family id interning; the renderer reads the
+    /// newly interned keys to build the families' bind groups.
+    pub terrain_families: &'a mut TerrainFamilies,
 }
 
-/// Keeps one persistent [`GpuScene`] slot per static mesh entity, updated diff-only.
+/// Keeps one persistent [`GpuScene`] slot per static mesh, skinned mesh and
+/// terrain splat entity, updated diff-only.
 pub struct SceneSync {
     slots: HashMap<EntityId, SyncedSlot>,
+    skinned: HashMap<EntityId, SyncedSkinned>,
+    terrain_slots: HashMap<EntityId, SyncedTerrain>,
     q_static: QueryId,
+    q_skinned: QueryId,
+    q_terrain: QueryId,
     mesh3d_id: ComponentId,
+    skinned3d_id: ComponentId,
     mesh_draw_hidden_id: ComponentId,
     /// Frame counter: slots not seen by the current sync are stale.
     stamp: u64,
@@ -67,31 +244,40 @@ pub struct SceneSync {
 }
 
 impl SceneSync {
-    /// Registers every component its query names before preparing it.
+    /// Registers every component its queries name before preparing them.
     pub fn new(world: &mut World) -> Self {
         let _ = world.component_init::<WorldTransformComponent>();
         let _ = world.component_init::<MeshDrawHidden>();
         let mesh3d_id =
             world.component_init::<deerpunk_engine_common::components::mesh3d::Mesh3D>();
+        let skinned3d_id =
+            world.component_init::<deerpunk_engine_common::components::SkinnedMesh3D>();
         let _ = world.component_init::<DrawMaterial>();
+        let _ = world.component_init::<TerrainSplatMaterial>();
         Self {
             slots: HashMap::new(),
+            skinned: HashMap::new(),
+            terrain_slots: HashMap::new(),
             q_static: world.query_prepare("WorldTransformComponent, Mesh3D, DrawMaterial"),
+            q_skinned: world.query_prepare("WorldTransformComponent, SkinnedMesh3D, DrawMaterial"),
+            q_terrain: world.query_prepare("WorldTransformComponent, Mesh3D, TerrainSplatMaterial"),
             mesh3d_id,
+            skinned3d_id,
             mesh_draw_hidden_id: world.component_init::<MeshDrawHidden>(),
             stamp: 0,
             missing_shader: HashSet::new(),
         }
     }
 
-    /// World AABB of a static mesh, cached on the `Mesh3D` component between
-    /// transforms (same logic the per-frame extract used).
-    fn static_world_bounds(
+    /// World AABB of a mesh entity, cached on the component between transforms
+    /// (same logic the per-frame extract used).
+    fn entity_world_bounds<T: BakedBounds>(
         &self,
         world: &World,
         meshes: &MeshRegistry,
         ent: EntityId,
-        m: &Mesh3D,
+        component_id: ComponentId,
+        m: &T,
         wt: &WorldTransformComponent,
     ) -> Option<Aabb> {
         let pos = wt.position.to_array();
@@ -105,22 +291,46 @@ impl SceneSync {
         }
         let mut updated = *m;
         if !updated.has_local_bounds() {
-            let cpu = meshes.get(m.mesh)?;
+            let cpu = meshes.get(m.mesh())?;
             updated = updated.set_local_bounds(cpu.bounds_min, cpu.bounds_max);
         }
+        let (local_min, local_max) = m.local_bounds();
         let local = Aabb::from_min_max(
-            glam::Vec3::from_array(updated.bounds_min),
-            glam::Vec3::from_array(updated.bounds_max),
+            glam::Vec3::from_array(local_min),
+            glam::Vec3::from_array(local_max),
         );
         let baked = local.transformed_trs(wt.position, wt.rotation, wt.scale);
         updated.bake_world(pos, rot, scale, baked.min.to_array(), baked.max.to_array());
-        world.set(ent, self.mesh3d_id, updated);
+        world.set(ent, component_id, updated);
         Some(baked)
     }
 
-    /// Upsert every static mesh entity into `frame.scene` and drop slots whose
-    /// entity is gone. Counts inserts / updates / removes into `frame.stats`.
-    pub fn sync(&mut self, frame: SceneSyncFrame<'_>) {
+    fn resolve_material(
+        material_store: &mut MaterialStore,
+        material_allocator: &mut MaterialAllocator,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        stats: &mut SceneExtractGpuStats,
+        dm: &DrawMaterial,
+        resolve_ms: &mut f32,
+    ) -> (u32, ShaderId) {
+        let t0 = std::time::Instant::now();
+        let row = material_store.resolve_gpu_tracked(
+            dm.handle,
+            material_allocator,
+            device,
+            queue,
+            Some(stats),
+        );
+        *resolve_ms += t0.elapsed().as_secs_f32() * 1000.0;
+        let shader_id = material_store.get(dm.handle).map(|e| e.shader).unwrap_or(0);
+        (row, shader_id)
+    }
+
+    /// Upsert every static / skinned / terrain-splat entity into `frame.scene`
+    /// and drop slots whose entity is gone. Counts inserts / updates / removes
+    /// into `frame.stats`.
+    pub fn sync(&mut self, mut frame: SceneSyncFrame<'_>) {
         let SceneSyncFrame {
             world,
             registry,
@@ -131,14 +341,17 @@ impl SceneSync {
             queue,
             shaders,
             stats,
-        } = frame;
+            terrain_families,
+        } = &mut frame;
         let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.scene_sync");
         self.stamp += 1;
         let stamp = self.stamp;
         let mut inserts = 0u32;
         let mut updates = 0u32;
         let mut removes = 0u32;
+        let mut resolve_ms = 0.0f32;
 
+        // ── Statics ─────────────────────────────────────────────────────────
         if let Some(batches) = world.query_batches(self.q_static) {
             for batch in batches {
                 let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
@@ -162,16 +375,15 @@ impl SceneSync {
 
                     // Resolve the material row lazily; the shader decides flags and
                     // whether the slot can exist at all.
-                    let t0 = std::time::Instant::now();
-                    let material_row = material_store.resolve_gpu_tracked(
-                        dm.handle,
+                    let (material_row, shader_id) = Self::resolve_material(
+                        material_store,
                         material_allocator,
                         device,
                         queue,
-                        Some(stats),
+                        stats,
+                        dm,
+                        &mut resolve_ms,
                     );
-                    stats.resolve_ms += t0.elapsed().as_secs_f32() * 1000.0;
-                    let shader_id = material_store.get(dm.handle).map(|e| e.shader).unwrap_or(0);
                     if shader_id == 0 {
                         if self.missing_shader.insert(ent) {
                             log::warn!(
@@ -185,7 +397,8 @@ impl SceneSync {
                     if !m.mesh.is_valid() {
                         continue;
                     }
-                    let Some(world_bounds) = self.static_world_bounds(world, registry, ent, m, wt)
+                    let Some(world_bounds) =
+                        self.entity_world_bounds(world, registry, ent, self.mesh3d_id, m, wt)
                     else {
                         continue;
                     };
@@ -228,6 +441,7 @@ impl SceneSync {
                                 } else {
                                     0
                                 },
+                                family: FAMILY_STATIC,
                                 bins: &[],
                             };
                             if let Some(slot) = scene.insert(rec) {
@@ -279,6 +493,7 @@ impl SceneSync {
                                     } else {
                                         0
                                     },
+                                    family: FAMILY_STATIC,
                                     bins: &[],
                                 };
                                 if let Some(slot) = scene.insert(rec) {
@@ -345,6 +560,302 @@ impl SceneSync {
             }
         }
 
+        // ── Skinned: persistent slots with a palette family each ───────────
+        if let Some(batches) = world.query_batches(self.q_skinned) {
+            for batch in batches {
+                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                let world_xforms = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const WorldTransformComponent,
+                        batch.count,
+                    )
+                };
+                let skinned = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[1] as *const SkinnedMesh3D,
+                        batch.count,
+                    )
+                };
+                let draw_mats = unsafe {
+                    std::slice::from_raw_parts(batch.columns[2] as *const DrawMaterial, batch.count)
+                };
+                for i in 0..batch.count {
+                    let ent = entities[i];
+                    let wt = &world_xforms[i];
+                    let sm = &skinned[i];
+                    let dm = &draw_mats[i];
+
+                    // No palette allocated yet (or freed): nothing to skin with.
+                    if sm.bone_buffer == 0 {
+                        continue;
+                    }
+                    if !sm.mesh.is_valid() || sm.layer_mask == 0 {
+                        continue;
+                    }
+                    let (material_row, shader_id) = Self::resolve_material(
+                        material_store,
+                        material_allocator,
+                        device,
+                        queue,
+                        stats,
+                        dm,
+                        &mut resolve_ms,
+                    );
+                    if shader_id == 0 {
+                        if self.missing_shader.insert(ent) {
+                            log::warn!(
+                                "[scene] skinned entity {ent:#x} material {:?}: shader not loaded (shader_id=0) — not added to the scene",
+                                dm.handle
+                            );
+                        }
+                        continue;
+                    }
+                    self.missing_shader.remove(&ent);
+                    let Some(bounds) =
+                        self.entity_world_bounds(world, registry, ent, self.skinned3d_id, sm, wt)
+                    else {
+                        continue;
+                    };
+                    let cur = SkinnedInput {
+                        model: glam::Mat4::from_scale_rotation_translation(
+                            wt.scale,
+                            wt.rotation,
+                            wt.position,
+                        )
+                        .to_cols_array_2d(),
+                        bounds,
+                        mesh: sm.mesh,
+                        material: dm.handle,
+                        material_row,
+                        shader_id,
+                        layer_mask: sm.layer_mask,
+                        bone_buffer: sm.bone_buffer,
+                        hidden: world.has(ent, self.mesh_draw_hidden_id),
+                    };
+                    let transparent = shaders
+                        .get(shader_id)
+                        .is_some_and(|def| def.mesh_transparent());
+
+                    // A cleared scene invalidates remembered slots, as for statics.
+                    if self
+                        .skinned
+                        .get(&ent)
+                        .is_some_and(|synced| !scene.is_live(synced.slot))
+                    {
+                        self.skinned.remove(&ent);
+                    }
+
+                    let prev_input = self.skinned.get(&ent).map(|s| s.input.clone());
+                    match skinned_action(prev_input.as_ref(), &cur) {
+                        SkinnedAction::Insert | SkinnedAction::Recreate => {
+                            if let Some(prev) = self.skinned.get(&ent) {
+                                // Recreate (a stale memory after a scene clear
+                                // was already dropped above).
+                                scene.remove(prev.slot);
+                                removes += 1;
+                            }
+                            Self::insert_skinned(
+                                scene,
+                                &mut self.skinned,
+                                ent,
+                                stamp,
+                                &cur,
+                                transparent,
+                                &mut inserts,
+                            );
+                            if cur.hidden && scene.set_hidden(self.skinned[&ent].slot, true) {
+                                updates += 1;
+                            }
+                        }
+                        SkinnedAction::Update {
+                            transform,
+                            palette,
+                            material,
+                            hidden,
+                        } => {
+                            let slot = self.skinned.get(&ent).unwrap().slot;
+                            if transform && scene.update_transform(slot, cur.model, cur.bounds) {
+                                updates += 1;
+                            }
+                            if palette
+                                && scene.update_family(slot, FAMILY_SKINNED | cur.bone_buffer)
+                            {
+                                updates += 1;
+                            }
+                            if material
+                                && scene.update_material(
+                                    slot,
+                                    cur.material_row,
+                                    cur.shader_id,
+                                    transparent,
+                                )
+                            {
+                                updates += 1;
+                            }
+                            if let Some(on) = hidden {
+                                if scene.set_hidden(slot, on) {
+                                    updates += 1;
+                                }
+                            }
+                            let synced = self.skinned.get_mut(&ent).unwrap();
+                            synced.stamp = stamp;
+                            synced.input = cur;
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Terrain splat: one slot per splat mesh, one family per material ──
+        if let Some(batches) = world.query_batches(self.q_terrain) {
+            for batch in batches {
+                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                let world_xforms = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const WorldTransformComponent,
+                        batch.count,
+                    )
+                };
+                let meshes = unsafe {
+                    std::slice::from_raw_parts(batch.columns[1] as *const Mesh3D, batch.count)
+                };
+                let splats = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[2] as *const TerrainSplatMaterial,
+                        batch.count,
+                    )
+                };
+                for i in 0..batch.count {
+                    let ent = entities[i];
+                    let wt = &world_xforms[i];
+                    let m = &meshes[i];
+                    let s = &splats[i];
+                    if !m.mesh.is_valid() {
+                        continue;
+                    }
+                    let Some(bounds) =
+                        self.entity_world_bounds(world, registry, ent, self.mesh3d_id, m, wt)
+                    else {
+                        continue;
+                    };
+                    let family = terrain_families.intern(TerrainSplatKey {
+                        layers: s.layers,
+                        splat_map: s.splat_map,
+                    });
+                    let model = glam::Mat4::from_scale_rotation_translation(
+                        wt.scale,
+                        wt.rotation,
+                        wt.position,
+                    )
+                    .to_cols_array_2d();
+                    let hidden = world.has(ent, self.mesh_draw_hidden_id);
+
+                    if self
+                        .terrain_slots
+                        .get(&ent)
+                        .is_some_and(|synced| !scene.is_live(synced.slot))
+                    {
+                        self.terrain_slots.remove(&ent);
+                    }
+
+                    match self.terrain_slots.get(&ent).cloned() {
+                        None => {
+                            let rec = SceneRecord {
+                                mesh: m.mesh,
+                                shader_id: SHADER_TERRAIN_SPLAT,
+                                material_id: 0,
+                                uniform_aux: 0,
+                                layer_mask: m.layer_mask,
+                                model,
+                                bounds,
+                                entity_id: ent,
+                                flags: 0,
+                                family,
+                                bins: &[],
+                            };
+                            if let Some(slot) = scene.insert(rec) {
+                                self.terrain_slots.insert(
+                                    ent,
+                                    SyncedTerrain {
+                                        slot,
+                                        stamp,
+                                        model,
+                                        bounds,
+                                        mesh: m.mesh,
+                                        layer_mask: m.layer_mask,
+                                        family,
+                                        hidden,
+                                    },
+                                );
+                                inserts += 1;
+                                if hidden && scene.set_hidden(slot, true) {
+                                    updates += 1;
+                                }
+                            }
+                        }
+                        Some(mut prev) => {
+                            if prev.mesh != m.mesh || prev.layer_mask != m.layer_mask {
+                                scene.remove(prev.slot);
+                                removes += 1;
+                                let rec = SceneRecord {
+                                    mesh: m.mesh,
+                                    shader_id: SHADER_TERRAIN_SPLAT,
+                                    material_id: 0,
+                                    uniform_aux: 0,
+                                    layer_mask: m.layer_mask,
+                                    model,
+                                    bounds,
+                                    entity_id: ent,
+                                    flags: 0,
+                                    family,
+                                    bins: &[],
+                                };
+                                if let Some(slot) = scene.insert(rec) {
+                                    self.terrain_slots.insert(
+                                        ent,
+                                        SyncedTerrain {
+                                            slot,
+                                            stamp,
+                                            model,
+                                            bounds,
+                                            mesh: m.mesh,
+                                            layer_mask: m.layer_mask,
+                                            family,
+                                            hidden,
+                                        },
+                                    );
+                                    inserts += 1;
+                                    if hidden && scene.set_hidden(slot, true) {
+                                        updates += 1;
+                                    }
+                                } else {
+                                    self.terrain_slots.remove(&ent);
+                                }
+                                continue;
+                            }
+                            prev.stamp = stamp;
+                            if prev.model != model || prev.bounds != bounds {
+                                if scene.update_transform(prev.slot, model, bounds) {
+                                    updates += 1;
+                                }
+                                prev.model = model;
+                                prev.bounds = bounds;
+                            }
+                            if prev.family != family && scene.update_family(prev.slot, family) {
+                                updates += 1;
+                                prev.family = family;
+                            }
+                            if prev.hidden != hidden && scene.set_hidden(prev.slot, hidden) {
+                                updates += 1;
+                                prev.hidden = hidden;
+                            }
+                            self.terrain_slots.insert(ent, prev);
+                        }
+                    }
+                }
+            }
+        }
+
         // Not seen this frame: entity despawned or became unrenderable — free the slot.
         let before = self.slots.len();
         self.slots.retain(|_, synced| {
@@ -355,10 +866,193 @@ impl SceneSync {
             false
         });
         removes += (before - self.slots.len()) as u32;
+        let before_skinned = self.skinned.len();
+        self.skinned.retain(|_, synced| {
+            if synced.stamp == stamp {
+                return true;
+            }
+            scene.remove(synced.slot);
+            false
+        });
+        removes += (before_skinned - self.skinned.len()) as u32;
+        let before_terrain = self.terrain_slots.len();
+        self.terrain_slots.retain(|_, synced| {
+            if synced.stamp == stamp {
+                return true;
+            }
+            scene.remove(synced.slot);
+            false
+        });
+        removes += (before_terrain - self.terrain_slots.len()) as u32;
 
         stats.scene_inserts = inserts;
         stats.scene_updates = updates;
         stats.scene_removes = removes;
         stats.scene_slots = self.slots.len() as u32;
+        stats.resolve_ms = resolve_ms;
+        // Live skinned / terrain slot counts (`r_loggpu`, facts).
+        stats.skinned_draws = self.skinned.len() as u32;
+        stats.terrain_draws = self.terrain_slots.len() as u32;
+    }
+
+    /// Insert one skinned slot from `cur` and remember it. The caller applies
+    /// `hidden` afterwards.
+    fn insert_skinned(
+        scene: &mut GpuScene,
+        slots: &mut HashMap<EntityId, SyncedSkinned>,
+        ent: EntityId,
+        stamp: u64,
+        cur: &SkinnedInput,
+        transparent: bool,
+        inserts: &mut u32,
+    ) {
+        let rec = SceneRecord {
+            mesh: cur.mesh,
+            shader_id: cur.shader_id,
+            material_id: cur.material_row,
+            uniform_aux: 0,
+            layer_mask: cur.layer_mask,
+            model: cur.model,
+            bounds: cur.bounds,
+            entity_id: ent,
+            flags: SCENE_FLAG_SKINNED
+                | if transparent {
+                    SCENE_FLAG_TRANSPARENT
+                } else {
+                    0
+                },
+            family: FAMILY_SKINNED | cur.bone_buffer,
+            bins: &[],
+        };
+        if let Some(slot) = scene.insert(rec) {
+            slots.insert(
+                ent,
+                SyncedSkinned {
+                    slot,
+                    stamp,
+                    input: cur.clone(),
+                },
+            );
+            *inserts += 1;
+        } else {
+            slots.remove(&ent);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
+
+    fn input(
+        mesh: u32,
+        shader: ShaderId,
+        layer: u32,
+        bone: u32,
+        pos: [f32; 3],
+        hidden: bool,
+    ) -> SkinnedInput {
+        SkinnedInput {
+            model: glam::Mat4::from_translation(glam::Vec3::from_array(pos)).to_cols_array_2d(),
+            bounds: Aabb::from_min_max(glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)),
+            mesh: MeshHandle::from_parts(mesh, 1),
+            material: MaterialHandle(1),
+            material_row: 3,
+            shader_id: shader,
+            layer_mask: layer,
+            bone_buffer: bone,
+            hidden,
+        }
+    }
+
+    /// A new skinned entity inserts; the slot carries the palette family.
+    #[test]
+    fn skinned_diff_inserts() {
+        let cur = input(1, 7, 1, 5, [0.0; 3], false);
+        assert_eq!(skinned_action(None, &cur), SkinnedAction::Insert);
+    }
+
+    /// Only a moved / re-bounded entity updates its transform; a stable frame
+    /// is a no-op update.
+    #[test]
+    fn skinned_diff_updates_the_transform() {
+        let prev = input(1, 7, 1, 5, [0.0; 3], false);
+        let moved = input(1, 7, 1, 5, [4.0, 0.0, 2.0], false);
+        assert_eq!(
+            skinned_action(Some(&prev), &moved),
+            SkinnedAction::Update {
+                transform: true,
+                palette: false,
+                material: false,
+                hidden: None,
+            }
+        );
+        assert_eq!(
+            skinned_action(Some(&moved), &moved),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: false,
+                hidden: None,
+            }
+        );
+    }
+
+    /// A palette change re-keys the family without recreating the slot; a
+    /// material change updates the row in place.
+    #[test]
+    fn skinned_diff_tracks_palette_and_material_changes() {
+        let prev = input(1, 7, 1, 5, [0.0; 3], false);
+        let mut palette = prev.clone();
+        palette.bone_buffer = 9;
+        assert_eq!(
+            skinned_action(Some(&prev), &palette),
+            SkinnedAction::Update {
+                transform: false,
+                palette: true,
+                material: false,
+                hidden: None,
+            }
+        );
+        let mut material = prev.clone();
+        material.material = MaterialHandle(2);
+        assert_eq!(
+            skinned_action(Some(&prev), &material),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: true,
+                hidden: None,
+            }
+        );
+    }
+
+    /// Mesh, shader or layer changes recreate the slot; hiding is a flag flip.
+    #[test]
+    fn skinned_diff_recreates_on_mesh_shader_layer_and_tracks_hidden() {
+        let prev = input(1, 7, 1, 5, [0.0; 3], false);
+        let mut mesh = prev.clone();
+        mesh.mesh = MeshHandle::from_parts(2, 1);
+        assert_eq!(skinned_action(Some(&prev), &mesh), SkinnedAction::Recreate);
+        let mut shader = prev.clone();
+        shader.shader_id = 8;
+        assert_eq!(
+            skinned_action(Some(&prev), &shader),
+            SkinnedAction::Recreate
+        );
+        let mut layer = prev.clone();
+        layer.layer_mask = 2;
+        assert_eq!(skinned_action(Some(&prev), &layer), SkinnedAction::Recreate);
+        let hidden = input(1, 7, 1, 5, [0.0; 3], true);
+        assert_eq!(
+            skinned_action(Some(&prev), &hidden),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: false,
+                hidden: Some(true),
+            }
+        );
     }
 }

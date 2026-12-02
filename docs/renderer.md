@@ -23,12 +23,10 @@ flowchart TB
     subgraph cpu_extract [CPU — client]
         ECS[Client ECS World]
         EX[RenderExtractor::extract]
-        RS[RenderScene + SceneGeometry]
+        RS[RenderScene — cameras, palettes, lights, sky]
     end
     subgraph cpu_prep [CPU — prepare]
         BS[RenderScene::build_snapshots]
-        CU[Frustum cull → visible indices]
-        GV[gather_visible_draws]
         SN[RenderSnapshot per camera]
     end
     subgraph gpu [GPU — engine-renderer]
@@ -38,7 +36,7 @@ flowchart TB
         TM[tonemap_ui → surface]
     end
     ECS --> EX --> RS
-    RS --> BS --> CU --> GV --> SN
+    RS --> BS --> SN
     SN --> ENC --> UP --> RG --> TM
 ```
 
@@ -48,13 +46,13 @@ flowchart TB
 **When:** Each frame before render, from `ClientEngine::extract_scene_view`.
 
 1. **`sync_world_transforms`** — [`TransformComponent`] + the native flecs `(ChildOf, _)` parent chain → [`WorldTransformComponent`] (hierarchy is **not** render-specific; extract only reads world pose).
-2. Extractor runs **prepared ECS queries** (cameras, `Mesh3D` + `DrawMaterial`, skinned meshes, terrain splats, lights). It outputs:
+2. Extractor runs **prepared ECS queries** (cameras, lights) and hands the world to **`SceneSync`**, which diffs `Mesh3D` statics, `SkinnedMesh3D` and terrain splats into the persistent scene. It outputs:
 
-- **`RenderScene`** — cameras + **`SceneGeometry`** (all draw lists, sky, lights, viewmodel pass).
+- **`RenderScene`** — cameras, bone palettes of the frame's skinned slots, point lights, sky.
 - Optional **early frustum** during extract skips entities already outside the view (`frustum_skip` counter). Bounds come from the mesh AABB invariant plus the world transform. Cvar **`cl_extract_early_cull`** (default `1`). When enabled with a **single** surface camera, **`build_snapshots`** skips the second CPU frustum pass (layer mask only).
 - [`MeshDrawHidden`] is a gamelib marker (cave culling). Extract queries exclude it. Distant chunks are not loaded; there is no engine draw-distance pass.
 
-After extract, the client fills bone palettes and procedural sky, then calls **`geometry.refresh_cull_serial()`** so frustum broad-phase knows when draw sets or bounds changed.
+After extract, the client fills the bone palettes of the live skinned slots (`fill_bone_palettes`) and the procedural sky — the per-frame part of animation; slot rows themselves are diffed in place.
 
 **GPU work during extract:** Uploading new mesh bytes via `Renderer::mesh_retain` / allocators, material resolve, and texture staging — tracked in **`SceneExtractGpuStats`**.
 
@@ -66,7 +64,6 @@ After extract, the client fills bone palettes and procedural sky, then calls **`
 |------|----------------|
 | **UI prep** | RmlUi → optional `UiFrame` queued on renderer |
 | **`build_snapshots`** | For each camera: view/proj, frustum cull, **`CameraRenderSnapshot`** |
-| **`gather_visible_draws`** | Copy visible `MeshDraw` / `SkinnedMeshDraw` into the **`RenderSnapshot`** used by GPU |
 | **Audio** | Listener from primary camera view matrix |
 
 Prepare time is split in the profile: `prep_ui_ms`, `prep_snapshot_ms`, `prep_cull_ms` (frustum vs assemble), `prep_cull_gather_ms`, `prep_audio_ms`.
@@ -104,10 +101,9 @@ flowchart LR
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
 | **transparent_sort** | Transparent stream ordering: the `r_transparent_sort` strategy assigns every transparent persistent geo its command position, back-to-front, per camera (skipped when the transparent run is empty) |
 | **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
-| **mesh** | Static mesh streams (one `multi_draw_indexed_indirect` per batch group) + skinned meshes, depth test |
+| **mesh** | The scene's draw streams (one `multi_draw_indexed_indirect` per batch group) — statics, skinned slots and terrain splats alike, depth test |
 | **hiz_build** | HiZ depth pyramid of the primary camera's depth (fragment downsample passes; consumed by the next frame's `cull_compute`, see [Culling](#culling)) |
 | **viewmodel** | First-person overlay (separate view matrix) |
-| **terrain_splat** | Terrain splat materials |
 | **debug** | Debug line primitives |
 | **hud** | 2D HUD instances in HDR |
 | **luminance** | Placeholder / skipped in current build |
@@ -124,48 +120,43 @@ Views live outside the pass list: **HDR color** and **surface** come from `Frame
 classDiagram
     class RenderScene {
         cameras
-        geometry SceneGeometry
-    }
-    class SceneGeometry {
-        skinned_mesh_draws
-        cull_serial
+        bone_palettes
+        point_lights
+        sky
     }
     class CameraRenderSnapshot {
         view_proj
         layer_mask
-        visible_skinned indices
     }
     class RenderSnapshot {
         layer_mask for the GPU cull
         uniforms inputs
     }
     class GpuScene {
-        scene_meta SSBO (slots)
+        scene_meta SSBO (slots: statics, skinned, terrain)
         scene_geo SSBO (index ranges)
     }
-    RenderScene --> SceneGeometry
     RenderScene ..> CameraRenderSnapshot : build_snapshots
     CameraRenderSnapshot ..> RenderSnapshot : pack_surface_camera
-    GpuScene ..> RenderSnapshot : layer / matrices
+    GpuScene ..> RenderSnapshot : layers / matrices / palettes
 ```
 
-- **`SkinnedMeshDraw`**: model matrix, material/shader ids, **`world_bounds`**, **`bone_buffer`** handle into GPU palette uploads.
 - **`RenderSnapshot`**: flattened, camera-specific inputs the mesh passes draw with.
-- Static scene geometry lives in **`GpuScene`** (persistent GPU slots + index ranges); the frame never rebuilds a CPU draw list for it.
+- The whole drawable scene — statics, skinned slots (`SCENE_FLAG_SKINNED`, palette in `aux`) and terrain splats (`SHADER_TERRAIN_SPLAT`, one bind family per splat material) — lives in **`GpuScene`** (persistent GPU slots + index ranges); the frame never rebuilds a CPU draw list.
 
 ---
 
 ## Culling
 
-**Where:** `crates/engine-renderer/src/cull.rs` (skinned, CPU), `frustum.rs`, `aabb.rs`, `renderer/features/gpu_cull.rs` + `shaders/gpu_scene/cull.wgsl` (static, GPU).
+**Where:** `frustum.rs`, `aabb.rs` (Rust reference formulas), `renderer/features/gpu_cull.rs` + `shaders/gpu_scene/cull.wgsl` (the scene's GPU cull — statics, skinned and terrain slots alike).
 
 ### Static scene: GPU compute cull
 
-Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader, buffer)`) over the persistent geos; per camera, the `cull_compute` pass dispatches `cull.wgsl` (one invocation per geo): frustum test on bounds (camera-relative clip, the exact matrix the mesh vertex shaders use), layer mask, hidden flag and cardinal-face test, then writes each visible geo as a `DrawIndexedIndirectArgs` command (zeroed when culled). The mesh passes draw one `multi_draw_indexed_indirect` per group; the CPU issues exactly the command count the plan knows, so `MULTI_DRAW_INDIRECT_COUNT` is not needed. Stats read back one frame late (`scene visible/candidates` in `r_speeds`).
+Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader, buffer, family)`) over the geos; per camera, the `cull_compute` pass dispatches `cull.wgsl` (one invocation per geo): frustum test on bounds (camera-relative clip, the exact matrix the mesh vertex shaders use), layer mask, hidden flag and cardinal-face test, then writes each visible geo as a `DrawIndexedIndirectArgs` command (zeroed when culled). The mesh passes draw one `multi_draw_indexed_indirect` per group; the CPU issues exactly the command count the plan knows, so `MULTI_DRAW_INDIRECT_COUNT` is not needed. Stats read back one frame late (`scene visible/candidates` in `r_speeds`).
 
-### Skinned: small CPU test
+### Skinned and terrain slots: the same GPU cull
 
-`build_snapshots` frustum- and layer-tests the (small) skinned draw list per camera into `visible_skinned` indices; the result is cached while the view and the draw-list fingerprint serial are unchanged. The GPU scene covers skinned slots in a later stage.
+Skinned meshes are persistent scene slots (`SceneSync` diffs `SkinnedMesh3D` entities; the slot flags `SCENE_FLAG_SKINNED` and carries the bone palette handle in `aux`), so the same dispatch frustum-, layer-, hidden- and HiZ-tests them with everything else. Bone palette matrices stay a per-frame upload (`fill_bone_palettes` + the skinned group 0 bind per family) — that is animation, not redundancy. Terrain splats are slots under the built-in `SHADER_TERRAIN_SPLAT` pass, one bind family per splat material (`renderer/features/terrain_splat.rs` interns the material's five textures; the mesh pass binds it as the family's group 1).
 
 ### Transparent stream: back-to-front sort
 
@@ -209,7 +200,7 @@ flowchart TB
 ### MeshBufferPool
 
 - Engine-owned **large vertex/index buffers** (`buffer_id` ≥ 1; **0 = invalid**).
-- One pool entry per **vertex stride** (static 80 bytes, skinned 64 bytes).
+- One pool entry per **vertex stride** (each registered vertex layout uploads into the slab of its stride).
 - Draw calls bind `vb.slice` / `ib.slice` using byte ranges from **`MeshHandle`**.
 
 ### SlabMeshAllocator (default, id 0)
@@ -241,38 +232,21 @@ Debug: **`r_showalloc`**, `mesh_alloc_debug` — side/top views of slab usage.
 
 **Where:** `crates/engine-renderer/src/passes/mesh.rs`.
 
-### Per-draw uniforms
+### Per-slot rows
 
-Each visible static/skinned draw gets a **`MeshUniform`** (view_proj, model, material indices, camera position) in a **dynamic uniform ring buffer** (256-byte aligned slots).
-
-### Sort key (state change minimization)
-
-Static draws are sorted by:
-
-1. `shader_id`
-2. Lightmap array layout flag
-3. `material_id`
-4. Albedo / normal / ORM texture slots
-5. Lightmap GPU id
-
-Skinned draws follow a similar path with skinned pipeline layouts.
+Per-slot data lives in the persistent `scene_meta` buffer (`mesh_uniform_slots[slot]`); the `first_instance` of an indirect command is the slot index. Only changed rows upload (dirty ranges, see `GpuScene`).
 
 ### Batch groups (bind-state batching)
 
-Draws that share a **`MeshBatchKey`** and are marked **`batchable`** (pooled mesh allocator) merge for **pipeline / bind group 1–2** setup:
+The plan groups geos by `(stream, shader, buffer, family)`; the mesh pass draws one `multi_draw_indexed_indirect` per group. The **family** is what a draw needs bound per slot beyond the pass-constant groups:
 
-| MeshBatchKey field | Must match |
-|--------------------|------------|
-| shader, lm_surface, material_id | Pipeline + bind group 2 |
-| texture, normal, orm, lightmap_gpu | Bind group 1 |
+| Family | Binds before the group's multi-draw |
+|--------|--------------------------------------|
+| static (`FAMILY_STATIC`, shared by every texture-set slot) | group 0 = scene globals, group 1 = the pass texture set |
+| skinned (`FAMILY_SKINNED` per bone palette) | group 0 = that palette's scene globals + bones, group 1 = texture set |
+| terrain splat (`FAMILY_TERRAIN` per splat material) | group 0 = scene globals, group 1 = the material's five splat textures |
 
-Per draw in the batch: same **sliced** VB/IB and `draw_indexed` as the solo path (`instance_index` = draw slot).
-
-Groups need **≥ 2** draws; singletons use the normal per-draw path.
-
-**Batchable** on extract: pooled mesh (`allocator_id != 0`) and no per-draw aux override (`uniform_aux == 0`, e.g. crack stage). World chunk origin lives in **`model_mat`**, not identity ECS transform.
-
-Skinned draws are never batch-grouped. Non-**batchable** draws always use the per-draw path.
+Groups sort by the key, so binds change as little as possible. The GPU cull zeroes culled commands inside each group, so the CPU issues exactly the command count the plan knows.
 
 ### Other batching
 
@@ -283,14 +257,13 @@ Skinned draws are never batch-grouped. Non-**batchable** draws always use the pe
 
 ## Shaders and bind layout (mesh)
 
-Typical static mesh pipeline:
+Mesh pass pipelines:
 
 | Group | Contents |
 |-------|----------|
-| 0 | Per-draw `MeshUniform` (+ skinned: bone palette) |
-| 1 | Albedo 2D **or** albedo + lightmap **array** |
-| 2 | Material SSBO + normal + ORM |
-| 3 | **`LightsUniform`** (sun, ambient, zenith, point lights) |
+| 0 | `scene_meta` slots + view uniform (skinned: + bone palette of the family) |
+| 1 | Texture set (material SSBO + albedo/normal/orm arrays + sampler); terrain splat families bind their five splat textures instead |
+| 2 | **`LightsUniform`** (sun, ambient, zenith, point lights) |
 
 Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shaders`**.
 

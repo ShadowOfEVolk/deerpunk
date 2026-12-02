@@ -169,14 +169,8 @@ pub struct RenderFrameProfile {
     pub prep_ui_ms: f32,
     /// `build_snapshots` + audio listener inside [`prep_ms`], ms.
     pub prep_snapshot_ms: f32,
-    /// [`RenderScene::build_snapshots`] only (frustum cull), ms.
+    /// `build_snapshots` (camera matrices + shared-data Arcs), ms.
     pub prep_cull_ms: f32,
-    /// Frustum index pass inside `build_snapshots`, ms.
-    pub prep_cull_frustum_ms: f32,
-    /// Matrix inverse + snapshot clones in `build_snapshots`, ms.
-    pub prep_cull_assemble_ms: f32,
-    /// `gather_visible_draws` into GPU snapshot, ms.
-    pub prep_cull_gather_ms: f32,
     /// [`ClientEngine::audio_tick`] inside snap bucket, ms.
     pub prep_audio_ms: f32,
     /// Host `frame_ui` inside the present path, ms.

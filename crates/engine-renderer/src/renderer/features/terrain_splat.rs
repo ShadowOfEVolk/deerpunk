@@ -1,0 +1,217 @@
+//! Terrain splat slots: one bind family per splat material.
+//!
+//! Terrain splat scene slots carry [`SHADER_TERRAIN_SPLAT`] as their shader id
+//! and a [`FAMILY_TERRAIN`] family whose key is an id interned from the slot's
+//! [`TerrainSplatMaterial`] textures. Each family draws with the built-in
+//! `terrain_splat` pass — its private group 1 binds the material's four layer
+//! textures + splat map (all plain `texture_2d` layer views of the albedo
+//! arrays, not the pass-constant texture set) + a linear sampler.
+
+use std::collections::HashMap;
+
+use deerpunk_engine_common::MeshTexture;
+
+use crate::gpu_scene::{family_key, FAMILY_TERRAIN};
+use crate::texture_array::TextureRole;
+
+use super::super::Renderer;
+
+/// Bind identity of one splat material: the five texture slots its group 1
+/// binds. Sun / ambient live in the material component, not in the binds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TerrainSplatKey {
+    pub layers: [MeshTexture; 4],
+    pub splat_map: MeshTexture,
+}
+
+/// Interns splat materials into the `u32` family keys scene slots carry. The
+/// renderer consumes newly interned keys to build the families' bind groups.
+#[derive(Debug, Default)]
+pub struct TerrainFamilies {
+    ids: HashMap<TerrainSplatKey, u32>,
+    next: u32,
+    /// Families interned since the last [`Self::take_new`] (family key → textures).
+    new: Vec<(u32, TerrainSplatKey)>,
+}
+
+impl TerrainFamilies {
+    /// Family key of `key`, interning it on first use.
+    pub fn intern(&mut self, key: TerrainSplatKey) -> u32 {
+        if let Some(&id) = self.ids.get(&key) {
+            return FAMILY_TERRAIN | id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(key, id);
+        self.new.push((id, key));
+        FAMILY_TERRAIN | id
+    }
+
+    /// Families registered since the last call (family key → textures); the
+    /// renderer builds their bind groups from it.
+    pub fn take_new(&mut self) -> Vec<(u32, TerrainSplatKey)> {
+        std::mem::take(&mut self.new)
+    }
+
+    /// Textures of an interned family.
+    pub fn key(&self, family: u32) -> Option<TerrainSplatKey> {
+        self.ids
+            .iter()
+            .find(|(_, &id)| FAMILY_TERRAIN | id == family)
+            .map(|(key, _)| *key)
+    }
+}
+
+impl Renderer {
+    /// Learn the textures of newly interned terrain families (`SceneSync`
+    /// reports them through the registry this owns).
+    pub(in crate::renderer) fn absorb_terrain_families(&mut self) {
+        for (family, key) in self.terrain_families.take_new() {
+            self.terrain_splat_keys.insert(family_key(family), key);
+        }
+    }
+
+    /// The terrain splat pipeline (built-in `terrain_splat` pass): plain
+    /// position/normal/uv vertices, opaque, group 1 = the splat bind group.
+    pub(in crate::renderer) fn ensure_terrain_splat_pipeline(
+        &mut self,
+        format: wgpu::TextureFormat,
+    ) -> &wgpu::RenderPipeline {
+        if !self.terrain_splat_pipelines.contains_key(&format) {
+            let shader = self
+                .gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("terrain_splat"),
+                    source: wgpu::ShaderSource::Wgsl(self.shaders.terrain_splat.clone().into()),
+                });
+            let layout_spec = deerpunk_engine_common::material::VertexLayoutSpec::legacy_basic();
+            let wgpu_attributes: Vec<wgpu::VertexAttribute> = layout_spec
+                .attrs
+                .iter()
+                .map(|a| wgpu::VertexAttribute {
+                    offset: a.offset as u64,
+                    format: crate::mesh_vertex_pack::wgpu_vertex_format(a.ty),
+                    shader_location: a.location,
+                })
+                .collect();
+            let vertex_buf_layout = wgpu::VertexBufferLayout {
+                array_stride: layout_spec.stride as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu_attributes,
+            };
+            let p = self
+                .gpu
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("terrain splat pipeline"),
+                    layout: Some(&self.terrain_splat_pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[Some(vertex_buf_layout)],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState {
+                        topology: wgpu::PrimitiveTopology::TriangleList,
+                        strip_index_format: None,
+                        front_face: wgpu::FrontFace::Ccw,
+                        cull_mode: Some(wgpu::Face::Back),
+                        polygon_mode: if self.wireframe {
+                            wgpu::PolygonMode::Line
+                        } else {
+                            wgpu::PolygonMode::Fill
+                        },
+                        unclipped_depth: false,
+                        conservative: false,
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: crate::renderer::DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        depth_compare: Some(wgpu::CompareFunction::Less),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.terrain_splat_pipelines.insert(format, p);
+        }
+        self.terrain_splat_pipelines.get(&format).unwrap()
+    }
+
+    /// Group 1 of one terrain family: the material's five albedo-array layer
+    /// views + a linear sampler. Cached per (family, albedo array generation);
+    /// a slot whose texture was never uploaded draws the pool's default layer.
+    pub(in crate::renderer) fn ensure_terrain_splat_bg(&mut self, family: u32) -> wgpu::BindGroup {
+        let key_id = family_key(family);
+        let generation = self.textures[TextureRole::Albedo as usize].generation();
+        let cache_key = (key_id, generation);
+        if let Some(bg) = self.terrain_splat_bgs.get(&cache_key) {
+            return bg.clone();
+        }
+        let key = self.terrain_splat_keys.get(&key_id).copied();
+        if key.is_none() {
+            log::error!("[terrain] splat family {key_id} has no textures — drawing with defaults");
+        }
+        let slots: [u32; 5] = key.map_or([0; 5], |k| {
+            [
+                k.layers[0].0,
+                k.layers[1].0,
+                k.layers[2].0,
+                k.layers[3].0,
+                k.splat_map.0,
+            ]
+        });
+        let albedo = &mut self.textures[TextureRole::Albedo as usize];
+        // Create every missing layer view first (the `&mut` pass), then take
+        // the five views read-only.
+        for slot in slots {
+            if albedo.layer_view(slot).is_none() {
+                // The pool's slot 0 is its default (white); a never-uploaded
+                // slot draws with it.
+                let _ = albedo.layer_view(0);
+            }
+        }
+        let pool = &*albedo;
+        let views: [Option<&wgpu::TextureView>; 5] = slots.map(|slot| {
+            pool.peek_layer_view(slot)
+                .or_else(|| pool.peek_layer_view(0))
+        });
+        let entries: Vec<wgpu::BindGroupEntry> = views
+            .into_iter()
+            .enumerate()
+            .map(|(binding, view)| wgpu::BindGroupEntry {
+                binding: binding as u32,
+                resource: wgpu::BindingResource::TextureView(
+                    view.expect("albedo pool slot 0 (default layer) exists"),
+                ),
+            })
+            .chain([wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::Sampler(&self.terrain_splat_sampler),
+            }])
+            .collect();
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("terrain splat family bg"),
+                layout: &self.terrain_splat_bg_layout,
+                entries: &entries,
+            });
+        self.terrain_splat_bgs.insert(cache_key, bg.clone());
+        bg
+    }
+}
