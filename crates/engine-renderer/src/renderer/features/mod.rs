@@ -10,3 +10,4 @@ pub mod prep;
 pub mod sky;
 pub mod sprites;
 pub mod surface;
+pub mod texture_set;

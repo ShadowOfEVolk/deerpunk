@@ -7,10 +7,12 @@
 //! 3. Apply `#define` / `#ifdef` / `#ifndef` / `#else` / `#endif`
 //! 4. Strip all `#@` and preprocessor lines → clean WGSL for naga
 //!
-//! `#@prop` associates with the next `@group(N) @binding(M) var ...` or
-//! struct field below it. Binding index is read from `@binding(M)`.
+//! `#@prop` lines queue up and attach, in order, to the next binding-carrying
+//! lines (`@binding(M)`), which may sit inside an `#include`: N consecutive
+//! props bind to the next N binding lines. A prop that never reaches a
+//! binding line is a `DanglingProp` error.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
@@ -121,7 +123,7 @@ impl ShaderPreprocessor {
         let mut meta = ShaderMeta::default();
         let mut output = String::with_capacity(source.len());
 
-        let mut pending_prop: Option<(String, PropertyKind, PropDefault)> = None;
+        let mut pending_props: VecDeque<(String, PropertyKind, PropDefault)> = VecDeque::new();
         let mut ifdef_stack: Vec<(bool, bool)> = Vec::new();
 
         for line in source.lines() {
@@ -183,10 +185,7 @@ impl ShaderPreprocessor {
                     );
                 } else if let Some(rest) = directive.strip_prefix("prop ") {
                     if let Some((name, kind, default)) = parse_prop_line(rest)? {
-                        if let Some((prev_name, _, _)) = pending_prop.take() {
-                            return Err(ShaderError::DanglingProp(prev_name));
-                        }
-                        pending_prop = Some((name, kind, default));
+                        pending_props.push_back((name, kind, default));
                     }
                 } else {
                     return Err(ShaderError::UnknownDirective(directive.to_string()));
@@ -194,16 +193,18 @@ impl ShaderPreprocessor {
                 continue;
             }
 
-            if let Some((name, kind, default)) = pending_prop.take() {
+            // One binding-carrying line consumes one queued property (FIFO);
+            // lines without a binding leave the queue untouched.
+            if !pending_props.is_empty() {
                 if let Some(binding) = extract_binding_index(trimmed) {
+                    let (name, kind, default) =
+                        pending_props.pop_front().expect("queue checked non-empty");
                     meta.properties.push(ShaderPropertyMeta {
                         name,
                         kind,
                         default,
                         binding: Some(binding),
                     });
-                } else {
-                    pending_prop = Some((name, kind, default));
                 }
             }
 
@@ -215,8 +216,8 @@ impl ShaderPreprocessor {
             return Err(ShaderError::UnclosedIfdef);
         }
 
-        if let Some((name, _, _)) = pending_prop {
-            return Err(ShaderError::DanglingProp(name));
+        if let Some((name, _, _)) = pending_props.front() {
+            return Err(ShaderError::DanglingProp(name.clone()));
         }
 
         Ok(PreprocessedShader { meta, wgsl: output })
@@ -597,6 +598,76 @@ mod tests {
         let src = "#@prop _Foo float 1.0\n// no binding here\n";
         let result = ShaderPreprocessor::process(src, &[]);
         assert!(result.is_err());
+    }
+
+    /// N consecutive `#@prop` lines attach, in order, to the next N
+    /// binding-carrying lines (the texture-set include layout).
+    #[test]
+    fn consecutive_props_attach_in_order() {
+        let src = r#"#@shader pass=mesh_opaque queue=1000
+#@prop _Metallic float 0.0
+#@prop _BaseMap texture2d white
+#@prop _Roughness float 0.5
+@group(1) @binding(0) var<storage, read> materials: array<MaterialData>;
+@group(1) @binding(1) var albedo: texture_2d_array<f32>;
+@group(1) @binding(2) var samp: sampler;
+"#;
+        let result = ShaderPreprocessor::process(src, &[]).unwrap();
+        let props: Vec<(String, Option<u32>)> = result
+            .meta
+            .properties
+            .iter()
+            .map(|p| (p.name.clone(), p.binding))
+            .collect();
+        assert_eq!(
+            props,
+            vec![
+                ("_Metallic".to_string(), Some(0)),
+                ("_BaseMap".to_string(), Some(1)),
+                ("_Roughness".to_string(), Some(2)),
+            ]
+        );
+    }
+
+    /// A prop left with fewer binding lines than props still fails.
+    #[test]
+    fn second_prop_without_binding_errors() {
+        let src = "#@prop _A float 1.0\n#@prop _B float 2.0\n@group(0) @binding(0) var x: f32;\n";
+        let result = ShaderPreprocessor::process(src, &[]);
+        match result {
+            Err(ShaderError::DanglingProp(name)) => assert_eq!(name, "_B"),
+            Err(other) => panic!("expected DanglingProp(_B), got {other:?}"),
+            Ok(_) => panic!("expected DanglingProp(_B), got Ok"),
+        }
+    }
+
+    /// Lines without a binding (comments, structs) do not consume a queued prop.
+    #[test]
+    fn non_binding_lines_do_not_consume_props() {
+        let src = r#"#@shader pass=mesh_opaque queue=1000
+#@prop _BaseColor color [1,1,1,1]
+// a comment, not a binding
+struct Foo {
+    x: f32,
+}
+#@prop _BaseMap texture2d white
+@group(1) @binding(3) var u_tex: texture_2d<f32>;
+@group(1) @binding(4) var samp: sampler;
+"#;
+        let result = ShaderPreprocessor::process(src, &[]).unwrap();
+        let props: Vec<(String, Option<u32>)> = result
+            .meta
+            .properties
+            .iter()
+            .map(|p| (p.name.clone(), p.binding))
+            .collect();
+        assert_eq!(
+            props,
+            vec![
+                ("_BaseColor".to_string(), Some(3)),
+                ("_BaseMap".to_string(), Some(4))
+            ]
+        );
     }
 
     #[test]

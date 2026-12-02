@@ -27,6 +27,7 @@ use crate::frame::context::FrameCtx;
 use crate::mesh_allocator::SKINNED_MESH_VERTEX_SIZE;
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
+use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
 
 mod features;
 
@@ -293,17 +294,6 @@ pub(crate) struct MeshViewUniform {
 
 const _: () = assert!(std::mem::size_of::<MeshViewUniform>() == 80);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(crate) struct MeshBatchKey {
-    shader_id: u32,
-    lm_surface: bool,
-    material_id: u32,
-    texture: u32,
-    normal: u32,
-    orm: u32,
-    lightmap_gpu: u32,
-}
-
 pub(crate) const MAX_POINT_LIGHTS: usize = 32;
 
 #[repr(C)]
@@ -498,8 +488,15 @@ pub struct Renderer {
     bone_gpu_bufs: HashMap<u32, wgpu::Buffer>,
     skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_UNIFORM_RING]>,
     mesh_pipeline_layout: wgpu::PipelineLayout,
-    mesh_white_bg: wgpu::BindGroup,
-    mesh_user_bgs: HashMap<u32, wgpu::BindGroup>,
+    /// Group 1 of every mesh pipeline: material SSBO + one texture array per size class.
+    texture_set_bg_layout: wgpu::BindGroupLayout,
+    /// Rebuilt when a texture array or the material SSBO is recreated (`texture_set_key`).
+    texture_set_bg: Option<wgpu::BindGroup>,
+    texture_set_key: Option<(u64, u64, u64, u64)>,
+    /// Texture arrays indexed by `TextureRole as usize`.
+    textures: [TextureArrayPool; 3],
+    /// Stand-in array view for size classes no pool has created yet.
+    texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
     /// `(shader_id, format, skinned_bind_group_layout)` — static draws use `false`, skinned draws `true`.
     shader_mesh_pipelines:
@@ -546,6 +543,8 @@ pub struct Renderer {
     particle_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Particle `tex_uri` → texture slot (`None` = known unresolvable).
     particle_tex_slots: HashMap<Arc<str>, Option<crate::MeshTexture>>,
+    /// Per-slot `texture_2d` bind groups for particles; rebuilt when a texture array is.
+    particle_texture_bgs: HashMap<crate::MeshTexture, wgpu::BindGroup>,
 
     sprite_texture: wgpu::Texture,
     atlas: HashMap<usize, SpriteSlot>,
@@ -592,10 +591,10 @@ pub struct Renderer {
     /// Length of `mesh_batch_order`. Static plan is opaque only.
     mesh_batch_opaque_count: usize,
     mesh_batch_order: Vec<usize>,
-    mesh_batch_for_index: Vec<Option<MeshBatchKey>>,
-    mesh_batch_groups: HashMap<MeshBatchKey, Vec<usize>>,
+    mesh_batch_for_index: Vec<Option<ShaderId>>,
+    mesh_batch_groups: HashMap<ShaderId, Vec<usize>>,
     /// Batchable draws, sorted by key. Reused so a changed visible set does not allocate.
-    mesh_batch_pairs: Vec<(MeshBatchKey, u32)>,
+    mesh_batch_pairs: Vec<(ShaderId, u32)>,
     /// Valid when it equals the current snapshot's static pass key: `mesh_batch_order`,
     /// `mesh_batch_groups`, and `mesh_batch_for_index` then hold the exact plan.
     mesh_batch_plan_cache: Option<crate::renderer::features::mesh::StaticPlanCacheKey>,
@@ -603,9 +602,9 @@ pub struct Renderer {
     /// then holds the exact indirect commands and `mesh_batch_mdi_map` the segments.
     mesh_batch_mdi_cache: Option<crate::renderer::features::mesh::StaticMdiCacheKey>,
     /// MDI segment map retained between frames to reuse the per-key `Vec`s.
-    mesh_batch_mdi_map: HashMap<MeshBatchKey, Vec<crate::renderer::features::mesh::MeshMdiSegment>>,
+    mesh_batch_mdi_map: HashMap<ShaderId, Vec<crate::renderer::features::mesh::MeshMdiSegment>>,
     /// Per-frame "group already drawn" set for the static pass, capacity reused.
-    mesh_batch_emitted_scratch: std::collections::HashSet<MeshBatchKey>,
+    mesh_batch_emitted_scratch: std::collections::HashSet<ShaderId>,
     /// Occlusion visibility flags scratch for `static_batch_plan`.
     mesh_batch_visible_scratch: Vec<bool>,
     /// Bumped on every GPU mesh upload/free; part of the MDI cache key.
@@ -639,15 +638,6 @@ pub struct Renderer {
     asset_meta: HashMap<u64, AssetEntry>,
     next_mesh_asset_id: u32,
 
-    // Material SSBO
-    material_bg_layout: wgpu::BindGroupLayout,
-    material_bgs: Vec<Option<wgpu::BindGroup>>,
-    texture_views: HashMap<u32, wgpu::TextureView>,
-    next_texture_slot: u32,
-    material_bg_gen: u64,
-    white_tex_view: wgpu::TextureView,
-    /// Flat tangent-space normal (0.5, 0.5, 1.0) — white is NOT a valid default normal.
-    flat_normal_tex_view: wgpu::TextureView,
     pub material_allocator: crate::material_allocator::MaterialAllocator,
 
     // Scene-level lighting (set via set_scene_lighting, was per-material before).
@@ -886,10 +876,20 @@ impl Renderer {
             mesh_globals_bgs.try_into().expect("mesh globals bg ring");
         let mesh_indirect_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
             mesh_indirect_bufs.try_into().expect("mesh indirect ring");
-        // Material SSBO bind group (now with PBR texture slots)
-        let material_bg_layout =
+        // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
+        let texture_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2Array,
+                multisampled: false,
+            },
+            count: std::num::NonZeroU32::new(MAX_SIZE_CLASSES),
+        };
+        let texture_set_bg_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("material bg layout"),
+                label: Some("texture set bg layout"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -901,28 +901,11 @@ impl Renderer {
                         },
                         count: None,
                     },
+                    texture_array_entry(1),
+                    texture_array_entry(2),
+                    texture_array_entry(3),
                     wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
+                        binding: 4,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                         count: None,
@@ -934,9 +917,22 @@ impl Renderer {
         let scene_sun_dir: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
         let scene_ambient: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         let scene_fog: [f32; 2] = [0.0, 0.0];
-        // White 1x1 texture view for default PBR textures (normal=up, ORM=full white)
-        let white_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("white 1x1"),
+        // Albedo is sRGB (the sampler decodes it); normal and ORM maps are
+        // linear data. Slot 0 of a pool is its default: white, flat normal, white.
+        let albedo =
+            TextureArrayPool::new(device, queue, ALBEDO_TEX_FORMAT, "albedo array", [255; 4]);
+        let normal = TextureArrayPool::new(
+            device,
+            queue,
+            TEX_FORMAT,
+            "normal array",
+            [128, 128, 255, 255],
+        );
+        let orm = TextureArrayPool::new(device, queue, TEX_FORMAT, "orm array", [255; 4]);
+        // `TextureRole` declaration order.
+        let textures = [albedo, normal, orm];
+        let texture_unused = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("unused texture class"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -945,67 +941,15 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: TEX_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            format: ALBEDO_TEX_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &white_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[255u8, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let white_tex_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
-        // Flat normal map: RGB(128,128,255) → tangent normal (0,0,1). White(255,255,255)
-        // decodes to ~(0.57,0.57,0.57) and biases lighting ~45°.
-        let flat_n_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("flat normal 1x1"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: TEX_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+        // One layer: the default view would be `D2`, the binding array takes `D2Array`.
+        let texture_unused_view = texture_unused.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
         });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &flat_n_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &[128u8, 128, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let flat_normal_tex_view = flat_n_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let lights_bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("point lights bg layout"),
@@ -1051,8 +995,7 @@ impl Renderer {
             label: Some("mesh pipeline layout"),
             bind_group_layouts: &[
                 Some(&mesh_globals_bg_layout),
-                Some(&tex_bg_layout),
-                Some(&material_bg_layout),
+                Some(&texture_set_bg_layout),
                 Some(&lights_bg_layout),
             ],
             immediate_size: 0,
@@ -1090,8 +1033,7 @@ impl Renderer {
                 label: Some("skinned mesh pipeline layout"),
                 bind_group_layouts: &[
                     Some(&skinned_mesh_globals_bg_layout),
-                    Some(&tex_bg_layout),
-                    Some(&material_bg_layout),
+                    Some(&texture_set_bg_layout),
                     Some(&lights_bg_layout),
                 ],
                 immediate_size: 0,
@@ -1388,58 +1330,6 @@ impl Renderer {
             }],
         });
 
-        let mesh_white_bg = {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("white 1x1"),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: TEX_FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let white: [u8; 4] = [255, 255, 255, 255];
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &white,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4),
-                    rows_per_image: Some(1),
-                },
-                wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("white bg"),
-                layout: &tex_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
-                    },
-                ],
-            })
-        };
-
         let mesh_pool = crate::mesh_allocator::MeshBufferPool::new();
         let mut mesh_allocators: Vec<Box<dyn crate::mesh_allocator::MeshAllocator>> = Vec::new();
         // Allocator id 0 = default built-in slab allocator.
@@ -1473,8 +1363,11 @@ impl Renderer {
             bone_gpu_bufs: HashMap::new(),
             skinned_mesh_globals_bgs: HashMap::new(),
             mesh_pipeline_layout,
-            mesh_white_bg,
-            mesh_user_bgs: HashMap::new(),
+            texture_set_bg_layout,
+            texture_set_bg: None,
+            texture_set_key: None,
+            textures,
+            texture_unused_view,
             shader_mesh_pipelines: HashMap::new(),
             repeat_sampler,
             fullbright: false,
@@ -1512,6 +1405,7 @@ impl Renderer {
             particle_view_bg,
             particle_pipelines: HashMap::new(),
             particle_tex_slots: HashMap::new(),
+            particle_texture_bgs: HashMap::new(),
             sprite_texture,
             atlas: HashMap::new(),
             free_cells: (0..SPRITE_CELLS).collect(),
@@ -1567,13 +1461,6 @@ impl Renderer {
             asset_meta: HashMap::new(),
             next_mesh_asset_id: 1,
 
-            material_bg_layout,
-            material_bgs: Vec::new(),
-            texture_views: HashMap::new(),
-            next_texture_slot: 1,
-            material_bg_gen: 0,
-            white_tex_view,
-            flat_normal_tex_view,
             material_allocator,
             scene_sun_dir,
             scene_ambient,
@@ -1712,7 +1599,8 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1741,16 +1629,9 @@ impl Renderer {
     pub fn vram_usage(&self) -> VramUsage {
         let meshes = self.mesh_pool.total_bytes();
         let mut textures: u64 = self
-            .asset_meta
-            .values()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    crate::asset_inventory::AssetKind::Texture2d
-                        | crate::asset_inventory::AssetKind::TextureArray
-                )
-            })
-            .map(|e| e.size)
+            .textures
+            .iter()
+            .map(|pool| pool.allocated_bytes())
             .sum();
         textures += texture_bytes(&self.sprite_texture);
         if let Some((tex, _, _)) = &self.map_texture {
@@ -2084,7 +1965,6 @@ impl Renderer {
         self.hdr.tonemap_pipeline = None;
         self.hdr.tonemap_pipeline_format = None;
         self.post_chain.set_sources(self.shaders.post_fx.clone());
-        self.invalidate_material_bgs();
     }
 
     pub fn set_godrays(&mut self, enabled: bool, strength: f32, decay: f32, density: f32) {

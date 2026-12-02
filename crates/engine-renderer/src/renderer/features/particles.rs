@@ -16,6 +16,7 @@ use super::super::{MeshViewUniform, Renderer, DEPTH_FORMAT};
 use crate::frame::context::FrameCtx;
 use crate::render_profile::lap_ms;
 use crate::snapshot::{MeshTexture, RenderSnapshot};
+use crate::texture_array::TextureRole;
 
 /// Embedded built-in shader + the dither include it pulls in.
 const PARTICLE_SHADER_WGSL: &str = include_str!(
@@ -188,9 +189,13 @@ impl Renderer {
         );
     }
 
-    /// Bind group for a particle texture URI (cached slot lookup, shared
-    /// texture bind groups). Unresolvable textures are remembered as failed
-    /// so a bad URI skips its ranges without repeated warnings.
+    /// Bind group for a particle texture URI: the URI resolves to a mesh
+    /// texture slot, whose albedo layer of the texture array is bound. Bind
+    /// groups are cached per slot in `particle_texture_bgs` and dropped
+    /// whenever the arrays are rebuilt
+    /// ([`Renderer::ensure_texture_set_bind_group`]). Unresolvable textures
+    /// are remembered as failed so a bad URI skips its ranges without
+    /// repeated warnings.
     fn particle_texture_bg(&mut self, uri: &Arc<str>) -> Option<wgpu::BindGroup> {
         if !self.particle_tex_slots.contains_key(uri) {
             let slot = resolve_particle_slot(uri.as_ref());
@@ -201,10 +206,35 @@ impl Renderer {
             }
             self.particle_tex_slots.insert(Arc::clone(uri), slot);
         }
-        self.particle_tex_slots
-            .get(uri)
-            .and_then(|slot| slot.as_ref())
-            .map(|slot| self.mesh_bind_group(*slot).clone())
+        let Some(slot) = self.particle_tex_slots.get(uri).copied().flatten() else {
+            return None;
+        };
+        if let Some(bg) = self.particle_texture_bgs.get(&slot) {
+            return Some(bg.clone());
+        }
+        // Cloned so the pool borrow ends before the bind group enters the cache.
+        let Some(view) = self.texture_layer_view(TextureRole::Albedo, slot).cloned() else {
+            return None;
+        };
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particle texture bg"),
+                layout: &self.tex_bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
+                    },
+                ],
+            });
+        self.particle_texture_bgs.insert(slot, bg.clone());
+        Some(bg)
     }
 
     fn ensure_particle_pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {

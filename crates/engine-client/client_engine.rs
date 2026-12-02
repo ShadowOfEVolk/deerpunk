@@ -1257,9 +1257,6 @@ impl ClientEngine {
         if entry.shader == 0 {
             return false;
         }
-        let texture = entry.albedo;
-        let normal = entry.normal;
-        let orm = entry.orm;
         let shader_id = entry.shader;
         let material_id = self.material_store.resolve_gpu(
             material,
@@ -1273,9 +1270,6 @@ impl ClientEngine {
             layer_mask,
             uniform_aux,
             material_id,
-            texture,
-            normal,
-            orm,
             shader_id,
             position,
             rotation,
@@ -1340,9 +1334,6 @@ impl ClientEngine {
             if entry.shader == 0 {
                 continue;
             }
-            let texture = entry.albedo;
-            let normal = entry.normal;
-            let orm = entry.orm;
             let shader_id = entry.shader;
             let material_id = self.material_store.resolve_gpu(
                 material,
@@ -1356,9 +1347,6 @@ impl ClientEngine {
                 desc.layer_mask,
                 set.uniform_aux,
                 material_id,
-                texture,
-                normal,
-                orm,
                 shader_id,
                 position,
                 rotation,
@@ -1404,9 +1392,6 @@ impl ClientEngine {
         if entry.shader == 0 {
             return false;
         }
-        let texture = entry.albedo;
-        let normal = entry.normal;
-        let orm = entry.orm;
         let shader_id = entry.shader;
         let material_id = self.material_store.resolve_gpu(
             material,
@@ -1420,9 +1405,6 @@ impl ClientEngine {
             layer_mask,
             uniform_aux,
             material_id,
-            texture,
-            normal,
-            orm,
             shader_id,
             position,
             rotation,
@@ -1441,9 +1423,6 @@ impl ClientEngine {
         layer_mask: u32,
         uniform_aux: u32,
         material_id: u32,
-        texture: deerpunk_engine_renderer::snapshot::MeshTexture,
-        normal: deerpunk_engine_renderer::snapshot::MeshTexture,
-        orm: deerpunk_engine_renderer::snapshot::MeshTexture,
         shader_id: deerpunk_engine_renderer::snapshot::ShaderId,
         position: [f32; 3],
         rotation: [f32; 4],
@@ -1472,13 +1451,9 @@ impl ClientEngine {
                 layer_mask,
                 batchable: true,
                 material_id,
-                texture,
-                normal,
-                orm,
                 sun_dir: [0.0, 0.0, 1.0, 0.0],
                 ambient: [0.0; 4],
                 shader_id,
-                lightmap_gpu: 0,
                 first_index,
                 index_count,
                 face,

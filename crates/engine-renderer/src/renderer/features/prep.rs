@@ -100,10 +100,7 @@ impl Renderer {
         self.upload_sprites(ctx.snapshot);
         let _ = lap_ms(ctx.lap);
         self.material_allocator.flush(&self.gpu.queue);
-        if self.material_allocator.generation != self.material_bg_gen {
-            self.material_bg_gen = self.material_allocator.generation;
-            self.invalidate_material_bgs();
-        }
+        self.ensure_texture_set_bind_group();
         let _ = lap_ms(ctx.lap);
     }
 }

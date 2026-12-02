@@ -38,7 +38,11 @@ pub struct ShaderDef {
 pub struct BindingEntry {
     pub group: u32,
     pub binding: u32,
+    /// Element kind: for a `binding_array<...>` this is the kind of the array's
+    /// base type (an array of `texture_2d_array` reports [`BindingKind::Texture2dArray`]).
     pub kind: BindingKind,
+    /// True when the binding is a `binding_array<...>` (e.g. the texture set).
+    pub array: bool,
     pub visibility: BindingVisibility,
 }
 
@@ -200,13 +204,6 @@ impl Default for ShaderRegistry {
 }
 
 impl ShaderDef {
-    /// Group 1 binds a 2D albedo + `texture_2d_array` lightmap (shader-defined layout).
-    pub fn group1_uses_lightmap_array(&self) -> bool {
-        self.bindings
-            .iter()
-            .any(|b| b.group == 1 && b.kind == BindingKind::Texture2dArray)
-    }
-
     /// BSP / brush shaders use extended vertex inputs (`atlas_rect`, `lm_uv`, …).
     pub fn uses_extended_mesh_vertex(&self) -> bool {
         self.vertex_layout.stride > VertexLayoutSpec::legacy_basic().stride
@@ -275,12 +272,14 @@ fn make_shader_def(
     bindings: Vec<BindingEntry>,
     compile_error: Option<String>,
 ) -> ShaderDef {
-    let lm_surface = bindings
-        .iter()
-        .any(|b| b.group == 1 && b.kind == BindingKind::Texture2dArray);
-    let vertex_layout = meta.vertex_layout.clone().unwrap_or_else(|| {
-        VertexLayoutSpec::legacy_from_shader_source(meta.skinned, &wgsl, lm_surface)
-    });
+    // The texture set binds `texture_2d_array`s in group 1 for every mesh
+    // shader, so a group-1 array no longer signals an extended (lightmap
+    // brush) vertex format — the legacy heuristic relies on source markers
+    // (`atlas_rect`, `lm_uv`, …) alone.
+    let vertex_layout = meta
+        .vertex_layout
+        .clone()
+        .unwrap_or_else(|| VertexLayoutSpec::legacy_from_shader_source(meta.skinned, &wgsl, false));
     ShaderDef {
         id,
         path: path.to_string(),
@@ -316,7 +315,7 @@ fn reflect_bindings(wgsl: &str) -> Result<Vec<BindingEntry>, String> {
         let group = binding.group;
         let binding_idx = binding.binding;
 
-        let kind = classify_binding(&module, var);
+        let (kind, array) = classify_binding(&module, var);
         let visibility = if var.space == naga::AddressSpace::Uniform {
             BindingVisibility::All
         } else {
@@ -327,6 +326,7 @@ fn reflect_bindings(wgsl: &str) -> Result<Vec<BindingEntry>, String> {
             group,
             binding: binding_idx,
             kind,
+            array,
             visibility,
         });
     }
@@ -335,19 +335,38 @@ fn reflect_bindings(wgsl: &str) -> Result<Vec<BindingEntry>, String> {
     Ok(entries)
 }
 
-/// Classify a naga global variable into a BindingKind.
-fn classify_binding(module: &naga::Module, var: &naga::GlobalVariable) -> BindingKind {
-    match &module.types[var.ty].inner {
-        naga::TypeInner::Struct { .. } => BindingKind::Uniform,
-        naga::TypeInner::Image { dim, arrayed, .. } => match (dim, arrayed) {
+/// Classify a naga global variable into a BindingKind, plus whether it is a
+/// `binding_array` (`array == true`; `kind` then describes the element type).
+fn classify_binding(module: &naga::Module, var: &naga::GlobalVariable) -> (BindingKind, bool) {
+    fn image_kind(dim: naga::ImageDimension, arrayed: bool) -> BindingKind {
+        match (dim, arrayed) {
             (naga::ImageDimension::D2, true) => BindingKind::Texture2dArray,
             (naga::ImageDimension::D2, false) => BindingKind::Texture2d,
             (naga::ImageDimension::Cube, _) => BindingKind::TextureCube,
             _ => BindingKind::Texture2d,
-        },
-        naga::TypeInner::Sampler { .. } => BindingKind::Sampler,
-        naga::TypeInner::BindingArray { .. } => BindingKind::Storage,
-        _ => BindingKind::Uniform,
+        }
+    }
+    match &module.types[var.ty].inner {
+        naga::TypeInner::Image { dim, arrayed, .. } => (image_kind(*dim, *arrayed), false),
+        naga::TypeInner::Sampler { .. } => (BindingKind::Sampler, false),
+        naga::TypeInner::BindingArray { base, .. } => {
+            let kind = match &module.types[*base].inner {
+                naga::TypeInner::Image { dim, arrayed, .. } => image_kind(*dim, *arrayed),
+                _ => BindingKind::Storage,
+            };
+            (kind, true)
+        }
+        // Buffers: naga keeps the pointee type on the global (`array<..>` /
+        // `struct ..`); storage buffers report [`BindingKind::Storage`].
+        naga::TypeInner::Array { .. } | naga::TypeInner::Struct { .. } => {
+            let kind = if matches!(var.space, naga::AddressSpace::Storage { .. }) {
+                BindingKind::Storage
+            } else {
+                BindingKind::Uniform
+            };
+            (kind, false)
+        }
+        _ => (BindingKind::Uniform, false),
     }
 }
 
@@ -389,10 +408,56 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(def.bindings.len(), 3);
         assert_eq!(def.bindings[0].binding, 0);
         assert_eq!(def.bindings[0].kind, BindingKind::Uniform);
+        assert!(!def.bindings[0].array);
         assert_eq!(def.bindings[1].binding, 1);
         assert_eq!(def.bindings[1].kind, BindingKind::Texture2d);
+        assert!(!def.bindings[1].array);
         assert_eq!(def.bindings[2].binding, 2);
         assert_eq!(def.bindings[2].kind, BindingKind::Sampler);
+        assert!(!def.bindings[2].array);
+    }
+
+    /// `binding_array` bindings report the element kind with `array == true`;
+    /// storage SSBOs report `Storage` (texture-set / mesh-globals layout).
+    #[test]
+    fn binding_array_reflects_element_kind() {
+        let src = r#"enable wgpu_binding_array;
+#@shader pass=mesh_opaque queue=1000
+struct MaterialData {
+    color: vec4<f32>,
+};
+struct LightsUniform2 {
+    count: u32,
+};
+@group(1) @binding(0) var<storage, read> materials: array<MaterialData>;
+@group(1) @binding(1) var u_albedo: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(2) var u_2d: binding_array<texture_2d<f32>, 4>;
+@group(1) @binding(3) var samp: sampler;
+@group(2) @binding(0) var<uniform> lights_u: LightsUniform2;
+@vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#;
+        let mut reg = ShaderRegistry::new();
+        let id = reg.load("arr.wgsl", &[], src, Path::new(".")).unwrap();
+        let def = reg.get(id).unwrap();
+        let find = |g: u32, b: u32| {
+            def.bindings
+                .iter()
+                .find(|e| e.group == g && e.binding == b)
+                .unwrap()
+        };
+        let materials = find(1, 0);
+        assert_eq!(materials.kind, BindingKind::Storage);
+        assert!(!materials.array);
+        let albedo = find(1, 1);
+        assert_eq!(albedo.kind, BindingKind::Texture2dArray);
+        assert!(albedo.array);
+        let plain_2d = find(1, 2);
+        assert_eq!(plain_2d.kind, BindingKind::Texture2d);
+        assert!(plain_2d.array);
+        assert_eq!(find(1, 3).kind, BindingKind::Sampler);
+        assert!(!find(1, 3).array);
+        assert_eq!(find(2, 0).kind, BindingKind::Uniform);
     }
 
     #[test]

@@ -1134,48 +1134,19 @@ impl Host {
         if level >= 4 {
             let m = &p.mesh_stats;
             lines.push(format!(
-                "mesh: submitted={}  indirect={} cmds={} bind_batch={}  lm_arr={} albedo2d={}",
-                m.draws_submitted,
-                m.indirect_batches,
-                m.indirect_commands,
-                m.bind_batch_draws,
-                m.lm_array_layout_draws,
-                m.albedo_2d_layout_draws
+                "mesh: submitted={}  indirect={} cmds={} bind_batch={}",
+                m.draws_submitted, m.indirect_batches, m.indirect_commands, m.bind_batch_draws
             ));
-            if m.lm_array_with_gpu_id_zero > 0 {
-                lines.push(format!(
-                    "  WARN lm_arr layout but lightmap_gpu=0: {} draws",
-                    m.lm_array_with_gpu_id_zero
-                ));
-            }
-            if m.albedo_white_slot_draws > 0 {
-                lines.push(format!(
-                    "  albedo white slot: {} draws",
-                    m.albedo_white_slot_draws
-                ));
-            }
-            lines.push(format!(
-                "  sample: id={} lm_arr={} alb={} lm={} mat={} bsp={}",
-                m.sample_shader_id,
-                if m.sample_lm_array { 1 } else { 0 },
-                m.sample_albedo_slot,
-                m.sample_lightmap_gpu,
-                m.sample_material_id,
-                if m.sample_has_bsp_mesh { 1 } else { 0 }
-            ));
-            lines.push(format!("    {}", m.sample_shader_path));
+            let (layers, classes) = renderer.texture_array_stats();
+            lines.push(format!("tex arrays: {layers} layers/{classes} classes"));
             for bin in &m.shader_bins {
                 let path = registry
                     .path_for_id(bin.shader_id)
                     .unwrap_or("?")
                     .to_string();
                 lines.push(format!(
-                    "  id={} lm_arr={} draws={} tris~{}  {}",
-                    bin.shader_id,
-                    if bin.lm_array_layout { 1 } else { 0 },
-                    bin.draws,
-                    bin.tris,
-                    path
+                    "  id={} draws={} tris~{}  {}",
+                    bin.shader_id, bin.draws, bin.tris, path
                 ));
             }
         }

@@ -33,15 +33,10 @@ pub struct MeshDraw {
     /// renderer's material/buffer multi-draw path.
     pub batchable: bool,
     pub material_id: u32,
-    pub texture: MeshTexture,
-    pub normal: MeshTexture,
-    pub orm: MeshTexture,
     pub sun_dir: [f32; 4],
     pub ambient: [f32; 4],
     /// Shader from [`ShaderRegistry`] (`0` = invalid — draw skipped).
     pub shader_id: ShaderId,
-    /// GPU lightmap pool id when the material shader binds `texture_2d_array` (`0` = white).
-    pub lightmap_gpu: u32,
     /// Submesh index range. `index_count == 0` → full mesh.
     pub first_index: u32,
     pub index_count: u32,
@@ -66,9 +61,6 @@ pub struct SkinnedMeshDraw {
     pub model_mat: [[f32; 4]; 4],
     pub layer_mask: u32,
     pub material_id: u32,
-    pub texture: MeshTexture,
-    pub normal: MeshTexture,
-    pub orm: MeshTexture,
     pub shader_id: ShaderId,
     pub bone_buffer: u32,
     pub world_bounds: Aabb,
@@ -360,9 +352,7 @@ impl RenderSnapshot {
         mesh_cpu: &deerpunk_engine_common::resource::mesh::Mesh,
         model_mat: [[f32; 4]; 4],
         material_id: u32,
-        texture: MeshTexture,
         shader_id: ShaderId,
-        lightmap_gpu: u32,
     ) {
         let model = glam::Mat4::from_cols_array_2d(&model_mat);
         let bounds = crate::cull::world_bounds(model, mesh_cpu);
@@ -371,13 +361,9 @@ impl RenderSnapshot {
             model_mat,
             batchable: false,
             material_id,
-            texture,
-            normal: MeshTexture::WHITE,
-            orm: MeshTexture::WHITE,
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [1.0, 1.0, 1.0, 0.0],
             shader_id,
-            lightmap_gpu,
             first_index: 0,
             index_count: 0,
             face: 0,
@@ -395,9 +381,7 @@ impl RenderSnapshot {
         mesh_cpu: &deerpunk_engine_common::resource::mesh::Mesh,
         model_mat: [[f32; 4]; 4],
         material_id: u32,
-        texture: MeshTexture,
         shader_id: ShaderId,
-        lightmap_gpu: u32,
         sun_dir: [f32; 4],
         ambient: [f32; 4],
     ) {
@@ -408,13 +392,9 @@ impl RenderSnapshot {
             model_mat,
             batchable: false,
             material_id,
-            texture,
-            normal: MeshTexture::WHITE,
-            orm: MeshTexture::WHITE,
             sun_dir,
             ambient,
             shader_id,
-            lightmap_gpu,
             first_index: 0,
             index_count: 0,
             face: 0,

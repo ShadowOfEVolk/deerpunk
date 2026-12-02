@@ -1,7 +1,7 @@
 //! Systems that append mesh draws after extract, before camera snapshots.
 //!
 //! Appended draws go through the same cull and mesh batching as extracted ones.
-//! Set [`MeshDraw::batchable`] so a draw joins a [`crate::renderer::MeshBatchKey`] group.
+//! Set [`MeshDraw::batchable`] so a draw joins its shader's batch in the mesh pass.
 
 use crate::snapshot::{MeshDraw, RenderScene, SceneGeometry, SkinnedMeshDraw};
 

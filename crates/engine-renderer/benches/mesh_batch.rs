@@ -5,7 +5,6 @@
 //! ```
 
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
-use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_renderer::mesh_allocator::MeshHandle as GpuMesh;
 use deerpunk_engine_renderer::mesh_batch_bench::{
     bench_batch_fingerprint, bench_build_indirect, bench_mdi_cache_probes, StaticBatchPlanBench,
@@ -28,13 +27,9 @@ fn draw(slot: u32) -> MeshDraw {
         layer_mask: 1,
         batchable: true,
         material_id: slot % 8,
-        texture: MeshTexture(slot % 4),
-        normal: MeshTexture(0),
-        orm: MeshTexture(0),
         sun_dir: [0.0; 4],
         ambient: [0.0; 4],
         shader_id: if slot % 32 == 0 { 2 } else { 1 },
-        lightmap_gpu: 0,
         first_index: 0,
         index_count: 36,
         face: (slot % 7) as u8,

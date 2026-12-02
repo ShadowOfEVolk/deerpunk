@@ -1,0 +1,55 @@
+// Texture set bound once per mesh pass (group 1): material rows plus one
+// texture array per size class, per texture role.
+//
+// A texture slot (`MaterialData.albedo_idx` / `normal_idx` / `orm_idx`) packs the
+// size class and the array layer: `class = slot >> 16`, `layer = slot & 0xFFFF`.
+// Slot 0 is the role default: white albedo, flat normal, white ORM.
+//
+// The class index is per-draw data, so the binding arrays are indexed
+// non-uniformly. `textureSample` needs a uniform texture operand: sample with
+// the helpers below (explicit LOD or derivatives).
+//
+// Files including this need `enable wgpu_binding_array;` before their first
+// declaration.
+
+@group(1) @binding(1) var u_albedo: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(2) var u_normal: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(3) var u_orm: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(4) var u_sampler: sampler;
+
+fn tex_class(slot: u32) -> u32 {
+    return slot >> 16u;
+}
+
+fn tex_layer(slot: u32) -> u32 {
+    return slot & 0xFFFFu;
+}
+
+/// Same result as `textureSample` on a `texture_2d` (implicit mip selection).
+fn sample_albedo(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        u_albedo[tex_class(slot)], u_sampler, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+}
+
+fn sample_albedo_lod(slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
+    return textureSampleLevel(u_albedo[tex_class(slot)], u_sampler, uv, tex_layer(slot), lod);
+}
+
+fn sample_albedo_grad(slot: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(u_albedo[tex_class(slot)], u_sampler, uv, tex_layer(slot), ddx, ddy);
+}
+
+fn sample_normal(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        u_normal[tex_class(slot)], u_sampler, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+}
+
+fn sample_orm(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        u_orm[tex_class(slot)], u_sampler, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+}
+
+/// Base-level size in texels of a slot's albedo texture.
+fn albedo_size(slot: u32) -> vec2<u32> {
+    return textureDimensions(u_albedo[tex_class(slot)], 0u);
+}

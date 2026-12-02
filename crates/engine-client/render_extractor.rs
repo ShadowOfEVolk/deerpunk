@@ -12,7 +12,6 @@ use deerpunk_engine_common::transform_hierarchy::camera_world_pose;
 
 use crate::camera_util::camera_entity_in_view;
 use deerpunk_engine_common::world::{ComponentId, QueryId, World};
-use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::snapshot::{
@@ -158,10 +157,6 @@ impl RenderExtractor {
         queue: &wgpu::Queue,
         gpu_stats: &mut SceneExtractGpuStats,
     ) -> Option<MeshDraw> {
-        let (texture, normal, orm) = match material_store.get(dm_handle) {
-            Some(e) => (e.albedo, e.normal, e.orm),
-            None => (MeshTexture::WHITE, MeshTexture::WHITE, MeshTexture::WHITE),
-        };
         let t0 = std::time::Instant::now();
         let material_id = material_store.resolve_gpu_tracked(
             dm_handle,
@@ -186,13 +181,9 @@ impl RenderExtractor {
             model_mat: [[0.0; 4]; 4],
             batchable: mesh_draw_batchable(mesh, uniform_aux),
             material_id,
-            texture,
-            normal,
-            orm,
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0; 4],
             shader_id,
-            lightmap_gpu: 0,
             first_index: 0,
             index_count: 0,
             face: 0,
@@ -480,10 +471,6 @@ impl RenderExtractor {
                         if draw_layers == 0 {
                             continue;
                         }
-                        let (texture, normal, orm) = match material_store.get(dm.handle) {
-                            Some(e) => (e.albedo, e.normal, e.orm),
-                            None => (MeshTexture::WHITE, MeshTexture::WHITE, MeshTexture::WHITE),
-                        };
                         let t0 = std::time::Instant::now();
                         let material_id = material_store.resolve_gpu_tracked(
                             dm.handle,
@@ -505,9 +492,6 @@ impl RenderExtractor {
                             model_mat: model.to_cols_array_2d(),
                             layer_mask: draw_layers,
                             material_id,
-                            texture,
-                            normal,
-                            orm,
                             shader_id,
                             bone_buffer: sm.bone_buffer,
                             world_bounds: bounds,

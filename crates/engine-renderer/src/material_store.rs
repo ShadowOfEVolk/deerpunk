@@ -14,6 +14,7 @@ use deerpunk_engine_common::MeshTexture;
 
 use crate::material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 use crate::shader_registry::ShaderRegistry;
+use crate::texture_array::TextureRole;
 
 /// Resolved property value — textures resolved to GPU slots, scalars inline.
 #[derive(Clone, Debug)]
@@ -69,8 +70,8 @@ impl MaterialEntry {
 }
 
 /// Client-side material store. Owns CPU entries; GPU SSBO rows live in the
-/// renderer's shared `MaterialAllocator` (same buffer the legacy `Material`
-/// path writes to, so bind group 2 is consistent for both paths).
+/// renderer's shared `MaterialAllocator` (the same table the renderer binds
+/// as the texture set's `materials` storage), so both paths read one table.
 pub struct MaterialStore {
     /// Index = MaterialHandle - 1. Handle 0 = white/default.
     entries: Vec<MaterialEntry>,
@@ -78,8 +79,10 @@ pub struct MaterialStore {
     by_path: HashMap<String, MaterialHandle>,
     /// content hash → MaterialHandle (dedup by content).
     by_hash: HashMap<u64, MaterialHandle>,
-    /// GPU texture slots by resource URI (shared across material resolves).
-    texture_by_uri: HashMap<String, MeshTexture>,
+    /// GPU texture slots by (role, resource URI): one texture can serve
+    /// several roles (e.g. a grayscale map as both albedo and ORM), and each
+    /// role is its own array.
+    texture_by_uri: HashMap<(TextureRole, String), MeshTexture>,
 }
 
 impl MaterialStore {
@@ -404,14 +407,14 @@ fn resolve_value(
             if is_lightmap_texture_uri(prop_name, path) {
                 return Ok(PropertyValue::Texture(MeshTexture::WHITE));
             }
-            let slot = tex_resolver.resolve(path)?;
+            let slot = tex_resolver.resolve(path, TextureRole::from_prop_name(prop_name))?;
             Ok(PropertyValue::Texture(slot))
         }
         (PropertyValueSer::Texture(path), K::TextureCube) => {
             if is_lightmap_texture_uri(prop_name, path) {
                 return Ok(PropertyValue::Texture(MeshTexture::WHITE));
             }
-            let slot = tex_resolver.resolve(path)?;
+            let slot = tex_resolver.resolve(path, TextureRole::from_prop_name(prop_name))?;
             Ok(PropertyValue::Texture(slot))
         }
         _ => Err("property value kind mismatch".to_string()),
@@ -445,7 +448,7 @@ fn default_value(
                 return PropertyValue::Texture(MeshTexture::WHITE);
             }
             let slot = tex_resolver
-                .resolve(uri)
+                .resolve(uri, TextureRole::from_prop_name(prop_name))
                 .expect("material default texture resolve");
             PropertyValue::Texture(slot)
         }
@@ -489,8 +492,9 @@ fn material_asset_hash(asset: &MaterialAsset) -> u64 {
 /// Trait for resolving texture paths to GPU slots.
 /// Implemented by the renderer or a texture resolver wrapper.
 pub trait TextureResolver {
-    /// Resolve a texture URI (or `slot:N`) to a GPU slot.
-    fn resolve(&mut self, path: &str) -> Result<MeshTexture, String>;
+    /// Resolve a texture URI (or `slot:N`) to a slot in the texture array of
+    /// `role` (albedo / normal / ORM).
+    fn resolve(&mut self, path: &str, role: TextureRole) -> Result<MeshTexture, String>;
     /// Raw WGSL for `asset.shader` (via [`ShaderSource`] in [`ResourceManager`]).
     fn load_shader_source(&mut self, path: &str) -> Result<String, String>;
     /// Gamedir root for `#include` in shader sources (same as [`ResourceManager::base_dir`]).
@@ -501,15 +505,16 @@ pub trait TextureResolver {
 pub struct GpuTextureResolver<'a> {
     pub resources: &'a deerpunk_engine_common::resource::ResourceManager,
     pub renderer: &'a mut crate::renderer::Renderer,
-    /// Dedup GPU uploads by resource URI (usually [`MaterialStore::texture_by_uri`]).
-    pub uploaded: &'a mut HashMap<String, MeshTexture>,
+    /// Dedup GPU uploads by (role, resource URI)
+    /// (usually [`MaterialStore::texture_by_uri`]).
+    pub uploaded: &'a mut HashMap<(TextureRole, String), MeshTexture>,
 }
 
 impl<'a> GpuTextureResolver<'a> {
     pub fn new(
         resources: &'a deerpunk_engine_common::resource::ResourceManager,
         renderer: &'a mut crate::renderer::Renderer,
-        uploaded: &'a mut HashMap<String, MeshTexture>,
+        uploaded: &'a mut HashMap<(TextureRole, String), MeshTexture>,
     ) -> Self {
         Self {
             resources,
@@ -520,7 +525,7 @@ impl<'a> GpuTextureResolver<'a> {
 }
 
 impl<'a> TextureResolver for GpuTextureResolver<'a> {
-    fn resolve(&mut self, path: &str) -> Result<MeshTexture, String> {
+    fn resolve(&mut self, path: &str, role: TextureRole) -> Result<MeshTexture, String> {
         if let Some(rest) = path.strip_prefix("slot:") {
             let n: u32 = rest
                 .parse()
@@ -530,7 +535,7 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
         let uri =
             deerpunk_engine_common::resource::fallback_name_to_texgen_uri(path).unwrap_or(path);
 
-        if let Some(&slot) = self.uploaded.get(uri) {
+        if let Some(&slot) = self.uploaded.get(&(role, uri.to_string())) {
             return Ok(slot);
         }
 
@@ -541,9 +546,9 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
             .ok_or_else(|| format!("texture not loaded: '{uri}' (asset={:?})", handle.id()))?;
         let slot = self
             .renderer
-            .upload_texture(&img.pixels, img.width, img.height);
+            .upload_texture_for(role, &img.pixels, img.width, img.height);
         crate::upload_log::texture(&format!("`{uri}`"), img.width, img.height, img.pixels.len());
-        self.uploaded.insert(uri.to_string(), slot);
+        self.uploaded.insert((role, uri.to_string()), slot);
         Ok(slot)
     }
 

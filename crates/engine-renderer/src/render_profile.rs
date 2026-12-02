@@ -9,11 +9,11 @@ pub struct GraphNodeTiming {
     pub skipped: bool,
 }
 
-/// Per-frame mesh draw routing (shader id, LM-array bind layout, draw count).
+/// Per-frame mesh draw routing (shader id, draw count). The mesh pass binds one
+/// texture set, so batches split by shader only — no per-material bind layout.
 #[derive(Clone, Debug, Default)]
 pub struct MeshShaderBin {
     pub shader_id: u32,
-    pub lm_array_layout: bool,
     pub draws: u32,
     pub tris: u64,
 }
@@ -44,7 +44,9 @@ pub struct SceneExtractGpuStats {
     pub sync_world_unchanged: u32,
 }
 
-/// Mesh path diagnostics (`r_speeds 3`).
+/// Mesh path diagnostics (`r_speeds 3`). The mesh pass binds one texture set
+/// (material SSBO + texture arrays) per pass; there is no per-material bind
+/// layout to account for.
 #[derive(Clone, Debug, Default)]
 pub struct MeshEncodeStats {
     pub draws_submitted: u32,
@@ -54,18 +56,7 @@ pub struct MeshEncodeStats {
     pub indirect_commands: u32,
     /// Per-draw `draw_indexed` inside a bind batch when indirect is unavailable.
     pub bind_batch_draws: u32,
-    pub lm_array_layout_draws: u32,
-    pub albedo_2d_layout_draws: u32,
-    pub lm_array_with_gpu_id_zero: u32,
-    pub albedo_white_slot_draws: u32,
     pub tris_drawn: u64,
-    pub sample_shader_id: u32,
-    pub sample_shader_path: String,
-    pub sample_lm_array: bool,
-    pub sample_albedo_slot: u32,
-    pub sample_lightmap_gpu: u32,
-    pub sample_material_id: u32,
-    pub sample_has_bsp_mesh: bool,
     pub shader_bins: Vec<MeshShaderBin>,
     /// CPU inside graph node `mesh` (`r_speeds 3`).
     pub uniforms_ms: f32,

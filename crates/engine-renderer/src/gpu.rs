@@ -1,5 +1,32 @@
 //! wgpu instance handles. Surface, depth targets, and passes live on [`crate::renderer::Renderer`].
 
+use crate::texture_array::MAX_SIZE_CLASSES;
+
+/// Device features the GPU-driven scene path is built on.
+///
+/// There is no fallback renderer: every mesh texture is a layer of a texture
+/// array sampled by material index, multi-draw indirect addresses scene slots
+/// through `first_instance`, and line rasterization draws the wireframe mode.
+const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::POLYGON_MODE_LINE
+    .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    .union(wgpu::Features::TEXTURE_BINDING_ARRAY)
+    .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
+
+/// Adapter capability below the WebGPU baseline that the scene path needs:
+/// `INDIRECT_EXECUTION` carries multi-draw indirect and compute dispatch.
+const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_EXECUTION;
+
+/// Device limits above the WebGPU baseline: the mesh texture set binds one
+/// array of [`MAX_SIZE_CLASSES`] textures per texture role, all in the
+/// fragment stage of a mesh pipeline.
+fn required_limits() -> wgpu::Limits {
+    wgpu::Limits {
+        max_binding_array_elements_per_shader_stage: 3 * MAX_SIZE_CLASSES,
+        max_sampled_textures_per_shader_stage: 3 * MAX_SIZE_CLASSES,
+        ..wgpu::Limits::default()
+    }
+}
+
 /// Adapter, device, and queue for one renderer.
 ///
 /// Swapchain surface and depth textures stay on the renderer: they follow the window
@@ -8,49 +35,61 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    /// `INDIRECT_EXECUTION` and `INDIRECT_FIRST_INSTANCE`. Without both, mesh multi-draw stays off.
-    pub multi_draw_indirect: bool,
-    /// Non-zero `first_instance` in indirect draws. False means the device would ignore the slot.
-    pub indirect_first_instance: bool,
 }
 
 impl Gpu {
     /// Pick an adapter compatible with `compatible_surface` when one is given.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no adapter is available, or when the adapter lacks any
+    /// capability in [`REQUIRED_FEATURES`], [`REQUIRED_DOWNLEVEL`] or
+    /// [`required_limits`]. The renderer has no second path for weaker devices.
     pub fn new(instance: &wgpu::Instance, compatible_surface: Option<&wgpu::Surface<'_>>) -> Self {
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             compatible_surface,
             ..Default::default()
         }))
         .expect("no adapter for wgpu");
-        let adapter_features = adapter.features();
-        let mut required_features = wgpu::Features::empty();
-        required_features |= wgpu::Features::POLYGON_MODE_LINE;
-        if adapter_features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
-            required_features |= wgpu::Features::INDIRECT_FIRST_INSTANCE;
+        let info = adapter.get_info();
+        let missing_features = REQUIRED_FEATURES.difference(adapter.features());
+        if !missing_features.is_empty() {
+            panic!(
+                "adapter {} [{:?}] lacks device features required by the renderer: {missing_features:?}",
+                info.name, info.backend
+            );
+        }
+        let missing_downlevel =
+            REQUIRED_DOWNLEVEL.difference(adapter.get_downlevel_capabilities().flags);
+        if !missing_downlevel.is_empty() {
+            panic!(
+                "adapter {} [{:?}] lacks downlevel capabilities required by the renderer: {missing_downlevel:?}",
+                info.name, info.backend
+            );
+        }
+        let required_limits = required_limits();
+        let mut exceeded = Vec::new();
+        required_limits.check_limits_with_fail_fn(&adapter.limits(), false, |name, needed, has| {
+            exceeded.push(format!("{name}: need {needed}, adapter has {has}"));
+        });
+        if !exceeded.is_empty() {
+            panic!(
+                "adapter {} [{:?}] lacks device limits required by the renderer: {}",
+                info.name,
+                info.backend,
+                exceeded.join(", ")
+            );
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features,
+            required_features: REQUIRED_FEATURES,
+            required_limits,
             ..Default::default()
         }))
         .expect("no device for wgpu");
-        let indirect_first_instance = device
-            .features()
-            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
-        let downlevel_indirect = adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
-        if !indirect_first_instance {
-            log::warn!(
-                "GPU/device missing INDIRECT_FIRST_INSTANCE — mesh MDI disabled (indirect first_instance would be ignored)"
-            );
-        }
         Self {
             adapter,
             device,
             queue,
-            multi_draw_indirect: downlevel_indirect && indirect_first_instance,
-            indirect_first_instance,
         }
     }
 }

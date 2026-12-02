@@ -13,14 +13,14 @@ use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
 use crate::renderer::{
-    build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, MeshBatchKey,
-    MeshUniform, Renderer, SkinnedMeshVertex, ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING,
-    MAX_POINT_LIGHTS, MESH_UNIFORM_SLOTS_INIT, TEX_FORMAT,
+    build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, MeshUniform,
+    Renderer, SkinnedMeshVertex, ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING,
+    MAX_POINT_LIGHTS, MESH_UNIFORM_SLOTS_INIT,
 };
 use crate::shader_registry::ShaderRegistry;
-use crate::snapshot::MeshTexture;
 
-type MeshPipelineKey = (u32, bool, bool);
+/// `(shader_id, transparent)`: what selects a static mesh pipeline.
+type MeshPipelineKey = (u32, bool);
 
 pub(in crate::renderer) struct MeshMdiSegment {
     buffer_id: u32,
@@ -130,25 +130,16 @@ fn push_mesh_indirect_cmd(
     count
 }
 
-/// Pipeline cache key for **static** mesh draws (`mesh_globals_bg`, never skinned group-0 layout).
 fn static_mesh_pipeline_key(shaders: &ShaderRegistry, shader_id: u32) -> MeshPipelineKey {
-    let Some(def) = shaders.get(shader_id) else {
-        return (shader_id, false, false);
-    };
-    (
-        shader_id,
-        def.group1_uses_lightmap_array(),
-        def.mesh_transparent(),
-    )
+    let transparent = shaders
+        .get(shader_id)
+        .is_some_and(|def| def.mesh_transparent());
+    (shader_id, transparent)
 }
 
 fn hash_batch_draw(mut h: u64, md: &crate::snapshot::MeshDraw) -> u64 {
     h = h.wrapping_mul(31).wrapping_add(md.shader_id as u64);
     h = h.wrapping_mul(31).wrapping_add(md.material_id as u64);
-    h = h.wrapping_mul(31).wrapping_add(md.texture.0 as u64);
-    h = h.wrapping_mul(31).wrapping_add(md.normal.0 as u64);
-    h = h.wrapping_mul(31).wrapping_add(md.orm.0 as u64);
-    h = h.wrapping_mul(31).wrapping_add(md.lightmap_gpu as u64);
     h = h.wrapping_mul(31).wrapping_add(md.batchable as u64);
     h = h.wrapping_mul(31).wrapping_add(md.mesh.0 as u64);
     h
@@ -203,9 +194,9 @@ pub fn bench_build_indirect(
 pub struct StaticBatchPlanBench {
     opaque_count: usize,
     order: Vec<usize>,
-    groups: HashMap<MeshBatchKey, Vec<usize>>,
-    for_index: Vec<Option<MeshBatchKey>>,
-    pairs: Vec<(MeshBatchKey, u32)>,
+    groups: HashMap<ShaderId, Vec<usize>>,
+    for_index: Vec<Option<ShaderId>>,
+    pairs: Vec<(ShaderId, u32)>,
 }
 
 impl StaticBatchPlanBench {
@@ -247,43 +238,32 @@ impl Default for StaticBatchPlanBench {
     }
 }
 
-fn submission_key_ord(
-    for_index: &[Option<MeshBatchKey>],
-    draw: &crate::snapshot::MeshDraw,
-    index: usize,
-) -> (u32, u32, u32, u32, u32) {
-    if let Some(key) = for_index[index] {
-        return (
-            key.shader_id,
-            key.material_id,
-            key.texture,
-            key.normal,
-            key.orm,
-        );
-    }
-    (
-        draw.shader_id,
-        draw.material_id,
-        draw.texture.0,
-        draw.normal.0,
-        draw.orm.0,
-    )
+/// Draw order inside the static pass: by shader, then material row.
+fn submission_key(draw: &crate::snapshot::MeshDraw) -> (ShaderId, u32) {
+    (draw.shader_id, draw.material_id)
 }
 
+/// Split batchable draws into one MDI batch per shader; every other draw is
+/// listed on its own. Draws `visible` rejects get a slot in `stored_for_index`
+/// but join no batch and are not drawn.
+///
+/// `stored_*` scratch is reused between frames so a changed draw list does not
+/// reallocate; the returned values are handed out and stored back by the caller.
+#[allow(clippy::too_many_arguments)]
 fn run_static_batch_plan<'a>(
     opaque_count: &mut usize,
     stored_order: &mut Vec<usize>,
-    stored_groups: &mut HashMap<MeshBatchKey, Vec<usize>>,
-    stored_for_index: &mut Vec<Option<MeshBatchKey>>,
-    pairs: &mut Vec<(MeshBatchKey, u32)>,
+    stored_groups: &mut HashMap<ShaderId, Vec<usize>>,
+    stored_for_index: &mut Vec<Option<ShaderId>>,
+    pairs: &mut Vec<(ShaderId, u32)>,
     len: usize,
     draw: impl Fn(usize) -> &'a crate::snapshot::MeshDraw,
     batching: bool,
     visible: impl Fn(usize, &crate::snapshot::MeshDraw) -> bool,
 ) -> (
     Vec<usize>,
-    HashMap<MeshBatchKey, Vec<usize>>,
-    Vec<Option<MeshBatchKey>>,
+    HashMap<ShaderId, Vec<usize>>,
+    Vec<Option<ShaderId>>,
 ) {
     let mut groups = std::mem::take(stored_groups);
     for bucket in groups.values_mut() {
@@ -303,43 +283,24 @@ fn run_static_batch_plan<'a>(
             order.push(i);
             continue;
         }
-        pairs.push((
-            MeshBatchKey {
-                shader_id: md.shader_id,
-                lm_surface: false,
-                material_id: md.material_id,
-                texture: md.texture.0,
-                normal: md.normal.0,
-                orm: md.orm.0,
-                lightmap_gpu: 0,
-            },
-            i as u32,
-        ));
+        pairs.push((md.shader_id, i as u32));
     }
-    pairs.sort_unstable_by(|a, b| {
-        a.0.shader_id
-            .cmp(&b.0.shader_id)
-            .then(a.0.material_id.cmp(&b.0.material_id))
-            .then(a.0.texture.cmp(&b.0.texture))
-            .then(a.0.normal.cmp(&b.0.normal))
-            .then(a.0.orm.cmp(&b.0.orm))
-            .then(a.0.lightmap_gpu.cmp(&b.0.lightmap_gpu))
-    });
+    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut run = 0usize;
     while run < pairs.len() {
-        let key = pairs[run].0;
+        let shader_id = pairs[run].0;
         let mut end = run + 1;
-        while end < pairs.len() && pairs[end].0 == key {
+        while end < pairs.len() && pairs[end].0 == shader_id {
             end += 1;
         }
         if end - run < 2 {
             order.push(pairs[run].1 as usize);
         } else {
-            let bucket = groups.entry(key).or_default();
+            let bucket = groups.entry(shader_id).or_default();
             bucket.clear();
             for pair in &pairs[run..end] {
                 let i = pair.1 as usize;
-                for_index[i] = Some(key);
+                for_index[i] = Some(shader_id);
                 bucket.push(i);
             }
             order.push(pairs[run].1 as usize);
@@ -347,9 +308,7 @@ fn run_static_batch_plan<'a>(
         run = end;
     }
     pairs.clear();
-    order.sort_unstable_by(|&a, &b| {
-        submission_key_ord(&for_index, draw(a), a).cmp(&submission_key_ord(&for_index, draw(b), b))
-    });
+    order.sort_unstable_by(|&a, &b| submission_key(draw(a)).cmp(&submission_key(draw(b))));
     *opaque_count = order.len();
 
     (order, groups, for_index)
@@ -432,21 +391,16 @@ fn begin_geometry_pass<'a>(
     })
 }
 
+/// Per-pass counters shared by the static draw helpers (`r_speeds`).
 pub(in crate::renderer) struct StaticDrawStats<'a> {
-    bins: &'a mut HashMap<(u32, bool), (u32, u64)>,
-    sample_set: &'a mut bool,
+    bins: &'a mut HashMap<ShaderId, (u32, u64)>,
 }
 
 impl StaticDrawStats<'_> {
     pub(in crate::renderer) fn record(
         &mut self,
         ctx: &mut FrameCtx<'_>,
-        shader_id: u32,
-        lm_surface: bool,
-        texture: u32,
-        lightmap_gpu: u32,
-        material_id: u32,
-        has_bsp: bool,
+        shader_id: ShaderId,
         draws: u32,
         tris: u64,
         bind_batched: bool,
@@ -459,34 +413,9 @@ impl StaticDrawStats<'_> {
         if bind_batched {
             ctx.prof.mesh_stats.bind_batch_draws += draws;
         }
-        if lm_surface {
-            ctx.prof.mesh_stats.lm_array_layout_draws += draws;
-            if lightmap_gpu == 0 {
-                ctx.prof.mesh_stats.lm_array_with_gpu_id_zero += draws;
-            }
-        } else {
-            ctx.prof.mesh_stats.albedo_2d_layout_draws += draws;
-        }
-        if texture == MeshTexture::WHITE.0 {
-            ctx.prof.mesh_stats.albedo_white_slot_draws += draws;
-        }
-        let bin = self.bins.entry((shader_id, lm_surface)).or_insert((0, 0));
+        let bin = self.bins.entry(shader_id).or_insert((0, 0));
         bin.0 += draws;
         bin.1 += tris;
-        if !*self.sample_set {
-            *self.sample_set = true;
-            ctx.prof.mesh_stats.sample_shader_id = shader_id;
-            ctx.prof.mesh_stats.sample_shader_path = ctx
-                .shaders
-                .path_for_id(shader_id)
-                .unwrap_or("?")
-                .to_string();
-            ctx.prof.mesh_stats.sample_lm_array = lm_surface;
-            ctx.prof.mesh_stats.sample_albedo_slot = texture;
-            ctx.prof.mesh_stats.sample_lightmap_gpu = lightmap_gpu;
-            ctx.prof.mesh_stats.sample_material_id = material_id;
-            ctx.prof.mesh_stats.sample_has_bsp_mesh = has_bsp;
-        }
     }
 }
 
@@ -512,8 +441,7 @@ impl Renderer {
             self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
         };
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
-        let mut shader_bins: HashMap<(u32, bool), (u32, u64)> = HashMap::new();
-        let mut sample_set = false;
+        let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
 
         // 4. Static geometry.
         if static_count > 0 {
@@ -525,7 +453,6 @@ impl Renderer {
                 depth_load,
                 occlusion_active,
                 &mut shader_bins,
-                &mut sample_set,
             );
         }
 
@@ -551,14 +478,13 @@ impl Renderer {
         ctx.prof.mesh_gpu_cached = self.frame_mesh_gpu_cached;
         ctx.prof.mesh_stats.shader_bins = shader_bins
             .into_iter()
-            .map(|((shader_id, lm_array_layout), (draws, tris))| {
-                crate::render_profile::MeshShaderBin {
+            .map(
+                |(shader_id, (draws, tris))| crate::render_profile::MeshShaderBin {
                     shader_id,
-                    lm_array_layout,
                     draws,
                     tris,
-                }
-            })
+                },
+            )
             .collect();
 
         // 6. Occlusion queries read the depth both passes just wrote.
@@ -735,7 +661,7 @@ impl Renderer {
         !occlusion_active || self.mesh_occlusion.draw_visible_skinned(index, sd)
     }
 
-    /// Opaque static draws. Skinned meshes are a separate pass. Lightmap arrays are not bound.
+    /// Opaque static draws. Skinned meshes are a separate pass.
     pub(in crate::renderer) fn encode_static_mesh_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
@@ -743,8 +669,7 @@ impl Renderer {
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
         occlusion_active: bool,
-        shader_bins: &mut HashMap<(u32, bool), (u32, u64)>,
-        sample_set: &mut bool,
+        shader_bins: &mut HashMap<ShaderId, (u32, u64)>,
     ) {
         let cache_key = {
             let meshes = MeshDrawListView::new(ctx.snapshot, ctx.geometry);
@@ -766,18 +691,16 @@ impl Renderer {
         );
         let ring = self.frame_uniform_ring as usize;
         ctx.draw_acc.note_bind();
-        pass.set_bind_group(3, &self.lights_bgs[ring], &[]);
-        crate::bind_log::group(3, "lights");
+        pass.set_bind_group(2, &self.lights_bgs[ring], &[]);
+        crate::bind_log::group(2, "lights");
+        ctx.draw_acc.note_bind();
+        pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+        crate::bind_log::group(1, "texture set");
 
         let mut last_pipeline: Option<MeshPipelineKey> = None;
         let mut globals_bound = false;
-        let mut last_g1: Option<u32> = None;
-        let mut last_g2: Option<(u32, u32, u32)> = None;
         let mut emitted = std::mem::take(&mut self.mesh_batch_emitted_scratch);
-        let mut stats = StaticDrawStats {
-            bins: shader_bins,
-            sample_set,
-        };
+        let mut stats = StaticDrawStats { bins: shader_bins };
 
         {
             render_scope!("work");
@@ -786,20 +709,21 @@ impl Renderer {
                 if !self.static_draw_visible(occlusion_active, i, md) {
                     continue;
                 }
-                if let Some(key) = batch_for_index[i] {
-                    if emitted.insert(key) {
-                        let group = batch_groups.get(&key).expect("batch key missing").clone();
+                if let Some(shader_id) = batch_for_index[i] {
+                    if emitted.insert(shader_id) {
+                        let group = batch_groups
+                            .get(&shader_id)
+                            .expect("batch shader missing from the plan")
+                            .clone();
                         self.draw_static_batch(
                             ctx,
                             &mut pass,
                             &group,
                             &batch_mdi,
-                            key,
+                            shader_id,
                             occlusion_active,
                             &mut last_pipeline,
                             &mut globals_bound,
-                            &mut last_g1,
-                            &mut last_g2,
                             &mut stats,
                         );
                     }
@@ -811,8 +735,6 @@ impl Renderer {
                     i,
                     &mut last_pipeline,
                     &mut globals_bound,
-                    &mut last_g1,
-                    &mut last_g2,
                     &mut stats,
                 );
             }
@@ -857,8 +779,8 @@ impl Renderer {
         cache_key: StaticMdiCacheKey,
     ) -> (
         Vec<usize>,
-        HashMap<MeshBatchKey, Vec<usize>>,
-        Vec<Option<MeshBatchKey>>,
+        HashMap<ShaderId, Vec<usize>>,
+        Vec<Option<ShaderId>>,
     ) {
         let plan_key = cache_key.plan;
         if self.mesh_batch_plan_cache == Some(plan_key) {
@@ -901,15 +823,11 @@ impl Renderer {
     pub(in crate::renderer) fn build_static_mdi(
         &mut self,
         ctx: &FrameCtx<'_>,
-        batch_groups: &HashMap<MeshBatchKey, Vec<usize>>,
+        batch_groups: &HashMap<ShaderId, Vec<usize>>,
         occlusion_active: bool,
         cache_key: StaticMdiCacheKey,
-    ) -> HashMap<MeshBatchKey, Vec<MeshMdiSegment>> {
-        if !(self.mesh_draw_batching
-            && self.mesh_batch_mdi
-            && self.gpu.multi_draw_indirect
-            && self.gpu.indirect_first_instance)
-        {
+    ) -> HashMap<ShaderId, Vec<MeshMdiSegment>> {
+        if !(self.mesh_draw_batching && self.mesh_batch_mdi) {
             return HashMap::new();
         }
         if self.mesh_batch_mdi_cache == Some(cache_key)
@@ -939,12 +857,12 @@ impl Renderer {
             if group.len() < 2 {
                 continue;
             }
-            if !self.mdi_shader_supports(ctx, key.shader_id) {
+            if !self.mdi_shader_supports(ctx, *key) {
                 continue;
             }
             let vtx = ctx
                 .shaders
-                .get(key.shader_id)
+                .get(*key)
                 .expect("mdi shader")
                 .mesh_vertex_layout();
             self.mdi_by_buffer.clear();
@@ -1011,33 +929,17 @@ impl Renderer {
         ctx: &mut FrameCtx<'_>,
         pass: &mut wgpu::RenderPass<'_>,
         group: &[usize],
-        batch_mdi: &HashMap<MeshBatchKey, Vec<MeshMdiSegment>>,
-        key: MeshBatchKey,
+        batch_mdi: &HashMap<ShaderId, Vec<MeshMdiSegment>>,
+        shader_id: ShaderId,
         occlusion_active: bool,
         last_pipeline: &mut Option<MeshPipelineKey>,
         globals_bound: &mut bool,
-        last_g1: &mut Option<u32>,
-        last_g2: &mut Option<(u32, u32, u32)>,
         stats: &mut StaticDrawStats<'_>,
     ) {
         let meshes = MeshDrawListView::new(ctx.snapshot, ctx.geometry);
-        let has_bsp = self.mesh_handle_has_bsp(&meshes.get(group[0]).mesh);
-        self.bind_static_state(
-            ctx,
-            pass,
-            key.shader_id,
-            key.texture,
-            key.material_id,
-            key.normal,
-            key.orm,
-            last_pipeline,
-            globals_bound,
-            last_g1,
-            last_g2,
-            false,
-        );
+        self.bind_static_state(ctx, pass, shader_id, last_pipeline, globals_bound);
 
-        if let Some(segments) = batch_mdi.get(&key) {
+        if let Some(segments) = batch_mdi.get(&shader_id) {
             let mut cmds = 0u32;
             let mut tris = 0u64;
             for seg in segments {
@@ -1062,25 +964,14 @@ impl Renderer {
                 ctx.prof.mesh_stats.indirect_commands += seg.cmd_count;
             }
             if cmds > 0 {
-                stats.record(
-                    ctx,
-                    key.shader_id,
-                    false,
-                    key.texture,
-                    0,
-                    key.material_id,
-                    has_bsp,
-                    cmds,
-                    tris,
-                    false,
-                );
+                stats.record(ctx, shader_id, cmds, tris, false);
                 return;
             }
         }
 
         let vtx = ctx
             .shaders
-            .get(key.shader_id)
+            .get(shader_id)
             .expect("mesh batch shader")
             .mesh_vertex_layout();
         let mut draws = 0u32;
@@ -1140,18 +1031,7 @@ impl Renderer {
             tris += entry.count as u64;
         }
         self.mesh_batch_draws = batch;
-        stats.record(
-            ctx,
-            key.shader_id,
-            false,
-            key.texture,
-            0,
-            key.material_id,
-            has_bsp,
-            draws,
-            tris,
-            true,
-        );
+        stats.record(ctx, shader_id, draws, tris, true);
     }
 
     pub(in crate::renderer) fn draw_static_single(
@@ -1161,8 +1041,6 @@ impl Renderer {
         index: usize,
         last_pipeline: &mut Option<MeshPipelineKey>,
         globals_bound: &mut bool,
-        last_g1: &mut Option<u32>,
-        last_g2: &mut Option<(u32, u32, u32)>,
         stats: &mut StaticDrawStats<'_>,
     ) {
         let md = MeshDrawListView::new(ctx.snapshot, ctx.geometry)
@@ -1182,54 +1060,24 @@ impl Renderer {
             .expect("mesh draw shader")
             .mesh_vertex_layout();
         let handle = self.mesh_static_handle_at(index, &md.mesh, vtx);
-        let has_bsp = self.mesh_handle_has_bsp(&md.mesh);
-        self.bind_static_state(
-            ctx,
-            pass,
-            md.shader_id,
-            md.texture.0,
-            md.material_id,
-            md.normal.0,
-            md.orm.0,
-            last_pipeline,
-            globals_bound,
-            last_g1,
-            last_g2,
-            true,
-        );
+        self.bind_static_state(ctx, pass, md.shader_id, last_pipeline, globals_bound);
         let count = mesh_index_span(md.first_index, md.index_count, handle.idx_count);
         if count == 0 {
             return;
         }
         self.draw_mesh_range(ctx, pass, handle, md.first_index, count, index as u32);
-        stats.record(
-            ctx,
-            md.shader_id,
-            false,
-            md.texture.0,
-            0,
-            md.material_id,
-            has_bsp,
-            1,
-            count as u64,
-            false,
-        );
+        stats.record(ctx, md.shader_id, 1, count as u64, false);
     }
 
-    pub(in crate::renderer) fn bind_static_state(
+    /// Pipeline for `shader_id` plus group 0. Groups 1 (texture set) and 2
+    /// (lights) are pass-constant and bound once when the pass opens.
+    fn bind_static_state(
         &mut self,
         ctx: &mut FrameCtx<'_>,
         pass: &mut wgpu::RenderPass<'_>,
-        shader_id: u32,
-        texture: u32,
-        material_id: u32,
-        normal: u32,
-        orm: u32,
+        shader_id: ShaderId,
         last_pipeline: &mut Option<MeshPipelineKey>,
         globals_bound: &mut bool,
-        last_g1: &mut Option<u32>,
-        last_g2: &mut Option<(u32, u32, u32)>,
-        skip_if_same: bool,
     ) {
         let pipe_key = static_mesh_pipeline_key(ctx.shaders, shader_id);
         if *last_pipeline != Some(pipe_key) {
@@ -1248,27 +1096,6 @@ impl Renderer {
             );
             crate::bind_log::group(0, "mesh_globals");
             *globals_bound = true;
-        }
-        if !skip_if_same || *last_g1 != Some(texture) {
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(1, self.mesh_bind_group(MeshTexture::slot(texture)), &[]);
-            crate::bind_log::group(1, &format!("shader={shader_id} tex={texture}"));
-            *last_g1 = Some(texture);
-        }
-        let g2 = (material_id, normal, orm);
-        if !skip_if_same || *last_g2 != Some(g2) {
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(
-                2,
-                self.ensure_material_bg(
-                    material_id,
-                    MeshTexture::slot(normal),
-                    MeshTexture::slot(orm),
-                ),
-                &[],
-            );
-            crate::bind_log::group(2, &format!("mat={material_id} n={normal} orm={orm}"));
-            *last_g2 = Some(g2);
         }
     }
 
@@ -1320,8 +1147,11 @@ impl Renderer {
             depth_load,
         );
         ctx.draw_acc.note_bind();
-        pass.set_bind_group(3, &self.lights_bgs[self.frame_uniform_ring as usize], &[]);
-        crate::bind_log::group(3, "lights");
+        pass.set_bind_group(2, &self.lights_bgs[self.frame_uniform_ring as usize], &[]);
+        crate::bind_log::group(2, "lights");
+        ctx.draw_acc.note_bind();
+        pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+        crate::bind_log::group(1, "texture set");
 
         // One view for the whole pass; draws are read by reference, not cloned.
         let skinned = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry);
@@ -1363,14 +1193,6 @@ impl Renderer {
                 [self.frame_uniform_ring as usize];
             ctx.draw_acc.note_bind();
             pass.set_bind_group(0, bone_bg, &[]);
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(1, self.mesh_bind_group(sd.texture), &[]);
-            ctx.draw_acc.note_bind();
-            pass.set_bind_group(
-                2,
-                self.ensure_material_bg(sd.material_id, sd.normal, sd.orm),
-                &[],
-            );
             self.draw_mesh_range(
                 ctx,
                 &mut pass,
@@ -1381,7 +1203,6 @@ impl Renderer {
             );
             ctx.prof.mesh_stats.tris_drawn += handle.idx_count as u64;
             ctx.prof.mesh_stats.draws_submitted += 1;
-            ctx.prof.mesh_stats.albedo_2d_layout_draws += 1;
         }
         crate::bind_log::end_pass();
     }
@@ -1970,13 +1791,6 @@ impl Renderer {
         self.mesh_pass_skinned_handles[j].expect("mesh_skinned_handle_at")
     }
 
-    pub(in crate::renderer) fn mesh_handle_has_bsp(
-        &self,
-        mesh: &deerpunk_engine_common::resource::mesh_handle::MeshHandle,
-    ) -> bool {
-        Self::mesh_has_bsp_surface_data(self.registry_mesh(*mesh))
-    }
-
     pub(in crate::renderer) fn mesh_uniform_stride() -> u64 {
         let mesh_align = 16u64;
         (std::mem::size_of::<MeshUniform>() as u64).div_ceil(mesh_align) * mesh_align
@@ -2192,12 +2006,6 @@ impl Renderer {
         self.mesh_batch_mdi = on;
     }
 
-    pub(in crate::renderer) fn mesh_has_bsp_surface_data(
-        mesh: &deerpunk_engine_common::resource::mesh::Mesh,
-    ) -> bool {
-        !mesh.lightmap_uvs.is_empty() || !mesh.atlas_rects.is_empty()
-    }
-
     pub(in crate::renderer) fn create_sampled_texture_2d(
         &self,
         label: &'static str,
@@ -2260,167 +2068,6 @@ impl Renderer {
             );
         }
     }
-
-    pub fn upload_texture(&mut self, pixels: &[u8], w: u32, h: u32) -> MeshTexture {
-        let (tex, view) = self.create_sampled_texture_2d("pbr tex", w, h, ALBEDO_TEX_FORMAT);
-        self.upload_rgba_with_mip_chain(&tex, pixels, w, h);
-        let slot = self.next_texture_slot;
-        self.next_texture_slot += 1;
-
-        // Group 1 bind group for albedo texture (same as mesh_user_bgs pattern)
-        let bg = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("pbr albedo bg"),
-                layout: &self.tex_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-                    },
-                ],
-            });
-        self.mesh_user_bgs.insert(slot, bg);
-
-        self.texture_views.insert(slot, view);
-        let asset_id = slot as u64;
-        self.asset_meta.insert(
-            asset_id,
-            AssetEntry {
-                id: asset_id,
-                kind: AssetKind::Texture2d,
-                name: format!("tex#{slot}"),
-                size: w as u64 * h as u64 * 4,
-                width: Some(w),
-                height: Some(h),
-                layers: Some(1),
-                verts: None,
-                indices: None,
-            },
-        );
-        MeshTexture(slot)
-    }
-
-    pub(in crate::renderer) fn ensure_material_bg(
-        &mut self,
-        material_id: u32,
-        normal_slot: MeshTexture,
-        orm_slot: MeshTexture,
-    ) -> &wgpu::BindGroup {
-        let idx = material_id as usize;
-        while self.material_bgs.len() <= idx {
-            self.material_bgs.push(None);
-        }
-        if self.material_bgs[idx].is_none() {
-            let normal_view = if normal_slot == MeshTexture::WHITE {
-                &self.flat_normal_tex_view
-            } else {
-                self.texture_views
-                    .get(&normal_slot.0)
-                    .unwrap_or(&self.flat_normal_tex_view)
-            };
-            let orm_view = self
-                .texture_views
-                .get(&orm_slot.0)
-                .unwrap_or(&self.white_tex_view);
-            let bg = self
-                .gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("material bg {}", material_id)),
-                    layout: &self.material_bg_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.material_allocator.gpu_buffer().as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(normal_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(orm_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-                        },
-                    ],
-                });
-            self.material_bgs[idx] = Some(bg);
-        }
-        self.material_bgs[idx].as_ref().unwrap()
-    }
-
-    pub(in crate::renderer) fn invalidate_material_bgs(&mut self) {
-        for bg in &mut self.material_bgs {
-            *bg = None;
-        }
-    }
-
-    /// Bind-group с текстурой для меша (WHITE → 1x1 белая).
-    pub(in crate::renderer) fn mesh_bind_group(&self, texture: MeshTexture) -> &wgpu::BindGroup {
-        if texture == MeshTexture::WHITE {
-            return &self.mesh_white_bg;
-        }
-        self.mesh_user_bgs
-            .get(&texture.0)
-            .unwrap_or(&self.mesh_white_bg)
-    }
-
-    /// Загружает атлас текстур карты на GPU.
-    pub fn upload_map_atlas(&mut self, pixels: &[u8], w: u32, h: u32) {
-        let (tex, view) = self.create_sampled_texture_2d("map atlas", w, h, TEX_FORMAT);
-        self.upload_rgba_with_mip_chain(&tex, pixels, w, h);
-        let bg = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("map atlas bg"),
-                layout: &self.tex_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-                    },
-                ],
-            });
-        self.mesh_user_bgs.insert(MeshTexture::slot(1).0, bg);
-    }
-
-    /// Загружает текстуру для меша на GPU (slot — номер слота текстуры).
-    pub fn upload_mesh_texture(&mut self, slot: MeshTexture, pixels: &[u8], w: u32, h: u32) {
-        let (tex, view) = self.create_sampled_texture_2d("mesh texture", w, h, ALBEDO_TEX_FORMAT);
-        self.upload_rgba_with_mip_chain(&tex, pixels, w, h);
-        let bg = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mesh texture bg"),
-                layout: &self.tex_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-                    },
-                ],
-            });
-        self.mesh_user_bgs.insert(slot.0, bg);
-    }
 }
 
 #[cfg(test)]
@@ -2432,7 +2079,6 @@ mod batch_tests {
     use crate::mesh_allocator::MeshHandle as GpuMesh;
     use crate::snapshot::MeshDraw;
     use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
-    use deerpunk_engine_common::MeshTexture;
 
     fn draw(mesh: MeshHandle, first_index: u32, index_count: u32) -> MeshDraw {
         MeshDraw {
@@ -2441,13 +2087,9 @@ mod batch_tests {
             layer_mask: 1,
             batchable: true,
             material_id: 3,
-            texture: MeshTexture(1),
-            normal: MeshTexture(0),
-            orm: MeshTexture(0),
             sun_dir: [0.0; 4],
             ambient: [0.0; 4],
             shader_id: 1,
-            lightmap_gpu: 0,
             first_index,
             index_count,
             face: 0,
