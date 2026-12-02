@@ -20,7 +20,8 @@ macro_rules! render_scope {
 
 impl Renderer {
     /// Push this frame's skinned draws as transient scene slots (`j → slot`).
-    /// Transients are dropped by `GpuScene::begin_frame` at frame start.
+    /// They come once the cull ran, so they are no cull input; `GpuScene::begin_frame`
+    /// drops them at frame start.
     fn push_skinned_slots(&mut self, ctx: &mut FrameCtx<'_>) {
         render_scope!("render/push_skinned_slots");
         self.skinned_slots.clear();
@@ -48,7 +49,7 @@ impl Renderer {
                 },
                 bins: &[],
             };
-            let slot = self.scene.push_transient(rec);
+            let slot = self.scene.push_transient_late(rec);
             self.skinned_slots.push(slot);
         }
     }

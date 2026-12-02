@@ -752,7 +752,9 @@ impl Renderer {
         // Non-MDI fallback: resolve + cull first, then encode with whole
         // pool-buffer binds instead of per-mesh slices. Slab-clustered like
         // the MDI run split, so binds track buffer_id changes.
+        // Reused storage: last frame's draws are still in it.
         let mut batch = std::mem::take(&mut self.mesh_batch_draws);
+        batch.clear();
         for &slot in group {
             if !self.scene.is_live(slot) {
                 continue;

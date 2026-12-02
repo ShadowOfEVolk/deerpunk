@@ -279,6 +279,8 @@ pub struct GpuScene {
     dirty_geo: DirtyRanges,
     /// Changes whenever anything the cull reads (bounds, layers, geos, slot set) moved.
     epoch: u64,
+    /// [`Self::push_transient`] ran this frame: the cull saw a transient slot.
+    cull_transients: bool,
     /// Bumped by `clear()`: every id handed out before it is gone.
     clear_epoch: u64,
     /// `material_data.z` of every slot (`r_fullbright`).
@@ -558,9 +560,14 @@ impl GpuScene {
         .is_some()
     }
 
-    /// `r_fullbright`: rewrites `material_data.z` of every slot.
+    /// `r_fullbright`: rewrites `material_data.z` of every slot. The cvar is
+    /// applied every frame, so an unchanged value queues nothing.
     pub fn set_fullbright(&mut self, on: bool) {
-        self.fullbright = u32::from(on);
+        let fullbright = u32::from(on);
+        if self.fullbright == fullbright {
+            return;
+        }
+        self.fullbright = fullbright;
         for slot in 0..self.transient_base() {
             if let Some(entry) = self.slots[slot as usize].as_mut() {
                 entry.meta.material_data[2] = self.fullbright;
@@ -601,6 +608,7 @@ impl GpuScene {
         self.allocator = SlotAllocator::default();
         self.transient.clear();
         self.transient_geos.clear();
+        self.cull_transients = false;
         self.dirty_meta.clear();
         self.dirty_geo.clear();
         self.epoch += 1;
@@ -609,17 +617,32 @@ impl GpuScene {
 
     /// Forget last frame's transient slots.
     pub fn begin_frame(&mut self) {
-        // Dropping last frame's transients changes the slot set a cull may have seen.
-        if !self.transient.is_empty() {
+        // Dropping transients the cull may have seen changes its input.
+        if self.cull_transients {
             self.epoch += 1;
+            self.cull_transients = false;
         }
         self.transient.clear();
         self.transient_geos.clear();
     }
 
     /// Add a slot that lives until the next [`Self::begin_frame`]; it draws
-    /// exactly one index range (`bins` empty or one bin). `None` for an invalid mesh handle.
+    /// exactly one index range (`bins` empty or one bin). `None` for an invalid
+    /// mesh handle. A cull input of this frame: a cached visibility list is
+    /// stale after it.
     pub fn push_transient(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
+        self.cull_transients = true;
+        self.epoch += 1;
+        self.push_transient_row(rec)
+    }
+
+    /// Same lifetime, but pushed once the cull already ran (render-stage
+    /// draws). Never a cull input, so it leaves the cull epoch alone.
+    pub fn push_transient_late(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
+        self.push_transient_row(rec)
+    }
+
+    fn push_transient_row(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
         if !rec.mesh.is_valid() {
             log::error!(
                 "[scene] transient refused: invalid mesh handle (entity {:#x})",
@@ -640,8 +663,6 @@ impl GpuScene {
         self.transient_geos
             .push(Self::geo_of(&bins[0], rec.shader_id));
         self.transient.push(self.build_entry(rec, geo_start, 1));
-        // Transients are a cull input of this frame: a cached visibility list is stale now.
-        self.epoch += 1;
         Some(slot)
     }
 
@@ -1013,6 +1034,10 @@ mod tests {
             assert_eq!(scene.entry(slot).meta.material_data[2], 1);
         }
         assert_eq!(scene.dirty_bytes().0, 3 * 128);
+        // Applied every frame: the same value again queues nothing.
+        scene.dirty_meta.clear();
+        scene.set_fullbright(true);
+        assert!(scene.dirty_meta.is_empty());
         // A slot created afterwards picks the flag up too.
         let late = scene.insert(record(&[])).unwrap();
         assert_eq!(scene.entry(late).meta.material_data[2], 1);
@@ -1145,5 +1170,23 @@ mod tests {
         let mut scene = GpuScene::new();
         let _ = scene.push_transient(record(&[])).unwrap();
         let _ = scene.insert(record(&[]));
+    }
+
+    /// Skinned draws are pushed after the cull ran. They must not keep the
+    /// visibility cache from hitting on a frame where nothing else moved.
+    #[test]
+    fn late_transients_are_no_cull_input() {
+        let mut scene = GpuScene::new();
+        let epoch = scene.epoch();
+        let late = scene.push_transient_late(record(&[])).unwrap();
+        assert!(scene.is_live(late));
+        assert_eq!(scene.epoch(), epoch);
+        scene.begin_frame();
+        assert!(!scene.is_live(late));
+        assert_eq!(scene.epoch(), epoch);
+        let early = scene.push_transient(record(&[])).unwrap();
+        assert!(scene.epoch() > epoch);
+        scene.begin_frame();
+        assert!(!scene.is_live(early));
     }
 }
