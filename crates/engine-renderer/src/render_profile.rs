@@ -216,6 +216,9 @@ pub struct RenderFrameProfile {
     pub scene_candidates: u32,
     /// Candidates the GPU cull kept visible (frustum / layer / hidden / face).
     pub scene_visible: u32,
+    /// Candidates the HiZ hysteresis dropped (second consecutive occluded
+    /// frame; the first one still draws). Part of `GpuCull::last_stats`.
+    pub scene_occluded: u32,
     pub sprite_instances: u32,
     pub hud_instances: u32,
     pub terrain_draws: u32,

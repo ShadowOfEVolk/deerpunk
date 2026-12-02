@@ -14,7 +14,7 @@ use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CullParams, MAX_CAMERAS, STREAM_OPAQUE, STREAM_TRANSPARENT,
+    ring_index, CommandGroup, CullHiz, CullParams, MAX_CAMERAS, STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
@@ -127,17 +127,30 @@ impl Renderer {
             ctx.camera.min(MAX_CAMERAS - 1),
             self.frame_uniform_ring as usize,
         );
+        // HiZ occlusion reads the pyramid built from last frame's depth. The
+        // pyramid + per-slot hysteresis state belong to the primary camera
+        // (`camera == 0`); the other cameras run the plain frustum cull with
+        // `hiz_mips == 0`, until the first `hiz_build` has run.
+        let frame_ring = (self.frame_uniform_ring as usize) & 1;
+        let hiz = self.hiz.cull_binding(frame_ring ^ 1);
         // Exactly the matrix the mesh shaders clip with: the camera-rotation-only
         // mesh-clip form the snapshot carries (`MeshViewUniform.view_proj`).
         // `geo_count` is the dispatch's walk range and what `encode` sizes the
         // command arena against.
-        let camera = CullParams {
+        let mut camera = CullParams {
             view_proj: ctx.snapshot.view_proj,
             camera_pos: ctx.snapshot.camera_pos,
             layer_mask: ctx.snapshot.layer_mask,
             geo_count,
             ..CullParams::zeroed()
         };
+        if ctx.camera == 0 {
+            if let Some((_, dims, mips, _)) = hiz {
+                camera.viewport_w = dims[0] as f32;
+                camera.viewport_h = dims[1] as f32;
+                camera.hiz_mips = mips;
+            }
+        }
         let scene = &mut self.scene;
         let cull = &mut self.gpu_cull;
         let plan = &self.cull_groups;
@@ -149,7 +162,8 @@ impl Renderer {
             let mut params = camera;
             params.stream = stream;
             params.group_base = plan.run_base(stream);
-            cull.encode(encoder, groups, stream, &params, scene, arena_slot);
+            let hiz = hiz.map(|(view, _, _, generation)| CullHiz { view, generation });
+            cull.encode(encoder, groups, stream, &params, scene, arena_slot, hiz);
         }
     }
 

@@ -48,14 +48,16 @@ pub const STREAM_TRANSPARENT: u32 = 1;
 const MIN_ARENA_COMMANDS: u32 = 1024;
 /// Stride of one `DrawIndexedIndirectArgs` command in an arena.
 const INDIRECT_CMD_SIZE: u64 = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
-/// Bytes of the two atomic counters the cull accumulates into.
-const STATS_BYTES: u64 = 8;
+/// Bytes of the three atomic counters the cull accumulates into
+/// (candidates, visible, hiz-occluded).
+const STATS_BYTES: u64 = 12;
 
 const _: () = assert!(std::mem::size_of::<SceneGeoGpu>() == 32);
 const _: () = assert!(std::mem::size_of::<SceneMetaGpu>() == 128);
 const _: () = assert!(std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() == 20);
 
-/// Uniform of the cull shader: the camera and the run this dispatch fills.
+/// Uniform of the cull shader: the camera, the run this dispatch fills, and
+/// the HiZ occlusion inputs.
 ///
 /// Mirrors `CullParams` in `gpu_scene/cull.wgsl`; the trailing pad covers the
 /// WGSL struct rounding to the uniform alignment of 16.
@@ -74,10 +76,19 @@ pub struct CullParams {
     pub geo_count: u32,
     /// First command index of the run this dispatch fills.
     pub group_base: u32,
-    pub _pad: [u32; 5],
+    /// HiZ pyramid level-0 size — the viewport the bound depth was rendered
+    /// at. Level-0 pyramid texels are depth pixels.
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+    /// Pyramid level count; `0` disables the HiZ test and its state update
+    /// (non-primary cameras, or before the first pyramid exists).
+    pub hiz_mips: u32,
+    pub _pad: [u32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<CullParams>() == 112);
+const _: () = assert!(std::mem::offset_of!(CullParams, viewport_w) == 92);
+const _: () = assert!(std::mem::offset_of!(CullParams, hiz_mips) == 100);
 
 /// One `(stream, shader, buffer)` batch of the plan: a contiguous command run
 /// in the arena the mesh pass draws with one `multi_draw_indexed_indirect`.
@@ -270,8 +281,8 @@ pub struct CullArena {
     commands: u32,
     /// Base command index per stream run (one `u32` per group run).
     group_bases: wgpu::Buffer,
-    /// `atomic<u32> x2` counters: candidates and visible. Zeroed by every
-    /// dispatch, so both streams of a frame accumulate in one value.
+    /// `atomic<u32> x3` counters: candidates, visible, hiz-occluded. Zeroed
+    /// by every dispatch, so both streams of a frame accumulate in one value.
     stats: wgpu::Buffer,
     /// `stats` readback staging (`map_async` after submit, polled next frame).
     staging: wgpu::Buffer,
@@ -287,13 +298,14 @@ pub struct CullArena {
 }
 
 /// The cull compute pipeline and its bind group layout, with one bind group
-/// per (scene generation, arena generation).
+/// per (scene generation, arena generation, HiZ generation).
 pub struct CullPipelines {
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
-    /// `(arena slot, scene generation, arena generation)` — a slot's buffers
-    /// are unique to it, its generation to the slot's version.
-    bind_groups: HashMap<(usize, u64, u64), wgpu::BindGroup>,
+    /// `(arena slot, scene generation, arena generation, hiz generation)` —
+    /// a slot's buffers are unique to it, the generations to the bound
+    /// resources' versions.
+    bind_groups: HashMap<(usize, u64, u64, u64), wgpu::BindGroup>,
 }
 
 fn min_binding_size<T>() -> wgpu::BufferSize {
@@ -370,7 +382,33 @@ impl CullPipelines {
                     },
                     count: None,
                 },
-                // 6 params (uniform; binding 5 is reserved for HiZ)
+                // 5 HiZ occlusion pyramid: R32Float mip chain of the previous
+                // frame's depth (see `renderer::features::hiz`)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // 7 per-slot HiZ hysteresis state (`u32`, GPU-written only;
+                // see `GpuScene::hiz_state_buffer`)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(
+                            wgpu::BufferSize::new(4).expect("non-zero binding size"),
+                        ),
+                    },
+                    count: None,
+                },
+                // 6 params (uniform)
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -403,8 +441,8 @@ impl CullPipelines {
         }
     }
 
-    /// Bind group for the given arena slot and scene / arena versions,
-    /// creating it when either changed. `params_align` matches the arena's
+    /// Bind group for the given arena slot and scene / arena / HiZ versions,
+    /// creating it when any changed. `params_align` matches the arena's
     /// params buffer. The flat slot is part of the key: each slot binds its
     /// own arena / group_bases / stats / params buffers.
     fn bind_group(
@@ -413,11 +451,14 @@ impl CullPipelines {
         slot: usize,
         scene_generation: u64,
         arena_generation: u64,
+        hiz_generation: u64,
         meta: &wgpu::Buffer,
         geo: &wgpu::Buffer,
+        hiz_state: &wgpu::Buffer,
+        hiz_view: &wgpu::TextureView,
         arena: &CullArena,
     ) -> wgpu::BindGroup {
-        let key = (slot, scene_generation, arena_generation);
+        let key = (slot, scene_generation, arena_generation, hiz_generation);
         if let Some(bind_group) = self.bind_groups.get(&key) {
             return bind_group.clone();
         }
@@ -446,6 +487,10 @@ impl CullPipelines {
                     resource: arena.stats.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(hiz_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &arena.params,
@@ -453,11 +498,25 @@ impl CullPipelines {
                         size: Some(min_binding_size::<CullParams>()),
                     }),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: hiz_state.as_entire_binding(),
+                },
             ],
         });
         self.bind_groups.insert(key, bind_group.clone());
         bind_group
     }
+}
+
+/// The HiZ pyramid binding for a cull dispatch (see
+/// `renderer::features::hiz`): the previous frame's pyramid.
+pub struct CullHiz<'a> {
+    /// Full-chain `R32Float` view; the shader loads explicit mips.
+    pub view: &'a wgpu::TextureView,
+    /// Bumped whenever the pyramid was recreated (resize): part of the bind
+    /// group cache key.
+    pub generation: u64,
 }
 
 /// GPU cull: command arenas per camera ring slot, the compute pipeline, and
@@ -470,8 +529,11 @@ pub struct GpuCull {
     /// Monotonic across all arenas, so an arena generation identifies exactly
     /// one arena version and binds the bind group cache key.
     arena_generation: u64,
+    /// Placeholder pyramid bound at binding 5 until the first HiZ pyramid
+    /// exists (the params gate the test off with `hiz_mips == 0`).
+    dummy_hiz_view: wgpu::TextureView,
     /// Counters of the most recent completed readback.
-    last_stats: Option<(u32, u32)>,
+    last_stats: Option<(u32, u32, u32)>,
 }
 
 /// Flat arena slot: `camera * RING_SLOTS + frame_ring`.
@@ -526,12 +588,29 @@ impl GpuCull {
                 }
             })
             .collect();
+        // Placeholder pyramid for binding 5 until the real one exists: a 1x1
+        // R32Float texture no dispatch reads (`hiz_mips == 0` gates the test).
+        let dummy_hiz = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gpu_scene_cull_hiz_dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         Self {
             device: device.clone(),
             queue: queue.clone(),
             pipelines: CullPipelines::new(device),
             arenas,
             arena_generation,
+            dummy_hiz_view: dummy_hiz.create_view(&Default::default()),
             last_stats: None,
         }
     }
@@ -559,6 +638,9 @@ impl GpuCull {
     /// the run, zero the stats, dispatch once over the persistent geos. The
     /// caller gives the run's groups (see [`CommandGroups::run`]) and a flat
     /// slot ([`ring_index`]); `scene` must have had [`GpuScene::sync_gpu`].
+    /// `hiz` binds the previous frame's pyramid when the dispatch should run
+    /// the occlusion test (`params.hiz_mips != 0`); `None` binds the dummy
+    /// texture the test never reads.
     ///
     /// No-op when the run or the scene is empty (`dispatch_workgroups(0)` is
     /// invalid).
@@ -570,6 +652,7 @@ impl GpuCull {
         params: &CullParams,
         scene: &mut GpuScene,
         ring_index: usize,
+        hiz: Option<CullHiz<'_>>,
     ) {
         assert!(stream <= STREAM_TRANSPARENT, "stream is 0 or 1");
         assert!(
@@ -587,6 +670,7 @@ impl GpuCull {
             queue,
             pipelines,
             arenas,
+            dummy_hiz_view,
             ..
         } = self;
         let arena = &mut arenas[ring_index];
@@ -594,7 +678,7 @@ impl GpuCull {
         // Queue writes are ordered before the submitted encoder runs, so the
         // dispatch reads exactly these values. Both streams write disjoint
         // halves of the params / group_bases buffers and zero the same stats,
-        // so one frame's two dispatches accumulate into one counter pair.
+        // so one frame's two dispatches accumulate into one counter triple.
         queue.write_buffer(
             &arena.params,
             u64::from(stream) * u64::from(arena.params_align),
@@ -605,15 +689,20 @@ impl GpuCull {
             u64::from(stream) * 4,
             bytemuck::bytes_of(&params.group_base),
         );
-        queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 2]));
+        queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 3]));
 
+        let hiz_generation = hiz.as_ref().map_or(0, |h| h.generation);
+        let hiz_view = hiz.map_or(&*dummy_hiz_view, |h| h.view);
         let bind_group = pipelines.bind_group(
             device,
             ring_index,
             scene.generation(),
             arena.generation,
+            hiz_generation,
             scene.meta_buffer(),
             scene.geo_buffer(),
+            scene.hiz_state_buffer(),
+            hiz_view,
             arena,
         );
         {
@@ -649,7 +738,7 @@ impl GpuCull {
         arena.generation = self.arena_generation;
         self.pipelines
             .bind_groups
-            .retain(|&(_, _, generation), _| generation != old_generation);
+            .retain(|&(_, _, _, generation), _| generation != old_generation);
     }
 
     /// Map the stats staging of arenas with a recorded copy and collect what
@@ -690,12 +779,12 @@ impl GpuCull {
                         .slice(..)
                         .get_mapped_range()
                         .expect("stats readback map");
-                    let words: [u32; 2] = *bytemuck::from_bytes(&data);
+                    let words: [u32; 3] = *bytemuck::from_bytes(&data);
                     drop(data);
                     arena.staging.unmap();
                     arena.map_rx = None;
                     arena.copy_pending = false;
-                    *last_stats = Some((words[0], words[1]));
+                    *last_stats = Some((words[0], words[1], words[2]));
                 }
                 Ok(Err(e)) => {
                     log::error!("[gpu_cull] stats readback failed: {e}");
@@ -713,8 +802,10 @@ impl GpuCull {
         }
     }
 
-    /// `(candidates, visible)` of the most recent completed stats readback.
-    pub fn last_stats(&self) -> Option<(u32, u32)> {
+    /// `(candidates, visible, hiz-occluded)` of the most recent completed
+    /// stats readback. `occluded` counts the commands the hysteresis dropped
+    /// this frame (the first occluded frame still draws).
+    pub fn last_stats(&self) -> Option<(u32, u32, u32)> {
         self.last_stats
     }
 }

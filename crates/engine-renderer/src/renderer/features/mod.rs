@@ -3,6 +3,7 @@
 
 pub mod debug;
 pub mod gpu_cull;
+pub mod hiz;
 pub mod hud;
 pub mod mesh;
 pub mod particles;

@@ -18,6 +18,10 @@ pub enum ForwardPass {
     /// persistent scene (opaque stream, then transparent).
     CullCompute,
     Mesh,
+    /// HiZ depth pyramid build for the primary camera: fragment downsample
+    /// passes over the depth the mesh pass just wrote (primary only; the cull
+    /// of the next frame reads it).
+    HizBuild,
     Particles,
     Debug,
     Hud,
@@ -36,6 +40,7 @@ impl ForwardPass {
             ForwardPass::Sprites3d => "sprites_3d",
             ForwardPass::CullCompute => "cull_compute",
             ForwardPass::Mesh => "mesh",
+            ForwardPass::HizBuild => "hiz_build",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
             ForwardPass::Hud => "hud",
@@ -48,13 +53,14 @@ impl ForwardPass {
 /// The forward frame (HDR → … → surface), in execution order. Static: every
 /// pass reads frame state through `FrameCtx`, so there is nothing to build or
 /// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 11] = [
+pub const FORWARD_PASSES: [ForwardPass; 12] = [
     ForwardPass::UploadPrep,
     ForwardPass::Sky,
     ForwardPass::ClearHdr,
     ForwardPass::Sprites3d,
     ForwardPass::CullCompute,
     ForwardPass::Mesh,
+    ForwardPass::HizBuild,
     ForwardPass::Particles,
     ForwardPass::Debug,
     ForwardPass::Hud,

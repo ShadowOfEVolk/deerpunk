@@ -443,6 +443,7 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "mesh_stats_draw_encode_ms", m.draw_encode_ms);
     push_scalar(&mut scalars, "scene_candidates", p.scene_candidates);
     push_scalar(&mut scalars, "scene_visible", p.scene_visible);
+    push_scalar(&mut scalars, "scene_occluded", p.scene_occluded);
 
     let t = &p.tonemap_ui;
     push_scalar(&mut scalars, "tonemap_ui_chain_ms", t.chain_ms);

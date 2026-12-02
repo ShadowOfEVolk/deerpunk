@@ -95,6 +95,16 @@ fn run_forward_pass(
             render_scope!("render/mesh");
             r.pass_mesh(ctx, encoder);
         }
+        ForwardPass::HizBuild => {
+            render_scope!("render/hiz_build");
+            // The pyramid is the primary camera's; other cameras skip.
+            if ctx.primary {
+                r.pass_hiz_build(ctx, encoder);
+            } else {
+                skipped = true;
+                let _ = lap_ms(ctx.lap);
+            }
+        }
         ForwardPass::Particles => {
             if !ctx.primary {
                 return;
@@ -157,13 +167,14 @@ pub fn format_graph_speeds_lines(
 ) -> Vec<String> {
     use crate::render_graph::ForwardPass;
 
-    const CAM: [ForwardPass; 8] = [
+    const CAM: [ForwardPass; 9] = [
         ForwardPass::UploadPrep,
         ForwardPass::Sky,
         ForwardPass::ClearHdr,
         ForwardPass::Sprites3d,
         ForwardPass::CullCompute,
         ForwardPass::Mesh,
+        ForwardPass::HizBuild,
         ForwardPass::Particles,
         ForwardPass::Debug,
     ];
@@ -277,7 +288,7 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        assert_eq!(lines.len(), 15, "{lines:?}");
+        assert_eq!(lines.len(), 16, "{lines:?}");
         assert!(lines[0].starts_with("graph 3.80 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
@@ -285,6 +296,7 @@ mod speeds_tests {
         let tree = lines.join("\n");
         assert!(tree.contains("`-- post"), "{tree}");
         assert!(tree.contains("|   `-- debug"), "{tree}");
+        assert!(tree.contains("|   |-- hiz_build"), "{tree}");
         assert!(tree.contains("    |-- tonemap_ui"), "{tree}");
         assert!(tree.contains("    `-- post_fx"), "{tree}");
         // Passes in execution order, one per line.
@@ -295,6 +307,7 @@ mod speeds_tests {
             "sprites_3d",
             "cull_compute",
             "mesh",
+            "hiz_build",
             "particles",
             "debug",
             "hud",

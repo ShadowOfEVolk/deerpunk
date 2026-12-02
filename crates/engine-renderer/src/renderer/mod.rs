@@ -177,10 +177,22 @@ pub(crate) const TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Uno
 pub(crate) const ALBEDO_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
-/// One depth buffer in the per-target depth pool.
+/// One depth buffer in the per-target depth ring, with the view the mesh
+/// passes render into and the depth-only view the HiZ build samples.
 pub(crate) struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Depth-as-texture (`texture_depth_2d`, aspect DepthOnly) for the HiZ
+    /// level-0 pass.
+    sample_view: wgpu::TextureView,
+}
+
+/// Two depth buffers per target id: the frame's mesh pass writes slot
+/// `frame_uniform_ring`, the HiZ build samples the same slot after it; the
+/// next frame writes the other one. RING=2 keeps the frame from sampling a
+/// depth attachment it is writing and matches the HiZ pyramid ring.
+pub(crate) struct DepthRing {
+    slots: [DepthTexture; 2],
 }
 
 pub struct ShaderSources {
@@ -584,11 +596,14 @@ pub struct Renderer {
     readback_rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     readback_mapped: [bool; 2],
 
-    /// Per-target depth pool, keyed by `DepthTargetId`. Cameras sharing a target id
-    /// share one depth buffer; different ids get separate depth buffers (so an overlay
-    /// camera with its own near plane never corrupts the world depth).
+    /// Per-target depth ring, keyed by `DepthTargetId`. Cameras sharing a target
+    /// id share one depth ring; different ids get separate depth rings (so an
+    /// overlay camera with its own near plane never corrupts the world depth).
     depth_pool:
-        std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthTexture>,
+        std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthRing>,
+    /// HiZ depth pyramids of the previous frame + the passes that build them
+    /// (primary camera only).
+    hiz: crate::renderer::features::hiz::Hiz,
 
     hdr: hdr::Hdr,
     postfx: crate::postfx::PostFx,
@@ -1287,6 +1302,7 @@ impl Renderer {
         let mut post_chain = crate::postfx::PostFxChain::new(device, hdr.tonemap_bg_layout.clone());
         post_chain.set_sources(shaders.post_fx.clone());
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
+        let hiz = crate::renderer::features::hiz::Hiz::new(device);
 
         Self {
             gpu,
@@ -1389,6 +1405,7 @@ impl Renderer {
             scene_upload_stats: SceneUploadStats::default(),
             cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
             gpu_cull,
+            hiz,
             upload_prepped: false,
             draw_transparent: true,
             asset_meta: HashMap::new(),
@@ -1501,42 +1518,66 @@ impl Renderer {
         &self.last_profile
     }
 
-    /// Ensure (and return a clone of) the depth view for a given target id, sized to the
-    /// frame. First use of a target id allocates its depth buffer; subsequent cameras with
-    /// the same id share it. Different ids get separate depth buffers (so an overlay
-    /// camera with its own near plane never corrupts the world depth). Returns a
-    /// cloned `TextureView` (Arc-cheap) so callers avoid `&self` borrow conflicts.
+    /// Ensure (and return a clone of) the depth view of the current ring slot
+    /// for a given target id, sized to the frame. First use of a target id
+    /// allocates both ring slots; subsequent cameras with the same id share
+    /// the slot. Different ids get separate rings (so an overlay camera with
+    /// its own near plane never corrupts the world depth). Returns a cloned
+    /// `TextureView` (Arc-cheap) so callers avoid `&self` borrow conflicts.
     pub(crate) fn ensure_depth(
         &mut self,
         target: deerpunk_engine_common::components::DepthTargetId,
         w: u32,
         h: u32,
     ) -> wgpu::TextureView {
+        let ring = (self.frame_uniform_ring as usize) & 1;
         let needs = match self.depth_pool.get(&target) {
-            Some(d) => d.texture.width() != w || d.texture.height() != h,
+            Some(d) => d
+                .slots
+                .iter()
+                .any(|s| s.texture.width() != w || s.texture.height() != h),
             None => true,
         };
         if needs {
-            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("depth"),
-                size: wgpu::Extent3d {
-                    width: w.max(1),
-                    height: h.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
+            let slots: [DepthTexture; 2] = [0; 2].map(|_| {
+                let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("depth"),
+                    size: wgpu::Extent3d {
+                        width: w.max(1),
+                        height: h.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: DEPTH_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("depth_sample"),
+                    format: Some(DEPTH_FORMAT),
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    usage: None,
+                    aspect: wgpu::TextureAspect::DepthOnly,
+                    base_mip_level: 0,
+                    mip_level_count: Some(1),
+                    base_array_layer: 0,
+                    array_layer_count: None,
+                });
+                DepthTexture {
+                    texture,
+                    view,
+                    sample_view,
+                }
             });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.depth_pool
-                .insert(target, DepthTexture { texture, view });
+            self.depth_pool.insert(target, DepthRing { slots });
         }
-        self.depth_pool.get(&target).unwrap().view.clone()
+        self.depth_pool.get(&target).unwrap().slots[ring]
+            .view
+            .clone()
     }
 
     /// Adapter name + backend for `r_speeds` (e.g. `Apple M2 Pro [metal]`).
@@ -1575,7 +1616,9 @@ impl Renderer {
             targets += texture_bytes(tex);
         }
         for d in self.depth_pool.values() {
-            targets += texture_bytes(&d.texture);
+            for slot in &d.slots {
+                targets += texture_bytes(&slot.texture);
+            }
         }
         // Scene buffers exist (and only then) after the first `sync_gpu`.
         let scene = if self.scene.generation() > 0 {
@@ -2430,9 +2473,10 @@ impl Renderer {
         prof.mesh_draws += prof.mesh_stats.indirect_commands;
         // GPU cull counters of the last completed readback (one frame of
         // latency, like the occlusion queries this replaces).
-        if let Some((candidates, visible)) = self.gpu_cull.last_stats() {
+        if let Some((candidates, visible, occluded)) = self.gpu_cull.last_stats() {
             prof.scene_candidates = candidates;
             prof.scene_visible = visible;
+            prof.scene_occluded = occluded;
         }
         let visible_instances = primary.instances.len() as u32
             + prof.mesh_draws
@@ -2959,9 +3003,10 @@ impl Renderer {
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         prof.mesh_draws += prof.mesh_stats.indirect_commands;
-        if let Some((candidates, visible)) = self.gpu_cull.last_stats() {
+        if let Some((candidates, visible, occluded)) = self.gpu_cull.last_stats() {
             prof.scene_candidates = candidates;
             prof.scene_visible = visible;
+            prof.scene_occluded = occluded;
         }
         let visible_instances = snapshot.instances.len() as u32
             + prof.mesh_draws

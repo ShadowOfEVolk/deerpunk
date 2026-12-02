@@ -1127,8 +1127,8 @@ impl Host {
                 p.prep_cull_frustum_ms, p.prep_cull_assemble_ms, p.prep_cull_gather_ms,
             ));
             lines.push(format!(
-                "scene total→visible {}/{} (GPU cull, 1 frame lag)",
-                p.scene_visible, p.scene_candidates
+                "scene total→visible {}/{} hiz-occluded {} (GPU cull, 1 frame lag)",
+                p.scene_visible, p.scene_candidates, p.scene_occluded
             ));
             lines.push(format!(
                 "uploads {} (cached {})  finish {:.2} submit {:.2} present {:.2}",

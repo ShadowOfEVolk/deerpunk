@@ -104,6 +104,7 @@ flowchart LR
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
 | **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
 | **mesh** | Static mesh streams (one `multi_draw_indexed_indirect` per batch group) + skinned meshes, depth test |
+| **hiz_build** | HiZ depth pyramid of the primary camera's depth (fragment downsample passes; consumed by the next frame's `cull_compute`, see [Culling](#culling)) |
 | **viewmodel** | First-person overlay (separate view matrix) |
 | **terrain_splat** | Terrain splat materials |
 | **debug** | Debug line primitives |
@@ -112,7 +113,7 @@ flowchart LR
 | **tonemap_ui** | Exposure + tonemap (god rays, FXAA). Writes the linear LDR intermediate when the post chain is active, otherwise **swapchain** |
 | **post_fx** | LDR post chain (`gamedir/shaders/post_fx/chain.toml`): fullscreen WGSL passes ping-ponging between two `Rgba16Float` intermediates, last pass → **swapchain**; then one-shot capture copy + RmlUi composite (crisp UI on top of the post-processed scene). No manifest ⇒ pass only does capture + UI. The ohmyblock gamedir ships a 15-pass port of riteg's VHS.V9 filter (`step_00` tape mask … `step_14` final_rgb); `globals.frame` = `floor(elapsed_s * 30)` reproduces riteg's 30 fps `iFrame` authoring rate. No cvars: the chain is configured entirely by `chain.toml` |
 
-Views live outside the pass list: **HDR color** and **surface** come from `FrameCtx`, **depth** from the per-camera depth pool (`Renderer::ensure_depth`).
+Views live outside the pass list: **HDR color** and **surface** come from `FrameCtx`, **depth** from the per-target depth ring (`Renderer::ensure_depth`, two textures per `DepthTargetId`; the HiZ build samples the slot the mesh pass just wrote).
 
 ---
 
@@ -165,9 +166,13 @@ Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader,
 
 `build_snapshots` frustum- and layer-tests the (small) skinned draw list per camera into `visible_skinned` indices; the result is cached while the view and the draw-list fingerprint serial are unchanged. The GPU scene covers skinned slots in a later stage.
 
-### HiZ occlusion (planned)
+### HiZ occlusion (primary camera)
 
-Occlusion of the static scene moves to a HiZ depth pyramid of the previous frame (stage 5 of the GPU scene migration); the GPU query-set occlusion path was removed with the CPU visible list it read.
+Occlusion of the static scene is a HiZ depth pyramid of the **previous** frame's depth: the `hiz_build` pass (`renderer/features/hiz.rs` + `shaders/gpu_scene/hiz_down.wgsl`) runs after `mesh` in the frame graph and rebuilds an `R32Float` min-depth mip chain from the depth the mesh pass just wrote; the `cull_compute` dispatch of the next frame reads it (one-frame latency, like the GPU query-set occlusion it replaced). Depth lives in a ring of two textures per `DepthTargetId` (`Renderer::ensure_depth`), the pyramid in a ring of two — a frame never samples depth it is writing.
+
+The test in `cull.wgsl` (`hiz_occluded`): project the slot's world AABB with the same camera-relative clip matrix the frustum test uses, take its inclusive level-0 pixel rectangle (y flips: ndc +y is the top row; edges round outward), pick the largest mip whose texel still fits twice into the rectangle's **smaller** edge, then `textureLoad` the four corner texels of the rectangle's block-aligned **fully-inside** region. A texel fully inside the rectangle can only contain the box's own (previous frame's) depth or its occluder's — never third-party geometry — so the test cannot falsely occlude a box against nearer screen-space neighbours (the flat ground below the horizon); the rectangle's edges and middle go unchecked, which only ever misses an occlusion, never fakes one. Occluded only if **every** tap is strictly nearer than the box's nearest corner depth; a corner at or behind the near plane (`w <= 0`) is never occluded. The downsample chain stores exact 2x2 minima (no border dilation: with `textureLoad` there is no hardware quad straddling a block, and a dilated border would compound per level and let a texel's minimum pick up nearer geometry outside its block).
+
+Hysteresis keeps silhouette edges from flickering: a per-slot `u32` state buffer (`GpuScene::hiz_state_buffer`, GPU-written only) remembers whether the slot's previous test said occluded. The first occluded verdict keeps drawing; the second consecutive one zeroes the command (`scene_occluded` stat); any non-occluded verdict shows the slot again. Only camera `0` runs the test (`CullParams.hiz_mips != 0`); other cameras keep the plain frustum cull and never touch the state.
 
 ---
 
