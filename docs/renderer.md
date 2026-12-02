@@ -102,6 +102,7 @@ flowchart LR
 | **sky** | Procedural sky + clouds into HDR (skipped if no sky) |
 | **clear_hdr** | Solid clear when sky pass absent |
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
+| **transparent_sort** | Transparent stream ordering: the `r_transparent_sort` strategy assigns every transparent persistent geo its command position, back-to-front, per camera (skipped when the transparent run is empty) |
 | **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
 | **mesh** | Static mesh streams (one `multi_draw_indexed_indirect` per batch group) + skinned meshes, depth test |
 | **hiz_build** | HiZ depth pyramid of the primary camera's depth (fragment downsample passes; consumed by the next frame's `cull_compute`, see [Culling](#culling)) |
@@ -165,6 +166,18 @@ Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader,
 ### Skinned: small CPU test
 
 `build_snapshots` frustum- and layer-tests the (small) skinned draw list per camera into `visible_skinned` indices; the result is cached while the view and the draw-list fingerprint serial are unchanged. The GPU scene covers skinned slots in a later stage.
+
+### Transparent stream: back-to-front sort
+
+Transparency is ordered back-to-front per camera by a strategy selected in one place by the `r_transparent_sort` cvar (`cpu` default, `gpu`): `renderer/features/transparent.rs` owns a `TransparentSortStrategy` trait object — a dispatcher gathers the transparent geos of the frame's plan into items (geo, slot, group, plan position) and hands them to whichever strategy is active. Groups never interleave: a geo only takes a command position inside its own group's command range, so each `(shader, buffer)` group stays one `multi_draw_indexed_indirect`; water behind glass of another shader keeps the groups-in-shader-order behaviour.
+
+The depth key is the view-space distance of the slot's world AABB centre, farthest first; ties keep arena order on both strategies.
+
+**`cpu`** sorts the CPU mirror's items per group (stable sort) and uploads one `u32` per persistent geo — the command position inside the transparent run — into the camera ring slot's positions buffer with a single `write_buffer`.
+
+**`gpu`** encodes three compute stages (`shaders/gpu_scene/transparent_sort.wgsl`) before the camera's cull dispatch: a key build (`u64` packed as the WGSL `vec2<u32>` pair: transparent group rank in the top 16 bits, inverted top-16 bits of the distance quantum next, geo index last — the group bits keep one global bitonic network from interleaving groups), a bitonic network over the power-of-two padded run (one dispatch per `(k, j)` of the classic pass sequence, params addressed by dynamic offset), and a scatter writing `positions[geo] = sorted index`. The cull reads the positions buffer (binding 8) for its transparent stream instead of `geo.cmd_index`; the opaque stream is untouched.
+
+`r_speeds` 3 reports `transparent sort <mode> <geos> <ms>`; the inspector carries `render.transparent_sort_ms` / `render.transparent_sorted` / `cvars.r_transparent_sort`. The GPU path quantizes the distance key to its top 16 bits (HiZ-style), so near-equal distances can order differently than the CPU path; caps (group rank ≥ `0xFFFE`, run > 64 K geos) fall back to the plan order.
 
 ### HiZ occlusion (primary camera)
 
@@ -304,6 +317,7 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | `r_fullbright` / `r_lightmap` | Lighting debug modes |
 | `r_exposure`, `r_tonemap`, `r_bloom`, `r_grain` | Post FX |
 | `r_drawtransparent` | Skip the alpha-blended mesh stream (default on) |
+| `r_transparent_sort` | Transparent stream order: `cpu` = CPU depth sort of the scene mirror (default), `gpu` = compute bitonic sort (see [Culling](#culling)) |
 | `r_showalloc` | Mesh allocator visualization |
 | `r_drawentities` | Entity draw debug |
 

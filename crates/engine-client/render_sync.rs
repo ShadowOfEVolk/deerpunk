@@ -32,6 +32,11 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_sky_albedo([a, a, a]);
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
+    r.set_transparent_sort_mode(
+        cvar.get_string("r_transparent_sort")
+            .as_deref()
+            .unwrap_or("cpu"),
+    );
     r.set_draw_sky(cvar.get_bool_or("r_drawsky", true));
     r.set_draw_clouds(cvar.get_bool_or("r_drawclouds", true));
     deerpunk_engine_renderer::upload_log::set_enabled(cvar.get_usize_or("r_log_uploads", 0) != 0);

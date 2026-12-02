@@ -14,6 +14,11 @@ pub enum ForwardPass {
     Sky,
     ClearHdr,
     Sprites3d,
+    /// Transparent stream ordering: the active `r_transparent_sort` strategy
+    /// assigns every transparent persistent geo its command position for this
+    /// camera (CPU sort + upload, or the GPU key/bitonic/scatter passes).
+    /// Skipped when the plan has no transparent run.
+    TransparentSort,
     /// Compute cull: fills this camera's indirect command arena from the
     /// persistent scene (opaque stream, then transparent).
     CullCompute,
@@ -38,6 +43,7 @@ impl ForwardPass {
             ForwardPass::Sky => "sky",
             ForwardPass::ClearHdr => "clear_hdr",
             ForwardPass::Sprites3d => "sprites_3d",
+            ForwardPass::TransparentSort => "transparent_sort",
             ForwardPass::CullCompute => "cull_compute",
             ForwardPass::Mesh => "mesh",
             ForwardPass::HizBuild => "hiz_build",
@@ -53,11 +59,12 @@ impl ForwardPass {
 /// The forward frame (HDR → … → surface), in execution order. Static: every
 /// pass reads frame state through `FrameCtx`, so there is nothing to build or
 /// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 12] = [
+pub const FORWARD_PASSES: [ForwardPass; 13] = [
     ForwardPass::UploadPrep,
     ForwardPass::Sky,
     ForwardPass::ClearHdr,
     ForwardPass::Sprites3d,
+    ForwardPass::TransparentSort,
     ForwardPass::CullCompute,
     ForwardPass::Mesh,
     ForwardPass::HizBuild,

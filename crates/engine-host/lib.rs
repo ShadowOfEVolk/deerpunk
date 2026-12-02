@@ -1131,6 +1131,10 @@ impl Host {
                 p.scene_visible, p.scene_candidates, p.scene_occluded
             ));
             lines.push(format!(
+                "transparent sort {} {} geos {:.2} ms",
+                p.transparent_sort_mode, p.transparent_sorted, p.transparent_sort_ms
+            ));
+            lines.push(format!(
                 "uploads {} (cached {})  finish {:.2} submit {:.2} present {:.2}",
                 p.mesh_gpu_uploads,
                 p.mesh_gpu_cached,

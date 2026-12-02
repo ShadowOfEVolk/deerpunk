@@ -386,6 +386,11 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "mesh_index_count", p.mesh_index_count as f64);
     push_scalar(&mut scalars, "sprite_instances", p.sprite_instances);
     push_scalar(&mut scalars, "hud_instances", p.hud_instances);
+    push_scalar(
+        &mut scalars,
+        "particle_upload_bytes",
+        p.particle_upload_bytes as f64,
+    );
     push_scalar(&mut scalars, "terrain_draws", p.terrain_draws);
     push_scalar(&mut scalars, "point_lights", p.point_lights);
     push_scalar(&mut scalars, "debug_verts", p.debug_verts);
@@ -444,6 +449,8 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "scene_candidates", p.scene_candidates);
     push_scalar(&mut scalars, "scene_visible", p.scene_visible);
     push_scalar(&mut scalars, "scene_occluded", p.scene_occluded);
+    push_scalar(&mut scalars, "transparent_sort_ms", p.transparent_sort_ms);
+    push_scalar(&mut scalars, "transparent_sorted", p.transparent_sorted);
 
     let t = &p.tonemap_ui;
     push_scalar(&mut scalars, "tonemap_ui_chain_ms", t.chain_ms);

@@ -93,6 +93,12 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_transparent_sort",
+    "cpu",
+    "Transparent stream sort: cpu = CPU depth sort of the scene mirror, gpu = compute bitonic sort (back-to-front per group either way).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_drawui",
     "1",
     "Run and draw RmlUi (0=skip layout and the UI pass).",

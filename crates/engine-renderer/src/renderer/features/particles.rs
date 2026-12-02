@@ -1,5 +1,6 @@
-//! Native instanced particle pass: one static quad, one per-frame instance
-//! buffer, one instanced draw per texture range ([`GpuParticle`]).
+//! Native instanced particle pass: one static quad, one persistent instance
+//! arena with dirty-span uploads, one instanced draw per texture range
+//! ([`GpuParticle`]).
 //!
 //! The client sim packs the whole frame into
 //! [`RenderSnapshot::particles`](crate::snapshot::RenderSnapshot::particles);
@@ -78,7 +79,7 @@ impl Renderer {
             return;
         }
 
-        self.upload_particles(ctx.snapshot);
+        ctx.prof.particle_upload_bytes = self.sync_particles(ctx.snapshot);
         // Clone (Arc-cheap): releases the `&mut self` borrow for ensure_depth.
         let pipeline = self.ensure_particle_pipeline(ctx.hdr_format).clone();
         let depth_view =
@@ -118,7 +119,7 @@ impl Renderer {
         // Instance-step vertex data (slot 1): the pipeline requires it on
         // every draw; binding once here covers all ranges.
         ctx.draw_acc.note_vertex_buffer();
-        pass.set_vertex_buffer(1, self.particle_instance_buf.slice(..));
+        pass.set_vertex_buffer(1, self.particle_arena.buffer().slice(..));
         ctx.draw_acc.note_index_buffer();
         pass.set_index_buffer(self.particle_quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
 
@@ -130,50 +131,37 @@ impl Renderer {
             let Some(bg) = self.particle_texture_bg(&range.tex_uri) else {
                 continue;
             };
+            // Sync ran above, so every drawn range has its bucket in the
+            // arena; draws address the bucket at its stable offset.
+            let base = self
+                .particle_arena
+                .base(&range.tex_uri)
+                .expect("particle bucket missing after arena sync");
             if bound_uri.as_ref() != Some(&range.tex_uri) {
                 ctx.draw_acc.note_bind();
                 pass.set_bind_group(1, &bg, &[]);
                 bound_uri = Some(Arc::clone(&range.tex_uri));
             }
-            let lo = range.offset.min(frame.instances.len() as u32);
-            let hi = range
-                .offset
-                .saturating_add(range.len)
-                .min(frame.instances.len() as u32);
-            if hi > lo {
-                ctx.draw_acc.note_vertex_buffer();
-                // Instance-stepped vertex attributes use the RELATIVE instance
-                // index, so point slot 1 at the range start and draw from 0 —
-                // an `lo..hi` instance range alone would read the wrong slab.
-                let byte_lo = (lo as u64) * GPU_PARTICLE_STRIDE as u64;
-                let byte_hi = (hi as u64) * GPU_PARTICLE_STRIDE as u64;
-                pass.set_vertex_buffer(1, self.particle_instance_buf.slice(byte_lo..byte_hi));
-                ctx.draw_acc.note_draw_indexed(6 * (hi - lo));
-                pass.draw_indexed(0..6, 0, 0..(hi - lo));
-            }
+            ctx.draw_acc.note_vertex_buffer();
+            // Instance-stepped vertex attributes use the RELATIVE instance
+            // index, so point slot 1 at the bucket start and draw from 0 —
+            // an instance range alone would read the wrong slab.
+            let byte_lo = base as u64 * GPU_PARTICLE_STRIDE as u64;
+            let byte_hi = byte_lo + range.len as u64 * GPU_PARTICLE_STRIDE as u64;
+            pass.set_vertex_buffer(1, self.particle_arena.buffer().slice(byte_lo..byte_hi));
+            ctx.draw_acc.note_draw_indexed(6 * range.len);
+            pass.draw_indexed(0..6, 0, 0..range.len);
         }
 
         let _ = lap_ms(ctx.lap);
     }
 
-    /// One `write_buffer` per frame over the used instance bytes.
-    fn upload_particles(&mut self, snapshot: &RenderSnapshot) {
-        let instances = &snapshot.particles.instances;
-        let needed = instances.len();
-        if needed > self.particle_instance_cap {
-            // Grow ×2 from the current capacity (shrink-tolerant: never shrinks).
-            let mut cap = self.particle_instance_cap.max(PARTICLE_INSTANCES_INIT);
-            while cap < needed {
-                cap *= 2;
-            }
-            self.particle_instance_buf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("particle instances"),
-                size: (cap * GPU_PARTICLE_STRIDE as usize) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.particle_instance_cap = cap;
-        }
+    /// Camera uniform for this frame + dirty-span instance upload: the
+    /// arena keeps one contiguous bucket per texture at stable offsets, so
+    /// a texture whose packed bytes did not change uploads nothing and a
+    /// changed one uploads only its coalesced span(s). Returns the instance
+    /// bytes uploaded.
+    fn sync_particles(&mut self, snapshot: &RenderSnapshot) -> u64 {
         let view = MeshViewUniform {
             view_proj: snapshot.view_proj,
             camera_pos: snapshot.camera_pos,
@@ -182,11 +170,8 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.particle_view_buf, 0, bytemuck::bytes_of(&view));
-        self.gpu.queue.write_buffer(
-            &self.particle_instance_buf,
-            0,
-            bytemuck::cast_slice(instances),
-        );
+        self.particle_arena
+            .sync(&self.gpu.device, &self.gpu.queue, &snapshot.particles)
     }
 
     /// Bind group for a particle texture URI: the URI resolves to a mesh

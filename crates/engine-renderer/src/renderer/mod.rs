@@ -557,11 +557,10 @@ pub struct Renderer {
     map_bg: wgpu::BindGroup,
     map_texture: Option<(wgpu::Texture, u32, u32)>,
 
-    // Native particles: one static quad + one per-frame instance buffer.
+    // Native particles: one static quad + one persistent instance arena.
     particle_quad_vbuf: wgpu::Buffer,
     particle_quad_ibuf: wgpu::Buffer,
-    particle_instance_buf: wgpu::Buffer,
-    particle_instance_cap: usize,
+    particle_arena: features::particle_arena::ParticleArena,
     particle_view_buf: wgpu::Buffer,
     particle_view_bg_layout: wgpu::BindGroupLayout,
     particle_view_bg: wgpu::BindGroup,
@@ -635,6 +634,9 @@ pub struct Renderer {
     cull_groups: crate::renderer::features::gpu_cull::CommandGroups,
     /// GPU cull: compute pipeline + command arenas per camera ring slot.
     gpu_cull: crate::renderer::features::gpu_cull::GpuCull,
+    /// Transparent stream ordering: the `r_transparent_sort` strategy
+    /// dispatcher + per-frame item scratch (`renderer/features/transparent.rs`).
+    transparent_sort: crate::renderer::features::transparent::TransparentSort,
     /// `upload_prep` already ran for this frame (multi-camera).
     upload_prepped: bool,
     /// `r_drawtransparent` — alpha-blended mesh stream.
@@ -1255,15 +1257,10 @@ impl Renderer {
             contents: bytemuck::cast_slice(&features::particles::QUAD_INDICES),
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
         });
-        let particle_instance_cap = features::particles::PARTICLE_INSTANCES_INIT;
-        let particle_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("particle instances"),
-            size: (particle_instance_cap
-                * deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE as usize)
-                as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let particle_arena = features::particle_arena::ParticleArena::new(
+            device,
+            features::particles::PARTICLE_INSTANCES_INIT,
+        );
         let particle_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particle view"),
             size: std::mem::size_of::<MeshViewUniform>() as u64,
@@ -1303,7 +1300,7 @@ impl Renderer {
         post_chain.set_sources(shaders.post_fx.clone());
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
-
+        let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         Self {
             gpu,
             frame_meshes: std::ptr::null(),
@@ -1363,8 +1360,7 @@ impl Renderer {
 
             particle_quad_vbuf,
             particle_quad_ibuf,
-            particle_instance_buf,
-            particle_instance_cap,
+            particle_arena,
             particle_view_buf,
             particle_view_bg_layout,
             particle_view_bg,
@@ -1405,6 +1401,7 @@ impl Renderer {
             scene_upload_stats: SceneUploadStats::default(),
             cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
             gpu_cull,
+            transparent_sort,
             hiz,
             upload_prepped: false,
             draw_transparent: true,

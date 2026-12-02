@@ -155,6 +155,11 @@ struct CullParams {
 /// Per-slot hysteresis state: 1 = the slot's previous HiZ test said
 /// occluded. GPU-written only (see `GpuScene::hiz_state_buffer`).
 @group(0) @binding(7) var<storage, read_write> hiz_state: array<atomic<u32>>;
+/// Transparent command positions, one `u32` per persistent geo (see
+/// `renderer/features/transparent.rs`): the position inside the transparent
+/// run the active sort strategy assigned this frame. The opaque stream
+/// never reads it (`params.stream == 0` keeps `geo.cmd_index`).
+@group(0) @binding(8) var<storage, read> positions: array<u32>;
 
 /// Camera-relative clip position, the engine's `mesh_clip_from_world`.
 fn clip_corner(corner: vec3<f32>) -> vec4<f32> {
@@ -348,7 +353,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         && (obj.layer_mask & params.layer_mask) != 0u
         && aabb_in_frustum(obj.bounds_min, obj.bounds_max)
         && cardinal_face_visible(geo.face, obj.bounds_min, obj.bounds_max);
-    let cmd = params.group_base + geo.cmd_index;
+    // The transparent stream's order comes from the sort (binding 8); the
+    // opaque stream keeps the plan's arena order.
+    let cmd_pos = select(geo.cmd_index, positions[geo_index], params.stream == 1u);
+    let cmd = params.group_base + cmd_pos;
     if (!visible) {
         arena[cmd] = DrawIndexedIndirectArgs(0u, 0u, 0u, 0, 0u);
         return;

@@ -219,8 +219,19 @@ pub struct RenderFrameProfile {
     /// Candidates the HiZ hysteresis dropped (second consecutive occluded
     /// frame; the first one still draws). Part of `GpuCull::last_stats`.
     pub scene_occluded: u32,
+    /// Transparent sort CPU time this frame (whichever `r_transparent_sort`
+    /// strategy ran: gather + CPU sort/upload encode or GPU pass encode), ms.
+    pub transparent_sort_ms: f32,
+    /// Transparent persistent geos the strategy ordered (identical across
+    /// cameras; `0` when the transparent run is empty or skipped).
+    pub transparent_sorted: u32,
+    /// Active strategy name (`cpu` / `gpu`) for the `r_speeds` line.
+    pub transparent_sort_mode: &'static str,
     pub sprite_instances: u32,
     pub hud_instances: u32,
+    /// Instance bytes the particle arena uploaded this frame (0 = nothing
+    /// dirty in the packed payload).
+    pub particle_upload_bytes: u64,
     pub terrain_draws: u32,
     pub point_lights: u32,
     pub debug_verts: u32,

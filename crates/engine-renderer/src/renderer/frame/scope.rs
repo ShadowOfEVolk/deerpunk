@@ -25,6 +25,9 @@ pub fn node_enabled(pass: ForwardPass, phase: Phase) -> bool {
             // and sky did not run. The executor re-checks sky availability.
             ForwardPass::ClearHdr => true,
             ForwardPass::Sprites3d => pass_mask & cam_pass::SPRITES_3D != 0,
+            // The transparent sort only reorders the mesh pass's transparent
+            // stream (the executor skips it when the run is empty).
+            ForwardPass::TransparentSort => pass_mask & cam_pass::MESH != 0,
             // The GPU cull feeds only the mesh passes.
             ForwardPass::CullCompute => pass_mask & cam_pass::MESH != 0,
             ForwardPass::Mesh => pass_mask & cam_pass::MESH != 0,

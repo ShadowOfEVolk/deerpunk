@@ -279,6 +279,11 @@ pub struct CullArena {
     buffer: wgpu::Buffer,
     /// Command capacity of `buffer`.
     commands: u32,
+    /// One `u32` per persistent geo: the transparent command position the
+    /// active sort strategy wrote for this (camera, ring) slot (see
+    /// `renderer/features/transparent.rs`). The cull reads it for the
+    /// transparent stream; opaque commands keep `geo.cmd_index`.
+    positions: wgpu::Buffer,
     /// Base command index per stream run (one `u32` per group run).
     group_bases: wgpu::Buffer,
     /// `atomic<u32> x3` counters: candidates, visible, hiz-occluded. Zeroed
@@ -408,6 +413,21 @@ impl CullPipelines {
                     },
                     count: None,
                 },
+                // 8 transparent command positions, one `u32` per persistent
+                // geo (see `renderer/features/transparent.rs`); the opaque
+                // stream never reads it
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(
+                            wgpu::BufferSize::new(4).expect("non-zero binding size"),
+                        ),
+                    },
+                    count: None,
+                },
                 // 6 params (uniform)
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
@@ -502,6 +522,10 @@ impl CullPipelines {
                     binding: 7,
                     resource: hiz_state.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: arena.positions.as_entire_binding(),
+                },
             ],
         });
         self.bind_groups.insert(key, bind_group.clone());
@@ -555,6 +579,7 @@ impl GpuCull {
                 CullArena {
                     buffer: Self::create_arena_buffer(device, MIN_ARENA_COMMANDS),
                     commands: MIN_ARENA_COMMANDS,
+                    positions: Self::create_positions_buffer(device, MIN_ARENA_COMMANDS),
                     group_bases: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_group_bases"),
                         size: 8,
@@ -624,6 +649,18 @@ impl GpuCull {
         })
     }
 
+    /// Transparent command positions, one `u32` per persistent geo; written
+    /// by the active sort strategy (CPU `write_buffer` or GPU scatter), read
+    /// by the cull's transparent stream.
+    fn create_positions_buffer(device: &wgpu::Device, commands: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_scene_cull_positions"),
+            size: u64::from(commands) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    }
+
     /// Indirect command buffer of an arena slot; the mesh pass draws from it.
     pub fn arena_buffer(&self, ring_index: usize) -> &wgpu::Buffer {
         &self.arenas[ring_index].buffer
@@ -632,6 +669,25 @@ impl GpuCull {
     /// Command capacity of an arena slot.
     pub fn arena_commands(&self, ring_index: usize) -> u32 {
         self.arenas[ring_index].commands
+    }
+
+    /// Version of an arena slot's buffers (bumped on recreation); part of the
+    /// transparent sort's bind group cache keys.
+    pub(crate) fn arena_generation(&self, ring_index: usize) -> u64 {
+        self.arenas[ring_index].generation
+    }
+
+    /// Transparent command positions of an arena slot (see
+    /// `renderer/features/transparent.rs`).
+    pub(crate) fn positions_buffer(&self, ring_index: usize) -> &wgpu::Buffer {
+        &self.arenas[ring_index].positions
+    }
+
+    /// Grow an arena slot to fit `commands` before anything writes its side
+    /// buffers; the transparent sort runs before the cull encode, which
+    /// would otherwise be the first to size the slot.
+    pub(crate) fn ensure_slot(&mut self, ring_index: usize, commands: u32) {
+        self.ensure_arena(ring_index, commands);
     }
 
     /// Record the cull of one stream run: fill `group_bases` and `params` for
@@ -732,6 +788,7 @@ impl GpuCull {
         }
         let commands = commands.max(MIN_ARENA_COMMANDS).next_power_of_two();
         arena.buffer = Self::create_arena_buffer(&self.device, commands);
+        arena.positions = Self::create_positions_buffer(&self.device, commands);
         arena.commands = commands;
         let old_generation = arena.generation;
         self.arena_generation += 1;
