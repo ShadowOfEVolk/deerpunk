@@ -182,6 +182,11 @@ impl Renderer {
     /// was submitted (immediate submit in `finish_surface_encoder` or the
     /// deferred pipelined submit in `finish_deferred_surface_submit`).
     pub(crate) fn queue_capture_readback_after_submit(&mut self) {
+        // Runs every frame: a copy that was just submitted maps now; a mapping
+        // already in flight stays for `process_capture_readback`.
+        if !matches!(self.capture.phase, Some(CapturePhase::Copied { .. })) {
+            return;
+        }
         let Some(CapturePhase::Copied {
             buffer,
             width,
@@ -189,7 +194,7 @@ impl Renderer {
             swizzle,
         }) = self.capture.phase.take()
         else {
-            return;
+            unreachable!("checked above");
         };
         let (tx, rx) = mpsc::channel();
         buffer
