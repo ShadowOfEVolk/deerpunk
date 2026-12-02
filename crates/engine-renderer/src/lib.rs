@@ -11,7 +11,6 @@ mod frustum;
 pub mod gamelib_profile;
 pub mod gpu;
 pub mod gpu_scene;
-pub mod prepare;
 pub mod renderer;
 pub use renderer::frame;
 pub mod host_ui;
@@ -90,7 +89,6 @@ pub use mesh_allocator::{
     SKINNED_MESH_VERTEX_SIZE,
 };
 pub use mesh_gpu_pool::MeshGpuPool;
-pub use prepare::{run_prepare_systems, PrepareDrawList};
 pub use render_profile::{
     FrameDrawAccum, FrameSpeedsHud, GraphNodeTiming, MeshEncodeStats, MeshShaderBin,
     RenderFrameProfile, SceneExtractGpuStats,

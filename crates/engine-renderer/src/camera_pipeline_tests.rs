@@ -273,7 +273,7 @@ fn slot_cull_cache_keys_on_scene_epoch() {
 #[test]
 fn transient_slots_are_culled_like_persistent_ones() {
     let (scene, mut gpu) = test_scene_two_cameras();
-    // Simulate this frame's prepare-system submit: a transient slot on the
+    // Simulate a game-side per-frame submit: a transient slot on the
     // world layer, in front of the camera, plus one behind it (the camera at
     // y = -20 looks toward +y).
     let front = gpu

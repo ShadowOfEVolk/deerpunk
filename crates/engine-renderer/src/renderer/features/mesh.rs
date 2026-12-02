@@ -142,20 +142,30 @@ fn static_mesh_pipeline_key(shaders: &ShaderRegistry, shader_id: u32) -> MeshPip
     (shader_id, transparent)
 }
 
-/// One indirect command from a resolved scene geo (`first_instance` = slot).
-fn push_geo_indirect_cmd(
+/// Push `draw` as one indirect command (`first_instance` = its slot); returns
+/// the index count it draws.
+fn push_indirect_cmd(
     scratch: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>,
-    slot: SceneSlot,
-    gpu: &SceneGeoGpu,
+    draw: &MergedDraw,
 ) -> u32 {
     scratch.push(wgpu::util::DrawIndexedIndirectArgs {
-        index_count: gpu.index_count,
+        index_count: draw.count,
         instance_count: 1,
-        first_index: gpu.first_index,
-        base_vertex: gpu.base_vertex,
-        first_instance: slot,
+        first_index: draw.first_index,
+        base_vertex: draw.base_vertex,
+        first_instance: draw.instance,
     });
-    gpu.index_count
+    draw.count
+}
+
+/// Append `gpu` of `slot` to `draws`, or to the last draw when it is its
+/// neighbour: consecutive face ranges of one slot in one index buffer cost
+/// more as separate draws than the indices between them.
+fn push_merged(draws: &mut Vec<MergedDraw>, slot: SceneSlot, gpu: &SceneGeoGpu) {
+    match draws.last_mut() {
+        Some(last) if last.continues(slot, gpu) => last.extend(gpu),
+        _ => draws.push(MergedDraw::start(slot, gpu)),
+    }
 }
 
 /// Draw order inside the static pass: by shader, then material row.
@@ -229,15 +239,42 @@ fn run_static_batch_plan<'a>(
     (order, groups, for_slot)
 }
 
-/// One resolved geo of a non-MDI batch group or single slot draw: pool-absolute
-/// index range, bound as a whole pool buffer (`buffer_id` switches the bind).
-pub(in crate::renderer) struct FallbackBatchDraw {
+/// One draw of the static pass: a pool-absolute index range of one scene slot,
+/// bound as a whole pool buffer (`buffer_id` switches the bind). Neighbouring
+/// index ranges of a slot (its cardinal faces) are one draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::renderer) struct MergedDraw {
     /// Scene slot, passed through as the instance id.
     instance: SceneSlot,
     buffer_id: u32,
     first_index: u32,
     base_vertex: i32,
     count: u32,
+}
+
+impl MergedDraw {
+    fn start(slot: SceneSlot, gpu: &SceneGeoGpu) -> Self {
+        Self {
+            instance: slot,
+            buffer_id: gpu.buffer_id,
+            first_index: gpu.first_index,
+            base_vertex: gpu.base_vertex,
+            count: gpu.index_count,
+        }
+    }
+
+    /// `gpu` of `slot` starts exactly where this draw ends, in the same buffer
+    /// with the same base vertex.
+    fn continues(&self, slot: SceneSlot, gpu: &SceneGeoGpu) -> bool {
+        self.instance == slot
+            && self.buffer_id == gpu.buffer_id
+            && self.base_vertex == gpu.base_vertex
+            && self.first_index + self.count == gpu.first_index
+    }
+
+    fn extend(&mut self, gpu: &SceneGeoGpu) {
+        self.count += gpu.index_count;
+    }
 }
 
 fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> wgpu::LoadOp<f32> {
@@ -673,9 +710,13 @@ impl Renderer {
                 }
                 let scratch_start = cmds.len();
                 let mut seg_indices = 0u32;
+                let merged = &mut self.merged_draws_scratch;
+                merged.clear();
                 for &(_, slot, gi) in &by_buffer[run_start..run_end] {
-                    let gpu = &scene.geos(slot)[gi as usize].gpu;
-                    seg_indices += push_geo_indirect_cmd(cmds, slot, gpu);
+                    push_merged(merged, slot, &scene.geos(slot)[gi as usize].gpu);
+                }
+                for draw in merged.iter() {
+                    seg_indices += push_indirect_cmd(cmds, draw);
                 }
                 let cmd_count = cmds.len() - scratch_start;
                 if cmd_count > 0 {
@@ -774,13 +815,7 @@ impl Renderer {
                 {
                     continue;
                 }
-                batch.push(FallbackBatchDraw {
-                    instance: slot,
-                    buffer_id: gpu.buffer_id,
-                    first_index: gpu.first_index,
-                    base_vertex: gpu.base_vertex,
-                    count: gpu.index_count,
-                });
+                push_merged(&mut batch, slot, gpu);
             }
         }
         batch.sort_by_key(|entry| entry.buffer_id);
@@ -841,31 +876,35 @@ impl Renderer {
         self.bind_static_state(ctx, pass, shader_id, last_pipeline, globals_bound);
         let mut draws = 0u32;
         let mut tris = 0u64;
-        // 0 is the reserved invalid buffer id, so the first draw always binds.
-        let mut bound_buffer = 0u32;
+        let camera_pos = ctx.snapshot.camera_pos;
+        let merged = &mut self.merged_draws_scratch;
+        merged.clear();
         for geo in self.scene.geos(slot) {
             let gpu = &geo.gpu;
-            if gpu.index_count == 0
-                || !cardinal_face_visible(&bounds, gpu.face, ctx.snapshot.camera_pos)
-            {
+            if gpu.index_count == 0 || !cardinal_face_visible(&bounds, gpu.face, camera_pos) {
                 continue;
             }
-            if bound_buffer != gpu.buffer_id {
+            push_merged(merged, slot, gpu);
+        }
+        // 0 is the reserved invalid buffer id, so the first draw always binds.
+        let mut bound_buffer = 0u32;
+        for draw in merged.iter() {
+            if bound_buffer != draw.buffer_id {
                 ctx.draw_acc.note_vertex_buffer();
-                pass.set_vertex_buffer(0, self.mesh_pool.vertex_buffer(gpu.buffer_id).slice(..));
+                pass.set_vertex_buffer(0, self.mesh_pool.vertex_buffer(draw.buffer_id).slice(..));
                 ctx.draw_acc.note_index_buffer();
                 pass.set_index_buffer(
-                    self.mesh_pool.index_buffer(gpu.buffer_id).slice(..),
+                    self.mesh_pool.index_buffer(draw.buffer_id).slice(..),
                     wgpu::IndexFormat::Uint32,
                 );
-                bound_buffer = gpu.buffer_id;
+                bound_buffer = draw.buffer_id;
             }
-            let indices = gpu.first_index..gpu.first_index + gpu.index_count;
-            pass.draw_indexed(indices, gpu.base_vertex, slot..slot + 1);
-            ctx.draw_acc.note_draw_indexed(gpu.index_count);
-            ctx.prof.mesh_index_count += gpu.index_count as u64;
+            let indices = draw.first_index..draw.first_index + draw.count;
+            pass.draw_indexed(indices, draw.base_vertex, slot..slot + 1);
+            ctx.draw_acc.note_draw_indexed(draw.count);
+            ctx.prof.mesh_index_count += draw.count as u64;
             draws += 1;
-            tris += gpu.index_count as u64;
+            tris += draw.count as u64;
         }
         stats.record(ctx, shader_id, draws, tris, false);
     }
@@ -1746,47 +1785,62 @@ impl Renderer {
 
 #[cfg(test)]
 mod batch_tests {
-    use super::{cell_contains, extend_visibility_cell, push_geo_indirect_cmd};
+    use super::{
+        cell_contains, extend_visibility_cell, push_indirect_cmd, push_merged, MergedDraw,
+    };
     use crate::aabb::Aabb;
     use crate::gpu_scene::SceneGeoGpu;
     use crate::renderer::features::mesh::MdiVisibilityCell;
+    use bytemuck::Zeroable;
     use glam::Vec3;
 
     fn bounds(min: [f32; 3], max: [f32; 3]) -> Aabb {
         Aabb::from_min_max(Vec3::from_array(min), Vec3::from_array(max))
     }
 
+    /// Face ranges of one slot that touch in the index buffer are one draw; a
+    /// gap, another buffer or another slot starts a new one.
     #[test]
-    fn indirect_commands_keep_each_geos_gpu_range() {
-        let mut scratch = Vec::new();
-        let geo_a = SceneGeoGpu {
-            first_index: 200,
-            index_count: 12,
+    fn merged_draws_join_neighbours_of_one_slot() {
+        let geo = |buffer_id: u32, first_index: u32, index_count: u32| SceneGeoGpu {
+            buffer_id,
+            first_index,
+            index_count,
             base_vertex: 100,
-            buffer_id: 1,
-            batch_key: 7,
-            face: 0,
-            _pad: [0; 2],
+            ..SceneGeoGpu::zeroed()
         };
-        let geo_b = SceneGeoGpu {
-            first_index: 806,
-            index_count: 30,
-            base_vertex: 400,
-            buffer_id: 1,
-            batch_key: 7,
-            face: 0,
-            _pad: [0; 2],
+        let draw = |instance, buffer_id, first_index, count| MergedDraw {
+            instance,
+            buffer_id,
+            first_index,
+            base_vertex: 100,
+            count,
         };
-        assert_eq!(push_geo_indirect_cmd(&mut scratch, 3, &geo_a), 12);
-        assert_eq!(push_geo_indirect_cmd(&mut scratch, 9, &geo_b), 30);
-        assert_eq!(scratch.len(), 2);
+        let mut draws = Vec::new();
+        push_merged(&mut draws, 3, &geo(1, 200, 12));
+        push_merged(&mut draws, 3, &geo(1, 212, 30));
+        push_merged(&mut draws, 3, &geo(1, 300, 8)); // gap
+        push_merged(&mut draws, 3, &geo(2, 308, 8)); // other buffer
+        push_merged(&mut draws, 9, &geo(2, 316, 5)); // other slot
+        assert_eq!(
+            draws,
+            vec![
+                draw(3, 1, 200, 42),
+                draw(3, 1, 300, 8),
+                draw(3, 2, 308, 8),
+                draw(9, 2, 316, 5)
+            ]
+        );
+
+        // Each merged draw is one indirect command carrying its slot.
+        let mut scratch = Vec::new();
+        assert_eq!(push_indirect_cmd(&mut scratch, &draws[0]), 42);
+        assert_eq!(push_indirect_cmd(&mut scratch, &draws[3]), 5);
         assert_eq!(scratch[0].base_vertex, 100);
         assert_eq!(scratch[0].first_index, 200);
-        assert_eq!(scratch[0].index_count, 12);
+        assert_eq!(scratch[0].index_count, 42);
         assert_eq!(scratch[0].first_instance, 3);
-        assert_eq!(scratch[1].base_vertex, 400);
-        assert_eq!(scratch[1].first_index, 806);
-        assert_eq!(scratch[1].index_count, 30);
+        assert_eq!(scratch[1].first_index, 316);
         assert_eq!(scratch[1].first_instance, 9);
     }
 

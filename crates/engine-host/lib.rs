@@ -1610,7 +1610,7 @@ impl Host {
 
             let view_ent = self.client_engine.as_mut().unwrap().rep.view_entity();
             let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
-            let mut scene = {
+            let scene = {
                 let _g = system_profiler::scope("frame.extract");
                 let extract_start = std::time::Instant::now();
                 let client = self.client_engine.as_mut().unwrap();
@@ -1628,7 +1628,6 @@ impl Host {
             };
             if let Some(client) = self.client_engine.as_mut() {
                 let _g = system_profiler::scope("frame.prepare");
-                client.run_prepare(&mut scene);
                 client.world.run_stage("renderer.prepare", dt);
             }
 

@@ -205,7 +205,7 @@ User messages are the usual way to send game-specific payloads (inventory, chunk
 | `remove` | Drop a slot; its id is reused by later inserts |
 | `epoch` | Scene clear epoch; drop cached slot ids when it changes |
 
-Record layout: `crates/engine-common/scene_submit.rs` (`SceneSubmit`, `SceneSubmitBin`). Unlike `v1:client` submits, slots are persistent: slots with a non-zero `entity` are dropped by the engine when that client-world entity is destroyed, slots with `entity == 0` stay until the submitter removes them.
+Record layout: `crates/engine-common/scene_submit.rs` (`SceneSubmit`, `SceneSubmitBin`). Slots are persistent: slots with a non-zero `entity` are dropped by the engine when that client-world entity is destroyed, slots with `entity == 0` stay until the submitter removes them.
 
 **Safe wrapper:** `crates/engine-api/src/scene.rs`
 

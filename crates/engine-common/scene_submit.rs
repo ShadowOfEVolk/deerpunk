@@ -1,8 +1,7 @@
 //! C layout for the `v1:scene` namespace: persistent scene objects. One
 //! [`SceneSubmit`] is one scene slot — shared transform and material, its
-//! `bins` are the index ranges the slot draws. Unlike the per-frame
-//! [`crate::mesh_submit`] records, the engine keeps the slot until it is
-//! removed or its entity dies.
+//! `bins` are the index ranges the slot draws. The engine keeps the slot
+//! until it is removed or its entity dies.
 
 /// Id of a persistent scene slot. Stable until removed; a removed id is handed
 /// out again by later inserts.

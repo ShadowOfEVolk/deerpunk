@@ -644,8 +644,10 @@ pub struct Renderer {
     /// `(buffer_id, slot, geo index)` triples grouped by GPU buffer while
     /// building one MDI batch.
     mdi_by_buffer: Vec<(u32, crate::gpu_scene::SceneSlot, u32)>,
-    /// Reused resolved-geo list for the non-MDI batch fallback encode.
-    mesh_batch_draws: Vec<features::mesh::FallbackBatchDraw>,
+    /// Reused draw list for the non-MDI batch fallback encode.
+    mesh_batch_draws: Vec<features::mesh::MergedDraw>,
+    /// Reused merged draw list of one MDI run split or single slot.
+    merged_draws_scratch: Vec<features::mesh::MergedDraw>,
     /// `mesh_shader_supports_draw_slot` per shader. WGSL is not scanned again.
     mdi_shader_ok: HashMap<u32, bool>,
     mesh_occlusion: crate::occlusion::MeshOcclusion,
@@ -1442,6 +1444,7 @@ impl Renderer {
             mesh_indirect_cmd_scratch: Vec::new(),
             mdi_by_buffer: Vec::new(),
             mesh_batch_draws: Vec::new(),
+            merged_draws_scratch: Vec::new(),
             mdi_shader_ok: HashMap::new(),
             mesh_occlusion: crate::occlusion::MeshOcclusion::new(),
             mesh_draw_batching: true,

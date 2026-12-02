@@ -26,7 +26,6 @@ pub mod events;
 pub mod frame;
 pub mod loader_queue;
 pub mod material;
-pub mod mesh_submit;
 pub mod particle_gpu;
 pub mod scene_submit;
 pub use deerpunk_physics as physics;

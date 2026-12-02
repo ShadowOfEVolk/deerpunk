@@ -114,10 +114,6 @@ pub struct ClientEngine {
     audio_volume: f32,
     /// Accumulated client time (seconds) for postfx / animated shaders.
     time: f32,
-    prepare_systems:
-        Vec<Box<dyn for<'a> FnMut(&mut deerpunk_engine_renderer::PrepareDrawList<'a>) + Send>>,
-    /// `projection * view` of the first extracted camera. Used by `vis_planes`.
-    prepare_view_proj: Option<glam::Mat4>,
     /// Host/game fills each frame; copied into [`RenderSnapshot::debug_draw`].
     pending_debug_draw: DebugDraw,
     /// Shader registry — loaded .wgsl variants, cached by (path, defines).
@@ -217,8 +213,6 @@ impl ClientEngine {
             audio_world_scene_hook: None,
             audio_volume: 1.0,
             time: 0.0,
-            prepare_systems: Vec::new(),
-            prepare_view_proj: None,
             pending_debug_draw: DebugDraw::new(),
             shader_registry,
             material_store,
@@ -1102,8 +1096,6 @@ impl ClientEngine {
         self.renderer.scene.begin_frame();
         self.sweep_dead_scene_slots();
         self.renderer.bind_mesh_registry(meshes);
-        let aspect = deerpunk_engine_common::frame::frame_width() as f32
-            / deerpunk_engine_common::frame::frame_height().max(1) as f32;
         if let Some(ext) = self.extractor.as_ref() {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.sync_world");
             let sync_start = std::time::Instant::now();
@@ -1148,247 +1140,13 @@ impl ClientEngine {
         }
         extract_gpu.post_ms = post_start.elapsed().as_secs_f32() * 1000.0;
         self.renderer.note_extract_gpu_stats(extract_gpu);
-        self.prepare_view_proj = scene
-            .cameras
-            .first()
-            .map(|c| c.projection_matrix(aspect) * c.view_matrix());
         scene
     }
 
-    /// Write the six clip planes of the extracted camera. `false` when there is no camera.
-    pub fn write_vis_planes(&self, out: &mut [f32; 24]) -> bool {
-        let Some(view_proj) = self.prepare_view_proj else {
-            return false;
-        };
-        let r0 = view_proj.row(0);
-        let r1 = view_proj.row(1);
-        let r2 = view_proj.row(2);
-        let r3 = view_proj.row(3);
-        let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 + r2, r3 - r2];
-        for (i, plane) in planes.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&plane.to_array());
-        }
-        true
-    }
-
-    /// Register a system that runs after extract and before camera snapshots.
-    ///
-    /// [`PrepareDrawList::push_mesh`] pushes a transient scene slot; those slots
-    /// join the mesh pass groups like extracted ones.
-    pub fn add_prepare_system<F>(&mut self, system: F)
-    where
-        F: for<'a> FnMut(&mut deerpunk_engine_renderer::PrepareDrawList<'a>) + Send + 'static,
-    {
-        self.prepare_systems.push(Box::new(system));
-    }
-
-    /// Run registered prepare systems after extract and before camera snapshots.
-    ///
-    /// [`PrepareDrawList::push_mesh`] pushes a transient scene slot per draw;
-    /// those slots join the mesh pass groups like extracted ones.
-    pub fn run_prepare(&mut self, scene: &mut deerpunk_engine_renderer::RenderScene) {
-        let Self {
-            renderer,
-            prepare_systems,
-            ..
-        } = self;
-        deerpunk_engine_renderer::run_prepare_systems(scene, &mut renderer.scene, prepare_systems);
-    }
-
-    /// Queue one static mesh as transient scene slots: one per index span.
-    /// Position / rotation (xyzw) / scale are world TRS. `batchable` so the
-    /// span joins its shader's multi-draw group.
-    pub fn submit_mesh(
-        &mut self,
-        meshes: &deerpunk_engine_common::resource::MeshRegistry,
-        entity: u64,
-        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
-        material: deerpunk_engine_common::material::MaterialHandle,
-        uniform_aux: u32,
-        layer_mask: u32,
-        position: [f32; 3],
-        rotation: [f32; 4],
-        scale: [f32; 3],
-        first_index: u32,
-        index_count: u32,
-        face: u8,
-    ) -> bool {
-        // No per-call zone — callers submit per entity inside one loop; see [`Self::submit`].
-        if !mesh.is_valid() || layer_mask == 0 || index_count == 0 {
-            return false;
-        }
-        let Some(cpu) = meshes.get(mesh) else {
-            return false;
-        };
-        let Some(entry) = self.material_store.get(material) else {
-            return false;
-        };
-        if entry.shader == 0 {
-            return false;
-        }
-        let shader_id = entry.shader;
-        let material_id = self.material_store.resolve_gpu(
-            material,
-            &mut self.renderer.material_allocator,
-            &self.renderer.gpu.device,
-            &self.renderer.gpu.queue,
-        );
-        self.push_transient_bins(
-            entity,
-            mesh,
-            layer_mask,
-            uniform_aux,
-            material_id,
-            shader_id,
-            position,
-            rotation,
-            scale,
-            cpu.bounds_min,
-            cpu.bounds_max,
-            false,
-            std::iter::once((first_index, index_count, face)),
-        )
-    }
-
-    /// Queue every binset in `desc`. Matrix once; bounds only when `mesh` changes.
-    ///
-    /// No zone here: callers submit per entity inside one loop, so per-item spans
-    /// are profiler spam. The loop itself carries the aggregate span (e.g. the
-    /// game's `cl/render/chunk_submit`).
-    pub fn submit(
-        &mut self,
-        meshes: &deerpunk_engine_common::resource::MeshRegistry,
-        desc: &deerpunk_engine_common::mesh_submit::MeshSubmit,
-    ) -> bool {
-        if desc.layer_mask == 0
-            || desc.binset_count == 0
-            || desc.binsets.is_null()
-            || desc.bins.is_null()
-        {
-            return false;
-        }
-        let binsets =
-            unsafe { std::slice::from_raw_parts(desc.binsets, desc.binset_count as usize) };
-        let bins = unsafe { std::slice::from_raw_parts(desc.bins, desc.bin_count as usize) };
-        let position = desc.position;
-        let rotation = desc.rotation;
-        let scale = desc.scale;
-        let mut any = false;
-        let mut cached_mesh = deerpunk_engine_common::resource::mesh_handle::MeshHandle::INVALID;
-        let mut bounds_min = [0.0f32; 3];
-        let mut bounds_max = [0.0f32; 3];
-        for set in binsets {
-            if set.bin_count == 0 || set.material == 0 {
-                continue;
-            }
-            let start = set.bin_start as usize;
-            let end = start.saturating_add(set.bin_count as usize);
-            if end > bins.len() {
-                continue;
-            }
-            let mesh = deerpunk_engine_common::resource::mesh_handle::MeshHandle(set.mesh as usize);
-            if mesh != cached_mesh {
-                let Some(cpu) = meshes.get(mesh) else {
-                    continue;
-                };
-                bounds_min = cpu.bounds_min;
-                bounds_max = cpu.bounds_max;
-                cached_mesh = mesh;
-            }
-            let material = deerpunk_engine_common::material::MaterialHandle(set.material);
-            let Some(entry) = self.material_store.get(material) else {
-                continue;
-            };
-            if entry.shader == 0 {
-                continue;
-            }
-            let shader_id = entry.shader;
-            let material_id = self.material_store.resolve_gpu(
-                material,
-                &mut self.renderer.material_allocator,
-                &self.renderer.gpu.device,
-                &self.renderer.gpu.queue,
-            );
-            let pushed = self.push_transient_bins(
-                desc.entity,
-                mesh,
-                desc.layer_mask,
-                set.uniform_aux,
-                material_id,
-                shader_id,
-                position,
-                rotation,
-                scale,
-                bounds_min,
-                bounds_max,
-                desc.skip_vis != 0,
-                bins[start..end]
-                    .iter()
-                    .map(|b| (b.first_index, b.index_count, b.face))
-                    .filter(|(_, count, _)| *count != 0),
-            );
-            any |= pushed;
-        }
-        any
-    }
-
-    /// Same as [`Self::submit_mesh`] for many index spans of one mesh.
-    /// Lookup, GPU material, model matrix, and world bounds run once.
-    /// No per-call zone — see [`Self::submit`].
-    pub fn submit_mesh_ranges(
-        &mut self,
-        meshes: &deerpunk_engine_common::resource::MeshRegistry,
-        entity: u64,
-        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
-        material: deerpunk_engine_common::material::MaterialHandle,
-        uniform_aux: u32,
-        layer_mask: u32,
-        position: [f32; 3],
-        rotation: [f32; 4],
-        scale: [f32; 3],
-        ranges: impl Iterator<Item = (u32, u32, u8)>,
-    ) -> bool {
-        if !mesh.is_valid() || layer_mask == 0 {
-            return false;
-        }
-        let Some(cpu) = meshes.get(mesh) else {
-            return false;
-        };
-        let Some(entry) = self.material_store.get(material) else {
-            return false;
-        };
-        if entry.shader == 0 {
-            return false;
-        }
-        let shader_id = entry.shader;
-        let material_id = self.material_store.resolve_gpu(
-            material,
-            &mut self.renderer.material_allocator,
-            &self.renderer.gpu.device,
-            &self.renderer.gpu.queue,
-        );
-        self.push_transient_bins(
-            entity,
-            mesh,
-            layer_mask,
-            uniform_aux,
-            material_id,
-            shader_id,
-            position,
-            rotation,
-            scale,
-            cpu.bounds_min,
-            cpu.bounds_max,
-            false,
-            ranges.filter(|(_, count, _)| *count != 0),
-        )
-    }
-
-    /// Insert one persistent scene slot from an FFI record. Unlike the
-    /// transient submits above, the slot stays until [`Self::scene_remove`] or
-    /// until its entity is destroyed ([`Self::sweep_dead_scene_slots`]).
-    /// Bounds are world-space and taken as-is; `bin_count == 0` draws the
-    /// whole mesh, face 0.
+    /// Insert one persistent scene slot from an FFI record. The slot stays
+    /// until [`Self::scene_remove`] or until its entity is destroyed
+    /// ([`Self::sweep_dead_scene_slots`]). Bounds are world-space and taken
+    /// as-is; `bin_count == 0` draws the whole mesh, face 0.
     pub fn scene_insert(
         &mut self,
         meshes: &deerpunk_engine_common::resource::MeshRegistry,
@@ -1541,75 +1299,6 @@ impl ClientEngine {
         for &slot in &self.dead_scene_slots {
             self.renderer.scene.remove(slot);
         }
-    }
-
-    /// Push one transient scene slot per index span. The slot lives until the
-    /// next frame's `scene.begin_frame()`; its `first_instance` is the slot id.
-    /// Model matrix and world bounds exactly as the per-frame extract built them.
-    #[allow(clippy::too_many_arguments)]
-    fn push_transient_bins(
-        &mut self,
-        entity: u64,
-        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
-        layer_mask: u32,
-        uniform_aux: u32,
-        material_id: u32,
-        shader_id: deerpunk_engine_common::material::ShaderId,
-        position: [f32; 3],
-        rotation: [f32; 4],
-        scale: [f32; 3],
-        bounds_min: [f32; 3],
-        bounds_max: [f32; 3],
-        skip_vis: bool,
-        ranges: impl Iterator<Item = (u32, u32, u8)>,
-    ) -> bool {
-        let model = glam::Mat4::from_scale_rotation_translation(
-            glam::Vec3::from_array(scale),
-            glam::Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
-            glam::Vec3::from_array(position),
-        );
-        let bounds = deerpunk_engine_renderer::Aabb::from_min_max(
-            glam::Vec3::from_array(bounds_min),
-            glam::Vec3::from_array(bounds_max),
-        )
-        .transform(model);
-        let model = model.to_cols_array_2d();
-        let mut flags = 0;
-        if skip_vis {
-            flags |= deerpunk_engine_renderer::SCENE_FLAG_PRE_CULLED;
-        }
-        if self
-            .shader_registry
-            .get(shader_id)
-            .is_some_and(|def| def.mesh_transparent())
-        {
-            flags |= deerpunk_engine_renderer::SCENE_FLAG_TRANSPARENT;
-        }
-        let mut any = false;
-        for (first_index, index_count, face) in ranges {
-            let bins = [deerpunk_engine_renderer::SceneBin {
-                first_index,
-                index_count,
-                face,
-            }];
-            let rec = deerpunk_engine_renderer::SceneRecord {
-                mesh,
-                shader_id,
-                material_id,
-                uniform_aux,
-                layer_mask,
-                model,
-                bounds,
-                entity_id: entity,
-                batchable: true,
-                flags,
-                bins: &bins,
-            };
-            if self.renderer.scene.push_transient(rec).is_some() {
-                any = true;
-            }
-        }
-        any
     }
 
     pub fn bone_buffer_alloc(&mut self, bone_count: usize) -> BoneBufferHandle {

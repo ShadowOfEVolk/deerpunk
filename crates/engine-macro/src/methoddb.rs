@@ -219,8 +219,6 @@ enum AbiType {
     ConstVoidPtrPtr,
     ConstColliderPartPtr,
     ConstDataModelOpPtr,
-    ConstMeshSubmitRangePtr,
-    ConstMeshSubmitPtr,
     ConstSceneSubmitPtr,
     MutCapsuleCastHitOut,
     ConstResourceLoaderDescPtr,
@@ -341,22 +339,6 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                         .unwrap_or(false) =>
             {
                 Ok(AbiType::ConstDataModelOpPtr)
-            }
-            Type::Path(syn::TypePath { qself: None, path, .. })
-                if ptr.mutability.is_none()
-                    && path_last_ident(path)
-                        .map(|i| i == "MeshSubmitRange")
-                        .unwrap_or(false) =>
-            {
-                Ok(AbiType::ConstMeshSubmitRangePtr)
-            }
-            Type::Path(syn::TypePath { qself: None, path, .. })
-                if ptr.mutability.is_none()
-                    && path_last_ident(path)
-                        .map(|i| i == "MeshSubmit")
-                        .unwrap_or(false) =>
-            {
-                Ok(AbiType::ConstMeshSubmitPtr)
             }
             Type::Path(syn::TypePath { qself: None, path, .. })
                 if ptr.mutability.is_none()
@@ -842,26 +824,10 @@ fn generate_tramp(
                 rust_args.push(quote! { #cb });
                 arg_idx += 1;
             }
-            AbiType::ConstMeshSubmitPtr => {
-                let n = format_ident!("__arg{}", arg_idx);
-                ffi_params.push(quote! {
-                    #n: *const deerpunk_engine_api::client::MeshSubmit
-                });
-                rust_args.push(quote! { #n });
-                arg_idx += 1;
-            }
             AbiType::ConstSceneSubmitPtr => {
                 let n = format_ident!("__arg{}", arg_idx);
                 ffi_params.push(quote! {
                     #n: *const deerpunk_engine_common::scene_submit::SceneSubmit
-                });
-                rust_args.push(quote! { #n });
-                arg_idx += 1;
-            }
-            AbiType::ConstMeshSubmitRangePtr => {
-                let n = format_ident!("__arg{}", arg_idx);
-                ffi_params.push(quote! {
-                    #n: *const deerpunk_engine_api::client::MeshSubmitRange
                 });
                 rust_args.push(quote! { #n });
                 arg_idx += 1;
