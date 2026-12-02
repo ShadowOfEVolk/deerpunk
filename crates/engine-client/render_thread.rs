@@ -71,7 +71,8 @@ pub struct PipelinedSubmit {
 }
 
 struct CompletionMeta {
-    surface: wgpu::SurfaceTexture,
+    /// `None` for a benchmark frame: nothing to present, timings still complete.
+    surface: Option<wgpu::SurfaceTexture>,
     lum_copied: bool,
     occlusion_queries: bool,
     tail: PendingSurfaceTail,
@@ -95,7 +96,11 @@ impl PipelinedSubmit {
         }
         let done = self.thread.wait();
         if let Some(meta) = self.completion_meta.take() {
-            let present_ms = renderer.present_surface(meta.surface);
+            // Benchmark frames (`None`) skip the present: nothing was acquired.
+            let present_ms = match meta.surface {
+                Some(surface) => renderer.present_surface(surface),
+                None => 0.0,
+            };
             renderer.finish_deferred_surface_submit(
                 meta.lum_copied,
                 meta.occlusion_queries,

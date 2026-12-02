@@ -311,6 +311,8 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | `r_showalloc` | Mesh allocator visualization |
 | `r_drawentities` | Entity draw debug |
 
+Console commands: `screenshot [name]` — save the next rendered frame (post-tonemap, before UI/HUD) as `{gamedir}/screenshots/<name>.png`; `name` is sanitized to `[A-Za-z0-9_-]` and defaults to a UTC timestamp (`2026-12-02_14-05-33`). A lost capture is dropped with a warning after 2 s.
+
 ---
 
 ## Related documents

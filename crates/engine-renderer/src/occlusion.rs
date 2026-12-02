@@ -1,4 +1,4 @@
-//! GPU mesh occlusion culling (1-frame latency, `entity_id`-keyed).
+//! GPU mesh occlusion culling (1-frame latency, keyed by scene slot id).
 
 use std::collections::HashMap;
 use std::sync::mpsc::Receiver;
@@ -7,7 +7,8 @@ use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::aabb::Aabb;
-use crate::snapshot::{MeshDraw, RenderSnapshot, SkinnedMeshDraw};
+use crate::gpu_scene::{GpuScene, SceneSlot};
+use crate::snapshot::RenderSnapshot;
 
 /// wgpu caps a single `QuerySet` at 4096 occlusion queries.
 pub const MAX_OCCLUSION_QUERIES: u32 = 4096;
@@ -23,8 +24,8 @@ struct OccEntityState {
 
 pub struct MeshOcclusion {
     enabled: bool,
-    states: HashMap<u64, OccEntityState>,
-    pending_keys: Vec<u64>,
+    states: HashMap<SceneSlot, OccEntityState>,
+    pending_slots: Vec<SceneSlot>,
     readback_pending: bool,
     readback_rx: Option<Receiver<Result<(), wgpu::BufferAsyncError>>>,
     warmup_frames: u8,
@@ -62,7 +63,7 @@ impl MeshOcclusion {
         Self {
             enabled: false,
             states: HashMap::new(),
-            pending_keys: Vec::new(),
+            pending_slots: Vec::new(),
             readback_pending: false,
             readback_rx: None,
             warmup_frames: 2,
@@ -95,40 +96,19 @@ impl MeshOcclusion {
         (self.last_queried, self.last_occluded)
     }
 
-    fn key_static(i: usize, entity_id: u64) -> u64 {
-        if entity_id != 0 {
-            entity_id
-        } else {
-            (i as u64) | (1u64 << 63)
-        }
-    }
-
-    fn key_skinned(j: usize, entity_id: u64) -> u64 {
-        if entity_id != 0 {
-            entity_id
-        } else {
-            (j as u64) | (1u64 << 62)
-        }
-    }
-
-    pub fn draw_visible_static(&self, i: usize, md: &MeshDraw) -> bool {
+    pub fn draw_visible(&self, slot: SceneSlot) -> bool {
         if !self.enabled || self.warmup_frames > 0 {
             return true;
         }
-        let key = Self::key_static(i, md.entity_id);
-        Self::is_drawn(&self.states, key)
+        Self::is_drawn(&self.states, slot)
     }
 
-    pub fn draw_visible_skinned(&self, j: usize, sd: &SkinnedMeshDraw) -> bool {
-        if !self.enabled || self.warmup_frames > 0 {
-            return true;
-        }
-        let key = Self::key_skinned(j, sd.entity_id);
-        Self::is_drawn(&self.states, key)
-    }
-
-    fn apply_sample(key: u64, samples: u64, states: &mut HashMap<u64, OccEntityState>) {
-        let st = states.entry(key).or_insert(OccEntityState {
+    fn apply_sample(
+        slot: SceneSlot,
+        samples: u64,
+        states: &mut HashMap<SceneSlot, OccEntityState>,
+    ) {
+        let st = states.entry(slot).or_insert(OccEntityState {
             visible: true,
             miss_streak: 0,
         });
@@ -143,8 +123,8 @@ impl MeshOcclusion {
         }
     }
 
-    fn is_drawn(states: &HashMap<u64, OccEntityState>, key: u64) -> bool {
-        states.get(&key).map(|s| s.visible).unwrap_or(true)
+    fn is_drawn(states: &HashMap<SceneSlot, OccEntityState>, slot: SceneSlot) -> bool {
+        states.get(&slot).map(|s| s.visible).unwrap_or(true)
     }
 
     pub fn process_readback(&mut self, device: &wgpu::Device) {
@@ -166,12 +146,12 @@ impl MeshOcclusion {
         let words: &[u64] = bytemuck::cast_slice(&data);
         let mut occluded = 0u32;
         let mut visibility_changed = false;
-        for (qi, key) in self.pending_keys.iter().enumerate() {
+        for (qi, &slot) in self.pending_slots.iter().enumerate() {
             // Missing slot → assume visible so we do not flash-hide on readback glitches.
             let samples = words.get(qi).copied().unwrap_or(1);
-            let drawn_before = Self::is_drawn(&self.states, *key);
-            Self::apply_sample(*key, samples, &mut self.states);
-            let drawn_after = Self::is_drawn(&self.states, *key);
+            let drawn_before = Self::is_drawn(&self.states, slot);
+            Self::apply_sample(slot, samples, &mut self.states);
+            let drawn_after = Self::is_drawn(&self.states, slot);
             if drawn_before != drawn_after {
                 visibility_changed = true;
             }
@@ -193,7 +173,7 @@ impl MeshOcclusion {
     }
 
     pub fn queue_readback_after_submit(&mut self) {
-        if !self.enabled || self.pending_keys.is_empty() || self.readback_pending {
+        if !self.enabled || self.pending_slots.is_empty() || self.readback_pending {
             return;
         }
         let gpu = self.gpu.as_ref().expect("occlusion gpu");
@@ -208,13 +188,14 @@ impl MeshOcclusion {
     }
 
     /// Record bbox occlusion queries against the current depth buffer. Returns true if queries were written.
+    /// Static scene slots only — skinned draws are not queried in this stage.
     pub fn encode_queries(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         snapshot: &RenderSnapshot,
-        geometry: Option<&crate::snapshot::SceneGeometry>,
+        scene: &GpuScene,
         depth_view: &wgpu::TextureView,
         color_view: &wgpu::TextureView,
         color_format: wgpu::TextureFormat,
@@ -224,26 +205,17 @@ impl MeshOcclusion {
             return false;
         }
 
-        let meshes = crate::draw_list::MeshDrawListView::new(snapshot, geometry);
-        let skinned = crate::draw_list::SkinnedDrawListView::new(snapshot, geometry);
-
-        self.pending_keys.clear();
-        for i in 0..meshes.len() {
-            if self.pending_keys.len() >= MAX_OCCLUSION_QUERIES as usize {
+        self.pending_slots.clear();
+        for &slot in &snapshot.visible_slots {
+            if self.pending_slots.len() >= MAX_OCCLUSION_QUERIES as usize {
                 break;
             }
-            let md = meshes.get(i);
-            self.pending_keys.push(Self::key_static(i, md.entity_id));
-        }
-        let static_n = self.pending_keys.len();
-        for j in 0..skinned.len() {
-            if self.pending_keys.len() >= MAX_OCCLUSION_QUERIES as usize {
-                break;
+            if !scene.is_live(slot) {
+                continue;
             }
-            let sd = skinned.get(j);
-            self.pending_keys.push(Self::key_skinned(j, sd.entity_id));
+            self.pending_slots.push(slot);
         }
-        let query_count = self.pending_keys.len();
+        let query_count = self.pending_slots.len();
         if query_count == 0 {
             return false;
         }
@@ -256,25 +228,13 @@ impl MeshOcclusion {
         let slab = (stride * query_count as u64) as usize;
         gpu.uniform_scratch.resize(slab, 0);
         let view_proj = snapshot.view_proj;
-        for qi in 0..static_n {
-            let md = meshes.get(qi);
-            write_uniform(
-                &mut gpu.uniform_scratch,
-                qi,
-                stride,
-                view_proj,
-                &md.world_bounds,
+        for (qi, &slot) in self.pending_slots.iter().enumerate() {
+            let meta = &scene.entry(slot).meta;
+            let bounds = Aabb::from_min_max(
+                Vec3::from_array(meta.bounds_min),
+                Vec3::from_array(meta.bounds_max),
             );
-        }
-        for j in 0..(query_count - static_n) {
-            let sd = skinned.get(j);
-            write_uniform(
-                &mut gpu.uniform_scratch,
-                static_n + j,
-                stride,
-                view_proj,
-                &sd.world_bounds,
-            );
+            write_uniform(&mut gpu.uniform_scratch, qi, stride, view_proj, &bounds);
         }
         queue.write_buffer(&gpu.globals_buf, 0, &gpu.uniform_scratch[..slab]);
 

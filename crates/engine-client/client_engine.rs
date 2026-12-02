@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use deerpunk_engine_common::components::{SoundEmitter, TransformComponent};
 use deerpunk_engine_common::input::Input;
-use deerpunk_engine_common::material::{screen_dither_preprocessor_defines, ShaderPreprocessor};
+use deerpunk_engine_common::material::ShaderPreprocessor;
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::resource::mesh::Mesh;
@@ -116,15 +116,6 @@ pub struct ClientEngine {
     time: f32,
     prepare_systems:
         Vec<Box<dyn for<'a> FnMut(&mut deerpunk_engine_renderer::PrepareDrawList<'a>) + Send>>,
-    /// [`SceneGeometry`] for `renderer.prepare`. Null outside that phase.
-    prepare_scene: *mut deerpunk_engine_renderer::SceneGeometry,
-    /// Last frame's `mesh_draws` count — capacity hint for `begin_mesh_submit`.
-    prepare_mesh_reserve: usize,
-    /// Geometry returned after render; `extract` rebuilds into it so the
-    /// draw-list buffers (multi-MB once chunks are visible) are not
-    /// re-allocated every frame.
-    recycled_geometry: deerpunk_engine_renderer::SceneGeometry,
-    prepare_added: bool,
     /// `projection * view` of the first extracted camera. Used by `vis_planes`.
     prepare_view_proj: Option<glam::Mat4>,
     /// Host/game fills each frame; copied into [`RenderSnapshot::debug_draw`].
@@ -226,11 +217,7 @@ impl ClientEngine {
             audio_volume: 1.0,
             time: 0.0,
             prepare_systems: Vec::new(),
-            prepare_scene: std::ptr::null_mut(),
-            prepare_mesh_reserve: 0,
-            recycled_geometry: Default::default(),
             prepare_view_proj: None,
-            prepare_added: false,
             pending_debug_draw: DebugDraw::new(),
             shader_registry,
             material_store,
@@ -488,6 +475,7 @@ impl ClientEngine {
     /// Client-side prediction/render state (materials, mesh GPU refs). ECS cleared separately.
     pub fn reset_render_resources(&mut self) {
         self.material_store.reset();
+        self.renderer.scene.clear();
         self.mesh_lifecycle_reset();
     }
 
@@ -673,6 +661,7 @@ impl ClientEngine {
             self.world.destroy(id);
         }
         meshes.clear();
+        self.renderer.scene.clear();
         self.world.simulate(0.0);
         self.rep.reset_stream_state();
         self.mesh_lifecycle.reset_tracking();
@@ -1093,7 +1082,7 @@ impl ClientEngine {
         meshes: &mut deerpunk_engine_common::resource::MeshRegistry,
         resources: &ResourceManager,
     ) -> RenderScene {
-        self.extract_scene_view(meshes, resources, None, true, true)
+        self.extract_scene_view(meshes, resources, None, true)
     }
 
     /// Extract with optional view entity (server `SetView` net pawn).
@@ -1102,13 +1091,14 @@ impl ClientEngine {
         meshes: &mut deerpunk_engine_common::resource::MeshRegistry,
         resources: &ResourceManager,
         view_entity: Option<u64>,
-        early_cull: bool,
         draw_world: bool,
     ) -> RenderScene {
         let mut extract_gpu = deerpunk_engine_renderer::SceneExtractGpuStats::default();
 
+        // First scene call of the frame: forget last frame's transient slots so
+        // the ones alive at encode time are exactly this frame's submits.
+        self.renderer.scene.begin_frame();
         self.renderer.bind_mesh_registry(meshes);
-        let fallback = self.fallback_mesh.clone();
         let aspect = deerpunk_engine_common::frame::frame_width() as f32
             / deerpunk_engine_common::frame::frame_height().max(1) as f32;
         if let Some(ext) = self.extractor.as_ref() {
@@ -1131,16 +1121,14 @@ impl ClientEngine {
                 e.extract(
                     &self.world,
                     meshes,
-                    &mut self.recycled_geometry,
+                    &mut self.renderer.scene,
                     view_entity,
                     &mut self.material_store,
                     &mut self.renderer.material_allocator,
                     &self.renderer.gpu.device,
                     &self.renderer.gpu.queue,
-                    &fallback,
+                    &self.shader_registry,
                     &mut extract_gpu,
-                    aspect,
-                    early_cull,
                     draw_world,
                 )
             })
@@ -1182,8 +1170,8 @@ impl ClientEngine {
 
     /// Register a system that runs after extract and before camera snapshots.
     ///
-    /// [`PrepareDrawList::push_mesh`] appends a draw. `batchable` draws join the
-    /// mesh pass groups; the batch plan itself is still built by the renderer.
+    /// [`PrepareDrawList::push_mesh`] pushes a transient scene slot; those slots
+    /// join the mesh pass groups like extracted ones.
     pub fn add_prepare_system<F>(&mut self, system: F)
     where
         F: for<'a> FnMut(&mut deerpunk_engine_renderer::PrepareDrawList<'a>) + Send + 'static,
@@ -1191,44 +1179,22 @@ impl ClientEngine {
         self.prepare_systems.push(Box::new(system));
     }
 
-    /// Append prepare-system draws into `scene` and refresh the cull serial.
-    pub fn run_prepare(&mut self, scene: &mut deerpunk_engine_renderer::RenderScene) {
-        deerpunk_engine_renderer::run_prepare_systems(scene, &mut self.prepare_systems);
-    }
-
-    /// Draw list for the upcoming `renderer.prepare` stage. The pointer stays
-    /// valid until [`Self::finish_mesh_submit`].
+    /// Run registered prepare systems after extract and before camera snapshots.
     ///
-    /// Reserves the draw count of the previous frame up front: the scene geometry
-    /// is rebuilt every frame, and without the hint the per-chunk pushes during
-    /// `renderer.prepare` re-grow the vector through ~14 reallocation copies.
-    pub fn begin_mesh_submit(&mut self, geometry: *mut deerpunk_engine_renderer::SceneGeometry) {
-        self.prepare_scene = geometry;
-        self.prepare_added = false;
-        if !geometry.is_null() && self.prepare_mesh_reserve > 0 {
-            unsafe {
-                (*geometry).mesh_draws.reserve(self.prepare_mesh_reserve);
-            }
-        }
+    /// [`PrepareDrawList::push_mesh`] pushes a transient scene slot per draw;
+    /// those slots join the mesh pass groups like extracted ones.
+    pub fn run_prepare(&mut self, scene: &mut deerpunk_engine_renderer::RenderScene) {
+        let Self {
+            renderer,
+            prepare_systems,
+            ..
+        } = self;
+        deerpunk_engine_renderer::run_prepare_systems(scene, &mut renderer.scene, prepare_systems);
     }
 
-    pub fn finish_mesh_submit(&mut self, scene: &mut deerpunk_engine_renderer::RenderScene) {
-        self.prepare_scene = std::ptr::null_mut();
-        if self.prepare_added {
-            scene.geometry.refresh_cull_serial();
-            self.prepare_added = false;
-        }
-        self.prepare_mesh_reserve = scene.geometry.mesh_draws.len();
-    }
-
-    /// Return the rendered scene's geometry for reuse by the next extract.
-    /// Call once per frame after the encoder is done with the scene.
-    pub fn recycle_scene(&mut self, scene: &mut deerpunk_engine_renderer::RenderScene) {
-        self.recycled_geometry = std::mem::take(&mut scene.geometry);
-    }
-
-    /// Append one static mesh to the prepare draw list. `batchable` so it joins
-    /// the material/shader group. Position / rotation (xyzw) / scale are world TRS.
+    /// Queue one static mesh as transient scene slots: one per index span.
+    /// Position / rotation (xyzw) / scale are world TRS. `batchable` so the
+    /// span joins its shader's multi-draw group.
     pub fn submit_mesh(
         &mut self,
         meshes: &deerpunk_engine_common::resource::MeshRegistry,
@@ -1245,7 +1211,7 @@ impl ClientEngine {
         face: u8,
     ) -> bool {
         // No per-call zone — callers submit per entity inside one loop; see [`Self::submit`].
-        if self.prepare_scene.is_null() || !mesh.is_valid() || layer_mask == 0 || index_count == 0 {
+        if !mesh.is_valid() || layer_mask == 0 || index_count == 0 {
             return false;
         }
         let Some(cpu) = meshes.get(mesh) else {
@@ -1264,7 +1230,7 @@ impl ClientEngine {
             &self.renderer.gpu.device,
             &self.renderer.gpu.queue,
         );
-        self.push_mesh_draws(
+        self.push_transient_bins(
             entity,
             mesh,
             layer_mask,
@@ -1291,8 +1257,7 @@ impl ClientEngine {
         meshes: &deerpunk_engine_common::resource::MeshRegistry,
         desc: &deerpunk_engine_common::mesh_submit::MeshSubmit,
     ) -> bool {
-        if self.prepare_scene.is_null()
-            || desc.layer_mask == 0
+        if desc.layer_mask == 0
             || desc.binset_count == 0
             || desc.binsets.is_null()
             || desc.bins.is_null()
@@ -1341,7 +1306,7 @@ impl ClientEngine {
                 &self.renderer.gpu.device,
                 &self.renderer.gpu.queue,
             );
-            let pushed = self.push_mesh_draws(
+            let pushed = self.push_transient_bins(
                 desc.entity,
                 mesh,
                 desc.layer_mask,
@@ -1380,7 +1345,7 @@ impl ClientEngine {
         scale: [f32; 3],
         ranges: impl Iterator<Item = (u32, u32, u8)>,
     ) -> bool {
-        if self.prepare_scene.is_null() || !mesh.is_valid() || layer_mask == 0 {
+        if !mesh.is_valid() || layer_mask == 0 {
             return false;
         }
         let Some(cpu) = meshes.get(mesh) else {
@@ -1399,7 +1364,7 @@ impl ClientEngine {
             &self.renderer.gpu.device,
             &self.renderer.gpu.queue,
         );
-        self.push_mesh_draws(
+        self.push_transient_bins(
             entity,
             mesh,
             layer_mask,
@@ -1416,14 +1381,18 @@ impl ClientEngine {
         )
     }
 
-    fn push_mesh_draws(
+    /// Push one transient scene slot per index span. The slot lives until the
+    /// next frame's `scene.begin_frame()`; its `first_instance` is the slot id.
+    /// Model matrix and world bounds exactly as the per-frame extract built them.
+    #[allow(clippy::too_many_arguments)]
+    fn push_transient_bins(
         &mut self,
         entity: u64,
         mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         layer_mask: u32,
         uniform_aux: u32,
         material_id: u32,
-        shader_id: deerpunk_engine_renderer::snapshot::ShaderId,
+        shader_id: deerpunk_engine_common::material::ShaderId,
         position: [f32; 3],
         rotation: [f32; 4],
         scale: [f32; 3],
@@ -1437,38 +1406,46 @@ impl ClientEngine {
             glam::Quat::from_xyzw(rotation[0], rotation[1], rotation[2], rotation[3]),
             glam::Vec3::from_array(position),
         );
-        let local = deerpunk_engine_renderer::Aabb::from_min_max(
+        let bounds = deerpunk_engine_renderer::Aabb::from_min_max(
             glam::Vec3::from_array(bounds_min),
             glam::Vec3::from_array(bounds_max),
-        );
-        let world_bounds = local.transform(model);
-        let model_mat = model.to_cols_array_2d();
+        )
+        .transform(model);
+        let model = model.to_cols_array_2d();
+        let mut flags = 0;
+        if skip_vis {
+            flags |= deerpunk_engine_renderer::SCENE_FLAG_PRE_CULLED;
+        }
+        if self
+            .shader_registry
+            .get(shader_id)
+            .is_some_and(|def| def.mesh_transparent())
+        {
+            flags |= deerpunk_engine_renderer::SCENE_FLAG_TRANSPARENT;
+        }
         let mut any = false;
         for (first_index, index_count, face) in ranges {
-            let draw = deerpunk_engine_renderer::snapshot::MeshDraw {
-                mesh,
-                model_mat,
-                layer_mask,
-                batchable: true,
-                material_id,
-                sun_dir: [0.0, 0.0, 1.0, 0.0],
-                ambient: [0.0; 4],
-                shader_id,
+            let bins = [deerpunk_engine_renderer::SceneBin {
                 first_index,
                 index_count,
                 face,
-                world_bounds,
-                entity_id: entity,
-                skip_vis,
+            }];
+            let rec = deerpunk_engine_renderer::SceneRecord {
+                mesh,
+                shader_id,
+                material_id,
                 uniform_aux,
+                layer_mask,
+                model,
+                bounds,
+                entity_id: entity,
+                batchable: true,
+                flags,
+                bins: &bins,
             };
-            unsafe {
-                (*self.prepare_scene).mesh_draws.push(draw);
+            if self.renderer.scene.push_transient(rec).is_some() {
+                any = true;
             }
-            any = true;
-        }
-        if any {
-            self.prepare_added = true;
         }
         any
     }
@@ -1924,6 +1901,7 @@ impl ClientEngine {
                 aspect,
                 &mut self.cull_scratch,
                 &mut self.camera_build_scratch,
+                &self.renderer.scene,
             );
         } else {
             self.camera_build_scratch.clear();
@@ -2019,8 +1997,8 @@ impl ClientEngine {
             if !snap.frustum_culled {
                 continue;
             }
-            if snap.visible_mesh.capacity() > self.cull_scratch.visible_mesh.capacity() {
-                self.cull_scratch.visible_mesh = snap.visible_mesh;
+            if snap.visible_slots.capacity() > self.cull_scratch.visible_slots.capacity() {
+                self.cull_scratch.visible_slots = snap.visible_slots;
             }
             if snap.visible_skinned.capacity() > self.cull_scratch.visible_skinned.capacity() {
                 self.cull_scratch.visible_skinned = snap.visible_skinned;
@@ -2299,10 +2277,9 @@ fn load_wgsl_with_base(
 }
 
 /// Load WGSL sources through [`ResourceManager`] (`file://…/*.wgsl`).
-fn load_shader_sources(rm: &ResourceManager, screen_dither_mode: i32) -> ShaderSources {
+fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> ShaderSources {
     let shader_dir = std::env::var("SHADER_DIR").unwrap_or_else(|_| "shaders".to_string());
     let shader_dir = Path::new(&shader_dir);
-    let dither_defines = screen_dither_preprocessor_defines(screen_dither_mode);
     let no_defines: &[String] = &[];
 
     let ui = load_wgsl_required(rm, shader_dir, "ui", no_defines);

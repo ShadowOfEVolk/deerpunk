@@ -28,12 +28,6 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
-    "cl_extract_early_cull",
-    "1",
-    "Frustum-cull during scene extract (before geometry build).",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
     "cl_render_thread",
     "0",
     "Async render pipeline: 0=sync submit/present on main, 1=encode on main + async submit/present (`deerpunk-submit`). Values >1 treated as 1.",

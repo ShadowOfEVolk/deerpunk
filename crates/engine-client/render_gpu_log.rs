@@ -26,10 +26,13 @@ pub fn log_frame(cvar: &CvarSystem, profile: &RenderFrameProfile) {
 
     let mesh_node_ms = profile.graph_node_ms("mesh");
     log::info!(
-        "[render] gpu extract: mat up={} hit={} draws={}+{} terr={} resolve {:.2} ms (scene extract {:.2} ms) | mesh up={} hit={} mesh node {:.2} ms",
+        "[render] gpu extract: mat up={} hit={} scene ins={} upd={} del={} slots={} skinned={} terr={} resolve {:.2} ms (scene extract {:.2} ms) | mesh up={} hit={} mesh node {:.2} ms",
         eg.material_uploads,
         eg.material_cached,
-        eg.mesh_draws,
+        eg.scene_inserts,
+        eg.scene_updates,
+        eg.scene_removes,
+        eg.scene_slots,
         eg.skinned_draws,
         eg.terrain_draws,
         eg.resolve_ms,

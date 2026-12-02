@@ -31,10 +31,6 @@ use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
 
 mod features;
 
-#[doc(hidden)]
-pub use features::mesh::{
-    bench_batch_fingerprint, bench_build_indirect, bench_mdi_cache_probes, StaticBatchPlanBench,
-};
 mod capture;
 pub mod frame;
 mod hdr;
@@ -173,8 +169,6 @@ pub(crate) const SPRITE_CELLS: usize = (SPRITE_COLS * SPRITE_COLS) as usize;
 
 /// Максимум инстансов за кадр.
 const MAX_INSTANCES: usize = 8192;
-/// Dynamic uniform slots for batched `MeshUniform` (one per mesh draw). Was 256 → 64 KiB total.
-pub(crate) const MESH_UNIFORM_SLOTS_INIT: u64 = 512;
 
 /// Формат всех наших текстур и offscreen-таргета (без sRGB — байты как были
 /// в CPU-пикспмапе, чтобы картинка совпадала с прежним рендерером).
@@ -276,16 +270,6 @@ const _: () = assert!(size_of::<SkinnedMeshVertex>() == SKINNED_MESH_VERTEX_SIZE
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-/// Per-draw object data. Camera matrix lives in [`MeshViewUniform`] (one upload per pass).
-pub(crate) struct MeshUniform {
-    model: [[f32; 4]; 4],
-    material_data: [u32; 4],
-}
-
-const _: () = assert!(std::mem::size_of::<MeshUniform>() == 80);
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct MeshViewUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 3],
@@ -368,6 +352,18 @@ struct Offscreen {
     height: u32,
 }
 
+/// Offscreen final-color target for benchmark frames (`r_benchmark`).
+struct BenchmarkTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+}
+
+/// Minimum spacing between two presented frames while benchmarking.
+const BENCHMARK_PRESENT_INTERVAL: Duration = Duration::from_millis(250);
+
 pub struct SharedTexture {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -419,12 +415,25 @@ pub struct VramUsage {
     pub materials: u64,
     /// HDR color, luminance, and depth targets.
     pub targets: u64,
+    /// Persistent scene storage: `scene_meta` + `scene_geo` (capacity × row size).
+    pub scene: u64,
 }
 
 impl VramUsage {
     pub fn total(&self) -> u64 {
-        self.meshes + self.textures + self.materials + self.targets
+        self.meshes + self.textures + self.materials + self.targets + self.scene
     }
+}
+
+/// What the last `upload_prep` sync uploaded into the scene buffers.
+/// `slots` / `transient` are row counts; the byte fields are the rows queued
+/// for that sync (dirty persistent rows plus every transient row).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SceneUploadStats {
+    pub slots: u32,
+    pub transient: u32,
+    pub meta_bytes: usize,
+    pub geo_bytes: usize,
 }
 
 /// Approximate VRAM bytes of one uncompressed texture; unknown formats count
@@ -478,9 +487,13 @@ pub struct Renderer {
     tex_bg_layout: wgpu::BindGroupLayout,
 
     mesh_globals_bg_layout: wgpu::BindGroupLayout,
-    mesh_globals_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
+    /// Group 0 of static mesh pipelines: binding 0 = `scene.meta_buffer()`,
+    /// binding 2 = the view uniform. `None` until the first scene sync; rebuilt
+    /// whenever `mesh_globals_bgs_generation` differs from `scene.generation()`.
+    mesh_globals_bgs: [Option<wgpu::BindGroup>; FRAME_UNIFORM_RING],
     mesh_view_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
-    mesh_globals_bgs: [wgpu::BindGroup; FRAME_UNIFORM_RING],
+    /// Scene generation the group 0 bind groups were built at.
+    mesh_globals_bgs_generation: u64,
     frame_uniform_ring: u8,
     skinned_mesh_globals_bg_layout: wgpu::BindGroupLayout,
     skinned_mesh_pipeline_layout: wgpu::PipelineLayout,
@@ -554,6 +567,16 @@ pub struct Renderer {
     surface_config: Option<wgpu::SurfaceConfiguration>,
     /// `r_vsync` — when true, swapchain uses FIFO (vsync).
     vsync_enabled: bool,
+    /// `r_benchmark` — render every frame offscreen and present the swapchain
+    /// at most every [`BENCHMARK_PRESENT_INTERVAL`]: macOS paces
+    /// `nextDrawable` at the display refresh even with `r_vsync 0`, so
+    /// every-frame presents cap the loop at the monitor rate.
+    benchmark: bool,
+    /// When the last swapchain frame was presented (`None` = present now).
+    benchmark_last_present: Option<std::time::Instant>,
+    /// Offscreen final-color target for benchmark frames; matches
+    /// `surface_config` size + format, recreated lazily.
+    benchmark_target: Option<BenchmarkTarget>,
     offscreen: Option<Offscreen>,
 
     frame_buf: Vec<u8>,
@@ -584,45 +607,44 @@ pub struct Renderer {
     mesh_pool: crate::mesh_allocator::MeshBufferPool,
     mesh_allocators: Vec<Box<dyn crate::mesh_allocator::MeshAllocator>>,
     mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool,
-    /// Staging for batched per-draw `MeshUniform` uploads (one `write_buffer` per frame).
-    mesh_uniform_scratch: Vec<u8>,
+    /// Persistent scene storage every mesh draw reads (slots, bounds, geos).
+    pub scene: crate::gpu_scene::GpuScene,
+    /// Scene slots of this frame's skinned draws, by draw index (`j → slot`;
+    /// `None` when the slot was refused). Rebuilt each frame in `upload_prep`.
+    skinned_slots: Vec<Option<crate::gpu_scene::SceneSlot>>,
+    /// What the last `upload_prep` sync uploaded (`r_speeds`).
+    scene_upload_stats: SceneUploadStats,
     /// Indirect commands for world-space multi-draw batches.
     mesh_indirect_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
-    /// Length of `mesh_batch_order`. Static plan is opaque only.
-    mesh_batch_opaque_count: usize,
-    mesh_batch_order: Vec<usize>,
-    mesh_batch_for_index: Vec<Option<ShaderId>>,
-    mesh_batch_groups: HashMap<ShaderId, Vec<usize>>,
-    /// Batchable draws, sorted by key. Reused so a changed visible set does not allocate.
-    mesh_batch_pairs: Vec<(ShaderId, u32)>,
+    mesh_batch_order: Vec<crate::gpu_scene::SceneSlot>,
+    mesh_batch_for_slot: HashMap<crate::gpu_scene::SceneSlot, ShaderId>,
+    mesh_batch_groups: HashMap<ShaderId, Vec<crate::gpu_scene::SceneSlot>>,
+    /// Batchable slots, sorted by shader. Reused so a changed visible set does not allocate.
+    mesh_batch_pairs: Vec<(ShaderId, crate::gpu_scene::SceneSlot)>,
     /// Valid when it equals the current snapshot's static pass key: `mesh_batch_order`,
-    /// `mesh_batch_groups`, and `mesh_batch_for_index` then hold the exact plan.
+    /// `mesh_batch_groups`, and `mesh_batch_for_slot` then hold the exact plan.
     mesh_batch_plan_cache: Option<crate::renderer::features::mesh::StaticPlanCacheKey>,
     /// Valid when it equals the current snapshot's MDI key: `mesh_indirect_cmd_scratch`
     /// then holds the exact indirect commands and `mesh_batch_mdi_map` the segments.
-    mesh_batch_mdi_cache: Option<crate::renderer::features::mesh::StaticMdiCacheKey>,
+    /// The cell is the camera box inside which the cached cardinal decisions hold.
+    mesh_batch_mdi_cache: Option<(
+        crate::renderer::features::mesh::StaticMdiCacheKey,
+        crate::renderer::features::mesh::MdiVisibilityCell,
+    )>,
     /// MDI segment map retained between frames to reuse the per-key `Vec`s.
     mesh_batch_mdi_map: HashMap<ShaderId, Vec<crate::renderer::features::mesh::MeshMdiSegment>>,
     /// Per-frame "group already drawn" set for the static pass, capacity reused.
     mesh_batch_emitted_scratch: std::collections::HashSet<ShaderId>,
-    /// Occlusion visibility flags scratch for `static_batch_plan`.
-    mesh_batch_visible_scratch: Vec<bool>,
     /// Bumped on every GPU mesh upload/free; part of the MDI cache key.
     mesh_gpu_upload_serial: u64,
     /// `upload_prep` already ran for this frame (multi-camera).
     upload_prepped: bool,
-    /// Per-frame lazy GPU mesh handles (index = snapshot draw index).
-    mesh_pass_static_handles: Vec<Option<crate::mesh_allocator::MeshHandle>>,
-    mesh_pass_skinned_handles: Vec<Option<crate::mesh_allocator::MeshHandle>>,
     /// Reused indirect command list for multi-draw batches.
     mesh_indirect_cmd_scratch: Vec<wgpu::util::DrawIndexedIndirectArgs>,
-    /// GPU sub-allocation last used for a static draw index.
-    /// Identity is `(registry handle, mesh_revision)`, not revision alone:
-    /// many chunks share revision 1, and the draw index is reused as the view moves.
-    mdi_draw_gpu: Vec<(usize, u64, crate::mesh_allocator::MeshHandle)>,
-    /// Draw indices grouped by GPU buffer while building one MDI batch.
-    mdi_by_buffer: Vec<(u32, usize)>,
-    /// Reused resolved-draw list for the non-MDI batch fallback encode.
+    /// `(buffer_id, slot, geo index)` triples grouped by GPU buffer while
+    /// building one MDI batch.
+    mdi_by_buffer: Vec<(u32, crate::gpu_scene::SceneSlot, u32)>,
+    /// Reused resolved-geo list for the non-MDI batch fallback encode.
     mesh_batch_draws: Vec<features::mesh::FallbackBatchDraw>,
     /// `mesh_shader_supports_draw_slot` per shader. WGSL is not scanned again.
     mdi_shader_ok: HashMap<u32, bool>,
@@ -688,7 +710,9 @@ pub struct Renderer {
 /// Command buffer + swapchain image waiting for async `submit` / `present`.
 pub struct PendingSurfacePresent {
     pub cmds: Vec<wgpu::CommandBuffer>,
-    pub surface: wgpu::SurfaceTexture,
+    /// `None` for a benchmark frame (`r_benchmark`): the frame rendered
+    /// offscreen and must not be presented.
+    pub surface: Option<wgpu::SurfaceTexture>,
     pub lum_copied: bool,
     pub occlusion_queries: bool,
     pub tail: PendingSurfaceTail,
@@ -793,7 +817,6 @@ impl Renderer {
             ],
         });
 
-        let _mesh_uniform_bytes = std::mem::size_of::<MeshUniform>() as u64;
         let mesh_view_layout_entry = wgpu::BindGroupLayoutEntry {
             binding: 2,
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
@@ -822,45 +845,16 @@ impl Renderer {
                 ],
             });
         // Storage-array stride (16). Camera lives in `mesh_view`, not in each slot.
-        let mesh_uniform_size = Self::mesh_uniform_stride();
-        let mut mesh_globals_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
         let mut mesh_view_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
-        let mut mesh_globals_bgs = Vec::with_capacity(FRAME_UNIFORM_RING);
         let mut mesh_indirect_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
         for i in 0..FRAME_UNIFORM_RING {
-            let mesh_globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("mesh globals {i}")),
-                size: mesh_uniform_size * MESH_UNIFORM_SLOTS_INIT,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
             let mesh_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh view {i}")),
                 size: 256,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let mesh_globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(&format!("mesh globals bg {i}")),
-                layout: &mesh_globals_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &mesh_globals_buf,
-                            offset: 0,
-                            size: None,
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: mesh_view_buf.as_entire_binding(),
-                    },
-                ],
-            });
-            mesh_globals_bufs.push(mesh_globals_buf);
             mesh_view_bufs.push(mesh_view_buf);
-            mesh_globals_bgs.push(mesh_globals_bg);
             mesh_indirect_bufs.push(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh multi-draw indirect {i}")),
                 size: (std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() * 4096) as u64,
@@ -868,12 +862,8 @@ impl Renderer {
                 mapped_at_creation: false,
             }));
         }
-        let mesh_globals_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
-            mesh_globals_bufs.try_into().expect("mesh globals ring");
         let mesh_view_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
             mesh_view_bufs.try_into().expect("mesh view ring");
-        let mesh_globals_bgs: [wgpu::BindGroup; FRAME_UNIFORM_RING] =
-            mesh_globals_bgs.try_into().expect("mesh globals bg ring");
         let mesh_indirect_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
             mesh_indirect_bufs.try_into().expect("mesh indirect ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
@@ -1353,9 +1343,9 @@ impl Renderer {
             tex_bg_layout,
 
             mesh_globals_bg_layout,
-            mesh_globals_bufs,
+            mesh_globals_bgs: std::array::from_fn(|_| None),
             mesh_view_bufs,
-            mesh_globals_bgs,
+            mesh_globals_bgs_generation: 0,
             frame_uniform_ring: 0,
             skinned_mesh_globals_bg_layout,
             skinned_mesh_pipeline_layout,
@@ -1412,6 +1402,9 @@ impl Renderer {
             surface: None,
             surface_config: None,
             vsync_enabled: true,
+            benchmark: false,
+            benchmark_last_present: None,
+            benchmark_target: None,
             offscreen: None,
             frame_buf: Vec::new(),
             readback_idx: 0,
@@ -1432,24 +1425,21 @@ impl Renderer {
             mesh_pool,
             mesh_allocators,
             mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool::default(),
-            mesh_uniform_scratch: Vec::new(),
+            scene: crate::gpu_scene::GpuScene::new(),
+            skinned_slots: Vec::new(),
+            scene_upload_stats: SceneUploadStats::default(),
             mesh_indirect_bufs,
-            mesh_batch_opaque_count: 0,
             mesh_batch_order: Vec::new(),
-            mesh_batch_for_index: Vec::new(),
+            mesh_batch_for_slot: HashMap::new(),
             mesh_batch_groups: HashMap::new(),
             mesh_batch_pairs: Vec::new(),
             mesh_batch_plan_cache: None,
             mesh_batch_mdi_cache: None,
             mesh_batch_mdi_map: HashMap::new(),
             mesh_batch_emitted_scratch: std::collections::HashSet::new(),
-            mesh_batch_visible_scratch: Vec::new(),
             mesh_gpu_upload_serial: 0,
             upload_prepped: false,
-            mesh_pass_static_handles: Vec::new(),
-            mesh_pass_skinned_handles: Vec::new(),
             mesh_indirect_cmd_scratch: Vec::new(),
-            mdi_draw_gpu: Vec::new(),
             mdi_by_buffer: Vec::new(),
             mesh_batch_draws: Vec::new(),
             mdi_shader_ok: HashMap::new(),
@@ -1648,11 +1638,18 @@ impl Renderer {
         for d in self.depth_pool.values() {
             targets += texture_bytes(&d.texture);
         }
+        // Scene buffers exist (and only then) after the first `sync_gpu`.
+        let scene = if self.scene.generation() > 0 {
+            self.scene.meta_buffer().size() + self.scene.geo_buffer().size()
+        } else {
+            0
+        };
         VramUsage {
             meshes,
             textures,
             materials,
             targets,
+            scene,
         }
     }
 
@@ -1677,12 +1674,19 @@ impl Renderer {
     pub fn vram_breakdown_line(&self) -> String {
         let v = self.vram_usage();
         format!(
-            "vram mesh {}  tex {}  mat {}  targets {}",
+            "vram mesh {}  tex {}  mat {}  targets {}  scene {}",
             fmt_bytes(v.meshes),
             fmt_bytes(v.textures),
             fmt_bytes(v.materials),
-            fmt_bytes(v.targets)
+            fmt_bytes(v.targets),
+            fmt_bytes(v.scene)
         )
+    }
+
+    /// What the last `upload_prep` sync uploaded into the scene buffers
+    /// (`r_speeds`: `scene slots / transient / dirty bytes`).
+    pub fn scene_upload_stats(&self) -> SceneUploadStats {
+        self.scene_upload_stats
     }
 
     /// Set scene-level directional + ambient lighting.
@@ -1744,6 +1748,77 @@ impl Renderer {
         self.vsync_enabled
     }
 
+    /// `r_benchmark` — render every frame offscreen, present at most every
+    /// [`BENCHMARK_PRESENT_INTERVAL`] so fps counters show the uncapped rate.
+    pub fn set_benchmark(&mut self, on: bool) {
+        if self.benchmark == on {
+            return;
+        }
+        self.benchmark = on;
+        // The first benchmark frame presents immediately; leaving the mode
+        // drops the offscreen target.
+        self.benchmark_last_present = None;
+        if !on {
+            self.benchmark_target = None;
+        }
+    }
+
+    pub fn benchmark_enabled(&self) -> bool {
+        self.benchmark
+    }
+
+    /// `true` when the swapchain must be acquired + presented this frame:
+    /// always outside benchmark mode, else only when 250 ms passed.
+    fn benchmark_present_due(&self) -> bool {
+        match self.benchmark_last_present {
+            None => true,
+            Some(last) => last.elapsed() >= BENCHMARK_PRESENT_INTERVAL,
+        }
+    }
+
+    /// Final-color target for benchmark frames: same size + format as
+    /// `surface_config`, recreated lazily when either moved.
+    fn ensure_benchmark_target(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::TextureView {
+        let needs = match &self.benchmark_target {
+            Some(t) => t.width != width || t.height != height || t.format != format,
+            None => true,
+        };
+        if needs {
+            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("benchmark target"),
+                size: wgpu::Extent3d {
+                    width: width.max(1),
+                    height: height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.benchmark_target = Some(BenchmarkTarget {
+                texture,
+                view,
+                width,
+                height,
+                format,
+            });
+        }
+        self.benchmark_target
+            .as_ref()
+            .expect("benchmark target ensured above")
+            .view
+            .clone()
+    }
+
     fn reconfigure_surface_present_mode(&mut self) {
         self.frame_surface_texture = None; // configure() with a live stash is fatal
         let Some(surface) = &self.surface else {
@@ -1751,6 +1826,12 @@ impl Renderer {
         };
         let caps = surface.get_capabilities(&self.gpu.adapter);
         let mode = select_present_mode(&caps, self.vsync_enabled);
+        log::info!(
+            "[renderer] r_vsync {} -> present mode {:?} (supported {:?})",
+            u8::from(self.vsync_enabled),
+            mode,
+            caps.present_modes
+        );
         if let Some(config) = &mut self.surface_config {
             if config.present_mode == mode {
                 return;
@@ -1776,8 +1857,15 @@ impl Renderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&self.gpu.device, &config);
+        log::info!(
+            "[renderer] surface {width}x{height} {:?}, present mode {:?}",
+            format,
+            config.present_mode
+        );
         self.surface_config = Some(config);
         self.surface = Some(surface);
+        // Size/format may have moved; recreate the benchmark target on demand.
+        self.benchmark_target = None;
 
         self.ensure_hdr_texture(width, height);
         self.ensure_tonemap_pipeline(format);
@@ -1831,9 +1919,7 @@ impl Renderer {
         self.postfx.invalidate_size();
         self.post_chain.invalidate_size();
         self.offscreen = None;
-        self.skinned_mesh_globals_bgs.clear();
-        self.mesh_pass_static_handles.clear();
-        self.mesh_pass_skinned_handles.clear();
+        self.benchmark_target = None;
     }
 
     /// Alias for [`Self::resize_framebuffer`].
@@ -2060,7 +2146,7 @@ impl Renderer {
             shaders,
         );
 
-        self.finish_surface_encoder(encoder, current, &surface_view, None, None);
+        self.finish_surface_encoder(encoder, Some(current), &surface_view, None, None);
         Ok(())
     }
 
@@ -2131,7 +2217,7 @@ impl Renderer {
             shaders,
         );
 
-        self.finish_surface_encoder(encoder, current, &surface_view, None, None);
+        self.finish_surface_encoder(encoder, Some(current), &surface_view, None, None);
         Ok(())
     }
 
@@ -2155,28 +2241,60 @@ impl Renderer {
             return Ok(());
         };
 
-        let acquire_start = std::time::Instant::now();
-        crate::gamelib_profile::zone_begin("render.acquire");
-        // Drop any stale capture stash: acquiring while a surface texture is
-        // still alive is a validation error (wgpu treats it as fatal).
-        self.frame_surface_texture = None;
-        let acquired = surface.get_current_texture();
-        crate::gamelib_profile::zone_end();
-        let current = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(st) => st,
-            wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
-            wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
-            wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
-            wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
-            wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
-            wgpu::CurrentSurfaceTexture::Validation => return Err(FrameError::SurfaceValidation),
+        // `r_benchmark`: acquire + present only when a present is due. macOS
+        // paces `nextDrawable` at the display refresh even with `r_vsync 0`,
+        // so presenting every frame caps the loop at the monitor rate. Frames
+        // without a due present render into the swapchain-format offscreen
+        // target instead and never touch the drawable.
+        let present_due = !self.benchmark || self.benchmark_present_due();
+        let (current, surface_view, capture_stash) = if present_due {
+            if self.benchmark {
+                self.benchmark_last_present = Some(std::time::Instant::now());
+            }
+            let acquire_start = std::time::Instant::now();
+            crate::gamelib_profile::zone_begin("render.acquire");
+            // Drop any stale capture stash: acquiring while a surface texture is
+            // still alive is a validation error (wgpu treats it as fatal).
+            self.frame_surface_texture = None;
+            let acquired = surface.get_current_texture();
+            crate::gamelib_profile::zone_end();
+            let current = match acquired {
+                wgpu::CurrentSurfaceTexture::Success(st) => st,
+                wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
+                wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
+                wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
+                wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
+                wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
+                wgpu::CurrentSurfaceTexture::Validation => {
+                    return Err(FrameError::SurfaceValidation)
+                }
+            };
+            self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
+            let view = current
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let stash = self
+                .capture
+                .wants_capture()
+                .then(|| current.texture.clone());
+            (Some(current), view, stash)
+        } else {
+            let (w, h, format) = match self.surface_config.as_ref() {
+                Some(config) => (config.width, config.height, config.format),
+                None => (800, 600, TEX_FORMAT),
+            };
+            let view = self.ensure_benchmark_target(w, h, format);
+            let stash = self.capture.wants_capture().then(|| {
+                self.benchmark_target
+                    .as_ref()
+                    .expect("benchmark target ensured above")
+                    .texture
+                    .clone()
+            });
+            (None, view, stash)
         };
-        self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
-        let surface_view = current
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        if self.capture.wants_capture() {
-            self.frame_surface_texture = Some(current.texture.clone());
+        if let Some(stash) = capture_stash {
+            self.frame_surface_texture = Some(stash);
         }
         let format = self
             .surface_config
@@ -2264,7 +2382,9 @@ impl Renderer {
         prof.hud_instances = post.hud.len() as u32;
         prof.mesh_draws = cameras
             .iter()
-            .map(|c| crate::draw_list::snapshot_mesh_draw_count(c, geometry))
+            .map(|c| {
+                c.visible_slots.len() as u32 + crate::draw_list::skinned_draw_count(c, geometry)
+            })
             .sum();
         prof.terrain_draws = primary.terrain_splat_draws.len() as u32;
         prof.point_lights = primary.point_lights.len() as u32;
@@ -2404,7 +2524,7 @@ impl Renderer {
     fn finish_surface_encoder(
         &mut self,
         mut encoder: wgpu::CommandEncoder,
-        current: wgpu::SurfaceTexture,
+        current: Option<wgpu::SurfaceTexture>,
         surface_view: &wgpu::TextureView,
         game_frame_ui_ms: Option<f32>,
         gamelib_ui_render: Option<deerpunk_engine_ffi::GamelibUiRenderFn>,
@@ -2475,11 +2595,15 @@ impl Renderer {
         }
         let after_submit_ms = encoder_finish_ms + queue_submit_ms;
 
-        let present_start = std::time::Instant::now();
-        crate::gamelib_profile::zone_begin("render.present");
-        self.gpu.queue.present(current);
-        crate::gamelib_profile::zone_end();
-        let after_present_ms = present_start.elapsed().as_secs_f32() * 1000.0;
+        // `None` = benchmark frame: nothing was acquired, nothing to present.
+        let mut after_present_ms = 0.0;
+        if let Some(current) = current {
+            let present_start = std::time::Instant::now();
+            crate::gamelib_profile::zone_begin("render.present");
+            self.gpu.queue.present(current);
+            crate::gamelib_profile::zone_end();
+            after_present_ms = present_start.elapsed().as_secs_f32() * 1000.0;
+        }
 
         if let Some(ui) = game_frame_ui_ms {
             self.last_profile.game_frame_ui_ms = ui;
@@ -2825,7 +2949,8 @@ impl Renderer {
         self.frame_mesh_gpu_cached = 0;
         prof.sprite_instances = snapshot.instances.len() as u32;
         prof.hud_instances = snapshot.hud.len() as u32;
-        prof.mesh_draws = (snapshot.mesh_draws.len() + snapshot.skinned_mesh_draws.len()) as u32;
+        prof.mesh_draws = snapshot.visible_slots.len() as u32
+            + crate::draw_list::skinned_draw_count(snapshot, None);
         prof.terrain_draws = snapshot.terrain_splat_draws.len() as u32;
         prof.point_lights = snapshot.point_lights.len() as u32;
         prof.width = frame_width();
@@ -2891,7 +3016,7 @@ impl Renderer {
         let (_, gpu_occluded) = self.mesh_occlusion.last_stats();
         let occluded = frustum_occluded + gpu_occluded;
         let visible_instances = snapshot.instances.len() as u32
-            + snapshot.mesh_draws.len() as u32
+            + snapshot.visible_slots.len() as u32
             + snapshot.skinned_mesh_draws.len() as u32
             + snapshot.terrain_splat_draws.len() as u32;
         prof.speeds_hud = FrameSpeedsHud {

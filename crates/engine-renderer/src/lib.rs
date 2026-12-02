@@ -10,6 +10,7 @@ pub mod font;
 mod frustum;
 pub mod gamelib_profile;
 pub mod gpu;
+pub mod gpu_scene;
 pub mod prepare;
 pub mod renderer;
 pub use renderer::frame;
@@ -22,7 +23,6 @@ pub mod mesh_gpu_pool;
 mod mesh_shader_instance;
 mod mesh_vertex_pack;
 mod occlusion;
-mod octree;
 pub mod postfx;
 pub mod puffin_lifecycle;
 pub mod render_graph;
@@ -35,13 +35,6 @@ pub mod texture_array;
 pub mod tracy_lifecycle;
 pub mod ui_pass;
 pub mod upload_log;
-
-#[doc(hidden)]
-pub mod mesh_batch_bench {
-    pub use crate::renderer::{
-        bench_batch_fingerprint, bench_build_indirect, bench_mdi_cache_probes, StaticBatchPlanBench,
-    };
-}
 
 pub use puffin_lifecycle::{puffin_active, puffin_begin_frame, puffin_ensure_started};
 pub use tracy_lifecycle::{tracy_active, tracy_ensure_started, tracy_shutdown};
@@ -77,7 +70,7 @@ pub use aabb::Aabb;
 pub use asset_inventory::{AssetEntry, AssetKind};
 pub use cull::{
     mesh_local_bounds, scene_geometry_cull_serial, world_bounds, CullScratch, CullStats,
-    DEFAULT_CELL_SIZE, GRID_MIN_DRAWS,
+    DEFAULT_CELL_SIZE,
 };
 pub use debug_draw::{DebugColor, DebugDraw, DebugPrimitive};
 pub use font::{
@@ -86,6 +79,10 @@ pub use font::{
 };
 pub use frustum::Frustum;
 pub use gpu::Gpu;
+pub use gpu_scene::{
+    DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu, SceneMetaGpu, SceneRecord,
+    SceneSlot, SlotAllocator, SCENE_FLAG_HIDDEN, SCENE_FLAG_PRE_CULLED, SCENE_FLAG_TRANSPARENT,
+};
 pub use material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 pub use mesh_alloc_debug::{BufferView, MeshAllocReport, SideView};
 pub use mesh_allocator::{
@@ -93,15 +90,14 @@ pub use mesh_allocator::{
     SKINNED_MESH_VERTEX_SIZE,
 };
 pub use mesh_gpu_pool::MeshGpuPool;
-pub use octree::PersistentOctree;
 pub use prepare::{run_prepare_systems, PrepareDrawList};
 pub use render_profile::{
     FrameDrawAccum, FrameSpeedsHud, GraphNodeTiming, MeshEncodeStats, MeshShaderBin,
     RenderFrameProfile, SceneExtractGpuStats,
 };
 pub use renderer::{
-    FrameError, PendingSurfacePresent, PendingSurfaceTail, Renderer, ShaderSources, SurfaceTexture,
-    VramUsage, HOST_UI_ENABLED,
+    FrameError, PendingSurfacePresent, PendingSurfaceTail, Renderer, SceneUploadStats,
+    ShaderSources, SurfaceTexture, VramUsage, HOST_UI_ENABLED,
 };
 pub use snapshot::{
     cam_features, rgba_u8, rgba_u8_4, CameraDefinition, CameraRenderSnapshot, CullOptions,

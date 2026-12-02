@@ -25,19 +25,22 @@ pub struct SceneExtractGpuStats {
     pub material_uploads: u32,
     /// Material already had `gpu_index` (no SSBO write).
     pub material_cached: u32,
-    pub mesh_draws: u32,
     pub skinned_draws: u32,
     pub terrain_draws: u32,
     /// Time in `resolve_gpu` only, ms.
     pub resolve_ms: f32,
-    /// `RenderExtractor::extract` queries + `MeshDraw` build (excludes cull serial), ms.
+    /// `RenderExtractor::extract` queries + scene sync, ms.
     pub extractor_ms: f32,
-    /// `SceneGeometry::refresh_cull_serial`, ms.
-    pub cull_serial_ms: f32,
+    /// `SceneSync`: persistent slots created this frame.
+    pub scene_inserts: u32,
+    /// `SceneSync`: persistent rows rewritten this frame.
+    pub scene_updates: u32,
+    /// `SceneSync`: persistent slots dropped this frame.
+    pub scene_removes: u32,
+    /// `SceneSync`: persistent mesh slots live after the sync.
+    pub scene_slots: u32,
     /// `fill_bone_palettes` + `fill_procedural_sky`, ms.
     pub post_ms: f32,
-    /// Skipped before push (early frustum in extract).
-    pub extract_frustum_skip: u32,
     /// [`sync_world_transforms`] before extract, ms.
     pub sync_world_ms: f32,
     /// Root/parented rows where [`WorldTransformComponent`] already matched (no `set`).

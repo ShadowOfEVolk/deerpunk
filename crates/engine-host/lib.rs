@@ -30,6 +30,8 @@ mod particles_net;
 mod particles_spawn;
 mod physics_trace;
 pub mod schedule;
+#[cfg(any(feature = "client", feature = "full"))]
+mod screenshot;
 mod server_ctx;
 mod server_thread;
 mod spawn_prefab;
@@ -374,6 +376,8 @@ impl Host {
         crate::particles_net::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]
         demo_console::register_commands(&mut self.cmd);
+        #[cfg(any(feature = "client", feature = "full"))]
+        screenshot::register_commands(&mut self.cmd);
         self.cmd.set_cmdline(std::env::args().collect());
         self.gameinfo = gameinfo::GameInfo::from_gamedir(gamedir.as_ref());
         self.cvar
@@ -1091,15 +1095,22 @@ impl Host {
         if level >= 3 {
             let eg = &p.extract_gpu;
             lines.push(format!(
-                "extract sync {:.2} (skip {}) body {:.2} cull {:.2} post {:.2} mat {:.2} draws {}+{}",
+                "extract sync {:.2} (unchanged {}) body {:.2} post {:.2} mat {:.2}  scene ins {} upd {} del {} slots {} skinned {}",
                 eg.sync_world_ms,
                 eg.sync_world_unchanged,
                 eg.extractor_ms,
-                eg.cull_serial_ms,
                 eg.post_ms,
                 eg.resolve_ms,
-                eg.mesh_draws,
+                eg.scene_inserts,
+                eg.scene_updates,
+                eg.scene_removes,
+                eg.scene_slots,
                 eg.skinned_draws,
+            ));
+            let up = renderer.scene_upload_stats();
+            lines.push(format!(
+                "scene slots: {} (+{} transient)  upload {}+{} B",
+                up.slots, up.transient, up.meta_bytes, up.geo_bytes
             ));
             lines.push(format!(
                 "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}",
@@ -1597,20 +1608,14 @@ impl Host {
             }
 
             let view_ent = self.client_engine.as_mut().unwrap().rep.view_entity();
-            let early_cull = self.cvar.get_usize_or("cl_extract_early_cull", 1) != 0;
             let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
             let mut scene = {
                 let _g = system_profiler::scope("frame.extract");
                 let extract_start = std::time::Instant::now();
                 let client = self.client_engine.as_mut().unwrap();
                 let registry = &mut self.mesh_registry;
-                let mut scene = client.extract_scene_view(
-                    registry,
-                    &self.resources,
-                    view_ent,
-                    early_cull,
-                    draw_world,
-                );
+                let mut scene =
+                    client.extract_scene_view(registry, &self.resources, view_ent, draw_world);
                 scene.cull = deerpunk_engine_client::render_sync::frustum_cull_options(&self.cvar);
                 let extract_ms = extract_start.elapsed().as_secs_f32() * 1000.0;
                 self.client_engine
@@ -1623,10 +1628,7 @@ impl Host {
             if let Some(client) = self.client_engine.as_mut() {
                 let _g = system_profiler::scope("frame.prepare");
                 client.run_prepare(&mut scene);
-                let geometry = &mut scene.geometry as *mut _;
-                client.begin_mesh_submit(geometry);
                 client.world.run_stage("renderer.prepare", dt);
-                client.finish_mesh_submit(&mut scene);
             }
 
             {
@@ -1668,8 +1670,10 @@ impl Host {
                     system_profiler::ingest_render_profile(profile);
                 }
             }
+            // One-shot `screenshot` capture: take + write when the readback lands.
+            #[cfg(any(feature = "client", feature = "full"))]
             if let Some(client) = self.client_engine.as_mut() {
-                client.recycle_scene(&mut scene);
+                crate::screenshot::frame_tick(client.renderer_mut(), &self.fs);
             }
             {
                 let _g = system_profiler::scope("host.input_reset");

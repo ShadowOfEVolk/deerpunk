@@ -42,6 +42,7 @@ pub mod particles;
 pub mod render_extractor;
 pub mod render_thread;
 pub mod scene;
+pub mod scene_sync;
 pub mod ui_controller;
 mod ui_rml_input;
 
