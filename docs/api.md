@@ -113,11 +113,12 @@ Client-side ECS for presentation: extra meshes, particles, local-only entities. 
 
 | Method | Purpose |
 |--------|---------|
-| `create` / `create_with` | Upload mesh geometry; returns handle |
+| `create` / `create_with` / `update` | **Retired unpacked upload** — kept for ABI stability, always reports failure (log + `0`). Meshes must arrive packed |
+| `create_packed` / `update_packed` / `write_packed_dirty` | Packed upload paths: vertices + caller AABB, optional allocator tag, dirty rewrite in place |
 | `register_allocator` / `allocator_id` | Custom mesh heap tags |
 | `content_id` | Stable content id for GPU deduplication |
 
-Mesh lifetime is owned by the host **MeshRegistry**; there is no `release` — drop handles on the engine side when entities despawn.
+Mesh lifetime is owned by the host **MeshRegistry**; there is no `release` — drop handles on the engine side when entities despawn. The safe wrapper routes packed [`Mesh`]es through the packed binds (`MeshApi::create_from_mesh`, `update_from_mesh`); an unpacked mesh returns `INVALID` / `false`.
 
 ---
 

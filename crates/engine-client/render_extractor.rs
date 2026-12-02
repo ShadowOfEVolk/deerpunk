@@ -148,22 +148,18 @@ impl RenderExtractor {
         }
 
         if draw_world {
-            {
-                let _z_static =
-                    deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.static");
-                self.scene_sync.sync(SceneSyncFrame {
-                    world,
-                    registry,
-                    scene: scene_gpu,
-                    material_store,
-                    material_allocator,
-                    device,
-                    queue,
-                    shaders,
-                    stats: gpu_stats,
-                    terrain_families,
-                });
-            }
+            self.scene_sync.sync(SceneSyncFrame {
+                world,
+                registry,
+                scene: scene_gpu,
+                material_store,
+                material_allocator,
+                device,
+                queue,
+                shaders,
+                stats: gpu_stats,
+                terrain_families,
+            });
         }
         let _z_lights = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.lights");
         if let Some(batches) = world.query_batches(self.q_lights) {

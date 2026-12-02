@@ -34,11 +34,11 @@ pub struct Mesh {
     pub gpu_revision: u64,
     /// Which registered [`MeshAllocator`](deerpunk_engine_resource::mesh_allocator::MeshAllocator)
     /// owns this mesh's GPU region. `0` = default built-in slab allocator.
-    /// Set via `v1:mesh:create_with` when a game wants a custom allocator
+    /// Set via `v1:mesh:create_packed` when a game wants a custom allocator
     /// (e.g. a region arena for streaming voxel chunks).
     pub allocator_id: u32,
     /// Object-space AABB. Invariant after the mesh is built: set once at upload
-    /// (`mesh_from_desc` / packed desc / loader / primitive). Readers never recompute it.
+    /// (packed desc / loader / primitive). Readers never recompute it.
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }

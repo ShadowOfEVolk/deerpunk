@@ -1564,142 +1564,96 @@ impl crate::Host {
     }
 }
 
+impl crate::Host {
+    /// Log + failure value for the retired unpacked mesh binds
+    /// (`v1:mesh:create` / `create_with` / `update`): `0` handle / `false`.
+    fn mesh_upload_rejected(method: &str) -> usize {
+        log::error!(
+            "{method}: unpacked mesh upload was removed with the GPU persistent scene; \
+             meshes must arrive packed (`v1:mesh:create_packed` / `update_packed` / `write_packed_dirty`)"
+        );
+        0
+    }
+}
+
 #[methoddb::namespace(name = "v1:mesh", on_host, scope = ["client", "server"])]
 impl crate::Host {
+    /// Retired unpacked upload: the mesh path is packed-only (the GPU scene
+    /// draws persistent slots from packed GPU ranges). The bind stays for ABI
+    /// stability; it always reports failure.
     #[methoddb::bind(name = "create")]
     pub fn api_mesh_create(
         &mut self,
-        positions: *const f32,
-        vertex_count: u32,
-        normals: *const f32,
-        uvs: *const f32,
-        indices: *const c_void,
-        index_count: u32,
-        joint_indices: *const c_void,
-        joint_weights: *const f32,
-        lightmap_uvs: *const f32,
-        lightmap_styles: *const f32,
-        atlas_rects: *const f32,
-        vertex_size: u32,
-        vertex_bytes: *mut u8,
-        vertex_byte_len: u32,
+        _positions: *const f32,
+        _vertex_count: u32,
+        _normals: *const f32,
+        _uvs: *const f32,
+        _indices: *const c_void,
+        _index_count: u32,
+        _joint_indices: *const c_void,
+        _joint_weights: *const f32,
+        _lightmap_uvs: *const f32,
+        _lightmap_styles: *const f32,
+        _atlas_rects: *const f32,
+        _vertex_size: u32,
+        _vertex_bytes: *mut u8,
+        _vertex_byte_len: u32,
     ) -> usize {
-        let desc = crate::mesh_upload::MeshCreateDesc {
-            positions,
-            vertex_count,
-            normals,
-            uvs,
-            indices,
-            index_count,
-            joint_indices,
-            joint_weights,
-            lightmap_uvs,
-            lightmap_styles,
-            atlas_rects,
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-            allocator_id: 0,
-        };
-        match crate::mesh_upload::mesh_from_desc(&desc) {
-            Some(mesh) => self.mesh_registry.insert(mesh).0,
-            None => 0,
-        }
+        Self::mesh_upload_rejected("v1:mesh:create")
     }
 
     /// Like `v1:mesh:create` but tags the mesh with a registered custom
     /// allocator (`allocator_id`) so the renderer routes uploads/frees
     /// through it instead of the built-in slab. Used by streaming voxel
     /// chunks to reclaim GPU regions on rebuild.
+    ///
+    /// Retired unpacked upload (see `v1:mesh:create`); always reports failure.
     #[methoddb::bind(name = "create_with")]
     pub fn api_mesh_create_with(
         &mut self,
-        positions: *const f32,
-        vertex_count: u32,
-        normals: *const f32,
-        uvs: *const f32,
-        indices: *const c_void,
-        index_count: u32,
-        joint_indices: *const c_void,
-        joint_weights: *const f32,
-        lightmap_uvs: *const f32,
-        lightmap_styles: *const f32,
-        atlas_rects: *const f32,
-        vertex_size: u32,
-        vertex_bytes: *mut u8,
-        vertex_byte_len: u32,
-        allocator_id: u32,
+        _positions: *const f32,
+        _vertex_count: u32,
+        _normals: *const f32,
+        _uvs: *const f32,
+        _indices: *const c_void,
+        _index_count: u32,
+        _joint_indices: *const c_void,
+        _joint_weights: *const f32,
+        _lightmap_uvs: *const f32,
+        _lightmap_styles: *const f32,
+        _atlas_rects: *const f32,
+        _vertex_size: u32,
+        _vertex_bytes: *mut u8,
+        _vertex_byte_len: u32,
+        _allocator_id: u32,
     ) -> usize {
-        let desc = crate::mesh_upload::MeshCreateDesc {
-            positions,
-            vertex_count,
-            normals,
-            uvs,
-            indices,
-            index_count,
-            joint_indices,
-            joint_weights,
-            lightmap_uvs,
-            lightmap_styles,
-            atlas_rects,
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-            allocator_id,
-        };
-        match crate::mesh_upload::mesh_from_desc(&desc) {
-            Some(mesh) => self.mesh_registry.insert(mesh).0,
-            None => 0,
-        }
+        Self::mesh_upload_rejected("v1:mesh:create_with")
     }
 
     /// Replace CPU vertices of an existing mesh. Same [`MeshHandle`] and `content_id`.
     /// Bumps `gpu_revision`; the renderer re-uploads on the next extract. No GPU calls here.
+    ///
+    /// Retired unpacked upload (see `v1:mesh:create`); always reports failure.
     #[methoddb::bind(name = "update")]
     pub fn api_mesh_update(
         &mut self,
-        handle: usize,
-        positions: *const f32,
-        vertex_count: u32,
-        normals: *const f32,
-        uvs: *const f32,
-        indices: *const c_void,
-        index_count: u32,
-        joint_indices: *const c_void,
-        joint_weights: *const f32,
-        lightmap_uvs: *const f32,
-        lightmap_styles: *const f32,
-        atlas_rects: *const f32,
-        vertex_size: u32,
-        vertex_bytes: *mut u8,
-        vertex_byte_len: u32,
+        _handle: usize,
+        _positions: *const f32,
+        _vertex_count: u32,
+        _normals: *const f32,
+        _uvs: *const f32,
+        _indices: *const c_void,
+        _index_count: u32,
+        _joint_indices: *const c_void,
+        _joint_weights: *const f32,
+        _lightmap_uvs: *const f32,
+        _lightmap_styles: *const f32,
+        _atlas_rects: *const f32,
+        _vertex_size: u32,
+        _vertex_bytes: *mut u8,
+        _vertex_byte_len: u32,
     ) -> i32 {
-        use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
-        let desc = crate::mesh_upload::MeshCreateDesc {
-            positions,
-            vertex_count,
-            normals,
-            uvs,
-            indices,
-            index_count,
-            joint_indices,
-            joint_weights,
-            lightmap_uvs,
-            lightmap_styles,
-            atlas_rects,
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-            allocator_id: 0,
-        };
-        let Some(mesh) = crate::mesh_upload::mesh_from_desc(&desc) else {
-            return 0;
-        };
-        if self.mesh_registry.replace(MeshHandle(handle), mesh) {
-            1
-        } else {
-            0
-        }
+        Self::mesh_upload_rejected("v1:mesh:update") as i32
     }
 
     /// Packed buffer + caller AABB. No position array, no bounds scan on the host.

@@ -398,7 +398,6 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "extract_gpu_scene_inserts", g.scene_inserts);
     push_scalar(&mut scalars, "extract_gpu_scene_updates", g.scene_updates);
     push_scalar(&mut scalars, "extract_gpu_scene_removes", g.scene_removes);
-    push_scalar(&mut scalars, "extract_gpu_scene_slots", g.scene_slots);
     push_scalar(&mut scalars, "extract_gpu_post_ms", g.post_ms);
     push_scalar(&mut scalars, "extract_gpu_sync_world_ms", g.sync_world_ms);
     push_scalar(
@@ -433,9 +432,21 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "mesh_stats_draw_encode_ms", m.draw_encode_ms);
     push_scalar(&mut scalars, "scene_candidates", p.scene_candidates);
     push_scalar(&mut scalars, "scene_visible", p.scene_visible);
+    // Commands the GPU cull zeroed this run (candidates minus kept visible).
+    push_scalar(
+        &mut scalars,
+        "scene_zero_cmds",
+        p.scene_candidates.saturating_sub(p.scene_visible),
+    );
     push_scalar(&mut scalars, "scene_occluded", p.scene_occluded);
     push_scalar(&mut scalars, "transparent_sort_ms", p.transparent_sort_ms);
     push_scalar(&mut scalars, "transparent_sorted", p.transparent_sorted);
+    // `r_transparent_sort` strategy as a bit: 1 = gpu, 0 = cpu.
+    push_scalar(
+        &mut scalars,
+        "transparent_sort_gpu",
+        f64::from(p.transparent_sort_mode == "gpu"),
+    );
 
     let t = &p.tonemap_ui;
     push_scalar(&mut scalars, "tonemap_ui_chain_ms", t.chain_ms);

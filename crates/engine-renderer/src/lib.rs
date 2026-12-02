@@ -38,14 +38,14 @@ pub use tracy_lifecycle::{tracy_active, tracy_ensure_started, tracy_shutdown};
 /// Whether host-side instrumentation is active (Tracy or Puffin).
 pub fn profile_active() -> bool {
     #[cfg(feature = "tracy")]
-    {
-        return tracy_active();
-    }
+    let tracy = tracy_active();
+    #[cfg(not(feature = "tracy"))]
+    let tracy = false;
     #[cfg(feature = "puffin")]
-    {
-        return puffin_active();
-    }
-    false
+    let puffin = puffin_active();
+    #[cfg(not(feature = "puffin"))]
+    let puffin = false;
+    tracy || puffin
 }
 
 pub fn profile_ensure_started() {

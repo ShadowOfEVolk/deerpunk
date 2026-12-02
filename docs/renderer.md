@@ -49,8 +49,8 @@ flowchart TB
 2. Extractor runs **prepared ECS queries** (cameras, lights) and hands the world to **`SceneSync`**, which diffs `Mesh3D` statics, `SkinnedMesh3D` and terrain splats into the persistent scene. It outputs:
 
 - **`RenderScene`** — cameras, bone palettes of the frame's skinned slots, point lights, sky.
-- Optional **early frustum** during extract skips entities already outside the view (`frustum_skip` counter). Bounds come from the mesh AABB invariant plus the world transform. Cvar **`cl_extract_early_cull`** (default `1`). When enabled with a **single** surface camera, **`build_snapshots`** skips the second CPU frustum pass (layer mask only).
-- [`MeshDrawHidden`] is a gamelib marker (cave culling). Extract queries exclude it. Distant chunks are not loaded; there is no engine draw-distance pass.
+- `SceneSync` writes the persistent scene only where something actually changed (transform, mesh handle, material, hidden flag); a frame where nothing moved uploads no scene bytes. [`MeshDrawHidden`] is a gamelib visibility marker: the entity keeps its slot and the row only gains the hidden flag (the GPU cull drops it).
+- Voxel chunk streams skip extract entirely: the gamelib keeps its slots live through the **`v1:scene:*`** MethodDB namespace (see [GPU scene](#gpu-scene-persistent-slots)) and touches them only on remesh / visibility change.
 
 After extract, the client fills the bone palettes of the live skinned slots (`fill_bone_palettes`) and the procedural sky — the per-frame part of animation; slot rows themselves are diffed in place.
 
@@ -82,20 +82,21 @@ flowchart LR
     SKY[sky]
     CLR[clear_hdr]
     SP[sprites_3d]
+    TS[transparent_sort]
+    CC[cull_compute]
     M[mesh]
-    VM[viewmodel]
-    TS[terrain_splat]
+    HZ[hiz_build]
+    PA[particles]
     DB[debug]
     HUD[hud]
-    LU[luminance]
     TT[tonemap_ui]
     PF[post_fx]
-    UP --> SKY --> CLR --> SP --> M --> VM --> TS --> DB --> HUD --> LU --> TT --> PF
+    UP --> SKY --> CLR --> SP --> TS --> CC --> M --> HZ --> PA --> DB --> HUD --> TT --> PF
 ```
 
 | Node | Role |
 |------|------|
-| **upload_prep** | Sprite staging; **flush material SSBO**; invalidate material bind groups if generation changed |
+| **upload_prep** | Scene upload prep: resolve new slots' meshes, upload dirty `scene_meta`/`scene_geo` rows, rebuild the scene bind groups after a buffer grew; sprite staging; **flush material SSBO** |
 | **sky** | Procedural sky + clouds into HDR (skipped if no sky) |
 | **clear_hdr** | Solid clear when sky pass absent |
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
@@ -103,14 +104,59 @@ flowchart LR
 | **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
 | **mesh** | The scene's draw streams (one `multi_draw_indexed_indirect` per batch group) — statics, skinned slots and terrain splats alike, depth test |
 | **hiz_build** | HiZ depth pyramid of the primary camera's depth (fragment downsample passes; consumed by the next frame's `cull_compute`, see [Culling](#culling)) |
-| **viewmodel** | First-person overlay (separate view matrix) |
+| **particles** | Particle systems draw (instance data uploaded as dirty spans by `particle_arena`) |
 | **debug** | Debug line primitives |
 | **hud** | 2D HUD instances in HDR |
-| **luminance** | Placeholder / skipped in current build |
 | **tonemap_ui** | Exposure + tonemap (god rays, FXAA). Writes the linear LDR intermediate when the post chain is active, otherwise **swapchain** |
 | **post_fx** | LDR post chain (`gamedir/shaders/post_fx/chain.toml`): fullscreen WGSL passes ping-ponging between two `Rgba16Float` intermediates, last pass → **swapchain**; then one-shot capture copy + RmlUi composite (crisp UI on top of the post-processed scene). No manifest ⇒ pass only does capture + UI. The ohmyblock gamedir ships a 15-pass port of riteg's VHS.V9 filter (`step_00` tape mask … `step_14` final_rgb); `globals.frame` = `floor(elapsed_s * 30)` reproduces riteg's 30 fps `iFrame` authoring rate. No cvars: the chain is configured entirely by `chain.toml` |
 
 Views live outside the pass list: **HDR color** and **surface** come from `FrameCtx`, **depth** from the per-target depth ring (`Renderer::ensure_depth`, two textures per `DepthTargetId`; the HiZ build samples the slot the mesh pass just wrote).
+
+---
+
+## GPU scene (persistent slots)
+
+**Where:** `crates/engine-renderer/src/gpu_scene.rs` (storage), `crates/engine-client/scene_sync.rs` (ECS diff), `crates/engine-host/engine_methoddb.rs` (`v1:scene:*` FFI).
+
+Everything the mesh pass draws — statics, skinned meshes, terrain splats — lives in **`GpuScene`** as persistent slots:
+
+- **`scene_meta` SSBO** — one [`SceneMetaGpu`] row per slot: model matrix, world bounds, material id + `aux`, layer mask, flags (`hidden` / `transparent` / `skinned`). Mesh shaders read it as `mesh_uniform_slots[slot]`; the `first_instance` of an indirect command **is** the slot index.
+- **`scene_geo` SSBO** — one [`SceneGeoGpu`] entry per slot face bin: index range, base vertex, batch key, face. Resolved to GPU ranges once the slot's mesh uploads; rewritten only on remesh.
+
+Slots live as long as their object. `GpuScene` tracks changed rows as dirty ranges and `GpuScene::sync_gpu` uploads exactly those once per frame — a frame where nothing moved writes nothing.
+
+### Who writes slots
+
+| Source | Path | Cadence |
+|--------|------|---------|
+| ECS entities (`Mesh3D`, `SkinnedMesh3D`, terrain splat) | `SceneSync` diff → slot upsert / in-place row rewrite | only on change |
+| Gamelib bulk geometry (voxel chunks) | **`v1:scene:insert`** expands one `SceneSubmit` (mesh + material + bounds + face bins) into geos | once per remesh |
+| Gamelib tweaks | `v1:scene:update_aux` / `update_material` / `set_hidden` / `remove` | on change |
+| Scene reset (map change) | `v1:scene:epoch` — the epoch bumps; stale cached slot ids are dropped | on load |
+
+`v1:scene:*` passes pointers through the MethodDB host without copies (`crates/engine-common/scene_submit.rs` defines the repr(C) records). ECS-side hidden state: a hidden entity keeps its slot, the row only gains the hidden flag.
+
+### One-path rule
+
+The scene has exactly one draw path and no CPU fallback: the old per-frame CPU submit (`MeshDraw` lists, `v1:client:submit*`), CPU frustum/octree culling and CPU MDI command building are deleted. Per frame the CPU only writes dirty slots, fills per-frame data that is genuinely per-frame (bone palettes, particles), dispatches the GPU cull once per camera and issues one `multi_draw_indexed_indirect` per batch group — a fixed number of encode calls that does not scale with the world (see [Culling](#culling)).
+
+### Counters
+
+`r_speeds 3` prints the set; the inspector `facts` collection (`crates/engine-host/inspector/facts.rs`) mirrors it row by row (`scene.*`, `render.*`):
+
+| Counter | r_speeds | facts rows |
+|---------|----------|------------|
+| Live scene slots / geos | `scene slots: N upload X+Y B`, `extract … slots N` | `scene.persistent_slots`, `scene.geos` |
+| Dirty bytes uploaded this frame | `upload meta+geo B` | `scene.upload_meta_bytes`, `scene.upload_geo_bytes` |
+| Cull dispatch CPU time | `cull_compute` graph node (ms) | `render.node_cull_compute_ms` |
+| Indirect batches / arena commands | `mesh: batches=N cmds=M` | `render.mesh_stats_indirect_batches`, `render.mesh_stats_indirect_commands` |
+| Culled (zeroed) commands | `zero cmds` in the scene line | `render.scene_zero_cmds` |
+| Scene candidates → visible | `scene total→visible v/c` | `render.scene_candidates`, `render.scene_visible` |
+| HiZ occluded (hysteresis drops) | `hiz-occluded N` | `render.scene_occluded` |
+| Transparent sort mode / geos / ms | `transparent sort cpu N geos X ms` | `render.transparent_sort_gpu` (bit), `render.transparent_sorted`, `render.transparent_sort_ms` |
+| Particle upload bytes | `particles … upload N B` | `render.particle_upload_bytes` |
+
+`scripts/perf/scene_bench.mjs` samples exactly these rows.
 
 ---
 
@@ -214,15 +260,14 @@ flowchart TB
 Games register **`v1:mesh:register_allocator`** with a **`MeshAllocatorVTable`** (`allocate`, `free`, `add_buffer`).
 
 - Use for **voxel chunks** or any data with real **`free`** and reuse.
-- Meshes created with **`v1:mesh:create_with`** tag **`allocator_id`**.
-- Extract marks draws **`batchable = (allocator_id != 0)`** so the mesh pass may batch them.
+- Meshes created with **`v1:mesh:create_packed(…, allocator_id)`** (`MeshApi::create_from_mesh_with`) tag **`allocator_id`**.
 
 ### Upload path
 
 1. Game creates mesh → **`MeshRegistry`** + **`content_id`**
-2. Owner calls **`Renderer::mesh_retain(content_id, allocator_id)`**
-3. First use: **`upload_mesh_content`** copies vertices/indices into allocator range (or legacy dedicated **`GpuMesh`**)
-4. Draw resolves handle via **`mesh_static_handle_at`**
+2. Owner retains it → **`Renderer::mesh_retain(content_id, allocator_id)`** (`mesh_lifecycle.rs` ties the retain to client entities)
+3. First draw: upload-prep resolves the slot's mesh via **`mesh_for_draw`** — vertices/indices upload into the allocator's slab for the slot's vertex layout
+4. The scene slot stores the resolved **`MeshHandle`** (buffer id + byte ranges) in its `scene_geo` entries
 
 Debug: **`r_showalloc`**, `mesh_alloc_debug` — side/top views of slab usage.
 
@@ -274,6 +319,7 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | Module | Role |
 |--------|------|
 | `render_extractor.rs` | ECS → `RenderScene` |
+| `scene_sync.rs` | ECS → `GpuScene` persistent-slot diff (statics, skinned, terrain splat) |
 | `draw_material_resolve.rs` | `DrawMaterial` → engine material ids |
 | `mesh_lifecycle.rs` | Retain/release mesh GPU content with entities |
 | `bone_buffer_pool.rs` | CPU bone matrices → GPU palette |
@@ -302,4 +348,4 @@ Console commands: `screenshot [name]` — save the next rendered frame (post-ton
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — client vs server, extract in the frame loop  
 - [assets.md](assets.md) — materials, shaders, gamedir  
-- [api.md](api.md) — `v1:renderer:*`, `v1:mesh:*`, `v1:bone_buffer:*`  
+- [api.md](api.md) — `v1:renderer:*`, `v1:mesh:*`, `v1:scene:*`, `v1:bone_buffer:*`  

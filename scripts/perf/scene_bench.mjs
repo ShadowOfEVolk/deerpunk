@@ -151,10 +151,17 @@ const COLUMNS = [
   ['render.prep_ms', 'prep', 2],
   ['render.encode_ms', 'encode', 2],
   ['render.node_upload_prep_ms', 'upl.prep', 2],
+  ['render.node_cull_compute_ms', 'cull', 2],
   ['render.node_mesh_ms', 'mesh', 2],
-  ['render.mesh_draws', 'draws', 0],
+  ['render.mesh_stats_indirect_batches', 'batches', 0],
+  ['render.mesh_stats_indirect_commands', 'cmds', 0],
+  ['render.scene_visible', 'vis', 0],
+  ['render.scene_candidates', 'cand', 0],
+  ['render.scene_occluded', 'hiz', 0],
+  ['render.transparent_sort_gpu', 'tr gpu', 0],
+  ['render.particle_upload_bytes', 'part B', 0],
   ['scene.persistent_slots', 'slots', 0],
-  ['scene.transient_slots', 'transient', 0],
+  ['scene.geos', 'geos', 0],
   ['scene.upload_meta_bytes', 'up KB/fr', 0],
   ['scene.upload_geo_bytes', 'up geo B', 0],
   ['memory_mb', 'VRAM MB', 1],
@@ -179,7 +186,7 @@ function windows(samples, windowSeconds) {
       const value = mean(pick);
       row[fact] = value === null ? null : Number(value.toFixed(digits));
     }
-    // Meta bytes in KB; the two uploads together in the last column.
+    // Meta bytes shown in KB; geo bytes stay raw in their own column.
     row.upload_kb = Number(((row['scene.upload_meta_bytes'] ?? 0) / 1024).toFixed(1));
     row.cpu_limit = mean((s) => s.cpuLimit);
     rows.push(row);

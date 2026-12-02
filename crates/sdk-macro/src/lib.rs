@@ -33,8 +33,8 @@ pub fn game_component(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Register an ECS system (`api.world` / `api.client_world.system_register`) with an FFI glue.
 ///
 /// ```ignore
-/// #[game_system(client, name = "client.chunk_draw", stage = "renderer.prepare", without(ChunkCulled))]
-/// fn chunk_draw(
+/// #[game_system(client, name = "client.chunk_scene", stage = "renderer.prepare")]
+/// fn chunk_scene(
 ///     api: &EngineApi,                 // optional special parameter
 ///     chunks: &[ChunkRenderer],        // SLICES mode: one `&[C]` per query term, in order
 ///     xforms: &[WorldTransformComponent],

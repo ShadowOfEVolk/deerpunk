@@ -1,7 +1,5 @@
 #[cfg(any(feature = "client", feature = "full"))]
 use deerpunk_engine_client::client_engine::ClientEngine;
-#[cfg(any(feature = "client", feature = "full"))]
-use deerpunk_engine_client::render_extractor;
 pub type Entity = u64;
 
 pub mod gamelib_abi;
@@ -1123,8 +1121,9 @@ impl Host {
                 p.hud_instances,
                 p.point_lights
             ));
+            let zero_cmds = p.scene_candidates.saturating_sub(p.scene_visible);
             lines.push(format!(
-                "scene total→visible {}/{} hiz-occluded {} (GPU cull, 1 frame lag)",
+                "scene total→visible {}/{} (zero cmds {zero_cmds}) hiz-occluded {} (GPU cull, 1 frame lag)",
                 p.scene_visible, p.scene_candidates, p.scene_occluded
             ));
             lines.push(format!(
@@ -1140,7 +1139,10 @@ impl Host {
                 p.after_present_ms
             ));
             let (particles, groups) = client.particle_stats();
-            lines.push(format!("particles {particles}  groups {groups}"));
+            lines.push(format!(
+                "particles {particles}  groups {groups}  upload {} B",
+                p.particle_upload_bytes
+            ));
             let tui = &p.tonemap_ui;
             lines.push(format!(
                 "tonemap_ui: chain {:.2} cap {:.2} sync {:.2} draw {:.2} blit {:.2}",

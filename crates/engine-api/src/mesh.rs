@@ -16,68 +16,9 @@ fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
 
 use std::ffi::c_void;
 
-type MeshCreateFn = extern "C" fn(
-    *mut u8,
-    *const f32,
-    u32,
-    *const f32,
-    *const f32,
-    *const c_void,
-    u32,
-    *const c_void,
-    *const f32,
-    *const f32,
-    *const f32,
-    *const f32,
-    u32,
-    *mut u8,
-    u32,
-) -> usize;
-
-/// `v1:mesh:create_with` — like `create` plus a trailing `allocator_id: u32`
-/// that tags the mesh with a registered custom allocator.
-type MeshCreateWithFn = extern "C" fn(
-    *mut u8,
-    *const f32,
-    u32,
-    *const f32,
-    *const f32,
-    *const c_void,
-    u32,
-    *const c_void,
-    *const f32,
-    *const f32,
-    *const f32,
-    *const f32,
-    u32,
-    *mut u8,
-    u32,
-    u32,
-) -> usize;
-
 /// `v1:mesh:register_allocator(name, vtable_bytes, alloc_ctx) -> u32`.
 type MeshRegisterAllocatorFn =
     unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *mut u8) -> u32;
-
-/// `v1:mesh:update` — same payload as `create`, first arg is existing handle. Returns 1 on success.
-type MeshUpdateFn = extern "C" fn(
-    *mut u8,
-    usize,
-    *const f32,
-    u32,
-    *const f32,
-    *const f32,
-    *const c_void,
-    u32,
-    *const c_void,
-    *const f32,
-    *const f32,
-    *const f32,
-    *const f32,
-    u32,
-    *mut u8,
-    u32,
-) -> i32;
 
 type MeshPackedUpdateFn = extern "C" fn(
     *mut u8,
@@ -116,9 +57,6 @@ type MeshMarkDirtyFn = extern "C" fn(*mut u8, usize) -> i32;
 
 pub struct MeshApi {
     ctx: *mut u8,
-    create_fn: Option<MeshCreateFn>,
-    create_with_fn: Option<MeshCreateWithFn>,
-    update_fn: Option<MeshUpdateFn>,
     update_packed_fn: Option<MeshPackedUpdateFn>,
     create_packed_fn: Option<MeshPackedCreateFn>,
     get_buffer_fn: Option<MeshGetBufferFn>,
@@ -136,10 +74,6 @@ impl MeshApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            create_fn: resolve(r, "v1:mesh:create").map(|p| unsafe { crate::fn_from_erased(p) }),
-            create_with_fn: resolve(r, "v1:mesh:create_with")
-                .map(|p| unsafe { crate::fn_from_erased(p) }),
-            update_fn: resolve(r, "v1:mesh:update").map(|p| unsafe { crate::fn_from_erased(p) }),
             update_packed_fn: resolve(r, "v1:mesh:update_packed")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             create_packed_fn: resolve(r, "v1:mesh:create_packed")
@@ -157,161 +91,15 @@ impl MeshApi {
         }
     }
 
-    fn mesh_packed_ffi(mesh: &Mesh) -> (u32, *mut u8, u32) {
-        if mesh.vertex_size == 0 {
-            return (0, std::ptr::null_mut(), 0);
-        }
-        debug_assert!(mesh.uses_prepacked_vertices());
-        (
-            mesh.vertex_size,
-            mesh.vertex_bytes.as_ptr() as *mut u8,
-            mesh.vertex_bytes.len() as u32,
-        )
-    }
-
-    pub fn create(
-        &self,
-        positions: &[f32],
-        vertex_count: u32,
-        normals: &[f32],
-        uvs: &[f32],
-        indices: &[u32],
-        joint_indices: &[u8],
-        joint_weights: &[f32],
-        lightmap_uvs: &[f32],
-        lightmap_styles: &[f32],
-        atlas_rects: &[f32],
-        vertex_size: u32,
-        vertex_bytes: *mut u8,
-        vertex_byte_len: u32,
-    ) -> MeshHandle {
-        let Some(f) = self.create_fn else {
-            return MeshHandle::INVALID;
-        };
-        MeshHandle(f(
-            self.ctx,
-            positions.as_ptr(),
-            vertex_count,
-            if normals.is_empty() {
-                std::ptr::null()
-            } else {
-                normals.as_ptr()
-            },
-            if uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                uvs.as_ptr()
-            },
-            if indices.is_empty() {
-                std::ptr::null()
-            } else {
-                indices.as_ptr() as *const c_void
-            },
-            indices.len() as u32,
-            if joint_indices.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_indices.as_ptr() as *const c_void
-            },
-            if joint_weights.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_weights.as_ptr()
-            },
-            if lightmap_uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_uvs.as_ptr()
-            },
-            if lightmap_styles.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_styles.as_ptr()
-            },
-            if atlas_rects.is_empty() {
-                std::ptr::null()
-            } else {
-                atlas_rects.as_ptr()
-            },
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-        ))
-    }
-
+    /// Create a registry mesh from a [`Mesh`]. Packed meshes
+    /// ([`Mesh::uses_prepacked_vertices`]) upload through the packed bind;
+    /// anything else returns [`MeshHandle::INVALID`] — the unpacked FFI
+    /// upload was removed with the GPU persistent scene.
     pub fn create_from_mesh(&self, mesh: &Mesh) -> MeshHandle {
-        if mesh.vertex_size == 0 || !mesh.uses_prepacked_vertices() {
+        if !mesh.uses_prepacked_vertices() {
             return MeshHandle::INVALID;
         }
-        let vc = mesh.vertex_count() as u32;
-        let positions: Vec<f32> = mesh
-            .positions
-            .iter()
-            .flat_map(|p| p.iter().copied())
-            .collect();
-        let normals: Vec<f32> = if mesh.normals.len() == mesh.positions.len() {
-            mesh.normals
-                .iter()
-                .flat_map(|n| n.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let uvs: Vec<f32> = if mesh.uvs.len() == mesh.positions.len() {
-            mesh.uvs.iter().flat_map(|u| u.iter().copied()).collect()
-        } else {
-            Vec::new()
-        };
-        let joint_indices: Vec<u8> = mesh
-            .joint_indices
-            .iter()
-            .flat_map(|j| j.iter().copied())
-            .collect();
-        let joint_weights: Vec<f32> = mesh
-            .joint_weights
-            .iter()
-            .flat_map(|w| w.iter().copied())
-            .collect();
-        let lightmap_uvs: Vec<f32> = if mesh.lightmap_uvs.len() == mesh.positions.len() {
-            mesh.lightmap_uvs
-                .iter()
-                .flat_map(|u| u.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let lightmap_styles: Vec<f32> = if mesh.lightmap_styles.len() == mesh.positions.len() {
-            mesh.lightmap_styles
-                .iter()
-                .flat_map(|s| s.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let atlas_rects: Vec<f32> = if mesh.atlas_rects.len() == mesh.positions.len() {
-            mesh.atlas_rects
-                .iter()
-                .flat_map(|r| r.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (vertex_size, vertex_bytes, vertex_byte_len) = Self::mesh_packed_ffi(mesh);
-        self.create(
-            &positions,
-            vc,
-            &normals,
-            &uvs,
-            &mesh.indices,
-            &joint_indices,
-            &joint_weights,
-            &lightmap_uvs,
-            &lightmap_styles,
-            &atlas_rects,
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-        )
+        self.create_packed(mesh, 0)
     }
 
     /// `v1:mesh:release` is **removed** from the host API. Mesh lifetime is
@@ -365,232 +153,21 @@ impl MeshApi {
     /// with a registered custom allocator (`allocator_id`) so the renderer
     /// routes uploads/frees through it instead of the built-in slab.
     pub fn create_from_mesh_with(&self, mesh: &Mesh, allocator_id: u32) -> MeshHandle {
-        if mesh.vertex_size == 0 || !mesh.uses_prepacked_vertices() {
+        if !mesh.uses_prepacked_vertices() {
             return MeshHandle::INVALID;
         }
-        let Some(f) = self.create_with_fn else {
-            return MeshHandle::INVALID;
-        };
-        let vc = mesh.vertex_count() as u32;
-        let positions: Vec<f32> = mesh
-            .positions
-            .iter()
-            .flat_map(|p| p.iter().copied())
-            .collect();
-        let normals: Vec<f32> = if mesh.normals.len() == mesh.positions.len() {
-            mesh.normals
-                .iter()
-                .flat_map(|n| n.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let uvs: Vec<f32> = if mesh.uvs.len() == mesh.positions.len() {
-            mesh.uvs.iter().flat_map(|u| u.iter().copied()).collect()
-        } else {
-            Vec::new()
-        };
-        let joint_indices: Vec<u8> = mesh
-            .joint_indices
-            .iter()
-            .flat_map(|j| j.iter().copied())
-            .collect();
-        let joint_weights: Vec<f32> = mesh
-            .joint_weights
-            .iter()
-            .flat_map(|w| w.iter().copied())
-            .collect();
-        let lightmap_uvs: Vec<f32> = if mesh.lightmap_uvs.len() == mesh.positions.len() {
-            mesh.lightmap_uvs
-                .iter()
-                .flat_map(|u| u.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let lightmap_styles: Vec<f32> = if mesh.lightmap_styles.len() == mesh.positions.len() {
-            mesh.lightmap_styles
-                .iter()
-                .flat_map(|s| s.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let atlas_rects: Vec<f32> = if mesh.atlas_rects.len() == mesh.positions.len() {
-            mesh.atlas_rects
-                .iter()
-                .flat_map(|r| r.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (vertex_size, vertex_bytes, vertex_byte_len) = Self::mesh_packed_ffi(mesh);
-        MeshHandle(f(
-            self.ctx,
-            positions.as_ptr(),
-            vc,
-            if normals.is_empty() {
-                std::ptr::null()
-            } else {
-                normals.as_ptr()
-            },
-            if uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                uvs.as_ptr()
-            },
-            if mesh.indices.is_empty() {
-                std::ptr::null()
-            } else {
-                mesh.indices.as_ptr() as *const c_void
-            },
-            mesh.indices.len() as u32,
-            if joint_indices.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_indices.as_ptr() as *const c_void
-            },
-            if joint_weights.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_weights.as_ptr()
-            },
-            if lightmap_uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_uvs.as_ptr()
-            },
-            if lightmap_styles.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_styles.as_ptr()
-            },
-            if atlas_rects.is_empty() {
-                std::ptr::null()
-            } else {
-                atlas_rects.as_ptr()
-            },
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-            allocator_id,
-        ))
+        self.create_packed(mesh, allocator_id)
     }
 
     /// Replace CPU geometry for `handle`. Same handle and content id; bumps `gpu_revision`.
-    /// Returns false if the host has no `v1:mesh:update` or the handle is stale.
+    /// Returns false for stale handles or unpacked meshes (the unpacked FFI
+    /// upload was removed with the GPU persistent scene).
     /// Does not upload to the GPU — the renderer does that when revision changes.
     pub fn update_from_mesh(&self, handle: MeshHandle, mesh: &Mesh) -> bool {
-        if !handle.is_valid() || mesh.vertex_size == 0 || !mesh.uses_prepacked_vertices() {
+        if !handle.is_valid() || !mesh.uses_prepacked_vertices() {
             return false;
         }
-        let Some(f) = self.update_fn else {
-            return false;
-        };
-        let vc = mesh.vertex_count() as u32;
-        let positions: Vec<f32> = mesh
-            .positions
-            .iter()
-            .flat_map(|p| p.iter().copied())
-            .collect();
-        let normals: Vec<f32> = if mesh.normals.len() == mesh.positions.len() {
-            mesh.normals
-                .iter()
-                .flat_map(|n| n.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let uvs: Vec<f32> = if mesh.uvs.len() == mesh.positions.len() {
-            mesh.uvs.iter().flat_map(|u| u.iter().copied()).collect()
-        } else {
-            Vec::new()
-        };
-        let joint_indices: Vec<u8> = mesh
-            .joint_indices
-            .iter()
-            .flat_map(|j| j.iter().copied())
-            .collect();
-        let joint_weights: Vec<f32> = mesh
-            .joint_weights
-            .iter()
-            .flat_map(|w| w.iter().copied())
-            .collect();
-        let lightmap_uvs: Vec<f32> = if mesh.lightmap_uvs.len() == mesh.positions.len() {
-            mesh.lightmap_uvs
-                .iter()
-                .flat_map(|u| u.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let lightmap_styles: Vec<f32> = if mesh.lightmap_styles.len() == mesh.positions.len() {
-            mesh.lightmap_styles
-                .iter()
-                .flat_map(|s| s.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let atlas_rects: Vec<f32> = if mesh.atlas_rects.len() == mesh.positions.len() {
-            mesh.atlas_rects
-                .iter()
-                .flat_map(|r| r.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let (vertex_size, vertex_bytes, vertex_byte_len) = Self::mesh_packed_ffi(mesh);
-        f(
-            self.ctx,
-            handle.0,
-            positions.as_ptr(),
-            vc,
-            if normals.is_empty() {
-                std::ptr::null()
-            } else {
-                normals.as_ptr()
-            },
-            if uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                uvs.as_ptr()
-            },
-            if mesh.indices.is_empty() {
-                std::ptr::null()
-            } else {
-                mesh.indices.as_ptr() as *const c_void
-            },
-            mesh.indices.len() as u32,
-            if joint_indices.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_indices.as_ptr() as *const c_void
-            },
-            if joint_weights.is_empty() {
-                std::ptr::null()
-            } else {
-                joint_weights.as_ptr()
-            },
-            if lightmap_uvs.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_uvs.as_ptr()
-            },
-            if lightmap_styles.is_empty() {
-                std::ptr::null()
-            } else {
-                lightmap_styles.as_ptr()
-            },
-            if atlas_rects.is_empty() {
-                std::ptr::null()
-            } else {
-                atlas_rects.as_ptr()
-            },
-            vertex_size,
-            vertex_bytes,
-            vertex_byte_len,
-        ) != 0
+        self.update_packed(handle, mesh)
     }
 
     /// Packed vertices + caller AABB. Host copies `vertex_bytes`/`indices` only.

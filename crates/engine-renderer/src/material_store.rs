@@ -36,7 +36,7 @@ pub struct MaterialEntry {
     pub gpu_index: u32,
     /// Incremented on reload; invalidates cached GPU state.
     pub generation: u64,
-    /// Resolved texture slots for MeshDraw (filled during property resolution).
+    /// Resolved texture slots for scene slots (filled during property resolution).
     pub albedo: MeshTexture,
     pub normal: MeshTexture,
     pub orm: MeshTexture,
@@ -370,7 +370,7 @@ fn resolve_properties(
     Ok(result)
 }
 
-/// Extract MeshDraw-relevant fields from resolved properties.
+/// Extract scene-slot-relevant fields from resolved properties.
 /// Fills the MaterialEntry's albedo/normal/orm/color/metallic/roughness/emission
 /// by matching property **names** against the standard PBR convention
 /// (`_BaseColor`, `_Metallic`, `_Roughness`, `_BaseMap`, `_NormalMap`, `_ORMMap`,

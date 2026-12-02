@@ -6,8 +6,8 @@
 //!
 //! ```ignore
 //! // SLICES mode: one `&[Component]` parameter per query term, in query order.
-//! #[game_system(client, name = "client.chunk_draw", stage = "renderer.prepare", without(ChunkCulled))]
-//! fn chunk_draw(
+//! #[game_system(client, name = "client.chunk_scene", stage = "renderer.prepare")]
+//! fn chunk_scene(
 //!     api: &EngineApi,                 // optional special parameter
 //!     chunks: &[ChunkRenderer],
 //!     xforms: &[WorldTransformComponent],
