@@ -221,6 +221,7 @@ enum AbiType {
     ConstDataModelOpPtr,
     ConstMeshSubmitRangePtr,
     ConstMeshSubmitPtr,
+    ConstSceneSubmitPtr,
     MutCapsuleCastHitOut,
     ConstResourceLoaderDescPtr,
     ConstComponentRegisterDescPtr,
@@ -356,6 +357,14 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                         .unwrap_or(false) =>
             {
                 Ok(AbiType::ConstMeshSubmitPtr)
+            }
+            Type::Path(syn::TypePath { qself: None, path, .. })
+                if ptr.mutability.is_none()
+                    && path_last_ident(path)
+                        .map(|i| i == "SceneSubmit")
+                        .unwrap_or(false) =>
+            {
+                Ok(AbiType::ConstSceneSubmitPtr)
             }
             Type::Path(syn::TypePath { qself: None, path, .. }) if path.is_ident("u64") => {
                 if ptr.mutability.is_some() {
@@ -837,6 +846,14 @@ fn generate_tramp(
                 let n = format_ident!("__arg{}", arg_idx);
                 ffi_params.push(quote! {
                     #n: *const deerpunk_engine_api::client::MeshSubmit
+                });
+                rust_args.push(quote! { #n });
+                arg_idx += 1;
+            }
+            AbiType::ConstSceneSubmitPtr => {
+                let n = format_ident!("__arg{}", arg_idx);
+                ffi_params.push(quote! {
+                    #n: *const deerpunk_engine_common::scene_submit::SceneSubmit
                 });
                 rust_args.push(quote! { #n });
                 arg_idx += 1;

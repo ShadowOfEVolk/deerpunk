@@ -637,6 +637,117 @@ impl crate::Host {
     }
 }
 
+/// Persistent scene objects. A slot stays until `remove` or until its
+/// `entity` is destroyed; submitter keeps the returned slot id.
+#[cfg(any(feature = "client", feature = "full"))]
+#[methoddb::namespace(name = "v1:scene", on_host, scope = ["client"])]
+impl crate::Host {
+    /// One persistent scene object from a `SceneSubmit`. Returns the slot id, or -1.
+    #[methoddb::bind(name = "insert")]
+    pub fn api_scene_insert(
+        &mut self,
+        desc: *const deerpunk_engine_common::scene_submit::SceneSubmit,
+    ) -> i32 {
+        if desc.is_null() {
+            return -1;
+        }
+        let desc = unsafe { &*desc };
+        let meshes = &self.mesh_registry as *const deerpunk_engine_common::resource::MeshRegistry;
+        let Some(client) = self.client_engine.as_mut() else {
+            return -1;
+        };
+        match client.scene_insert(unsafe { &*meshes }, desc) {
+            Some(slot) => slot as i32,
+            None => -1,
+        }
+    }
+
+    /// Rewrite `material_data.y` of a slot. `1` = done, `0` = stale slot.
+    #[methoddb::bind(name = "update_aux")]
+    pub fn api_scene_update_aux(&mut self, slot: u32, aux: u32) -> i32 {
+        let Some(client) = self.client_engine.as_mut() else {
+            return -1;
+        };
+        i32::from(client.scene_update_aux(slot, aux))
+    }
+
+    /// New material for a slot: shader + GPU material row re-resolved from the handle.
+    #[methoddb::bind(name = "update_material")]
+    pub fn api_scene_update_material(&mut self, slot: u32, material: u32) -> i32 {
+        let Some(client) = self.client_engine.as_mut() else {
+            return -1;
+        };
+        i32::from(client.scene_update_material(
+            slot,
+            deerpunk_engine_common::material::MaterialHandle(material),
+        ))
+    }
+
+    /// Hide / show a slot. Hidden slots skip the draw but stay in the scene.
+    #[methoddb::bind(name = "set_hidden")]
+    pub fn api_scene_set_hidden(&mut self, slot: u32, hidden: u32) -> i32 {
+        let Some(client) = self.client_engine.as_mut() else {
+            return -1;
+        };
+        i32::from(client.scene_set_hidden(slot, hidden != 0))
+    }
+
+    /// Drop a slot. Its id is reused by later inserts.
+    #[methoddb::bind(name = "remove")]
+    pub fn api_scene_remove(&mut self, slot: u32) -> i32 {
+        let Some(client) = self.client_engine.as_mut() else {
+            return -1;
+        };
+        i32::from(client.scene_remove(slot))
+    }
+
+    /// Scene clear epoch: drop cached slot ids when it changes.
+    #[methoddb::bind(name = "epoch")]
+    pub fn api_scene_epoch(&self) -> u64 {
+        self.client_engine
+            .as_ref()
+            .map(|c| c.scene_epoch())
+            .unwrap_or(0)
+    }
+}
+
+#[cfg(not(any(feature = "client", feature = "full")))]
+#[methoddb::namespace(name = "v1:scene", on_host, scope = ["client"])]
+impl crate::Host {
+    #[methoddb::bind(name = "insert")]
+    pub fn api_scene_insert(
+        &mut self,
+        _desc: *const deerpunk_engine_api::scene::SceneSubmit,
+    ) -> i32 {
+        -1
+    }
+
+    #[methoddb::bind(name = "update_aux")]
+    pub fn api_scene_update_aux(&mut self, _slot: u32, _aux: u32) -> i32 {
+        -1
+    }
+
+    #[methoddb::bind(name = "update_material")]
+    pub fn api_scene_update_material(&mut self, _slot: u32, _material: u32) -> i32 {
+        -1
+    }
+
+    #[methoddb::bind(name = "set_hidden")]
+    pub fn api_scene_set_hidden(&mut self, _slot: u32, _hidden: u32) -> i32 {
+        -1
+    }
+
+    #[methoddb::bind(name = "remove")]
+    pub fn api_scene_remove(&mut self, _slot: u32) -> i32 {
+        -1
+    }
+
+    #[methoddb::bind(name = "epoch")]
+    pub fn api_scene_epoch(&self) -> u64 {
+        0
+    }
+}
+
 #[cfg(any(feature = "client", feature = "full"))]
 fn ui_client_op<F>(host: &mut crate::Host, f: F) -> i32
 where

@@ -18,6 +18,7 @@ pub mod physics;
 pub mod profile;
 pub mod renderer;
 pub mod resources;
+pub mod scene;
 pub mod schedule;
 pub mod server;
 pub mod spawn_prefab;
@@ -62,6 +63,7 @@ pub struct EngineApi {
     pub net: net::NetApi,
     pub host: host_access::HostAccessApi,
     pub resources: resources::ResourcesApi,
+    pub scene: scene::SceneApi,
     pub audio: audio::AudioApi,
     pub materials: materials::MaterialsApi,
     pub bone_buffer: bone_buffer::BoneBufferApi,
@@ -108,6 +110,7 @@ impl EngineApi {
             net: net::NetApi::new(ctx, resolver),
             host: host_access::HostAccessApi::new(ctx, resolver),
             resources: resources::ResourcesApi::new(ctx, resolver),
+            scene: scene::SceneApi::new(ctx, resolver),
             audio: audio::AudioApi::new(ctx, resolver),
             materials: materials::MaterialsApi::new(ctx, resolver),
             bone_buffer: bone_buffer::BoneBufferApi::new(ctx, resolver),

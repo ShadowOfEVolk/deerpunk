@@ -154,6 +154,7 @@ pub struct ClientEngine {
     /// Latest Hosek payload from gamelib (`set_gamelib_sky` FFI).
     gamelib_sky: Option<GamelibSkyPayload>,
     cull_scratch: CullScratch,
+    dead_scene_slots: Vec<deerpunk_engine_common::scene_submit::SceneSlot>,
     /// Per-frame surface cameras (sorted by `order`) for compose.
     camera_build_scratch: Vec<deerpunk_engine_renderer::snapshot::CameraRenderSnapshot>,
     camera_compose_scratch: Vec<RenderSnapshot>,
@@ -242,6 +243,7 @@ impl ClientEngine {
             procedural_sky: false,
             gamelib_sky: None,
             cull_scratch: CullScratch::new(),
+            dead_scene_slots: Vec::new(),
             camera_build_scratch: Vec::new(),
             camera_compose_scratch: Vec::new(),
             game_debug: DebugDraw::new(),
@@ -1098,6 +1100,7 @@ impl ClientEngine {
         // First scene call of the frame: forget last frame's transient slots so
         // the ones alive at encode time are exactly this frame's submits.
         self.renderer.scene.begin_frame();
+        self.sweep_dead_scene_slots();
         self.renderer.bind_mesh_registry(meshes);
         let aspect = deerpunk_engine_common::frame::frame_width() as f32
             / deerpunk_engine_common::frame::frame_height().max(1) as f32;
@@ -1379,6 +1382,165 @@ impl ClientEngine {
             false,
             ranges.filter(|(_, count, _)| *count != 0),
         )
+    }
+
+    /// Insert one persistent scene slot from an FFI record. Unlike the
+    /// transient submits above, the slot stays until [`Self::scene_remove`] or
+    /// until its entity is destroyed ([`Self::sweep_dead_scene_slots`]).
+    /// Bounds are world-space and taken as-is; `bin_count == 0` draws the
+    /// whole mesh, face 0.
+    pub fn scene_insert(
+        &mut self,
+        meshes: &deerpunk_engine_common::resource::MeshRegistry,
+        desc: &deerpunk_engine_common::scene_submit::SceneSubmit,
+    ) -> Option<deerpunk_engine_common::scene_submit::SceneSlot> {
+        if let Err(reason) = desc.validate() {
+            log::error!("[scene] insert refused: {reason}");
+            return None;
+        }
+        let mesh = deerpunk_engine_common::resource::mesh_handle::MeshHandle(desc.mesh as usize);
+        if !mesh.is_valid() || meshes.get(mesh).is_none() {
+            return None;
+        }
+        let material = deerpunk_engine_common::material::MaterialHandle(desc.material);
+        let Some(entry) = self.material_store.get(material) else {
+            return None;
+        };
+        if entry.shader == 0 {
+            return None;
+        }
+        let shader_id = entry.shader;
+        let material_id = self.material_store.resolve_gpu(
+            material,
+            &mut self.renderer.material_allocator,
+            &self.renderer.gpu.device,
+            &self.renderer.gpu.queue,
+        );
+        let model = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::from_array(desc.scale),
+            glam::Quat::from_xyzw(
+                desc.rotation[0],
+                desc.rotation[1],
+                desc.rotation[2],
+                desc.rotation[3],
+            ),
+            glam::Vec3::from_array(desc.position),
+        )
+        .to_cols_array_2d();
+        let bounds = deerpunk_engine_renderer::Aabb::from_min_max(
+            glam::Vec3::from_array(desc.bounds_min),
+            glam::Vec3::from_array(desc.bounds_max),
+        );
+        let mut flags = 0;
+        if self
+            .shader_registry
+            .get(shader_id)
+            .is_some_and(|def| def.mesh_transparent())
+        {
+            flags |= deerpunk_engine_renderer::SCENE_FLAG_TRANSPARENT;
+        }
+        let bins: Vec<deerpunk_engine_renderer::SceneBin> = if desc.bin_count == 0 {
+            Vec::new()
+        } else {
+            let src = unsafe { std::slice::from_raw_parts(desc.bins, desc.bin_count as usize) };
+            src.iter()
+                .map(|b| deerpunk_engine_renderer::SceneBin {
+                    first_index: b.first_index,
+                    index_count: b.index_count,
+                    face: b.face,
+                })
+                .collect()
+        };
+        self.renderer.scene.insert(deerpunk_engine_renderer::SceneRecord {
+            mesh,
+            shader_id,
+            material_id,
+            uniform_aux: desc.uniform_aux,
+            layer_mask: desc.layer_mask,
+            model,
+            bounds,
+            entity_id: desc.entity,
+            batchable: true,
+            flags,
+            bins: &bins,
+        })
+    }
+
+    /// Rewrite `material_data.y` of one persistent slot.
+    pub fn scene_update_aux(
+        &mut self,
+        slot: deerpunk_engine_common::scene_submit::SceneSlot,
+        aux: u32,
+    ) -> bool {
+        self.renderer.scene.update_aux(slot, aux)
+    }
+
+    /// New material for one persistent slot: resolves the GPU row and re-keys
+    /// the slot into the material's shader batch.
+    pub fn scene_update_material(
+        &mut self,
+        slot: deerpunk_engine_common::scene_submit::SceneSlot,
+        material: deerpunk_engine_common::material::MaterialHandle,
+    ) -> bool {
+        let Some(entry) = self.material_store.get(material) else {
+            return false;
+        };
+        if entry.shader == 0 {
+            return false;
+        }
+        let shader_id = entry.shader;
+        let material_id = self.material_store.resolve_gpu(
+            material,
+            &mut self.renderer.material_allocator,
+            &self.renderer.gpu.device,
+            &self.renderer.gpu.queue,
+        );
+        let transparent = self
+            .shader_registry
+            .get(shader_id)
+            .is_some_and(|def| def.mesh_transparent());
+        self.renderer
+            .scene
+            .update_material(slot, material_id, shader_id, transparent)
+    }
+
+    /// Hide / show one persistent slot.
+    pub fn scene_set_hidden(
+        &mut self,
+        slot: deerpunk_engine_common::scene_submit::SceneSlot,
+        hidden: bool,
+    ) -> bool {
+        self.renderer.scene.set_hidden(slot, hidden)
+    }
+
+    /// Remove one persistent slot. Its id is reused by later inserts.
+    pub fn scene_remove(
+        &mut self,
+        slot: deerpunk_engine_common::scene_submit::SceneSlot,
+    ) -> bool {
+        self.renderer.scene.remove(slot)
+    }
+
+    /// Scene clear epoch: changes when `clear()` dropped every persistent
+    /// slot; submitters compare it to drop cached slot ids.
+    pub fn scene_epoch(&self) -> u64 {
+        self.renderer.scene.clear_epoch()
+    }
+
+    /// Remove every persistent slot whose entity is gone. Runs once per frame
+    /// from `extract_scene_view`; dead ids park in a reused scratch vec.
+    /// Slots with `entity_id == 0` are the submitter's own responsibility.
+    fn sweep_dead_scene_slots(&mut self) {
+        self.dead_scene_slots.clear();
+        for slot in self.renderer.scene.live_slots() {
+            let entity = self.renderer.scene.entry(slot).entity_id;
+            if entity != 0 && !self.world.is_alive(entity) {
+                self.dead_scene_slots.push(slot);
+            }
+        }
+        for &slot in &self.dead_scene_slots {
+            self.renderer.scene.remove(slot);
+        }
     }
 
     /// Push one transient scene slot per index span. The slot lives until the
