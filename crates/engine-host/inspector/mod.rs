@@ -20,6 +20,7 @@ deerpunk_engine_common::cvar_def!(
 );
 
 mod collection_delta;
+mod facts;
 mod server_share;
 mod ws;
 
@@ -31,7 +32,6 @@ pub(crate) use ws::{WsConnection, WsIncoming};
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::TcpListener;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deerpunk_engine_common::components::{EntityName, PrefabId, TransformComponent};
@@ -61,6 +61,8 @@ pub(crate) struct ClientEntityRow {
 pub struct InspectorRpcCtx<'a> {
     pub resources: &'a ResourceManager,
     pub time_secs: f32,
+    /// Cvar table (`r_*` / `cl_render*` facts read it on demand).
+    pub cvar: &'a crate::cvar::CvarSystem,
     #[cfg(any(feature = "client", feature = "full"))]
     pub client_engine: Option<&'a ClientEngine>,
     /// Server-world snapshots published by the sim thread.
@@ -162,8 +164,17 @@ pub struct Inspector {
 
 impl Inspector {
     pub fn new() -> Self {
+        let mut extra_collections = Vec::new();
+        extra_collections.push(proto::CollectionDescriptor {
+            id: "facts".into(),
+            label: "Renderer facts".into(),
+            group: proto::CollectionGroup::Runtime,
+            modes: vec![proto::CollectionMode::List],
+            id_field: "name".into(),
+            nested_in: None,
+        });
         Self {
-            extra_collections: Vec::new(),
+            extra_collections,
             active: None,
         }
     }
@@ -767,7 +778,7 @@ fn client_entities_rpc(
                     "count": entities.len(),
                     "entities": entities,
                 });
-                let revision = delta.publish(&fresh, "entities");
+                let _revision = delta.publish(&fresh, "entities");
                 let since = params.get("since").and_then(Value::as_u64).unwrap_or(0);
                 let reply = match delta.list_reply(since, &fresh, "entities") {
                     ListReply::Full(v) | ListReply::Unchanged(v) | ListReply::Delta(v) => v,
@@ -906,6 +917,7 @@ fn collection_list(col_id: &str, ctx: &InspectorRpcCtx<'_>) -> Value {
                 snap
             }
         }
+        "facts" => facts::facts_collection(ctx),
         "fmod_events" => {
             let fmod = fmod_events(ctx);
             let events: Vec<Value> = fmod

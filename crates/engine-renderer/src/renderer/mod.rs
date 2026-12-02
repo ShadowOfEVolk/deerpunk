@@ -2071,6 +2071,24 @@ impl Renderer {
             .map(|c| (c.width, c.height, c.format))
     }
 
+    /// Swapchain present mode name (`fifo` / `mailbox` / `immediate`), for the
+    /// inspector `facts` collection; `"none"` when no surface is configured.
+    pub fn present_mode(&self) -> String {
+        self.surface_config
+            .as_ref()
+            .map(|c| format!("{:?}", c.present_mode).to_lowercase())
+            .unwrap_or_else(|| "none".into())
+    }
+
+    /// Adapter indirect-draw feature support (inspector `facts` collection):
+    /// `(multi_draw_indirect, indirect_first_instance)`.
+    pub fn indirect_features(&self) -> (bool, bool) {
+        (
+            self.gpu.multi_draw_indirect,
+            self.gpu.indirect_first_instance,
+        )
+    }
+
     pub fn host_ui_end_frame(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,

@@ -339,6 +339,7 @@ impl Host {
         let ctx = inspector::InspectorRpcCtx {
             resources,
             time_secs,
+            cvar: self.cvar.as_ref(),
             #[cfg(any(feature = "client", feature = "full"))]
             client_engine: self.client_engine.as_ref(),
             server: &self.server_inspector_share,

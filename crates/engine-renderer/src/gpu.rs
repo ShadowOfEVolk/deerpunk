@@ -35,6 +35,11 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
+    /// `DownlevelFlags::INDIRECT_EXECUTION` — multi-draw indirect draws
+    /// (wgpu 30 carries this as a downlevel capability, not a device feature).
+    pub multi_draw_indirect: bool,
+    /// `Features::INDIRECT_FIRST_INSTANCE`.
+    pub indirect_first_instance: bool,
 }
 
 impl Gpu {
@@ -86,10 +91,19 @@ impl Gpu {
             ..Default::default()
         }))
         .expect("no device for wgpu");
+        let multi_draw_indirect = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        let indirect_first_instance = adapter
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         Self {
             adapter,
             device,
             queue,
+            multi_draw_indirect,
+            indirect_first_instance,
         }
     }
 }
