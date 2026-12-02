@@ -4,20 +4,9 @@ use deerpunk_engine_common::cvar::CvarSystem;
 use deerpunk_engine_common::physics::PhysicsBackend;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::world::World;
-use deerpunk_engine_renderer::snapshot::CullOptions;
-use deerpunk_engine_renderer::DEFAULT_CELL_SIZE;
 
 use crate::client_engine::{ClientEngine, DebugDrawBuf};
 use crate::{entity_debug, phys_debug};
-
-pub fn frustum_cull_options(cvar: &CvarSystem) -> CullOptions {
-    CullOptions {
-        enabled: cvar.get_bool_or("r_frustum_cull", true),
-        cell_size: cvar
-            .get_f32_or("r_cull_cell_size", DEFAULT_CELL_SIZE)
-            .max(1.0),
-    }
-}
 
 pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     let r = client.renderer_mut();
@@ -42,14 +31,11 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     let a = cvar.get_f32_or("r_sky_albedo", 0.25).clamp(0.0, 1.0);
     r.set_sky_albedo([a, a, a]);
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
-    r.set_occlusion_cull(cvar.get_bool_or("r_occlusion_cull", false));
-    r.set_mesh_draw_batching(cvar.get_bool_or("r_mesh_batch", true));
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
     r.set_draw_sky(cvar.get_bool_or("r_drawsky", true));
     r.set_draw_clouds(cvar.get_bool_or("r_drawclouds", true));
     deerpunk_engine_renderer::upload_log::set_enabled(cvar.get_usize_or("r_log_uploads", 0) != 0);
     deerpunk_engine_renderer::bind_log::set_enabled(cvar.get_usize_or("r_logbindgroups", 0) != 0);
-    r.set_mesh_batch_mdi(cvar.get_bool_or("r_mesh_batch_mdi", true));
     client.set_draw_ui(cvar.get_bool_or("r_drawui", true));
     client
         .particles

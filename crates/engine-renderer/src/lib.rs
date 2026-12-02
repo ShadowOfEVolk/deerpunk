@@ -19,9 +19,7 @@ pub mod material_store;
 pub mod mesh_alloc_debug;
 pub mod mesh_allocator;
 pub mod mesh_gpu_pool;
-mod mesh_shader_instance;
 mod mesh_vertex_pack;
-mod occlusion;
 pub mod postfx;
 pub mod puffin_lifecycle;
 pub mod render_graph;
@@ -67,10 +65,7 @@ pub fn profile_begin_frame() {
 
 pub use aabb::Aabb;
 pub use asset_inventory::{AssetEntry, AssetKind};
-pub use cull::{
-    mesh_local_bounds, scene_geometry_cull_serial, world_bounds, CullScratch, CullStats,
-    DEFAULT_CELL_SIZE,
-};
+pub use cull::{mesh_local_bounds, scene_geometry_cull_serial, world_bounds, CullScratch};
 pub use debug_draw::{DebugColor, DebugDraw, DebugPrimitive};
 pub use font::{
     build_font_atlas, push_char, push_text, push_text_centered_shadow, push_text_shadow,
@@ -80,7 +75,7 @@ pub use frustum::Frustum;
 pub use gpu::Gpu;
 pub use gpu_scene::{
     DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu, SceneMetaGpu, SceneRecord,
-    SceneSlot, SlotAllocator, SCENE_FLAG_HIDDEN, SCENE_FLAG_PRE_CULLED, SCENE_FLAG_TRANSPARENT,
+    SceneSlot, SlotAllocator, SCENE_FLAG_HIDDEN, SCENE_FLAG_TRANSPARENT,
 };
 pub use material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 pub use mesh_alloc_debug::{BufferView, MeshAllocReport, SideView};
@@ -98,9 +93,9 @@ pub use renderer::{
     ShaderSources, SurfaceTexture, VramUsage, HOST_UI_ENABLED,
 };
 pub use snapshot::{
-    cam_features, rgba_u8, rgba_u8_4, CameraDefinition, CameraRenderSnapshot, CullOptions,
-    Instance, MeshTexture, PointLightDraw, RenderScene, RenderSnapshot, RenderTarget,
-    SceneGeometry, Shape, SkyDraw, TexSel,
+    cam_features, rgba_u8, rgba_u8_4, CameraDefinition, CameraRenderSnapshot, Instance,
+    MeshTexture, PointLightDraw, RenderScene, RenderSnapshot, RenderTarget, SceneGeometry, Shape,
+    SkyDraw, TexSel,
 };
 pub use text_util::{
     color_f32, push_rect, push_text_centered, push_text_centered_f32, push_text_centered_parts,

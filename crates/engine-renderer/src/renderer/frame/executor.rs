@@ -87,6 +87,10 @@ fn run_forward_pass(
             render_scope!("render/sprites_3d");
             r.pass_sprites_3d(ctx, encoder, sprite_pipeline);
         }
+        ForwardPass::CullCompute => {
+            render_scope!("render/cull_compute");
+            r.pass_cull_compute(ctx, encoder);
+        }
         ForwardPass::Mesh => {
             render_scope!("render/mesh");
             r.pass_mesh(ctx, encoder);
@@ -153,11 +157,12 @@ pub fn format_graph_speeds_lines(
 ) -> Vec<String> {
     use crate::render_graph::ForwardPass;
 
-    const CAM: [ForwardPass; 7] = [
+    const CAM: [ForwardPass; 8] = [
         ForwardPass::UploadPrep,
         ForwardPass::Sky,
         ForwardPass::ClearHdr,
         ForwardPass::Sprites3d,
+        ForwardPass::CullCompute,
         ForwardPass::Mesh,
         ForwardPass::Particles,
         ForwardPass::Debug,
@@ -272,7 +277,7 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        assert_eq!(lines.len(), 14, "{lines:?}");
+        assert_eq!(lines.len(), 15, "{lines:?}");
         assert!(lines[0].starts_with("graph 3.80 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
@@ -288,6 +293,7 @@ mod speeds_tests {
             "sky",
             "clear_hdr",
             "sprites_3d",
+            "cull_compute",
             "mesh",
             "particles",
             "debug",

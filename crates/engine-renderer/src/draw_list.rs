@@ -1,6 +1,5 @@
-//! Zero-copy views over skinned draws and scene slots.
+//! Zero-copy views over skinned draws.
 
-use crate::gpu_scene::{GpuScene, SceneEntry, SceneSlot};
 use crate::snapshot::{RenderSnapshot, SceneGeometry, SkinnedMeshDraw};
 
 pub struct SkinnedDrawListView<'a> {
@@ -48,34 +47,4 @@ impl<'a> SkinnedDrawListView<'a> {
 /// geometry, owned vecs otherwise).
 pub fn skinned_draw_count(snap: &RenderSnapshot, geo: Option<&SceneGeometry>) -> u32 {
     SkinnedDrawListView::new(snap, geo).len() as u32
-}
-
-/// Static scene slots of one camera: `visible_slots` resolved against
-/// [`GpuScene`]. A slot removed between snapshot build and encode yields no
-/// entry instead of panicking.
-pub struct SceneSlotView<'a> {
-    scene: &'a GpuScene,
-    slots: &'a [SceneSlot],
-}
-
-impl<'a> SceneSlotView<'a> {
-    pub fn new(scene: &'a GpuScene, slots: &'a [SceneSlot]) -> Self {
-        Self { scene, slots }
-    }
-
-    pub fn len(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Slot id at `i`, or `None` when out of range or no longer live.
-    pub fn live_slot(&self, i: usize) -> Option<SceneSlot> {
-        let slot = *self.slots.get(i)?;
-        self.scene.is_live(slot).then_some(slot)
-    }
-
-    /// Mirror of the slot at `i`, or `None` when out of range or no longer live.
-    pub fn entry(&self, i: usize) -> Option<&'a SceneEntry> {
-        let slot = self.live_slot(i)?;
-        Some(self.scene.entry(slot))
-    }
 }

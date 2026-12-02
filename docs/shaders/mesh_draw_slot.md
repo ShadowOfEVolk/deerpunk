@@ -1,7 +1,7 @@
-# Mesh draw slot (`instance_index`) for batching
+# Mesh draw slot (`instance_index`) — required
 
 Static mesh shaders must read per-draw data from **`mesh_uniform_slots[@builtin(instance_index)]`**, not slot `0`.  
-Required for **`r_mesh_batch_mdi 1`** (multi-draw indirect). **`r_mesh_batch 1`** alone uses bind-batch with the same rule.
+The static scene draws exclusively through **`multi_draw_indexed_indirect`**: the GPU cull writes one command per visible scene geo with `first_instance` = scene slot, so a shader without the draw slot has no per-object data and gets no scene slots.
 
 Reference implementation: **ohmyblock** `gamedir/shaders/inc/mesh_uniform_slot.wgsl` (included from `voxel.wgsl`, `voxel_fluid.wgsl`, …).
 
@@ -35,11 +35,6 @@ Pass **`draw_slot`** to the fragment stage (`@location`, flat) if the FS reads `
 2. Change `vs_main` to take `@builtin(instance_index) draw_slot: u32`.
 3. Replace any `mesh_uniform_slots[0]` / fixed slot / model-only-at-origin with `mesh_mu_slot(draw_slot)`.
 
-## Cvars
+## Verification
 
-| Cvar | Default | Meaning |
-|------|---------|---------|
-| `r_mesh_batch` | 1 | Share pipeline/texture binds inside batch groups |
-| `r_mesh_batch_mdi` | 0 | Use `multi_draw_indexed_indirect` (lower DIP) when WGSL supports draw slot |
-
-After shader fix: `r_mesh_batch_mdi 1` — check HUD `indirect_batches` / `indirect_commands` and lower DIP.
+After the shader fix, check `r_speeds` `scene visible/candidates` (GPU cull counters), `indirect_batches` / `indirect_commands` (one indirect call per `(stream, shader, buffer)` group) and lower DIP.

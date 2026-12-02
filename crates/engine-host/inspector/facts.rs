@@ -433,11 +433,6 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
         "mesh_stats_indirect_commands",
         m.indirect_commands,
     );
-    push_scalar(
-        &mut scalars,
-        "mesh_stats_bind_batch_draws",
-        m.bind_batch_draws,
-    );
     push_scalar(&mut scalars, "mesh_stats_tris_drawn", m.tris_drawn as f64);
     push_scalar(&mut scalars, "mesh_stats_uniforms_ms", m.uniforms_ms);
     push_scalar(
@@ -446,6 +441,8 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
         m.mesh_for_draw_ms,
     );
     push_scalar(&mut scalars, "mesh_stats_draw_encode_ms", m.draw_encode_ms);
+    push_scalar(&mut scalars, "scene_candidates", p.scene_candidates);
+    push_scalar(&mut scalars, "scene_visible", p.scene_visible);
 
     let t = &p.tonemap_ui;
     push_scalar(&mut scalars, "tonemap_ui_chain_ms", t.chain_ms);
@@ -492,11 +489,6 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
         &mut scalars,
         "speeds_hud_visible_occluders",
         h.visible_occluders,
-    );
-    push_scalar(
-        &mut scalars,
-        "speeds_hud_occluded_objects",
-        h.occluded_objects,
     );
 
     let nodes = p

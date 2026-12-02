@@ -2,6 +2,7 @@
 //! Child of [`crate::gpu`] so passes can use private [`super::super::Renderer`] fields.
 
 pub mod debug;
+pub mod gpu_cull;
 pub mod hud;
 pub mod mesh;
 pub mod particles;

@@ -143,36 +143,6 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
-    "r_frustum_cull",
-    "1",
-    "Cull mesh draws outside the camera frustum (0=off)",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_cull_cell_size",
-    "32",
-    "Spatial grid cell size for frustum broad-phase (legacy; octree ignores, kept for compat)",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_occlusion_cull",
-    "0",
-    "GPU occlusion cull mesh draws (AABB queries, 1 frame latency; 0=off)",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_mesh_batch",
-    "1",
-    "Static mesh bind-state batching (same shader/textures, per-draw uniforms; 0=one draw_indexed per object)",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_mesh_batch_mdi",
-    "1",
-    "Batch groups use multi_draw_indexed_indirect (@builtin(instance_index) + mesh_mu_slot; ohmyblock inc/mesh_uniform_slot.wgsl)",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
     "r_grain_downscale",
     "3",
     "Film grain noise tile scale.",

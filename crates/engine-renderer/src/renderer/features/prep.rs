@@ -3,7 +3,7 @@
 use deerpunk_engine_common::material::ShaderId;
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
-use crate::draw_list::{SceneSlotView, SkinnedDrawListView};
+use crate::draw_list::SkinnedDrawListView;
 use crate::frame::context::FrameCtx;
 use crate::gpu_scene::{SceneGeoGpu, SceneMetaGpu, SceneRecord, SceneSlot, SCENE_FLAG_TRANSPARENT};
 use crate::render_profile::lap_ms;
@@ -40,7 +40,6 @@ impl Renderer {
                 model: sd.model_mat,
                 bounds: sd.world_bounds,
                 entity_id: sd.entity_id,
-                batchable: false,
                 flags: if transparent {
                     SCENE_FLAG_TRANSPARENT
                 } else {
@@ -123,7 +122,7 @@ impl Renderer {
         to_upload: &mut Vec<(MeshHandle, ShaderId)>,
     ) {
         render_scope!("render/get_meshes_to_upload");
-        self.visible_mesh_ids_into(ctx, ids);
+        self.scene_mesh_ids_into(ctx, ids);
         to_upload.clear();
         for (mesh, shader_id) in ids.drain(..) {
             if self.mesh_needs_gpu_upload(mesh) {
@@ -134,22 +133,21 @@ impl Renderer {
         }
     }
 
-    /// Unique registry handles referenced by this camera's visible slots and
-    /// skinned draws.
+    /// Unique registry handles referenced by the persistent scene and this
+    /// frame's skinned draws.
     ///
     /// Chunk face splits repeat the same handle. The id list is deduped with epoch
     /// marks (no hashing, no per-frame allocation) into the caller-owned scratch.
-    fn visible_mesh_ids_into(&mut self, ctx: &FrameCtx<'_>, ids: &mut Vec<(MeshHandle, ShaderId)>) {
-        render_scope!("render/visible_mesh_ids");
+    /// Visibility is the GPU cull's job, so every live slot's mesh must be on
+    /// the GPU — the cull may make any of it visible.
+    fn scene_mesh_ids_into(&mut self, ctx: &FrameCtx<'_>, ids: &mut Vec<(MeshHandle, ShaderId)>) {
+        render_scope!("render/scene_mesh_ids");
         ids.clear();
         self.visible_seen_epoch += 1;
         let epoch = self.visible_seen_epoch;
         let marks = &mut self.visible_seen_marks;
-        let slots = SceneSlotView::new(&self.scene, &ctx.snapshot.visible_slots);
-        for i in 0..slots.len() {
-            let Some(entry) = slots.entry(i) else {
-                continue;
-            };
+        for slot in self.scene.live_slots() {
+            let entry = self.scene.entry(slot);
             let idx = entry.mesh.idx() as usize;
             if marks.len() <= idx {
                 marks.resize(idx + 1, 0);
@@ -173,7 +171,7 @@ impl Renderer {
         }
     }
 
-    /// Upload visible meshes before the mesh pass; re-resolve their slots when
+    /// Upload scene meshes before the mesh pass; re-resolve their slots when
     /// a mesh re-uploaded into a new GPU region. Re-uploads when `gpu_revision` moves.
     pub(in crate::renderer) fn prepare_mesh_uploads(&mut self, ctx: &mut FrameCtx<'_>) {
         let mut ids = std::mem::take(&mut self.visible_ids_scratch);
@@ -191,7 +189,7 @@ impl Renderer {
         if !fresh.is_empty() {
             // Slots referencing a re-uploaded mesh still point at the old
             // region; re-resolve them (resolve is a no-op when unchanged).
-            for &slot in &ctx.snapshot.visible_slots {
+            for slot in 0..self.scene.transient_base() {
                 if !self.scene.is_live(slot) {
                     continue;
                 }
@@ -239,5 +237,11 @@ impl Renderer {
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
         }
+        // Per-frame draw plan over the persistent geos. A rebuild writes each
+        // geo's command index into the mirror; sync it so the GPU `scene_geo`
+        // array matches the plan before this camera's cull dispatch. Stable
+        // scenes reuse the plan and queue nothing (the sync is then a no-op).
+        self.cull_groups.build(&mut self.scene);
+        self.scene_sync_and_bind();
     }
 }

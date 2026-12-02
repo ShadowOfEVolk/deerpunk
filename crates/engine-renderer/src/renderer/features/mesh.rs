@@ -10,10 +10,12 @@ use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
 use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
 use crate::draw_list::SkinnedDrawListView;
 use crate::frame::context::FrameCtx;
-use crate::gpu_scene::{SceneGeoGpu, SceneSlot};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
+use crate::renderer::features::gpu_cull::{
+    ring_index, CommandGroup, CullParams, MAX_CAMERAS, STREAM_OPAQUE, STREAM_TRANSPARENT,
+};
 use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
     SkinnedMeshVertex, ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING, MAX_POINT_LIGHTS,
@@ -23,52 +25,6 @@ use crate::shader_registry::ShaderRegistry;
 /// `(shader_id, transparent)`: what selects a static mesh pipeline.
 type MeshPipelineKey = (u32, bool);
 
-pub(in crate::renderer) struct MeshMdiSegment {
-    buffer_id: u32,
-    byte_offset: u64,
-    cmd_count: u32,
-    index_count: u32,
-}
-
-/// Invalidation key for the retained static batch plan. The fingerprint covers
-/// the scene epoch plus the camera's visible slot ids, so any slot-set change
-/// or scene mutation produces a different key.
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::renderer) struct StaticPlanCacheKey {
-    occlusion_active: bool,
-    occlusion_epoch: u64,
-    batching: bool,
-    fingerprint: u64,
-}
-
-/// Invalidation key for the retained MDI indirect-command build. Commands
-/// additionally depend on GPU mesh pool events. The camera joins only through
-/// the visibility cell stored next to the key
-/// ([`Renderer::mesh_batch_mdi_cache`]): the build is reusable while the
-/// camera stays inside the box where every cardinal-face decision holds.
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::renderer) struct StaticMdiCacheKey {
-    plan: StaticPlanCacheKey,
-    gpu_upload_serial: u64,
-    mdi: bool,
-}
-
-/// Axis-aligned camera box (`min`, `max`, both inclusive) inside which every
-/// cardinal decision of a cached MDI build stays the same.
-pub(in crate::renderer) type MdiVisibilityCell = ([f32; 3], [f32; 3]);
-
-/// Order-sensitive hash over the scene epoch and the visible slot ids — the
-/// static pass inputs (shader / batchable per slot, slot set) only change with
-/// the epoch.
-fn static_pass_fingerprint(scene_epoch: u64, slots: &[SceneSlot]) -> u64 {
-    let mut h = scene_epoch ^ 0x9e37_79b9_7f4a_7c15;
-    h = h.wrapping_mul(31).wrapping_add(slots.len() as u64);
-    for &slot in slots {
-        h = h.wrapping_mul(31).wrapping_add(slot as u64);
-    }
-    h | 1
-}
-
 macro_rules! render_scope {
     ($label:literal) => {
         #[cfg(any(feature = "tracy", feature = "puffin"))]
@@ -77,204 +33,11 @@ macro_rules! render_scope {
     };
 }
 
-/// `face == 0` always draws. Cardinal faces drop when the camera is outside
-/// the chunk on the far side of that normal (Sodium section-face cull).
-fn cardinal_face_visible(bounds: &crate::aabb::Aabb, face: u32, cam: [f32; 3]) -> bool {
-    if !bounds.is_valid() {
-        return true;
-    }
-    match face {
-        1 => cam[0] <= bounds.max.x,
-        2 => cam[0] >= bounds.min.x,
-        3 => cam[1] <= bounds.max.y,
-        4 => cam[1] >= bounds.min.y,
-        5 => cam[2] <= bounds.max.z,
-        6 => cam[2] >= bounds.min.z,
-        _ => true,
-    }
-}
-
-/// Grow the visibility cell so `cam` staying inside it keeps every cardinal
-/// decision made during this build.
-fn extend_visibility_cell(
-    cell: &mut MdiVisibilityCell,
-    bounds: &crate::aabb::Aabb,
-    face: u32,
-    drawn: bool,
-) {
-    let (axis, max_side) = match face {
-        1 => (0usize, true),
-        2 => (0, false),
-        3 => (1, true),
-        4 => (1, false),
-        5 => (2, true),
-        6 => (2, false),
-        _ => return,
-    };
-    let bound = if max_side {
-        bounds.max[axis]
-    } else {
-        bounds.min[axis]
-    };
-    if max_side {
-        if drawn {
-            // Drawn while cam <= bound: the camera must stay on this side.
-            cell.1[axis] = cell.1[axis].min(bound);
-        } else {
-            cell.0[axis] = cell.0[axis].max(bound);
-        }
-    } else if drawn {
-        // Drawn while cam >= bound.
-        cell.0[axis] = cell.0[axis].max(bound);
-    } else {
-        cell.1[axis] = cell.1[axis].min(bound);
-    }
-}
-
-fn cell_contains(cell: &MdiVisibilityCell, cam: [f32; 3]) -> bool {
-    (0..3).all(|a| cam[a] >= cell.0[a] && cam[a] <= cell.1[a])
-}
-
 fn static_mesh_pipeline_key(shaders: &ShaderRegistry, shader_id: u32) -> MeshPipelineKey {
     let transparent = shaders
         .get(shader_id)
         .is_some_and(|def| def.mesh_transparent());
     (shader_id, transparent)
-}
-
-/// Push `draw` as one indirect command (`first_instance` = its slot); returns
-/// the index count it draws.
-fn push_indirect_cmd(
-    scratch: &mut Vec<wgpu::util::DrawIndexedIndirectArgs>,
-    draw: &MergedDraw,
-) -> u32 {
-    scratch.push(wgpu::util::DrawIndexedIndirectArgs {
-        index_count: draw.count,
-        instance_count: 1,
-        first_index: draw.first_index,
-        base_vertex: draw.base_vertex,
-        first_instance: draw.instance,
-    });
-    draw.count
-}
-
-/// Append `gpu` of `slot` to `draws`, or to the last draw when it is its
-/// neighbour: consecutive face ranges of one slot in one index buffer cost
-/// more as separate draws than the indices between them.
-fn push_merged(draws: &mut Vec<MergedDraw>, slot: SceneSlot, gpu: &SceneGeoGpu) {
-    match draws.last_mut() {
-        Some(last) if last.continues(slot, gpu) => last.extend(gpu),
-        _ => draws.push(MergedDraw::start(slot, gpu)),
-    }
-}
-
-/// Draw order inside the static pass: by shader, then material row.
-fn submission_key(entry: &crate::gpu_scene::SceneEntry) -> (ShaderId, u32) {
-    (entry.shader_id, entry.meta.material_data[0])
-}
-
-/// Split batchable slots into one MDI batch per shader; every other slot is
-/// listed on its own. Slots `visible` rejects get a slot in `stored_for_slot`
-/// but join no batch and are not drawn.
-///
-/// `stored_*` scratch is reused between frames so a changed visible set does
-/// not reallocate; the returned values are handed out and stored back by the caller.
-fn run_static_batch_plan<'a>(
-    stored_order: &mut Vec<SceneSlot>,
-    stored_groups: &mut HashMap<ShaderId, Vec<SceneSlot>>,
-    stored_for_slot: &mut HashMap<SceneSlot, ShaderId>,
-    pairs: &mut Vec<(ShaderId, SceneSlot)>,
-    slots: &[SceneSlot],
-    entry: impl Fn(SceneSlot) -> &'a crate::gpu_scene::SceneEntry,
-    batching: bool,
-    visible: impl Fn(SceneSlot) -> bool,
-) -> (
-    Vec<SceneSlot>,
-    HashMap<ShaderId, Vec<SceneSlot>>,
-    HashMap<SceneSlot, ShaderId>,
-) {
-    let mut groups = std::mem::take(stored_groups);
-    for bucket in groups.values_mut() {
-        bucket.clear();
-    }
-    pairs.clear();
-    let mut for_slot = std::mem::take(stored_for_slot);
-    for_slot.clear();
-
-    let mut order = std::mem::take(stored_order);
-    order.clear();
-
-    for &slot in slots {
-        let e = entry(slot);
-        if !batching || !e.batchable || !visible(slot) {
-            order.push(slot);
-            continue;
-        }
-        pairs.push((e.shader_id, slot));
-    }
-    pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut run = 0usize;
-    while run < pairs.len() {
-        let shader_id = pairs[run].0;
-        let mut end = run + 1;
-        while end < pairs.len() && pairs[end].0 == shader_id {
-            end += 1;
-        }
-        if end - run < 2 {
-            order.push(pairs[run].1);
-        } else {
-            let bucket = groups.entry(shader_id).or_default();
-            bucket.clear();
-            for pair in &pairs[run..end] {
-                for_slot.insert(pair.1, shader_id);
-                bucket.push(pair.1);
-            }
-            order.push(pairs[run].1);
-        }
-        run = end;
-    }
-    pairs.clear();
-    order.sort_unstable_by(|&a, &b| submission_key(entry(a)).cmp(&submission_key(entry(b))));
-
-    (order, groups, for_slot)
-}
-
-/// One draw of the static pass: a pool-absolute index range of one scene slot,
-/// bound as a whole pool buffer (`buffer_id` switches the bind). Neighbouring
-/// index ranges of a slot (its cardinal faces) are one draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::renderer) struct MergedDraw {
-    /// Scene slot, passed through as the instance id.
-    instance: SceneSlot,
-    buffer_id: u32,
-    first_index: u32,
-    base_vertex: i32,
-    count: u32,
-}
-
-impl MergedDraw {
-    fn start(slot: SceneSlot, gpu: &SceneGeoGpu) -> Self {
-        Self {
-            instance: slot,
-            buffer_id: gpu.buffer_id,
-            first_index: gpu.first_index,
-            base_vertex: gpu.base_vertex,
-            count: gpu.index_count,
-        }
-    }
-
-    /// `gpu` of `slot` starts exactly where this draw ends, in the same buffer
-    /// with the same base vertex.
-    fn continues(&self, slot: SceneSlot, gpu: &SceneGeoGpu) -> bool {
-        self.instance == slot
-            && self.buffer_id == gpu.buffer_id
-            && self.base_vertex == gpu.base_vertex
-            && self.first_index + self.count == gpu.first_index
-    }
-
-    fn extend(&mut self, gpu: &SceneGeoGpu) {
-        self.count += gpu.index_count;
-    }
 }
 
 fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> wgpu::LoadOp<f32> {
@@ -329,16 +92,12 @@ impl StaticDrawStats<'_> {
         shader_id: ShaderId,
         draws: u32,
         tris: u64,
-        bind_batched: bool,
     ) {
         if draws == 0 {
             return;
         }
         ctx.prof.mesh_stats.draws_submitted += draws;
         ctx.prof.mesh_stats.tris_drawn += tris;
-        if bind_batched {
-            ctx.prof.mesh_stats.bind_batch_draws += draws;
-        }
         let bin = self.bins.entry(shader_id).or_insert((0, 0));
         bin.0 += draws;
         bin.1 += tris;
@@ -346,23 +105,72 @@ impl StaticDrawStats<'_> {
 }
 
 impl Renderer {
+    /// GPU cull dispatches for this camera: one per non-empty stream run
+    /// (opaque, then transparent), each into the camera's arena ring slot.
+    /// The command arena the mesh passes read is filled here, before any of
+    /// them opens — the plan itself is built once per frame in `upload_prep`.
+    pub(crate) fn pass_cull_compute(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let geo_count = self.scene.persistent_geo_count() as u32;
+        if geo_count == 0 || self.cull_groups.groups().is_empty() {
+            return;
+        }
+        let opaque = self.cull_groups.run(STREAM_OPAQUE);
+        let transparent = self.cull_groups.run(STREAM_TRANSPARENT);
+        if opaque.is_empty() && transparent.is_empty() {
+            return;
+        }
+        let arena_slot = ring_index(
+            ctx.camera.min(MAX_CAMERAS - 1),
+            self.frame_uniform_ring as usize,
+        );
+        // Exactly the matrix the mesh shaders clip with: the camera-rotation-only
+        // mesh-clip form the snapshot carries (`MeshViewUniform.view_proj`).
+        // `geo_count` is the dispatch's walk range and what `encode` sizes the
+        // command arena against.
+        let camera = CullParams {
+            view_proj: ctx.snapshot.view_proj,
+            camera_pos: ctx.snapshot.camera_pos,
+            layer_mask: ctx.snapshot.layer_mask,
+            geo_count,
+            ..CullParams::zeroed()
+        };
+        let scene = &mut self.scene;
+        let cull = &mut self.gpu_cull;
+        let plan = &self.cull_groups;
+        for stream in [STREAM_OPAQUE, STREAM_TRANSPARENT] {
+            let groups = plan.run(stream);
+            if groups.is_empty() {
+                continue;
+            }
+            let mut params = camera;
+            params.stream = stream;
+            params.group_base = plan.run_base(stream);
+            cull.encode(encoder, groups, stream, &params, scene, arena_slot);
+        }
+    }
+
     pub(crate) fn pass_mesh(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut wgpu::CommandEncoder) {
-        // 1. Nothing to draw: still close the mesh timer.
-        let static_count = ctx.snapshot.visible_slots.len();
+        // 1. Nothing to draw: still close the mesh timer. The plan's group
+        //    counts are a function of the scene, not of the camera: an empty
+        //    scene draws nothing for every camera.
         let skinned_count = SkinnedDrawListView::new(ctx.snapshot, ctx.geometry).len();
-        let owns_scene_occlusion =
-            ctx.snapshot.depth.target == deerpunk_engine_common::components::DepthTargetId(0);
-        if static_count == 0 && skinned_count == 0 {
+        let opaque_groups = self.cull_groups.run(STREAM_OPAQUE).len();
+        let transparent_groups = self.cull_groups.run(STREAM_TRANSPARENT).len();
+        if opaque_groups + transparent_groups == 0 && skinned_count == 0 {
             ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
             return;
         }
 
         // 2. Upload view and scene lights once for both passes; per-slot rows
         //    live in the scene's persistent buffers (upload_prep keeps them fresh).
-        let occlusion_active = self.mesh_occlusion.filters_draws() && owns_scene_occlusion;
         self.prepare_mesh_frame(ctx);
 
-        // 3. Depth target. Static pass applies the camera load; skinned loads the result.
+        // 3. Depth target. The first static pass applies the camera load; later
+        //    passes load the result.
         let depth_view = {
             render_scope!("ensure_depth");
             self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
@@ -370,22 +178,51 @@ impl Renderer {
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
 
-        // 4. Static scene slots.
-        if static_count > 0 {
+        let ring = self.frame_uniform_ring as usize;
+        let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
+
+        // 4. Opaque stream: one render pass, one indirect call per group.
+        let mut static_drew = false;
+        if opaque_groups > 0 {
             render_scope!("encode_static_mesh_pass");
-            self.encode_static_mesh_pass(
+            self.encode_static_stream_pass(
                 ctx,
                 encoder,
                 &depth_view,
                 depth_load,
-                occlusion_active,
+                "static mesh pass",
+                STREAM_OPAQUE,
+                arena_slot,
                 &mut shader_bins,
             );
+            static_drew = true;
         }
 
-        // 5. Skinned geometry. Load color and depth when the static pass already ran.
+        // 5. Transparent stream: blends over everything opaque (static and
+        //    skinned earlier frames aside — same relative order as before).
+        if transparent_groups > 0 && self.draw_transparent {
+            render_scope!("encode_transparent_mesh_pass");
+            let transparent_depth_load = if static_drew {
+                wgpu::LoadOp::Load
+            } else {
+                depth_load
+            };
+            self.encode_static_stream_pass(
+                ctx,
+                encoder,
+                &depth_view,
+                transparent_depth_load,
+                "transparent mesh pass",
+                STREAM_TRANSPARENT,
+                arena_slot,
+                &mut shader_bins,
+            );
+            static_drew = true;
+        }
+
+        // 6. Skinned geometry. Load color and depth when a static pass already ran.
         if skinned_count > 0 {
-            let skinned_depth_load = if static_count > 0 {
+            let skinned_depth_load = if static_drew {
                 wgpu::LoadOp::Load
             } else {
                 depth_load
@@ -406,22 +243,6 @@ impl Renderer {
                 },
             )
             .collect();
-
-        // 6. Occlusion queries read the depth both passes just wrote.
-        if owns_scene_occlusion {
-            render_scope!("encode_queries");
-            self.frame_occlusion_queries |= self.mesh_occlusion.encode_queries(
-                &self.gpu.device,
-                &self.gpu.queue,
-                encoder,
-                ctx.snapshot,
-                &self.scene,
-                &depth_view,
-                ctx.hdr_view,
-                ctx.hdr_format,
-                DEPTH_FORMAT,
-            );
-        }
         ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
     }
 
@@ -473,30 +294,33 @@ impl Renderer {
             .write_buffer(&self.lights_bufs[ring], 0, bytemuck::bytes_of(&lights));
     }
 
-    /// Opaque static scene slots. Skinned meshes are a separate pass.
-    pub(in crate::renderer) fn encode_static_mesh_pass(
+    /// One stream of the static scene (opaque or transparent): one render
+    /// pass, one `multi_draw_indexed_indirect` per `CommandGroup` — pipeline
+    /// per shader, vertex + index buffer per `buffer_id`. The commands were
+    /// written by this camera's cull dispatch into the arena at `arena_slot`;
+    /// the GPU zeroes culled commands, so every candidate is issued at the
+    /// cost of a single indirect call per group.
+    pub(in crate::renderer) fn encode_static_stream_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
-        occlusion_active: bool,
+        label: &'static str,
+        stream: u32,
+        arena_slot: usize,
         shader_bins: &mut HashMap<ShaderId, (u32, u64)>,
     ) {
-        let cache_key = self.static_mdi_cache_key(ctx, occlusion_active);
-        let (draw_order, batch_groups, batch_for_slot) =
-            self.static_batch_plan(occlusion_active, cache_key, &ctx.snapshot.visible_slots);
-        let batch_mdi = self.build_static_mdi(ctx, &batch_groups, occlusion_active, cache_key);
+        // Copied: the draw loop borrows `self` mutably (pipeline creation),
+        // so the plan must not be borrowed across it.
+        let groups: Vec<CommandGroup> = self.cull_groups.run(stream).to_vec();
+        if groups.is_empty() {
+            return;
+        }
 
         ctx.draw_acc.note_pass();
         crate::bind_log::begin_pass();
-        let mut pass = begin_geometry_pass(
-            encoder,
-            "static mesh pass",
-            ctx.hdr_view,
-            depth_view,
-            depth_load,
-        );
+        let mut pass = begin_geometry_pass(encoder, label, ctx.hdr_view, depth_view, depth_load);
         let ring = self.frame_uniform_ring as usize;
         ctx.draw_acc.note_bind();
         pass.set_bind_group(2, &self.lights_bgs[ring], &[]);
@@ -507,406 +331,49 @@ impl Renderer {
 
         let mut last_pipeline: Option<MeshPipelineKey> = None;
         let mut globals_bound = false;
-        let mut emitted = std::mem::take(&mut self.mesh_batch_emitted_scratch);
+        // 0 is the reserved invalid buffer id, so the first draw always binds.
+        let mut bound_buffer = 0u32;
         let mut stats = StaticDrawStats { bins: shader_bins };
 
         {
             render_scope!("work");
-            for &slot in &draw_order {
-                if !self.scene.is_live(slot) {
-                    continue;
-                }
-                if occlusion_active && !self.mesh_occlusion.draw_visible(slot) {
-                    continue;
-                }
-                if let Some(&shader_id) = batch_for_slot.get(&slot) {
-                    if emitted.insert(shader_id) {
-                        let group = batch_groups
-                            .get(&shader_id)
-                            .expect("batch shader missing from the plan")
-                            .clone();
-                        self.draw_static_batch(
-                            ctx,
-                            &mut pass,
-                            &group,
-                            &batch_mdi,
-                            shader_id,
-                            occlusion_active,
-                            &mut last_pipeline,
-                            &mut globals_bound,
-                            &mut stats,
-                        );
-                    }
-                    continue;
-                }
-                self.draw_static_single(
+            for group in &groups {
+                self.bind_static_state(
                     ctx,
                     &mut pass,
-                    slot,
+                    group.shader,
                     &mut last_pipeline,
                     &mut globals_bound,
-                    &mut stats,
                 );
+                if bound_buffer != group.buffer_id {
+                    ctx.draw_acc.note_vertex_buffer();
+                    pass.set_vertex_buffer(
+                        0,
+                        self.mesh_pool.vertex_buffer(group.buffer_id).slice(..),
+                    );
+                    ctx.draw_acc.note_index_buffer();
+                    pass.set_index_buffer(
+                        self.mesh_pool.index_buffer(group.buffer_id).slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    bound_buffer = group.buffer_id;
+                }
+                ctx.draw_acc.note_indirect();
+                let arena = self.gpu_cull.arena_buffer(arena_slot);
+                pass.multi_draw_indexed_indirect(arena, group.byte_offset, group.cmd_count);
+                // The group's candidate range: the upper bound of what its
+                // commands draw (the GPU cull zeroes the culled ones).
+                let indices = group.index_count.min(u64::from(u32::MAX)) as u32;
+                ctx.draw_acc.note_draw_indexed(indices);
+                ctx.prof.mesh_stats.indirect_batches += 1;
+                ctx.prof.mesh_stats.indirect_commands += group.cmd_count;
+                ctx.prof.mesh_index_count += group.index_count;
+                stats.record(ctx, group.shader, group.cmd_count, group.index_count);
             }
         }
 
         drop(pass);
-        self.mesh_batch_order = draw_order;
-        self.mesh_batch_groups = batch_groups;
-        self.mesh_batch_for_slot = batch_for_slot;
-        self.mesh_batch_mdi_map = batch_mdi;
-        emitted.clear();
-        self.mesh_batch_emitted_scratch = emitted;
         crate::bind_log::end_pass();
-    }
-
-    /// MDI cache key over the current scene + camera state. The camera joins
-    /// only through the stored visibility cell (see [`MdiVisibilityCell`]).
-    fn static_mdi_cache_key(
-        &self,
-        ctx: &FrameCtx<'_>,
-        occlusion_active: bool,
-    ) -> StaticMdiCacheKey {
-        StaticMdiCacheKey {
-            plan: StaticPlanCacheKey {
-                occlusion_active,
-                occlusion_epoch: self.mesh_occlusion.visibility_epoch(),
-                batching: self.mesh_draw_batching,
-                fingerprint: static_pass_fingerprint(
-                    self.scene.epoch(),
-                    &ctx.snapshot.visible_slots,
-                ),
-            },
-            gpu_upload_serial: self.mesh_gpu_upload_serial,
-            mdi: self.mesh_batch_mdi,
-        }
-    }
-
-    pub(in crate::renderer) fn static_batch_plan(
-        &mut self,
-        occlusion_active: bool,
-        cache_key: StaticMdiCacheKey,
-        slots: &[SceneSlot],
-    ) -> (
-        Vec<SceneSlot>,
-        HashMap<ShaderId, Vec<SceneSlot>>,
-        HashMap<SceneSlot, ShaderId>,
-    ) {
-        let plan_key = cache_key.plan;
-        if self.mesh_batch_plan_cache == Some(plan_key) {
-            // Unchanged scene: the plan computed last frame is still exact.
-            // The collections are handed out and stored back by `encode_static_mesh_pass`.
-            return (
-                std::mem::take(&mut self.mesh_batch_order),
-                std::mem::take(&mut self.mesh_batch_groups),
-                std::mem::take(&mut self.mesh_batch_for_slot),
-            );
-        }
-        render_scope!("static_batch_plan");
-        let occlusion = &self.mesh_occlusion;
-        let scene = &self.scene;
-        let plan = run_static_batch_plan(
-            &mut self.mesh_batch_order,
-            &mut self.mesh_batch_groups,
-            &mut self.mesh_batch_for_slot,
-            &mut self.mesh_batch_pairs,
-            slots,
-            |slot| scene.entry(slot),
-            self.mesh_draw_batching,
-            |slot| !occlusion_active || occlusion.draw_visible(slot),
-        );
-        self.mesh_batch_plan_cache = Some(plan_key);
-        plan
-    }
-
-    pub(in crate::renderer) fn build_static_mdi(
-        &mut self,
-        ctx: &FrameCtx<'_>,
-        batch_groups: &HashMap<ShaderId, Vec<SceneSlot>>,
-        occlusion_active: bool,
-        cache_key: StaticMdiCacheKey,
-    ) -> HashMap<ShaderId, Vec<MeshMdiSegment>> {
-        if !(self.mesh_draw_batching && self.mesh_batch_mdi) {
-            return HashMap::new();
-        }
-        if self
-            .mesh_batch_mdi_cache
-            .as_ref()
-            .is_some_and(|(cached_key, cell)| {
-                *cached_key == cache_key
-                    && !self.mesh_indirect_cmd_scratch.is_empty()
-                    && cell_contains(cell, ctx.snapshot.camera_pos)
-            })
-        {
-            // Same scene, visibility, GPU pool, and a camera still inside the
-            // stored visibility cell: the indirect commands built earlier are
-            // still exact. Re-push them into this frame's ring slot (that
-            // buffer slot was last written FRAME_UNIFORM_RING frames ago).
-            self.ensure_mesh_indirect_capacity(self.mesh_indirect_cmd_scratch.len());
-            self.gpu.queue.write_buffer(
-                &self.mesh_indirect_bufs[self.frame_uniform_ring as usize],
-                0,
-                bytemuck::cast_slice(&self.mesh_indirect_cmd_scratch),
-            );
-            return std::mem::take(&mut self.mesh_batch_mdi_map);
-        }
-        render_scope!("build_static_mdi");
-        let mut out = std::mem::take(&mut self.mesh_batch_mdi_map);
-        for segs in out.values_mut() {
-            segs.clear();
-        }
-        let stride = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
-        let camera_pos = ctx.snapshot.camera_pos;
-        let mut cell: MdiVisibilityCell = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        self.mesh_indirect_cmd_scratch.clear();
-        for (key, group) in batch_groups {
-            if group.len() < 2 {
-                continue;
-            }
-            if !self.mdi_shader_supports(ctx, *key) {
-                continue;
-            }
-            let by_buffer = &mut self.mdi_by_buffer;
-            let cmds = &mut self.mesh_indirect_cmd_scratch;
-            let scene = &self.scene;
-            let occlusion = &self.mesh_occlusion;
-            by_buffer.clear();
-            for &slot in group {
-                if !scene.is_live(slot) {
-                    continue;
-                }
-                if occlusion_active && !occlusion.draw_visible(slot) {
-                    continue;
-                }
-                let entry = scene.entry(slot);
-                let bounds = crate::aabb::Aabb::from_min_max(
-                    glam::Vec3::from_array(entry.meta.bounds_min),
-                    glam::Vec3::from_array(entry.meta.bounds_max),
-                );
-                for (gi, geo) in scene.geos(slot).iter().enumerate() {
-                    let gpu = &geo.gpu;
-                    // One indirect command per geo; `batch_key` groups by shader.
-                    if gpu.index_count == 0 || gpu.batch_key != *key {
-                        continue;
-                    }
-                    let drawn = cardinal_face_visible(&bounds, gpu.face, camera_pos);
-                    extend_visibility_cell(&mut cell, &bounds, gpu.face, drawn);
-                    if !drawn {
-                        continue;
-                    }
-                    by_buffer.push((gpu.buffer_id, slot, gi as u32));
-                }
-            }
-            if by_buffer.is_empty() {
-                continue;
-            }
-            by_buffer.sort_unstable_by_key(|entry| entry.0);
-            let mut run_start = 0;
-            while run_start < by_buffer.len() {
-                let buffer_id = by_buffer[run_start].0;
-                let mut run_end = run_start + 1;
-                while run_end < by_buffer.len() && by_buffer[run_end].0 == buffer_id {
-                    run_end += 1;
-                }
-                let scratch_start = cmds.len();
-                let mut seg_indices = 0u32;
-                let merged = &mut self.merged_draws_scratch;
-                merged.clear();
-                for &(_, slot, gi) in &by_buffer[run_start..run_end] {
-                    push_merged(merged, slot, &scene.geos(slot)[gi as usize].gpu);
-                }
-                for draw in merged.iter() {
-                    seg_indices += push_indirect_cmd(cmds, draw);
-                }
-                let cmd_count = cmds.len() - scratch_start;
-                if cmd_count > 0 {
-                    out.entry(*key).or_default().push(MeshMdiSegment {
-                        buffer_id,
-                        byte_offset: scratch_start as u64 * stride,
-                        cmd_count: cmd_count as u32,
-                        index_count: seg_indices,
-                    });
-                }
-                run_start = run_end;
-            }
-        }
-        if !self.mesh_indirect_cmd_scratch.is_empty() {
-            self.ensure_mesh_indirect_capacity(self.mesh_indirect_cmd_scratch.len());
-            let ring = self.frame_uniform_ring as usize;
-            let cmds = &self.mesh_indirect_cmd_scratch;
-            self.gpu.queue.write_buffer(
-                &self.mesh_indirect_bufs[ring],
-                0,
-                bytemuck::cast_slice(cmds),
-            );
-        }
-        self.mesh_batch_mdi_cache = Some((cache_key, cell));
-        out
-    }
-
-    pub(in crate::renderer) fn draw_static_batch(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-        group: &[SceneSlot],
-        batch_mdi: &HashMap<ShaderId, Vec<MeshMdiSegment>>,
-        shader_id: ShaderId,
-        occlusion_active: bool,
-        last_pipeline: &mut Option<MeshPipelineKey>,
-        globals_bound: &mut bool,
-        stats: &mut StaticDrawStats<'_>,
-    ) {
-        self.bind_static_state(ctx, pass, shader_id, last_pipeline, globals_bound);
-
-        if let Some(segments) = batch_mdi.get(&shader_id) {
-            let mut cmds = 0u32;
-            let mut tris = 0u64;
-            for seg in segments {
-                ctx.draw_acc.note_vertex_buffer();
-                pass.set_vertex_buffer(0, self.mesh_pool.vertex_buffer(seg.buffer_id).slice(..));
-                ctx.draw_acc.note_index_buffer();
-                pass.set_index_buffer(
-                    self.mesh_pool.index_buffer(seg.buffer_id).slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                ctx.draw_acc.note_indirect();
-                pass.multi_draw_indexed_indirect(
-                    &self.mesh_indirect_bufs[self.frame_uniform_ring as usize],
-                    seg.byte_offset,
-                    seg.cmd_count,
-                );
-                ctx.draw_acc.note_draw_indexed(seg.index_count);
-                cmds += seg.cmd_count;
-                tris += seg.index_count as u64;
-                ctx.prof.mesh_index_count += seg.index_count as u64;
-                ctx.prof.mesh_stats.indirect_batches += 1;
-                ctx.prof.mesh_stats.indirect_commands += seg.cmd_count;
-            }
-            if cmds > 0 {
-                stats.record(ctx, shader_id, cmds, tris, false);
-                return;
-            }
-        }
-
-        let mut draws = 0u32;
-        let mut tris = 0u64;
-        // Non-MDI fallback: resolve + cull first, then encode with whole
-        // pool-buffer binds instead of per-mesh slices. Slab-clustered like
-        // the MDI run split, so binds track buffer_id changes.
-        // Reused storage: last frame's draws are still in it.
-        let mut batch = std::mem::take(&mut self.mesh_batch_draws);
-        batch.clear();
-        for &slot in group {
-            if !self.scene.is_live(slot) {
-                continue;
-            }
-            if occlusion_active && !self.mesh_occlusion.draw_visible(slot) {
-                continue;
-            }
-            let entry = self.scene.entry(slot);
-            let bounds = crate::aabb::Aabb::from_min_max(
-                glam::Vec3::from_array(entry.meta.bounds_min),
-                glam::Vec3::from_array(entry.meta.bounds_max),
-            );
-            for geo in self.scene.geos(slot) {
-                let gpu = &geo.gpu;
-                if gpu.index_count == 0
-                    || !cardinal_face_visible(&bounds, gpu.face, ctx.snapshot.camera_pos)
-                {
-                    continue;
-                }
-                push_merged(&mut batch, slot, gpu);
-            }
-        }
-        batch.sort_by_key(|entry| entry.buffer_id);
-        // Bind state persists within one RenderPass; this resets per group.
-        // 0 is the reserved invalid buffer id, so the first draw always binds.
-        let mut bound_buffer = 0u32;
-        for geo in &batch {
-            if bound_buffer != geo.buffer_id {
-                ctx.draw_acc.note_vertex_buffer();
-                pass.set_vertex_buffer(0, self.mesh_pool.vertex_buffer(geo.buffer_id).slice(..));
-                ctx.draw_acc.note_index_buffer();
-                pass.set_index_buffer(
-                    self.mesh_pool.index_buffer(geo.buffer_id).slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                bound_buffer = geo.buffer_id;
-            }
-            let indices = geo.first_index..geo.first_index + geo.count;
-            pass.draw_indexed(indices, geo.base_vertex, geo.instance..geo.instance + 1);
-            ctx.draw_acc.note_draw_indexed(geo.count);
-            ctx.prof.mesh_index_count += geo.count as u64;
-            draws += 1;
-            tris += geo.count as u64;
-        }
-        self.mesh_batch_draws = batch;
-        stats.record(ctx, shader_id, draws, tris, true);
-    }
-
-    pub(in crate::renderer) fn draw_static_single(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        pass: &mut wgpu::RenderPass<'_>,
-        slot: SceneSlot,
-        last_pipeline: &mut Option<MeshPipelineKey>,
-        globals_bound: &mut bool,
-        stats: &mut StaticDrawStats<'_>,
-    ) {
-        let (shader_id, bounds, drawable) = {
-            let entry = self.scene.entry(slot);
-            let bounds = crate::aabb::Aabb::from_min_max(
-                glam::Vec3::from_array(entry.meta.bounds_min),
-                glam::Vec3::from_array(entry.meta.bounds_max),
-            );
-            let drawable = self.scene.geos(slot).iter().any(|geo| {
-                geo.gpu.index_count != 0
-                    && cardinal_face_visible(&bounds, geo.gpu.face, ctx.snapshot.camera_pos)
-            });
-            (entry.shader_id, bounds, drawable)
-        };
-        if !drawable {
-            return;
-        }
-        assert!(
-            shader_id != 0,
-            "scene slot {slot}: shader_id=0 (material_id={})",
-            self.scene.entry(slot).meta.material_data[0]
-        );
-        self.bind_static_state(ctx, pass, shader_id, last_pipeline, globals_bound);
-        let mut draws = 0u32;
-        let mut tris = 0u64;
-        let camera_pos = ctx.snapshot.camera_pos;
-        let merged = &mut self.merged_draws_scratch;
-        merged.clear();
-        for geo in self.scene.geos(slot) {
-            let gpu = &geo.gpu;
-            if gpu.index_count == 0 || !cardinal_face_visible(&bounds, gpu.face, camera_pos) {
-                continue;
-            }
-            push_merged(merged, slot, gpu);
-        }
-        // 0 is the reserved invalid buffer id, so the first draw always binds.
-        let mut bound_buffer = 0u32;
-        for draw in merged.iter() {
-            if bound_buffer != draw.buffer_id {
-                ctx.draw_acc.note_vertex_buffer();
-                pass.set_vertex_buffer(0, self.mesh_pool.vertex_buffer(draw.buffer_id).slice(..));
-                ctx.draw_acc.note_index_buffer();
-                pass.set_index_buffer(
-                    self.mesh_pool.index_buffer(draw.buffer_id).slice(..),
-                    wgpu::IndexFormat::Uint32,
-                );
-                bound_buffer = draw.buffer_id;
-            }
-            let indices = draw.first_index..draw.first_index + draw.count;
-            pass.draw_indexed(indices, draw.base_vertex, slot..slot + 1);
-            ctx.draw_acc.note_draw_indexed(draw.count);
-            ctx.prof.mesh_index_count += draw.count as u64;
-            draws += 1;
-            tris += draw.count as u64;
-        }
-        stats.record(ctx, shader_id, draws, tris, false);
     }
 
     /// Pipeline for `shader_id` plus group 0. Groups 1 (texture set) and 2
@@ -977,7 +444,6 @@ impl Renderer {
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
     ) {
-        let occlusion_active = self.mesh_occlusion.filters_draws();
         ctx.draw_acc.note_pass();
         crate::bind_log::begin_pass();
         let mut pass = begin_geometry_pass(
@@ -1006,9 +472,6 @@ impl Renderer {
                 continue;
             };
             let sd = skinned.get(j);
-            if occlusion_active && !self.mesh_occlusion.draw_visible(slot) {
-                continue;
-            }
             if !self.draw_transparent
                 && ctx
                     .shaders
@@ -1380,7 +843,6 @@ impl Renderer {
         else {
             return;
         };
-        self.mesh_gpu_upload_serial += 1;
         if let Some(alloc) = self.mesh_allocators.get_mut(allocator_id as usize) {
             for handle in handles {
                 alloc.free(handle);
@@ -1390,7 +852,6 @@ impl Renderer {
 
     pub fn mesh_release(&mut self, content_id: u64) {
         if let Some((allocator_id, handles)) = self.mesh_gpu.release(content_id) {
-            self.mesh_gpu_upload_serial += 1;
             if let Some(alloc) = self.mesh_allocators.get_mut(allocator_id as usize) {
                 for handle in handles {
                     alloc.free(handle);
@@ -1403,11 +864,6 @@ impl Renderer {
     /// each allocator's `free`.
     pub fn reset_mesh_gpu(&mut self) {
         self.uploaded_mesh_revs.clear();
-        self.mdi_shader_ok.clear();
-        self.mesh_gpu_upload_serial += 1;
-        self.mesh_batch_plan_cache = None;
-        self.mesh_batch_mdi_cache = None;
-        self.mesh_indirect_cmd_scratch.clear();
         let freed = self.mesh_gpu.drain_for_free();
         for (allocator_id, handle) in freed {
             if let Some(alloc) = self.mesh_allocators.get_mut(allocator_id as usize) {
@@ -1455,7 +911,6 @@ impl Renderer {
             self.mesh_gpu
                 .set_uploaded(content_id, layout_key, handle, revision);
             self.frame_mesh_gpu_uploads += 1;
-            self.mesh_gpu_upload_serial += 1;
         } else {
             self.frame_mesh_gpu_cached += 1;
         }
@@ -1543,34 +998,6 @@ impl Renderer {
     /// CPU mesh registry for this frame. Pointer is only read during encode on this thread.
     pub fn bind_mesh_registry(&mut self, meshes: &deerpunk_engine_common::resource::MeshRegistry) {
         self.frame_meshes = meshes;
-    }
-
-    fn mdi_shader_supports(&mut self, ctx: &FrameCtx<'_>, shader_id: u32) -> bool {
-        if let Some(ok) = self.mdi_shader_ok.get(&shader_id) {
-            return *ok;
-        }
-        let ok = ctx.shaders.get(shader_id).is_some_and(|def| {
-            crate::mesh_shader_instance::mesh_shader_supports_draw_slot(&def.wgsl)
-        });
-        self.mdi_shader_ok.insert(shader_id, ok);
-        ok
-    }
-
-    pub(in crate::renderer) fn ensure_mesh_indirect_capacity(&mut self, command_count: usize) {
-        let command_bytes =
-            (command_count * std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>()) as u64;
-        if command_bytes <= self.mesh_indirect_bufs[0].size() {
-            return;
-        }
-        let size = command_bytes.next_power_of_two();
-        for i in 0..FRAME_UNIFORM_RING {
-            self.mesh_indirect_bufs[i] = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("mesh multi-draw indirect"),
-                size,
-                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-        }
     }
 
     /// Allocate a GPU region for `mesh` via its allocator, growing the pool
@@ -1699,24 +1126,9 @@ impl Renderer {
         self.scene.set_fullbright(on);
     }
 
-    /// `r_occlusion_cull` — skip mesh draws occluded in the previous frame (GPU queries).
-    pub fn set_occlusion_cull(&mut self, on: bool) {
-        self.mesh_occlusion.set_enabled(on);
-    }
-
-    /// `r_mesh_batch` — static mesh bind-state batching in the mesh pass.
-    pub fn set_mesh_draw_batching(&mut self, on: bool) {
-        self.mesh_draw_batching = on;
-    }
-
-    /// `r_drawtransparent` — skip the alpha-blended mesh queue when off.
+    /// `r_drawtransparent` — skip the alpha-blended mesh stream when off.
     pub fn set_draw_transparent(&mut self, on: bool) {
         self.draw_transparent = on;
-    }
-
-    /// `r_mesh_batch_mdi` — use `multi_draw_indexed_indirect` for batch groups (shader must use `instance_index` slot).
-    pub fn set_mesh_batch_mdi(&mut self, on: bool) {
-        self.mesh_batch_mdi = on;
     }
 
     pub(in crate::renderer) fn create_sampled_texture_2d(
@@ -1780,109 +1192,5 @@ impl Renderer {
                 },
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod batch_tests {
-    use super::{
-        cell_contains, extend_visibility_cell, push_indirect_cmd, push_merged, MergedDraw,
-    };
-    use crate::aabb::Aabb;
-    use crate::gpu_scene::SceneGeoGpu;
-    use crate::renderer::features::mesh::MdiVisibilityCell;
-    use bytemuck::Zeroable;
-    use glam::Vec3;
-
-    fn bounds(min: [f32; 3], max: [f32; 3]) -> Aabb {
-        Aabb::from_min_max(Vec3::from_array(min), Vec3::from_array(max))
-    }
-
-    /// Face ranges of one slot that touch in the index buffer are one draw; a
-    /// gap, another buffer or another slot starts a new one.
-    #[test]
-    fn merged_draws_join_neighbours_of_one_slot() {
-        let geo = |buffer_id: u32, first_index: u32, index_count: u32| SceneGeoGpu {
-            buffer_id,
-            first_index,
-            index_count,
-            base_vertex: 100,
-            ..SceneGeoGpu::zeroed()
-        };
-        let draw = |instance, buffer_id, first_index, count| MergedDraw {
-            instance,
-            buffer_id,
-            first_index,
-            base_vertex: 100,
-            count,
-        };
-        let mut draws = Vec::new();
-        push_merged(&mut draws, 3, &geo(1, 200, 12));
-        push_merged(&mut draws, 3, &geo(1, 212, 30));
-        push_merged(&mut draws, 3, &geo(1, 300, 8)); // gap
-        push_merged(&mut draws, 3, &geo(2, 308, 8)); // other buffer
-        push_merged(&mut draws, 9, &geo(2, 316, 5)); // other slot
-        assert_eq!(
-            draws,
-            vec![
-                draw(3, 1, 200, 42),
-                draw(3, 1, 300, 8),
-                draw(3, 2, 308, 8),
-                draw(9, 2, 316, 5)
-            ]
-        );
-
-        // Each merged draw is one indirect command carrying its slot.
-        let mut scratch = Vec::new();
-        assert_eq!(push_indirect_cmd(&mut scratch, &draws[0]), 42);
-        assert_eq!(push_indirect_cmd(&mut scratch, &draws[3]), 5);
-        assert_eq!(scratch[0].base_vertex, 100);
-        assert_eq!(scratch[0].first_index, 200);
-        assert_eq!(scratch[0].index_count, 42);
-        assert_eq!(scratch[0].first_instance, 3);
-        assert_eq!(scratch[1].first_index, 316);
-        assert_eq!(scratch[1].first_instance, 9);
-    }
-
-    /// The visibility cell must keep every cardinal decision of a build exact:
-    /// a -X face drawn at `cam.x <= 4` forbids camera movement past x = 4 in
-    /// either the constraining or the freed direction.
-    #[test]
-    fn visibility_cell_tracks_cardinal_decisions() {
-        let b = bounds([0.0, 0.0, 0.0], [4.0, 5.0, 6.0]);
-        let cam = [3.0, 1.0, 2.0];
-
-        // Face 1 (-X) drawn at cam.x <= max.x: camera may not cross max.x.
-        let mut cell: MdiVisibilityCell = ([f32::NEG_INFINITY; 3], [f32::INFINITY; 3]);
-        extend_visibility_cell(&mut cell, &b, 1, true);
-        assert!(cell_contains(&cell, cam));
-        assert!(cell_contains(&cell, [4.0, 1.0, 2.0]));
-        assert!(!cell_contains(&cell, [4.5, 1.0, 2.0]));
-
-        // Face 1 culled (cam past max.x): camera may not cross back under max.x.
-        let mut cell: MdiVisibilityCell = ([f32::NEG_INFINITY; 3], [f32::INFINITY; 3]);
-        extend_visibility_cell(&mut cell, &b, 1, false);
-        assert!(cell_contains(&cell, [5.0, 1.0, 2.0]));
-        assert!(!cell_contains(&cell, [3.0, 1.0, 2.0]));
-
-        // Face 2 (+X) drawn at cam.x >= min.x: camera may not cross below min.x.
-        let mut cell: MdiVisibilityCell = ([f32::NEG_INFINITY; 3], [f32::INFINITY; 3]);
-        extend_visibility_cell(&mut cell, &b, 2, true);
-        assert!(cell_contains(&cell, [0.0, 1.0, 2.0]));
-        assert!(!cell_contains(&cell, [-0.5, 1.0, 2.0]));
-
-        // Face 2 culled: camera must stay below min.x.
-        let mut cell: MdiVisibilityCell = ([f32::NEG_INFINITY; 3], [f32::INFINITY; 3]);
-        extend_visibility_cell(&mut cell, &b, 2, false);
-        assert!(cell_contains(&cell, [-1.0, 1.0, 2.0]));
-        assert!(!cell_contains(&cell, [0.5, 1.0, 2.0]));
-
-        // Mixed decisions intersect: each axis keeps the tightest bound.
-        let mut cell: MdiVisibilityCell = ([f32::NEG_INFINITY; 3], [f32::INFINITY; 3]);
-        extend_visibility_cell(&mut cell, &b, 1, true); // x <= 4
-        extend_visibility_cell(&mut cell, &b, 4, true); // y >= 0
-        assert!(cell_contains(&cell, [4.0, 0.0, 2.0]));
-        assert!(!cell_contains(&cell, [4.5, 0.0, 2.0]));
-        assert!(!cell_contains(&cell, [4.0, -0.5, 2.0]));
     }
 }

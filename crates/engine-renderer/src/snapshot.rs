@@ -10,11 +10,8 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 
 use crate::aabb::Aabb;
-use crate::cull::{
-    cull_mesh_indices, cull_skinned_indices, CullCamera, CullScratch, CullStats, DEFAULT_CELL_SIZE,
-};
-use crate::gpu_scene::{GpuScene, SCENE_FLAG_HIDDEN};
-use deerpunk_engine_common::components::render_layer::render_layer_visible;
+use crate::cull::{cull_skinned_indices, CullCamera, CullScratch};
+use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
 
 pub use deerpunk_engine_common::material::ShaderId;
 pub use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -226,8 +223,8 @@ pub struct RenderSnapshot {
     pub inv_view_proj_sky: [[f32; 4]; 4],
     /// World-space camera position.
     pub camera_pos: [f32; 3],
-    /// Static scene slots this camera draws (filled by `build_snapshots`).
-    pub visible_slots: Vec<u32>,
+    /// Camera render-layer mask the mesh pass's GPU cull tests slots against.
+    pub layer_mask: u32,
     pub skinned_mesh_draws: Vec<SkinnedMeshDraw>,
     pub skinned_geometry_indices: Vec<u32>,
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
@@ -241,9 +238,6 @@ pub struct RenderSnapshot {
     pub debug_draw: Vec<crate::debug_draw::DebugPrimitive>,
     /// Game time in seconds (for animated effects like clouds).
     pub game_time: f32,
-    /// Frustum cull stats for the active camera (when enabled).
-    pub cull_stats: CullStats,
-    pub frustum_culled: bool,
     /// [`cam_features`] bitmask copied from the active camera snapshot.
     pub pass_mask: u32,
     /// Depth attachment (target id + load policy) for this camera's passes.
@@ -262,7 +256,7 @@ impl RenderSnapshot {
             instances: Vec::new(),
             hud: Vec::new(),
             particles: Default::default(),
-            visible_slots: Vec::new(),
+            layer_mask: RENDER_LAYER_WORLD,
             skinned_mesh_draws: Vec::new(),
             skinned_geometry_indices: Vec::new(),
             bone_palettes: Vec::new().into(),
@@ -290,8 +284,6 @@ impl RenderSnapshot {
                 [0.0, 0.0, 0.0, 1.0],
             ],
             camera_pos: [0.0, 0.0, 0.0],
-            cull_stats: CullStats::default(),
-            frustum_culled: false,
             pass_mask: cam_features::WORLD_DEFAULT,
             depth: deerpunk_engine_common::components::DepthAttachment::owned(
                 deerpunk_engine_common::components::DepthTargetId(0),
@@ -445,12 +437,8 @@ pub struct CameraRenderSnapshot {
     pub inv_view_proj_sky: glam::Mat4,
     /// World eye — same as [`CameraDefinition::position`] from extract (transform hierarchy).
     pub camera_pos: [f32; 3],
-    /// Scene slots this camera draws (persistent static slots after cull).
-    pub visible_slots: Vec<u32>,
-    /// Indices into `geometry.skinned_mesh_draws` when [`frustum_culled`] is true.
+    /// Indices into `geometry.skinned_mesh_draws` the camera's CPU test kept.
     pub visible_skinned: Vec<u32>,
-    /// If false, use full `geometry.*` draw lists (culling off).
-    pub frustum_culled: bool,
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
     pub sky: Option<SkyDraw>,
@@ -460,7 +448,6 @@ pub struct CameraRenderSnapshot {
     pub color_load: deerpunk_engine_common::components::ColorLoad,
     pub game_time: f32,
     pub target: RenderTarget,
-    pub cull_stats: CullStats,
     /// Copied from [`CameraDefinition`] for multi-camera compose.
     pub layer_mask: u32,
     pub order: u8,
@@ -468,29 +455,11 @@ pub struct CameraRenderSnapshot {
     pub depth: deerpunk_engine_common::components::DepthAttachment,
 }
 
-/// Полная сцена рендеринга — камеры + геометрия.
-/// Frustum-culling toggles for [`RenderScene::build_snapshots`].
-#[derive(Clone, Copy, Debug)]
-pub struct CullOptions {
-    pub enabled: bool,
-    pub cell_size: f32,
-}
-
-impl Default for CullOptions {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            cell_size: DEFAULT_CELL_SIZE,
-        }
-    }
-}
-
 pub struct RenderScene {
     pub cameras: Vec<CameraDefinition>,
     pub geometry: SceneGeometry,
     pub clear: [f32; 4],
     pub game_time: f32,
-    pub cull: CullOptions,
 }
 
 impl RenderScene {
@@ -500,7 +469,6 @@ impl RenderScene {
             geometry: SceneGeometry::default(),
             clear: [0.1, 0.1, 0.15, 1.0],
             game_time: 0.0,
-            cull: CullOptions::default(),
         }
     }
 
@@ -512,15 +480,14 @@ impl RenderScene {
         self.geometry = geo;
     }
 
-    /// Для каждой камеры строит CameraRenderSnapshot (видимые слоты сцены).
+    /// Для каждой камеры строит CameraRenderSnapshot (матрицы + skinned-индексы).
     pub fn build_snapshots(
         &self,
         aspect: f32,
         scratch: &mut CullScratch,
-        scene: &GpuScene,
     ) -> Vec<CameraRenderSnapshot> {
         let mut out = Vec::new();
-        self.build_snapshots_into(aspect, scratch, &mut out, scene);
+        self.build_snapshots_into(aspect, scratch, &mut out);
         out
     }
 
@@ -529,7 +496,6 @@ impl RenderScene {
         aspect: f32,
         scratch: &mut CullScratch,
         out: &mut Vec<CameraRenderSnapshot>,
-        scene: &GpuScene,
     ) {
         scratch.reset_build_timing();
         out.clear();
@@ -546,53 +512,20 @@ impl RenderScene {
             let view_proj_cull = projection * view;
             let view_proj =
                 deerpunk_engine_common::coord::view_proj_world_mesh_clip(projection, cam.rotation);
-            let cull_cam = CullCamera {
-                view_proj: view_proj_cull,
-                layer_mask: cam.layer_mask,
-            };
 
             let cull_serial = self.geometry.cull_serial;
             let frustum_start = std::time::Instant::now();
-            let (frustum_culled, cull_stats, visible_slots, visible_skinned) = if self.cull.enabled
-            {
-                let (mt, mv) = cull_mesh_indices(scene, &cull_cam, scratch);
-                let visible_slots = std::mem::take(&mut scratch.visible_slots);
-                let (st, sv) = cull_skinned_indices(
-                    &self.geometry.skinned_mesh_draws,
-                    &cull_cam,
-                    cull_serial,
-                    scratch,
-                );
-                let visible_skinned = std::mem::take(&mut scratch.visible_skinned);
-                scratch.last_frustum_ms += frustum_start.elapsed().as_secs_f32() * 1000.0;
-                (
-                    true,
-                    CullStats {
-                        mesh_total: mt,
-                        mesh_visible: mv,
-                        skinned_total: st,
-                        skinned_visible: sv,
-                    },
-                    visible_slots,
-                    visible_skinned,
-                )
-            } else {
-                let slots = layer_visible_slots(scene, cam.layer_mask);
-                let n = slots.len() as u32;
-                let s = self.geometry.skinned_mesh_draws.len() as u32;
-                scratch.last_frustum_ms += frustum_start.elapsed().as_secs_f32() * 1000.0;
-                (
-                    false,
-                    CullStats {
-                        mesh_total: n,
-                        mesh_visible: n,
-                        skinned_total: s,
-                        skinned_visible: s,
-                    },
-                    slots,
-                    Vec::new(),
-                )
-            };
+            let _ = cull_skinned_indices(
+                &self.geometry.skinned_mesh_draws,
+                &CullCamera {
+                    view_proj: view_proj_cull,
+                    layer_mask: cam.layer_mask,
+                },
+                cull_serial,
+                scratch,
+            );
+            let visible_skinned = std::mem::take(&mut scratch.visible_skinned);
+            scratch.last_frustum_ms += frustum_start.elapsed().as_secs_f32() * 1000.0;
 
             let assemble_start = std::time::Instant::now();
             let inv_view_proj = view_proj_cull.inverse();
@@ -605,9 +538,7 @@ impl RenderScene {
                 inv_view_proj,
                 inv_view_proj_sky: glam::Mat4::from_cols_array_2d(&inv_view_proj_sky),
                 camera_pos: cam.position,
-                visible_slots,
                 visible_skinned,
-                frustum_culled,
                 bone_palettes: bone_palettes.clone(),
                 point_lights: point_lights.clone(),
                 sky: self.geometry.sky,
@@ -615,7 +546,6 @@ impl RenderScene {
                 color_load: cam.color_load,
                 game_time: self.game_time,
                 target: cam.target.clone(),
-                cull_stats,
                 layer_mask: cam.layer_mask,
                 order: cam.order,
                 pass_mask: cam.pass_mask,
@@ -625,23 +555,6 @@ impl RenderScene {
             out.push(snap);
         }
     }
-}
-
-/// Every live slot the camera layer accepts, without frustum testing
-/// (`CullOptions.enabled == false`). Hidden slots stay out. Covers persistent
-/// slots and this frame's transient slots (prepare-system submits).
-fn layer_visible_slots(scene: &GpuScene, cam_layer: u32) -> Vec<u32> {
-    let mut out = Vec::new();
-    for slot in scene.live_slots().chain(scene.transient_slots()) {
-        let meta = &scene.entry(slot).meta;
-        if meta.flags & SCENE_FLAG_HIDDEN != 0 {
-            continue;
-        }
-        if render_layer_visible(meta.layer_mask, cam_layer) {
-            out.push(slot);
-        }
-    }
-    out
 }
 
 impl Default for RenderScene {

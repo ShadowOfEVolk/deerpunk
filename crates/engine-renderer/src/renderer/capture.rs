@@ -3,8 +3,8 @@
 //! The copy is recorded in `pass_postfx` right after the tonemap / post chain
 //! and before any UI pass, so the captured frame holds
 //! the tonemapped (post-processed) scene only (no menu/HUD). Readback follows the same
-//! submit → `map_async` → next-frame poll pattern as the luminance and
-//! occlusion readbacks, including the deferred-submit path
+//! submit → `map_async` → next-frame poll pattern as the luminance readback,
+//! including the deferred-submit path
 //! (`finish_deferred_surface_submit`), so it is safe with the pipelined
 //! render thread.
 

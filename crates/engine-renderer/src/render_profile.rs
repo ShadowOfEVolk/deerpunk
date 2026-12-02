@@ -47,18 +47,15 @@ pub struct SceneExtractGpuStats {
     pub sync_world_unchanged: u32,
 }
 
-/// Mesh path diagnostics (`r_speeds 3`). The mesh pass binds one texture set
-/// (material SSBO + texture arrays) per pass; there is no per-material bind
-/// layout to account for.
+/// Mesh path diagnostics (`r_speeds 3`). Static draws are GPU commands: one
+/// `multi_draw_indexed_indirect` per batch group, candidates counted CPU-side.
 #[derive(Clone, Debug, Default)]
 pub struct MeshEncodeStats {
     pub draws_submitted: u32,
     /// `multi_draw_indexed_indirect` batches (one GPU indirect call each).
     pub indirect_batches: u32,
-    /// Draw records inside indirect batches (`sum(first_instance slots)`).
+    /// Draw records inside indirect batches (the cull candidates).
     pub indirect_commands: u32,
-    /// Per-draw `draw_indexed` inside a bind batch when indirect is unavailable.
-    pub bind_batch_draws: u32,
     pub tris_drawn: u64,
     pub shader_bins: Vec<MeshShaderBin>,
     /// CPU inside graph node `mesh` (`r_speeds 3`).
@@ -86,7 +83,6 @@ pub struct FrameSpeedsHud {
     pub visible_sun_lights: u32,
     pub visible_instances: u32,
     pub visible_occluders: u32,
-    pub occluded_objects: u32,
 }
 
 /// CPU-side draw accounting during `encode_frame` (not GPU timestamps).
@@ -215,6 +211,11 @@ pub struct RenderFrameProfile {
     pub height: u32,
     pub mesh_draws: u32,
     pub mesh_index_count: u64,
+    /// GPU cull candidates of the last completed readback (persistent geos
+    /// whose stream matched), `GpuCull::last_stats` (one frame of latency).
+    pub scene_candidates: u32,
+    /// Candidates the GPU cull kept visible (frustum / layer / hidden / face).
+    pub scene_visible: u32,
     pub sprite_instances: u32,
     pub hud_instances: u32,
     pub terrain_draws: u32,

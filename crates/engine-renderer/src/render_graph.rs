@@ -14,6 +14,9 @@ pub enum ForwardPass {
     Sky,
     ClearHdr,
     Sprites3d,
+    /// Compute cull: fills this camera's indirect command arena from the
+    /// persistent scene (opaque stream, then transparent).
+    CullCompute,
     Mesh,
     Particles,
     Debug,
@@ -31,6 +34,7 @@ impl ForwardPass {
             ForwardPass::Sky => "sky",
             ForwardPass::ClearHdr => "clear_hdr",
             ForwardPass::Sprites3d => "sprites_3d",
+            ForwardPass::CullCompute => "cull_compute",
             ForwardPass::Mesh => "mesh",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
@@ -44,11 +48,12 @@ impl ForwardPass {
 /// The forward frame (HDR → … → surface), in execution order. Static: every
 /// pass reads frame state through `FrameCtx`, so there is nothing to build or
 /// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 10] = [
+pub const FORWARD_PASSES: [ForwardPass; 11] = [
     ForwardPass::UploadPrep,
     ForwardPass::Sky,
     ForwardPass::ClearHdr,
     ForwardPass::Sprites3d,
+    ForwardPass::CullCompute,
     ForwardPass::Mesh,
     ForwardPass::Particles,
     ForwardPass::Debug,

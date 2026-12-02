@@ -1218,7 +1218,6 @@ impl ClientEngine {
             model,
             bounds,
             entity_id: desc.entity,
-            batchable: true,
             flags,
             bins: &bins,
         })
@@ -1752,7 +1751,6 @@ impl ClientEngine {
                 aspect,
                 &mut self.cull_scratch,
                 &mut self.camera_build_scratch,
-                &self.renderer.scene,
             );
         } else {
             self.camera_build_scratch.clear();
@@ -1845,12 +1843,6 @@ impl ClientEngine {
             .note_cull_detail(frustum_ms, assemble_ms, gather_ms);
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.present.scratch");
         for snap in self.camera_build_scratch.drain(..) {
-            if !snap.frustum_culled {
-                continue;
-            }
-            if snap.visible_slots.capacity() > self.cull_scratch.visible_slots.capacity() {
-                self.cull_scratch.visible_slots = snap.visible_slots;
-            }
             if snap.visible_skinned.capacity() > self.cull_scratch.visible_skinned.capacity() {
                 self.cull_scratch.visible_skinned = snap.visible_skinned;
             }

@@ -26,4 +26,7 @@ pub struct FrameCtx<'a> {
     /// land before the single frame submit, so per-camera view uniforms in
     /// one buffer would alias (last write wins) across stacked cameras.
     pub primary: bool,
+    /// Ordinal of this camera in the frame's camera list (`0` = primary).
+    /// Selects the camera's GPU-cull arena slot.
+    pub camera: usize,
 }

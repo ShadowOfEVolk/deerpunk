@@ -74,7 +74,6 @@ struct CompletionMeta {
     /// `None` for a benchmark frame: nothing to present, timings still complete.
     surface: Option<wgpu::SurfaceTexture>,
     lum_copied: bool,
-    occlusion_queries: bool,
     tail: PendingSurfaceTail,
 }
 
@@ -103,7 +102,6 @@ impl PipelinedSubmit {
             };
             renderer.finish_deferred_surface_submit(
                 meta.lum_copied,
-                meta.occlusion_queries,
                 meta.tail,
                 done.submit_ms,
                 present_ms,
@@ -126,7 +124,6 @@ impl PipelinedSubmit {
             drop(meta.surface);
             renderer.finish_deferred_surface_submit(
                 meta.lum_copied,
-                meta.occlusion_queries,
                 meta.tail,
                 done.submit_ms,
                 0.0,
@@ -142,7 +139,6 @@ impl PipelinedSubmit {
         self.completion_meta = Some(CompletionMeta {
             surface: pending.surface,
             lum_copied: pending.lum_copied,
-            occlusion_queries: pending.occlusion_queries,
             tail: pending.tail,
         });
         self.thread.submit(pending.cmds);

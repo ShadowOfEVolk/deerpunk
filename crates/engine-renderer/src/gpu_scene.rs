@@ -28,8 +28,6 @@ pub type SceneSlot = u32;
 pub const SCENE_FLAG_HIDDEN: u32 = 1 << 0;
 /// Slot draws in the transparent stream (depth write off).
 pub const SCENE_FLAG_TRANSPARENT: u32 = 1 << 1;
-/// The submitter already frustum-tested the bounds; the scene cull keeps the slot untested.
-pub const SCENE_FLAG_PRE_CULLED: u32 = 1 << 2;
 
 /// Initial `scene_meta` capacity in slots; doubles when full.
 const META_INITIAL: u32 = 1024;
@@ -86,7 +84,13 @@ pub struct SceneGeoGpu {
     pub batch_key: u32,
     /// Cardinal face `1..=6`; `0` is always drawn (see the mesh pass).
     pub face: u32,
-    pub _pad: [u32; 2],
+    /// Scene slot the range belongs to: the `first_instance` of its command.
+    pub slot: u32,
+    /// Command index of this geo inside its stream's run, assigned each frame
+    /// by [`crate::renderer::features::gpu_cull::CommandGroups`]; persistent
+    /// geos only. The GPU cull writes its command to
+    /// `arena[run_base + cmd_index]`.
+    pub cmd_index: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<SceneGeoGpu>() == 32);
@@ -128,10 +132,8 @@ pub struct SceneRecord<'a> {
     pub model: [[f32; 4]; 4],
     /// World-space bounds.
     pub bounds: Aabb,
-    /// Opaque id for consumers that keep state per object (occlusion).
+    /// Opaque id for consumers that keep state per object (game systems, logs).
     pub entity_id: u64,
-    /// Joins the multi-draw batch of its shader.
-    pub batchable: bool,
     /// `SCENE_FLAG_*` bits other than `HIDDEN`.
     pub flags: u32,
     /// Index ranges the slot draws. Empty = the whole mesh, face 0.
@@ -146,7 +148,6 @@ pub struct SceneEntry {
     pub mesh: MeshHandle,
     pub shader_id: ShaderId,
     pub entity_id: u64,
-    pub batchable: bool,
     /// GPU handle the geos were resolved with. `None` until the first resolve,
     /// so the mesh pass re-resolves when a mesh is re-uploaded elsewhere.
     pub gpu_handle: Option<GpuMeshHandle>,
@@ -350,6 +351,32 @@ impl GpuScene {
         )
     }
 
+    /// The persistent geo arena: persistent geos are the head of the GPU
+    /// `scene_geo` array, so its indices double as GPU array indices.
+    pub fn persistent_geos(&self) -> &[SceneGeo] {
+        &self.geos
+    }
+
+    /// Persistent geo count; the GPU cull dispatch covers exactly this many.
+    pub fn persistent_geo_count(&self) -> usize {
+        self.geos.len()
+    }
+
+    /// Record the command index the cull plan assigned to a persistent geo and
+    /// queue the row when it moved (part of [`Self::sync_gpu`]'s next upload).
+    /// `false` when the index is unchanged or out of range.
+    pub fn set_geo_cmd_index(&mut self, geo_index: u32, cmd_index: u32) -> bool {
+        let Some(geo) = self.geos.get_mut(geo_index as usize) else {
+            return false;
+        };
+        if geo.gpu.cmd_index == cmd_index {
+            return false;
+        }
+        geo.gpu.cmd_index = cmd_index;
+        self.dirty_geo.mark(geo_index, 1);
+        true
+    }
+
     pub fn is_live(&self, slot: SceneSlot) -> bool {
         if slot >= self.transient_base() {
             return ((slot - self.transient_base()) as usize) < self.transient.len();
@@ -424,12 +451,11 @@ impl GpuScene {
             mesh: rec.mesh,
             shader_id: rec.shader_id,
             entity_id: rec.entity_id,
-            batchable: rec.batchable,
             gpu_handle: None,
         }
     }
 
-    fn geo_of(bin: &SceneBin, shader_id: ShaderId) -> SceneGeo {
+    fn geo_of(bin: &SceneBin, shader_id: ShaderId, slot: SceneSlot) -> SceneGeo {
         SceneGeo {
             first_index: bin.first_index,
             index_count: bin.index_count,
@@ -437,6 +463,8 @@ impl GpuScene {
             gpu: SceneGeoGpu {
                 batch_key: shader_id,
                 face: u32::from(bin.face),
+                slot,
+                cmd_index: 0,
                 ..SceneGeoGpu::zeroed()
             },
         }
@@ -477,14 +505,14 @@ impl GpuScene {
                 start
             }
         };
-        for (geo, bin) in self.geos[start as usize..].iter_mut().zip(bins) {
-            *geo = Self::geo_of(bin, rec.shader_id);
-        }
-
         let slot = self.allocator.alloc();
         if self.slots.len() <= slot as usize {
             self.slots.resize_with(slot as usize + 1, || None);
         }
+        for (geo, bin) in self.geos[start as usize..].iter_mut().zip(bins) {
+            *geo = Self::geo_of(bin, rec.shader_id, slot);
+        }
+
         self.slots[slot as usize] = Some(self.build_entry(rec, start, count));
         self.dirty_meta.mark(slot, 1);
         self.dirty_geo.mark(start, count);
@@ -539,6 +567,8 @@ impl GpuScene {
             for geo in &mut self.geos[start as usize..(start + count) as usize] {
                 geo.gpu.batch_key = shader_id;
             }
+            // The geos joined another batch: the cull's group membership moved.
+            self.epoch += 1;
             self.dirty_geo.mark(start, count);
         }
         self.dirty_meta.mark(slot, 1);
@@ -578,7 +608,10 @@ impl GpuScene {
         self.dirty_meta.mark(0, self.transient_base());
     }
 
-    /// Remove a persistent slot. Its id and geo range are reused by later inserts.
+    /// Remove a persistent slot. Its id and geo range are reused by later
+    /// inserts. The mirror's geo rows are emptied right away (and queued for
+    /// the GPU): the GPU cull walks the arena by index, so a dead range must
+    /// hold no command until a later insert refills it.
     pub fn remove(&mut self, slot: SceneSlot) -> bool {
         if slot >= self.transient_base() || !self.is_live(slot) {
             return false;
@@ -586,12 +619,13 @@ impl GpuScene {
         let entry = self.slots[slot as usize]
             .take()
             .expect("checked by is_live");
-        let count = entry.meta.face_geo_count;
+        let (start, count) = (entry.meta.face_geo_start, entry.meta.face_geo_count);
         if count > 0 {
-            self.free_geo
-                .entry(count)
-                .or_default()
-                .push(entry.meta.face_geo_start);
+            for geo in &mut self.geos[start as usize..(start + count) as usize] {
+                geo.gpu = SceneGeoGpu::zeroed();
+            }
+            self.free_geo.entry(count).or_default().push(start);
+            self.dirty_geo.mark(start, count);
         }
         self.allocator.free(slot);
         self.epoch += 1;
@@ -641,7 +675,7 @@ impl GpuScene {
         // with its index into the one `scene_geo` array.
         let geo_start = self.transient_geos.len() as u32;
         self.transient_geos
-            .push(Self::geo_of(&bins[0], rec.shader_id));
+            .push(Self::geo_of(&bins[0], rec.shader_id, slot));
         self.transient.push(self.build_entry(rec, geo_start, 1));
         Some(slot)
     }
@@ -664,18 +698,26 @@ impl GpuScene {
         } else {
             &mut self.transient_geos
         };
+        // A zero ↔ non-zero count transition adds or drops a draw: the cull's
+        // slot set moved, so its epoch does too.
+        let mut drawable_changed = false;
         for geo in &mut arena[start..start + count] {
-            geo.gpu = resolve_geo(
+            let resolved = resolve_geo(
                 geo.first_index,
                 geo.index_count,
                 geo.face,
                 shader_id,
                 handle,
+                slot,
             );
+            drawable_changed |= (geo.gpu.index_count == 0) != (resolved.index_count == 0);
+            geo.gpu = resolved;
         }
-        // Transients are uploaded whole every frame.
         if persistent {
             self.dirty_geo.mark(start as u32, count as u32);
+            if drawable_changed {
+                self.epoch += 1;
+            }
         }
     }
 
@@ -842,6 +884,7 @@ fn resolve_geo(
     face: u8,
     shader_id: ShaderId,
     handle: GpuMeshHandle,
+    slot: SceneSlot,
 ) -> SceneGeoGpu {
     SceneGeoGpu {
         first_index: handle.idx_offset.saturating_add(first_index),
@@ -850,7 +893,8 @@ fn resolve_geo(
         buffer_id: handle.buffer_id,
         batch_key: shader_id,
         face: u32::from(face),
-        _pad: [0; 2],
+        slot,
+        cmd_index: 0,
     }
 }
 
@@ -875,7 +919,6 @@ mod tests {
             model: MODEL,
             bounds: Aabb::from_min_max(glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)),
             entity_id: 42,
-            batchable: true,
             flags: 0,
             bins,
         }
@@ -1081,10 +1124,86 @@ mod tests {
         let b = scene.insert(record(&three_bins())).unwrap();
         assert_eq!(scene.entry(b).meta.face_geo_start, start + 3);
         assert!(scene.remove(a));
+        // The freed rows carry no command while dead: the GPU cull walks the
+        // arena by index and must not draw them against a reused slot id.
+        assert!(scene.persistent_geos()[start as usize..start as usize + 3]
+            .iter()
+            .all(|geo| geo.gpu.index_count == 0 && geo.gpu.slot == 0));
         // Three records: takes the freed range instead of growing the arena.
         let c = scene.insert(record(&three_bins())).unwrap();
         assert_eq!(scene.entry(c).meta.face_geo_start, start);
         assert_eq!(c, a);
+        assert_eq!(scene.persistent_geos()[start as usize].gpu.slot, c);
+        assert_eq!(scene.persistent_geo_count(), 6);
+    }
+
+    #[test]
+    fn geo_cmd_index_updates_queue_only_moved_rows() {
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(&three_bins())).unwrap();
+        let start = scene.entry(a).meta.face_geo_start;
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+        // Same value: no row is queued.
+        assert!(!scene.set_geo_cmd_index(start, 0));
+        assert_eq!(scene.dirty_bytes(), (0, 0));
+        // A move queues exactly one row.
+        assert!(scene.set_geo_cmd_index(start + 1, 7));
+        assert_eq!(scene.persistent_geos()[start as usize + 1].gpu.cmd_index, 7);
+        assert_eq!(scene.dirty_bytes(), (0, 32));
+        assert!(scene.set_geo_cmd_index(start + 2, 9));
+        assert_eq!(scene.dirty_bytes(), (0, 64));
+        // Out of range: refused.
+        assert!(!scene.set_geo_cmd_index(scene.persistent_geo_count() as u32, 0));
+        // Transient geos live in their own arena, never in `set_geo_cmd_index`.
+        let t = scene.push_transient(record(&[])).unwrap();
+        assert_eq!(scene.geos(t)[0].gpu.slot, t);
+        assert_eq!(scene.geos(t)[0].gpu.cmd_index, 0);
+    }
+
+    #[test]
+    fn command_groups_queue_only_moved_rows() {
+        use crate::renderer::features::gpu_cull::CommandGroups;
+
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(&three_bins())).unwrap();
+        let b = scene.insert(record(&one_bin_record())).unwrap();
+        scene.resolve(a, gpu_handle(200, 30));
+        scene.resolve(b, gpu_handle(300, 30));
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        // Only rows whose command index moved queue: a's first geo keeps
+        // command 0 and queues nothing; a's other two geos and b's geo move.
+        assert_eq!(scene.dirty_bytes(), (0, 3 * 32));
+
+        // Same epoch: the plan is reused and queues nothing at all.
+        plan.build(&mut scene);
+        assert_eq!(scene.dirty_bytes(), (0, 3 * 32));
+
+        // A remove empties its rows and queues them for the GPU.
+        assert!(scene.remove(a));
+        scene.dirty_geo.clear();
+        scene.dirty_meta.clear();
+        assert!(
+            scene
+                .persistent_geos()
+                .iter()
+                .any(|geo| geo.gpu.index_count == 0),
+            "removed rows carry no command"
+        );
+        plan.build(&mut scene);
+        assert_eq!(plan.groups().len(), 1, "only b's group is left");
+    }
+
+    fn one_bin_record() -> [SceneBin; 1] {
+        [SceneBin {
+            first_index: 0,
+            index_count: 0,
+            face: 0,
+        }]
     }
 
     #[test]

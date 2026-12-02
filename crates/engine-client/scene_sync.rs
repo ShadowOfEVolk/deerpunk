@@ -223,7 +223,6 @@ impl SceneSync {
                                 model,
                                 bounds: world_bounds,
                                 entity_id: ent,
-                                batchable: true,
                                 flags: if transparent {
                                     SCENE_FLAG_TRANSPARENT
                                 } else {
@@ -275,7 +274,6 @@ impl SceneSync {
                                     model,
                                     bounds: world_bounds,
                                     entity_id: ent,
-                                    batchable: true,
                                     flags: if transparent {
                                         SCENE_FLAG_TRANSPARENT
                                     } else {

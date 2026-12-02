@@ -1,0 +1,1003 @@
+//! GPU-driven scene cull: one compute dispatch per camera stream turns the
+//! persistent scene into indirect draw commands.
+//!
+//! The frame flow (wired by the mesh pass):
+//!
+//! 1. [`CommandGroups::build`] groups the persistent geos of the CPU mirror by
+//!    `(stream, shader, buffer)`, assigns every geo its command index and
+//!    queues moved mirror rows through [`GpuScene::set_geo_cmd_index`].
+//! 2. `GpuScene::sync_gpu` uploads the dirty rows, so the GPU `scene_geo`
+//!    array carries the same `slot` / `cmd_index` the plan assigned.
+//! 3. [`GpuCull::encode`] fills one run (the opaque groups, then the
+//!    transparent ones) of the camera's [`CullArena`]: one dispatch over the
+//!    persistent geos writes every command of the run — the draw's arguments
+//!    for visible geos, zeros for culled ones.
+//! 4. The mesh pass draws each group with `multi_draw_indexed_indirect` at
+//!    `CommandGroup::byte_offset`; zero commands are skipped by the GPU.
+//!
+//! The CPU issues exactly the command count the plan knows, so
+//! `MULTI_DRAW_INDIRECT_COUNT` is never needed. Nothing in the arena survives
+//! a frame: every command of a run is rewritten by its dispatch.
+
+use std::collections::HashMap;
+use std::sync::mpsc;
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
+
+/// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
+/// parse test.
+const CULL_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/cull.wgsl");
+
+/// Invocations per cull workgroup; one invocation handles one persistent geo.
+pub const CULL_WORKGROUP_SIZE: u32 = 64;
+
+/// Cameras the cull keeps arenas for; a camera beyond this shares slot `0`.
+pub const MAX_CAMERAS: usize = 4;
+/// Command arenas per camera: the mesh pass reads a previous frame's commands
+/// while the cull fills the current one.
+pub const RING_SLOTS: usize = 2;
+
+/// `0` = opaque stream, `1` = transparent (`SCENE_FLAG_TRANSPARENT`).
+pub const STREAM_OPAQUE: u32 = 0;
+pub const STREAM_TRANSPARENT: u32 = 1;
+
+/// Initial command capacity of an arena; doubles (as a power of two) on growth.
+const MIN_ARENA_COMMANDS: u32 = 1024;
+/// Stride of one `DrawIndexedIndirectArgs` command in an arena.
+const INDIRECT_CMD_SIZE: u64 = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+/// Bytes of the two atomic counters the cull accumulates into.
+const STATS_BYTES: u64 = 8;
+
+const _: () = assert!(std::mem::size_of::<SceneGeoGpu>() == 32);
+const _: () = assert!(std::mem::size_of::<SceneMetaGpu>() == 128);
+const _: () = assert!(std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() == 20);
+
+/// Uniform of the cull shader: the camera and the run this dispatch fills.
+///
+/// Mirrors `CullParams` in `gpu_scene/cull.wgsl`; the trailing pad covers the
+/// WGSL struct rounding to the uniform alignment of 16.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct CullParams {
+    /// Camera-rotation-only clip matrix (`view_proj_world_mesh_clip`): the
+    /// same matrix mesh shaders clip with, positions camera-relative.
+    pub view_proj: [[f32; 4]; 4],
+    pub camera_pos: [f32; 3],
+    /// Camera render-layer mask, tested against the slot's.
+    pub layer_mask: u32,
+    /// [`STREAM_OPAQUE`] or [`STREAM_TRANSPARENT`].
+    pub stream: u32,
+    /// Persistent geo count the dispatch walks (`scene_geo[i]`, `i < geo_count`).
+    pub geo_count: u32,
+    /// First command index of the run this dispatch fills.
+    pub group_base: u32,
+    pub _pad: [u32; 5],
+}
+
+const _: () = assert!(std::mem::size_of::<CullParams>() == 112);
+
+/// One `(stream, shader, buffer)` batch of the plan: a contiguous command run
+/// in the arena the mesh pass draws with one `multi_draw_indexed_indirect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommandGroup {
+    /// Shader id the group's geos batch under (`SceneGeoGpu::batch_key`).
+    pub shader: u32,
+    /// GPU slab the group's geos draw from.
+    pub buffer_id: u32,
+    /// First command index of the group in the arena.
+    pub cmd_offset: u32,
+    /// Commands of the group; the GPU zeroes the culled ones.
+    pub cmd_count: u32,
+    /// Sum of the group's geos' index ranges — every index the commands may
+    /// draw before the GPU cull zeroes any of them (`r_speeds` candidate
+    /// count; an upper bound, the CPU never knows the visible subset).
+    pub index_count: u64,
+    /// `cmd_offset * INDIRECT_CMD_SIZE`: the `multi_draw_indexed_indirect`
+    /// byte offset.
+    pub byte_offset: u64,
+}
+
+/// Per-frame draw plan over the persistent geos of the CPU mirror.
+///
+/// Groups are sorted by `(stream, shader, buffer)`: the opaque groups are one
+/// contiguous prefix (a run), the transparent groups the suffix run. A geo's
+/// command index is its offset inside its stream's run, assigned in the geo's
+/// arena order — stable while group membership is. Rebuilt only when the
+/// scene's [`GpuScene::epoch`] moved; every frame otherwise reuses the plan
+/// with no allocation.
+#[derive(Debug, Default)]
+pub struct CommandGroups {
+    /// Sorted by `(stream, shader, buffer)`; see [`Self::run`].
+    groups: Vec<CommandGroup>,
+    /// Groups before the transparent run.
+    opaque_groups: usize,
+    /// Command index per persistent geo, arena-indexed; `u32::MAX` = no command.
+    cmd_indices: Vec<u32>,
+    /// `(stream, shader, buffer)` → first-touch group index (build scratch).
+    keys: HashMap<(u32, u32, u32), u32>,
+    /// Group records in first-touch order, then sorted in place (build scratch).
+    scratch: Vec<GroupScratch>,
+    /// Sorted order of `scratch` by key (build scratch).
+    order: Vec<usize>,
+    /// Per-geo first-touch group index (build scratch).
+    per_geo_group: Vec<u32>,
+    /// `(scene epoch)` the current plan was built for.
+    built_for: Option<u64>,
+}
+
+#[derive(Debug)]
+struct GroupScratch {
+    key: (u32, u32, u32),
+    cmd_count: u32,
+    /// Sum of the group's geos' index ranges (candidate indices).
+    index_count: u64,
+    assigned: u32,
+    /// The group's first command relative to its stream's run base.
+    run_offset: u32,
+}
+
+impl CommandGroups {
+    /// Build the plan from the persistent geos of `scene`, writing each geo's
+    /// command index back into the mirror (queued rows upload with the next
+    /// [`GpuScene::sync_gpu`]). A no-op while the scene epoch is unchanged.
+    pub fn build(&mut self, scene: &mut GpuScene) {
+        let epoch = scene.epoch();
+        if self.built_for == Some(epoch) {
+            return;
+        }
+        self.built_for = Some(epoch);
+
+        // Pass 1: group membership and counts, geos in arena order — the
+        // assignment order the command indices keep.
+        self.keys.clear();
+        self.scratch.clear();
+        self.cmd_indices.clear();
+        self.per_geo_group.clear();
+        for (gi, geo) in scene.persistent_geos().iter().enumerate() {
+            self.cmd_indices.push(u32::MAX);
+            self.per_geo_group.push(u32::MAX);
+            // Unresolved or emptied rows (freed ranges are zeroed) draw nothing.
+            if geo.gpu.index_count == 0 {
+                continue;
+            }
+            let slot = geo.gpu.slot;
+            let stream = u32::from(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT != 0);
+            let key = (stream, geo.gpu.batch_key, geo.gpu.buffer_id);
+            let next = self.scratch.len() as u32;
+            let group = *self.keys.entry(key).or_insert(next);
+            if group == next {
+                self.scratch.push(GroupScratch {
+                    key,
+                    cmd_count: 0,
+                    index_count: 0,
+                    assigned: 0,
+                    run_offset: 0,
+                });
+            }
+            self.scratch[group as usize].cmd_count += 1;
+            self.scratch[group as usize].index_count += u64::from(geo.gpu.index_count);
+            self.per_geo_group[gi] = group;
+        }
+
+        // The runs sort by (stream, shader, buffer); offsets are prefix sums.
+        self.order.clear();
+        self.order.extend(0..self.scratch.len());
+        self.order.sort_unstable_by_key(|&i| self.scratch[i].key);
+        // A geo's command index is relative to its stream's run base: the
+        // dispatch writes `arena[run_base + cmd_index]`.
+        let opaque_commands: u32 = self
+            .scratch
+            .iter()
+            .take_while(|group| group.key.0 == STREAM_OPAQUE)
+            .map(|group| group.cmd_count)
+            .sum();
+        self.groups.clear();
+        let mut cmd_offset = 0u32;
+        for &old in self.order.iter() {
+            let key = self.scratch[old].key;
+            let cmd_count = self.scratch[old].cmd_count;
+            let index_count = self.scratch[old].index_count;
+            let run_offset = if key.0 == STREAM_OPAQUE {
+                cmd_offset
+            } else {
+                cmd_offset - opaque_commands
+            };
+            self.groups.push(CommandGroup {
+                shader: key.1,
+                buffer_id: key.2,
+                cmd_offset,
+                cmd_count,
+                index_count,
+                byte_offset: u64::from(cmd_offset) * INDIRECT_CMD_SIZE,
+            });
+            self.scratch[old].run_offset = run_offset;
+            cmd_offset += cmd_count;
+        }
+        // Opaque sorts first: the transparent run starts here.
+        self.opaque_groups = self
+            .scratch
+            .partition_point(|group| group.key.0 == STREAM_OPAQUE);
+
+        // Pass 2: command indices in arena order, per group counters. Only a
+        // moved index queues its mirror row.
+        for (gi, &group) in self.per_geo_group.iter().enumerate() {
+            if group == u32::MAX {
+                continue;
+            }
+            let scratch = &mut self.scratch[group as usize];
+            let cmd = scratch.run_offset + scratch.assigned;
+            scratch.assigned += 1;
+            self.cmd_indices[gi] = cmd;
+            scene.set_geo_cmd_index(gi as u32, cmd);
+        }
+    }
+
+    /// The full plan, sorted by `(stream, shader, buffer)`.
+    pub fn groups(&self) -> &[CommandGroup] {
+        &self.groups
+    }
+
+    /// Groups of one stream: a contiguous run of the plan.
+    pub fn run(&self, stream: u32) -> &[CommandGroup] {
+        if stream == STREAM_OPAQUE {
+            &self.groups[..self.opaque_groups]
+        } else {
+            &self.groups[self.opaque_groups..]
+        }
+    }
+
+    /// First command index of a stream's run; `0` when the run is empty.
+    pub fn run_base(&self, stream: u32) -> u32 {
+        self.run(stream).first().map_or(0, |group| group.cmd_offset)
+    }
+
+    /// Command index per persistent geo (arena-indexed); `u32::MAX` where the
+    /// geo holds no command (unresolved, empty, or the wrong stream's slot).
+    pub fn cmd_indices(&self) -> &[u32] {
+        &self.cmd_indices
+    }
+}
+
+/// The command arena of one (camera, ring) slot with the side buffers the
+/// cull dispatch reads and the stats readback copies into.
+pub struct CullArena {
+    /// `DrawIndexedIndirectArgs` commands; the mesh pass draws from this.
+    buffer: wgpu::Buffer,
+    /// Command capacity of `buffer`.
+    commands: u32,
+    /// Base command index per stream run (one `u32` per group run).
+    group_bases: wgpu::Buffer,
+    /// `atomic<u32> x2` counters: candidates and visible. Zeroed by every
+    /// dispatch, so both streams of a frame accumulate in one value.
+    stats: wgpu::Buffer,
+    /// `stats` readback staging (`map_async` after submit, polled next frame).
+    staging: wgpu::Buffer,
+    /// Uniforms for both streams, addressed by dynamic offset.
+    params: wgpu::Buffer,
+    /// Alignment the params uniform buffer was carved up by.
+    params_align: u32,
+    /// Bumped on recreation; half of the bind group cache key.
+    generation: u64,
+    /// A stats copy is recorded and not yet mapped.
+    copy_pending: bool,
+    map_rx: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+}
+
+/// The cull compute pipeline and its bind group layout, with one bind group
+/// per (scene generation, arena generation).
+pub struct CullPipelines {
+    pipeline: wgpu::ComputePipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    /// `(arena slot, scene generation, arena generation)` — a slot's buffers
+    /// are unique to it, its generation to the slot's version.
+    bind_groups: HashMap<(usize, u64, u64), wgpu::BindGroup>,
+}
+
+fn min_binding_size<T>() -> wgpu::BufferSize {
+    wgpu::BufferSize::new(std::mem::size_of::<T>() as u64).expect("non-zero binding size")
+}
+
+impl CullPipelines {
+    fn new(device: &wgpu::Device) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gpu_scene_cull"),
+            source: wgpu::ShaderSource::Wgsl(CULL_WGSL.into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gpu_scene_cull_layout"),
+            entries: &[
+                // 0 scene_meta (read-only storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(min_binding_size::<SceneMetaGpu>()),
+                    },
+                    count: None,
+                },
+                // 1 scene_geo (read-only storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(min_binding_size::<SceneGeoGpu>()),
+                    },
+                    count: None,
+                },
+                // 2 arena (storage, read-write; the mesh pass reads it as indirect)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(min_binding_size::<
+                            wgpu::util::DrawIndexedIndirectArgs,
+                        >()),
+                    },
+                    count: None,
+                },
+                // 3 group_bases (read-only storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(
+                            wgpu::BufferSize::new(4).expect("non-zero binding size"),
+                        ),
+                    },
+                    count: None,
+                },
+                // 4 stats (storage, read-write atomics)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: Some(
+                            wgpu::BufferSize::new(STATS_BYTES).expect("non-zero binding size"),
+                        ),
+                    },
+                    count: None,
+                },
+                // 6 params (uniform; binding 5 is reserved for HiZ)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: Some(min_binding_size::<CullParams>()),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gpu_scene_cull_pipe_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gpu_scene_cull_pipeline"),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            pipeline,
+            bind_group_layout,
+            bind_groups: HashMap::new(),
+        }
+    }
+
+    /// Bind group for the given arena slot and scene / arena versions,
+    /// creating it when either changed. `params_align` matches the arena's
+    /// params buffer. The flat slot is part of the key: each slot binds its
+    /// own arena / group_bases / stats / params buffers.
+    fn bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        slot: usize,
+        scene_generation: u64,
+        arena_generation: u64,
+        meta: &wgpu::Buffer,
+        geo: &wgpu::Buffer,
+        arena: &CullArena,
+    ) -> wgpu::BindGroup {
+        let key = (slot, scene_generation, arena_generation);
+        if let Some(bind_group) = self.bind_groups.get(&key) {
+            return bind_group.clone();
+        }
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("gpu_scene_cull_bind"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: meta.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: geo.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: arena.buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: arena.group_bases.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: arena.stats.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &arena.params,
+                        offset: 0,
+                        size: Some(min_binding_size::<CullParams>()),
+                    }),
+                },
+            ],
+        });
+        self.bind_groups.insert(key, bind_group.clone());
+        bind_group
+    }
+}
+
+/// GPU cull: command arenas per camera ring slot, the compute pipeline, and
+/// the plan side ([`CommandGroups`] stays with the caller).
+pub struct GpuCull {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    pipelines: CullPipelines,
+    arenas: Vec<CullArena>,
+    /// Monotonic across all arenas, so an arena generation identifies exactly
+    /// one arena version and binds the bind group cache key.
+    arena_generation: u64,
+    /// Counters of the most recent completed readback.
+    last_stats: Option<(u32, u32)>,
+}
+
+/// Flat arena slot: `camera * RING_SLOTS + frame_ring`.
+pub const fn ring_index(camera: usize, ring: usize) -> usize {
+    camera * RING_SLOTS + ring
+}
+
+impl GpuCull {
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let params_align = device.limits().min_uniform_buffer_offset_alignment;
+        // Each slot starts with its own generation id: the bind group cache
+        // keys on it, and two slots sharing one id would make every dispatch
+        // but the first write the first slot's buffers (empty draws, zeroed
+        // stats readback). `ensure_arena` keeps handing out fresh ids.
+        let mut arena_generation = 0u64;
+        let arenas = (0..MAX_CAMERAS * RING_SLOTS)
+            .map(|_| {
+                arena_generation += 1;
+                CullArena {
+                    buffer: Self::create_arena_buffer(device, MIN_ARENA_COMMANDS),
+                    commands: MIN_ARENA_COMMANDS,
+                    group_bases: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gpu_scene_cull_group_bases"),
+                        size: 8,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    stats: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gpu_scene_cull_stats"),
+                        size: STATS_BYTES,
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_SRC
+                            | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    staging: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gpu_scene_cull_stats_staging"),
+                        size: STATS_BYTES,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    params: device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("gpu_scene_cull_params"),
+                        size: u64::from(params_align) * 2,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    params_align,
+                    generation: arena_generation,
+                    copy_pending: false,
+                    map_rx: None,
+                }
+            })
+            .collect();
+        Self {
+            device: device.clone(),
+            queue: queue.clone(),
+            pipelines: CullPipelines::new(device),
+            arenas,
+            arena_generation,
+            last_stats: None,
+        }
+    }
+
+    fn create_arena_buffer(device: &wgpu::Device, commands: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_scene_cull_arena"),
+            size: u64::from(commands) * INDIRECT_CMD_SIZE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Indirect command buffer of an arena slot; the mesh pass draws from it.
+    pub fn arena_buffer(&self, ring_index: usize) -> &wgpu::Buffer {
+        &self.arenas[ring_index].buffer
+    }
+
+    /// Command capacity of an arena slot.
+    pub fn arena_commands(&self, ring_index: usize) -> u32 {
+        self.arenas[ring_index].commands
+    }
+
+    /// Record the cull of one stream run: fill `group_bases` and `params` for
+    /// the run, zero the stats, dispatch once over the persistent geos. The
+    /// caller gives the run's groups (see [`CommandGroups::run`]) and a flat
+    /// slot ([`ring_index`]); `scene` must have had [`GpuScene::sync_gpu`].
+    ///
+    /// No-op when the run or the scene is empty (`dispatch_workgroups(0)` is
+    /// invalid).
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        groups: &[CommandGroup],
+        stream: u32,
+        params: &CullParams,
+        scene: &mut GpuScene,
+        ring_index: usize,
+    ) {
+        assert!(stream <= STREAM_TRANSPARENT, "stream is 0 or 1");
+        assert!(
+            ring_index < MAX_CAMERAS * RING_SLOTS,
+            "ring_index = camera * RING_SLOTS + frame ring"
+        );
+        debug_assert_eq!(params.stream, stream);
+        if groups.is_empty() || params.geo_count == 0 {
+            return;
+        }
+        self.ensure_arena(ring_index, params.geo_count);
+
+        let Self {
+            device,
+            queue,
+            pipelines,
+            arenas,
+            ..
+        } = self;
+        let arena = &mut arenas[ring_index];
+
+        // Queue writes are ordered before the submitted encoder runs, so the
+        // dispatch reads exactly these values. Both streams write disjoint
+        // halves of the params / group_bases buffers and zero the same stats,
+        // so one frame's two dispatches accumulate into one counter pair.
+        queue.write_buffer(
+            &arena.params,
+            u64::from(stream) * u64::from(arena.params_align),
+            bytemuck::bytes_of(params),
+        );
+        queue.write_buffer(
+            &arena.group_bases,
+            u64::from(stream) * 4,
+            bytemuck::bytes_of(&params.group_base),
+        );
+        queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 2]));
+
+        let bind_group = pipelines.bind_group(
+            device,
+            ring_index,
+            scene.generation(),
+            arena.generation,
+            scene.meta_buffer(),
+            scene.geo_buffer(),
+            arena,
+        );
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu_scene_cull"),
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.pipeline);
+            pass.set_bind_group(0, &bind_group, &[stream * arena.params_align]);
+            pass.dispatch_workgroups(params.geo_count.div_ceil(CULL_WORKGROUP_SIZE), 1, 1);
+        }
+        // Readback copy for the next poll. Skipped while a previous frame's
+        // staging is still mapped (copying into a mapped buffer is invalid);
+        // the next dispatch re-copies, one frame of stats is dropped.
+        if arena.map_rx.is_none() {
+            encoder.copy_buffer_to_buffer(&arena.stats, 0, &arena.staging, 0, STATS_BYTES);
+            arena.copy_pending = true;
+        }
+    }
+
+    /// Recreate an arena that no longer fits, bumping its generation and
+    /// dropping the bind groups that held the old buffer.
+    fn ensure_arena(&mut self, ring_index: usize, commands: u32) {
+        let arena = &mut self.arenas[ring_index];
+        if arena.commands >= commands {
+            return;
+        }
+        let commands = commands.max(MIN_ARENA_COMMANDS).next_power_of_two();
+        arena.buffer = Self::create_arena_buffer(&self.device, commands);
+        arena.commands = commands;
+        let old_generation = arena.generation;
+        self.arena_generation += 1;
+        arena.generation = self.arena_generation;
+        self.pipelines
+            .bind_groups
+            .retain(|&(_, _, generation), _| generation != old_generation);
+    }
+
+    /// Map the stats staging of arenas with a recorded copy and collect what
+    /// finished (one-frame delay; call once per frame, after the submit).
+    pub fn poll_stats(&mut self) {
+        let Self {
+            device,
+            arenas,
+            last_stats,
+            ..
+        } = self;
+        let mut mapped = false;
+        for arena in arenas.iter_mut() {
+            if !arena.copy_pending || arena.map_rx.is_some() {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            arena
+                .staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            arena.map_rx = Some(rx);
+            mapped = true;
+        }
+        if mapped {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        for arena in arenas.iter_mut() {
+            let Some(rx) = arena.map_rx.as_ref() else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    let data = arena
+                        .staging
+                        .slice(..)
+                        .get_mapped_range()
+                        .expect("stats readback map");
+                    let words: [u32; 2] = *bytemuck::from_bytes(&data);
+                    drop(data);
+                    arena.staging.unmap();
+                    arena.map_rx = None;
+                    arena.copy_pending = false;
+                    *last_stats = Some((words[0], words[1]));
+                }
+                Ok(Err(e)) => {
+                    log::error!("[gpu_cull] stats readback failed: {e}");
+                    arena.staging.unmap();
+                    arena.map_rx = None;
+                    arena.copy_pending = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    arena.staging.unmap();
+                    arena.map_rx = None;
+                    arena.copy_pending = false;
+                }
+            }
+        }
+    }
+
+    /// `(candidates, visible)` of the most recent completed stats readback.
+    pub fn last_stats(&self) -> Option<(u32, u32)> {
+        self.last_stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_scene::{SceneBin, SceneRecord};
+    use crate::mesh_allocator::MeshHandle as GpuMeshHandle;
+    use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
+
+    fn record(shader: u32, flags: u32, bins: &[SceneBin]) -> SceneRecord<'_> {
+        SceneRecord {
+            mesh: MeshHandle::from_parts(1, 1),
+            shader_id: shader,
+            material_id: 3,
+            uniform_aux: 0,
+            layer_mask: 1,
+            model: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [5.0, 6.0, 7.0, 1.0],
+            ],
+            bounds: crate::aabb::Aabb::from_min_max(
+                glam::Vec3::splat(-1.0),
+                glam::Vec3::splat(1.0),
+            ),
+            entity_id: 42,
+            flags,
+            bins,
+        }
+    }
+
+    fn handle(buffer_id: u32, idx_offset: u32, idx_count: u32) -> GpuMeshHandle {
+        GpuMeshHandle {
+            buffer_id,
+            vert_offset: 100,
+            vert_count: 8,
+            idx_offset,
+            idx_count,
+            stride: 20,
+        }
+    }
+
+    fn two_bins() -> [SceneBin; 2] {
+        [
+            SceneBin {
+                first_index: 0,
+                index_count: 0,
+                face: 0,
+            },
+            SceneBin {
+                first_index: 6,
+                index_count: 30,
+                face: 1,
+            },
+        ]
+    }
+
+    fn one_bin() -> [SceneBin; 1] {
+        [SceneBin {
+            first_index: 0,
+            index_count: 0,
+            face: 0,
+        }]
+    }
+
+    #[test]
+    fn cull_params_match_the_wgsl_struct() {
+        assert_eq!(std::mem::size_of::<CullParams>(), 112);
+        // The uniform dynamic offsets address whole params structs.
+        assert_eq!(std::mem::size_of::<CullParams>() % 16, 0);
+    }
+
+    #[test]
+    fn cull_wgsl_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(CULL_WGSL).expect("parse cull.wgsl");
+        let _ = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate cull.wgsl");
+    }
+
+    /// Opaque groups sort before the transparent one; a group's commands are
+    /// contiguous and a geo's command index is its offset inside its run.
+    #[test]
+    fn groups_sort_by_stream_shader_buffer() {
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(7, 0, &two_bins())).unwrap();
+        scene.resolve(a, handle(2, 0, 100));
+        let b = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(b, handle(3, 0, 100));
+        let c = scene
+            .insert(record(7, SCENE_FLAG_TRANSPARENT, &one_bin()))
+            .unwrap();
+        scene.resolve(c, handle(2, 0, 100));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+
+        assert_eq!(
+            plan.groups(),
+            &[
+                CommandGroup {
+                    shader: 7,
+                    buffer_id: 2,
+                    cmd_offset: 0,
+                    cmd_count: 2,
+                    index_count: 130,
+                    byte_offset: 0,
+                },
+                CommandGroup {
+                    shader: 7,
+                    buffer_id: 3,
+                    cmd_offset: 2,
+                    cmd_count: 1,
+                    index_count: 100,
+                    byte_offset: 2 * INDIRECT_CMD_SIZE,
+                },
+                CommandGroup {
+                    shader: 7,
+                    buffer_id: 2,
+                    cmd_offset: 3,
+                    cmd_count: 1,
+                    index_count: 100,
+                    byte_offset: 3 * INDIRECT_CMD_SIZE,
+                },
+            ]
+        );
+        assert_eq!(plan.run(STREAM_OPAQUE).len(), 2);
+        assert_eq!(plan.run(STREAM_TRANSPARENT).len(), 1);
+        assert_eq!(plan.run_base(STREAM_OPAQUE), 0);
+        assert_eq!(plan.run_base(STREAM_TRANSPARENT), 3);
+        // Arena order a(2 geos), b, c: opaque run fills 0..3, c is the first
+        // command of the transparent run.
+        assert_eq!(plan.cmd_indices(), &[0, 1, 2, 0]);
+        // The c commands' arena index is `group_base + cmd_index = 3 + 0`.
+        // The first build's marks covered the same rows; a stable rebuild
+        // queues nothing new.
+        let dirty_after_first_build = scene.dirty_bytes();
+        plan.build(&mut scene);
+        assert_eq!(scene.dirty_bytes(), dirty_after_first_build);
+    }
+
+    /// A stable scene rebuilds to the same plan and queues no row.
+    #[test]
+    fn rebuilds_are_stable_and_queue_nothing() {
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(7, 0, &two_bins())).unwrap();
+        scene.resolve(a, handle(2, 0, 100));
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        let first = plan.cmd_indices().to_vec();
+        let dirty_after_first = scene.dirty_bytes();
+
+        plan.build(&mut scene);
+        assert_eq!(plan.cmd_indices(), &first);
+        assert_eq!(scene.dirty_bytes(), dirty_after_first);
+        // Same epoch: the plan is not rebuilt at all.
+        plan.build(&mut scene);
+        assert_eq!(scene.dirty_bytes(), dirty_after_first);
+    }
+
+    /// Growing one group shifts only the groups after it, and only their
+    /// moved geos queue rows.
+    #[test]
+    fn membership_changes_dirty_only_moved_geos() {
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(7, 0, &two_bins())).unwrap();
+        scene.resolve(a, handle(2, 0, 100));
+        let b = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(b, handle(3, 0, 100));
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        assert_eq!(plan.cmd_indices(), &[0, 1, 2]);
+
+        // Same group as a, later in the arena: takes commands 2 and 3, b's
+        // single command moves to 4.
+        let d = scene.insert(record(7, 0, &two_bins())).unwrap();
+        scene.resolve(d, handle(2, 200, 100));
+        // d's meta row joins a and b's pending inserts: meta rows [0,3); geo
+        // rows 0..5 — resolve queued every row, build's marks add none.
+        let dirty_from_insert = scene.dirty_bytes();
+        assert_eq!(
+            dirty_from_insert,
+            (
+                3 * std::mem::size_of::<SceneMetaGpu>(),
+                5 * std::mem::size_of::<SceneGeoGpu>()
+            )
+        );
+        plan.build(&mut scene);
+
+        assert_eq!(plan.cmd_indices(), &[0, 1, 4, 2, 3]);
+        // No transparent slot in this scene: an empty run has base 0.
+        assert_eq!(plan.run_base(STREAM_TRANSPARENT), 0);
+        // b's move and d's assignments fall inside the range insert/resolve
+        // already queued: nothing new is queued.
+        assert_eq!(scene.dirty_bytes(), dirty_from_insert);
+    }
+
+    /// Unresolved geos and resolved-but-empty meshes hold no command and no
+    /// group; hidden slots keep their commands (the GPU cull drops them).
+    #[test]
+    fn groups_without_resolved_geos_are_absent() {
+        let mut scene = GpuScene::new();
+        let unresolved = scene.insert(record(9, 0, &one_bin())).unwrap();
+        let empty = scene.insert(record(9, 0, &one_bin())).unwrap();
+        scene.resolve(empty, handle(4, 0, 0));
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+
+        assert!(plan.groups().is_empty());
+        assert!(plan.cmd_indices().iter().all(|&cmd| cmd == u32::MAX));
+        let unresolved_start = scene.entry(unresolved).meta.face_geo_start as usize;
+        assert_eq!(plan.cmd_indices()[unresolved_start], u32::MAX);
+        // Visibility changes rebuild the plan but keep the (empty) membership.
+        let dirty_before = scene.dirty_bytes();
+        scene.set_hidden(empty, true);
+        plan.build(&mut scene);
+        assert!(plan.groups().is_empty());
+        assert_eq!(scene.dirty_bytes(), dirty_before);
+    }
+
+    #[test]
+    fn flat_ring_index_separates_cameras_and_rings() {
+        assert_eq!(ring_index(0, 0), 0);
+        assert_eq!(ring_index(0, 1), 1);
+        assert_eq!(ring_index(1, 0), RING_SLOTS);
+        assert_eq!(
+            ring_index(MAX_CAMERAS - 1, RING_SLOTS - 1),
+            MAX_CAMERAS * RING_SLOTS - 1
+        );
+    }
+
+    /// A camera draws exactly the groups of `run(stream)`: opaque groups in
+    /// the opaque pass, transparent ones in the transparent pass. A stream
+    /// with no groups has an empty run and encodes nothing.
+    #[test]
+    fn camera_streams_select_their_groups() {
+        let mut scene = GpuScene::new();
+        let opaque = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(opaque, handle(2, 0, 100));
+        let transparent = scene
+            .insert(record(7, SCENE_FLAG_TRANSPARENT, &one_bin()))
+            .unwrap();
+        scene.resolve(transparent, handle(3, 0, 100));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+
+        let opaque_run = plan.run(STREAM_OPAQUE);
+        let transparent_run = plan.run(STREAM_TRANSPARENT);
+        assert_eq!(opaque_run.len(), 1);
+        assert_eq!(opaque_run[0].buffer_id, 2);
+        assert_eq!(transparent_run.len(), 1);
+        assert_eq!(transparent_run[0].buffer_id, 3);
+        // The runs tile the plan: no group is drawn twice or skipped.
+        assert_eq!(
+            opaque_run.len() + transparent_run.len(),
+            plan.groups().len()
+        );
+        // Disjoint command ranges, one indirect call per group.
+        assert_eq!(
+            opaque_run[0].cmd_offset + opaque_run[0].cmd_count,
+            transparent_run[0].cmd_offset
+        );
+
+        // A scene with no transparent slot: the transparent run is empty, so
+        // the transparent dispatch and pass are skipped entirely.
+        let mut scene = GpuScene::new();
+        let only = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(only, handle(2, 0, 100));
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        assert!(plan.run(STREAM_TRANSPARENT).is_empty());
+        assert_eq!(plan.run_base(STREAM_TRANSPARENT), 0);
+        // ... and an empty scene encodes nothing at all.
+        let mut scene = GpuScene::new();
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        assert!(plan.run(STREAM_OPAQUE).is_empty() && plan.run(STREAM_TRANSPARENT).is_empty());
+    }
+}

@@ -1072,9 +1072,8 @@ impl Host {
             s.render_passes, s.bind_groups, s.vertex_binds, s.index_binds, s.indirect_draws
         ));
         lines.push(format!(
-            "vis inst {}  occl {}/{}  lights w{} d{} s{}",
+            "vis inst {}  occluders {}  lights w{} d{} s{}",
             s.visible_instances,
-            s.occluded_objects,
             s.visible_occluders,
             s.visible_world_lights,
             s.visible_dyn_lights,
@@ -1124,8 +1123,12 @@ impl Host {
                 p.point_lights
             ));
             lines.push(format!(
-                "cull frustum {:.2} assemble {:.2} gather {:.2} ms",
+                "snap skinned-cull {:.2} assemble {:.2} pack {:.2} ms",
                 p.prep_cull_frustum_ms, p.prep_cull_assemble_ms, p.prep_cull_gather_ms,
+            ));
+            lines.push(format!(
+                "scene total→visible {}/{} (GPU cull, 1 frame lag)",
+                p.scene_visible, p.scene_candidates
             ));
             lines.push(format!(
                 "uploads {} (cached {})  finish {:.2} submit {:.2} present {:.2}",
@@ -1146,8 +1149,8 @@ impl Host {
         if level >= 4 {
             let m = &p.mesh_stats;
             lines.push(format!(
-                "mesh: submitted={}  indirect={} cmds={} bind_batch={}",
-                m.draws_submitted, m.indirect_batches, m.indirect_commands, m.bind_batch_draws
+                "mesh: batches={} cmds={} submitted(skinned)={}",
+                m.indirect_batches, m.indirect_commands, m.draws_submitted
             ));
             let (layers, classes) = renderer.texture_array_stats();
             lines.push(format!("tex arrays: {layers} layers/{classes} classes"));
@@ -1615,9 +1618,8 @@ impl Host {
                 let extract_start = std::time::Instant::now();
                 let client = self.client_engine.as_mut().unwrap();
                 let registry = &mut self.mesh_registry;
-                let mut scene =
+                let scene =
                     client.extract_scene_view(registry, &self.resources, view_ent, draw_world);
-                scene.cull = deerpunk_engine_client::render_sync::frustum_cull_options(&self.cvar);
                 let extract_ms = extract_start.elapsed().as_secs_f32() * 1000.0;
                 self.client_engine
                     .as_mut()

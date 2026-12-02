@@ -29,7 +29,7 @@ use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
 use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
 
-mod features;
+pub(crate) mod features;
 
 mod capture;
 pub mod frame;
@@ -614,50 +614,16 @@ pub struct Renderer {
     skinned_slots: Vec<Option<crate::gpu_scene::SceneSlot>>,
     /// What the last `upload_prep` sync uploaded (`r_speeds`).
     scene_upload_stats: SceneUploadStats,
-    /// Indirect commands for world-space multi-draw batches.
-    mesh_indirect_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
-    mesh_batch_order: Vec<crate::gpu_scene::SceneSlot>,
-    mesh_batch_for_slot: HashMap<crate::gpu_scene::SceneSlot, ShaderId>,
-    mesh_batch_groups: HashMap<ShaderId, Vec<crate::gpu_scene::SceneSlot>>,
-    /// Batchable slots, sorted by shader. Reused so a changed visible set does not allocate.
-    mesh_batch_pairs: Vec<(ShaderId, crate::gpu_scene::SceneSlot)>,
-    /// Valid when it equals the current snapshot's static pass key: `mesh_batch_order`,
-    /// `mesh_batch_groups`, and `mesh_batch_for_slot` then hold the exact plan.
-    mesh_batch_plan_cache: Option<crate::renderer::features::mesh::StaticPlanCacheKey>,
-    /// Valid when it equals the current snapshot's MDI key: `mesh_indirect_cmd_scratch`
-    /// then holds the exact indirect commands and `mesh_batch_mdi_map` the segments.
-    /// The cell is the camera box inside which the cached cardinal decisions hold.
-    mesh_batch_mdi_cache: Option<(
-        crate::renderer::features::mesh::StaticMdiCacheKey,
-        crate::renderer::features::mesh::MdiVisibilityCell,
-    )>,
-    /// MDI segment map retained between frames to reuse the per-key `Vec`s.
-    mesh_batch_mdi_map: HashMap<ShaderId, Vec<crate::renderer::features::mesh::MeshMdiSegment>>,
-    /// Per-frame "group already drawn" set for the static pass, capacity reused.
-    mesh_batch_emitted_scratch: std::collections::HashSet<ShaderId>,
-    /// Bumped on every GPU mesh upload/free; part of the MDI cache key.
-    mesh_gpu_upload_serial: u64,
+    /// Per-frame draw plan over the persistent geos (see
+    /// [`crate::renderer::features::gpu_cull::CommandGroups`]). Rebuilt in
+    /// `upload_prep` when the scene epoch moved.
+    cull_groups: crate::renderer::features::gpu_cull::CommandGroups,
+    /// GPU cull: compute pipeline + command arenas per camera ring slot.
+    gpu_cull: crate::renderer::features::gpu_cull::GpuCull,
     /// `upload_prep` already ran for this frame (multi-camera).
     upload_prepped: bool,
-    /// Reused indirect command list for multi-draw batches.
-    mesh_indirect_cmd_scratch: Vec<wgpu::util::DrawIndexedIndirectArgs>,
-    /// `(buffer_id, slot, geo index)` triples grouped by GPU buffer while
-    /// building one MDI batch.
-    mdi_by_buffer: Vec<(u32, crate::gpu_scene::SceneSlot, u32)>,
-    /// Reused draw list for the non-MDI batch fallback encode.
-    mesh_batch_draws: Vec<features::mesh::MergedDraw>,
-    /// Reused merged draw list of one MDI run split or single slot.
-    merged_draws_scratch: Vec<features::mesh::MergedDraw>,
-    /// `mesh_shader_supports_draw_slot` per shader. WGSL is not scanned again.
-    mdi_shader_ok: HashMap<u32, bool>,
-    mesh_occlusion: crate::occlusion::MeshOcclusion,
-    /// `r_mesh_batch` — group pooled static draws for shared pipeline/texture binds.
-    mesh_draw_batching: bool,
-    /// `r_drawtransparent` — alpha-blended mesh queue.
+    /// `r_drawtransparent` — alpha-blended mesh stream.
     draw_transparent: bool,
-    /// `r_mesh_batch_mdi` — multi-draw indirect for batch groups (needs draw-slot in WGSL).
-    mesh_batch_mdi: bool,
-    frame_occlusion_queries: bool,
     /// Inspector asset inventory (textures / arrays / meshes). Materials rebuilt on query.
     asset_meta: HashMap<u64, AssetEntry>,
     next_mesh_asset_id: u32,
@@ -688,7 +654,7 @@ pub struct Renderer {
     frame_mesh_gpu_cached: u32,
     /// `MeshRegistry::mesh_revisions` value last uploaded, by handle index.
     uploaded_mesh_revs: Vec<u64>,
-    /// Epoch marks for the `visible_mesh_ids` dedupe (indexed by registry slot).
+    /// Epoch marks for the `scene_mesh_ids` dedupe (indexed by registry slot).
     visible_seen_marks: Vec<u32>,
     /// Current epoch id for `visible_seen_marks`.
     visible_seen_epoch: u32,
@@ -716,7 +682,6 @@ pub struct PendingSurfacePresent {
     /// offscreen and must not be presented.
     pub surface: Option<wgpu::SurfaceTexture>,
     pub lum_copied: bool,
-    pub occlusion_queries: bool,
     pub tail: PendingSurfaceTail,
 }
 
@@ -848,7 +813,6 @@ impl Renderer {
             });
         // Storage-array stride (16). Camera lives in `mesh_view`, not in each slot.
         let mut mesh_view_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
-        let mut mesh_indirect_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
         for i in 0..FRAME_UNIFORM_RING {
             let mesh_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh view {i}")),
@@ -857,17 +821,9 @@ impl Renderer {
                 mapped_at_creation: false,
             });
             mesh_view_bufs.push(mesh_view_buf);
-            mesh_indirect_bufs.push(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("mesh multi-draw indirect {i}")),
-                size: (std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() * 4096) as u64,
-                usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
         }
         let mesh_view_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
             mesh_view_bufs.try_into().expect("mesh view ring");
-        let mesh_indirect_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
-            mesh_indirect_bufs.try_into().expect("mesh indirect ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
         let texture_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1330,6 +1286,7 @@ impl Renderer {
         let postfx = crate::postfx::PostFx::new(device, hdr.tonemap_bg_layout.clone());
         let mut post_chain = crate::postfx::PostFxChain::new(device, hdr.tonemap_bg_layout.clone());
         post_chain.set_sources(shaders.post_fx.clone());
+        let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
 
         Self {
             gpu,
@@ -1430,27 +1387,10 @@ impl Renderer {
             scene: crate::gpu_scene::GpuScene::new(),
             skinned_slots: Vec::new(),
             scene_upload_stats: SceneUploadStats::default(),
-            mesh_indirect_bufs,
-            mesh_batch_order: Vec::new(),
-            mesh_batch_for_slot: HashMap::new(),
-            mesh_batch_groups: HashMap::new(),
-            mesh_batch_pairs: Vec::new(),
-            mesh_batch_plan_cache: None,
-            mesh_batch_mdi_cache: None,
-            mesh_batch_mdi_map: HashMap::new(),
-            mesh_batch_emitted_scratch: std::collections::HashSet::new(),
-            mesh_gpu_upload_serial: 0,
+            cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
+            gpu_cull,
             upload_prepped: false,
-            mesh_indirect_cmd_scratch: Vec::new(),
-            mdi_by_buffer: Vec::new(),
-            mesh_batch_draws: Vec::new(),
-            merged_draws_scratch: Vec::new(),
-            mdi_shader_ok: HashMap::new(),
-            mesh_occlusion: crate::occlusion::MeshOcclusion::new(),
-            mesh_draw_batching: true,
             draw_transparent: true,
-            mesh_batch_mdi: true,
-            frame_occlusion_queries: false,
             asset_meta: HashMap::new(),
             next_mesh_asset_id: 1,
 
@@ -1507,15 +1447,11 @@ impl Renderer {
     pub fn finish_deferred_surface_submit(
         &mut self,
         lum_copied: bool,
-        occlusion_queries: bool,
         tail: PendingSurfaceTail,
         submit_ms: f32,
         present_ms: f32,
     ) {
         self.queue_lum_readback_after_submit(lum_copied);
-        if occlusion_queries {
-            self.mesh_occlusion.queue_readback_after_submit();
-        }
         self.queue_capture_readback_after_submit();
         if let Some(ui) = tail.game_frame_ui_ms {
             self.last_profile.game_frame_ui_ms = ui;
@@ -2113,7 +2049,7 @@ impl Renderer {
         // 1. Read back previous frame's luminance (if ready)
         self.process_lum_readback();
         self.process_capture_readback();
-        self.mesh_occlusion.process_readback(&self.gpu.device);
+        self.gpu_cull.poll_stats();
 
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -2181,7 +2117,7 @@ impl Renderer {
     ) -> Result<(), FrameError> {
         self.process_lum_readback();
         self.process_capture_readback();
-        self.mesh_occlusion.process_readback(&self.gpu.device);
+        self.gpu_cull.poll_stats();
 
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -2255,7 +2191,7 @@ impl Renderer {
         crate::gamelib_profile::zone_begin("render.readback");
         self.process_lum_readback();
         self.process_capture_readback();
-        self.mesh_occlusion.process_readback(&self.gpu.device);
+        self.gpu_cull.poll_stats();
         crate::gamelib_profile::zone_end();
 
         let Some(surface) = &self.surface else {
@@ -2383,7 +2319,6 @@ impl Renderer {
         let mut lap = frame_start;
         let mut prof = RenderFrameProfile::default();
         let mut draw_acc = FrameDrawAccum::default();
-        self.frame_occlusion_queries = false;
         prof.extract_ms = self.pending_extract_ms;
         prof.prep_ms = self.pending_prep_ms;
         prof.prep_ui_ms = self.pending_prep_ui_ms;
@@ -2401,11 +2336,11 @@ impl Renderer {
         let primary = cameras.first().unwrap_or(post);
         prof.sprite_instances = primary.instances.len() as u32;
         prof.hud_instances = post.hud.len() as u32;
+        // Skinned draws only: the static draws are GPU commands, counted in
+        // `mesh_stats.indirect_commands` during the passes (added below).
         prof.mesh_draws = cameras
             .iter()
-            .map(|c| {
-                c.visible_slots.len() as u32 + crate::draw_list::skinned_draw_count(c, geometry)
-            })
+            .map(|c| crate::draw_list::skinned_draw_count(c, geometry))
             .sum();
         prof.terrain_draws = primary.terrain_splat_draws.len() as u32;
         prof.point_lights = primary.point_lights.len() as u32;
@@ -2453,6 +2388,7 @@ impl Renderer {
                 draw_acc: &mut draw_acc,
                 lap: &mut lap,
                 primary: cam_i == 0,
+                camera: cam_i,
             };
             crate::frame::executor::run_frame_graph(
                 self,
@@ -2476,6 +2412,7 @@ impl Renderer {
                 draw_acc: &mut draw_acc,
                 lap: &mut lap,
                 primary: false,
+                camera: 0,
             };
             crate::frame::executor::run_frame_graph(
                 self,
@@ -2488,14 +2425,15 @@ impl Renderer {
         }
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        let frustum_occluded = if primary.frustum_culled {
-            let cs = primary.cull_stats;
-            (cs.mesh_total - cs.mesh_visible) + (cs.skinned_total - cs.skinned_visible)
-        } else {
-            0
-        };
-        let (_, gpu_occluded) = self.mesh_occlusion.last_stats();
-        let occluded = frustum_occluded + gpu_occluded;
+        // Static draws are GPU commands: this frame's issued candidates join
+        // the skinned count.
+        prof.mesh_draws += prof.mesh_stats.indirect_commands;
+        // GPU cull counters of the last completed readback (one frame of
+        // latency, like the occlusion queries this replaces).
+        if let Some((candidates, visible)) = self.gpu_cull.last_stats() {
+            prof.scene_candidates = candidates;
+            prof.scene_visible = visible;
+        }
         let visible_instances = primary.instances.len() as u32
             + prof.mesh_draws
             + primary.terrain_splat_draws.len() as u32;
@@ -2512,11 +2450,7 @@ impl Renderer {
             visible_dyn_lights: primary.point_lights.len() as u32,
             visible_sun_lights: if self.scene_sun_dir[3] > 0.001 { 1 } else { 0 },
             visible_instances,
-            visible_occluders: {
-                let (queried, occ) = self.mesh_occlusion.last_stats();
-                queried.saturating_sub(occ)
-            },
-            occluded_objects: occluded,
+            visible_occluders: post.visible_occluders,
         };
         self.last_profile = prof;
 
@@ -2598,7 +2532,6 @@ impl Renderer {
                 cmds: vec![cmd_buf],
                 surface: current,
                 lum_copied,
-                occlusion_queries: self.frame_occlusion_queries,
                 tail,
             });
             return;
@@ -2611,9 +2544,6 @@ impl Renderer {
         let queue_submit_ms = submit_start.elapsed().as_secs_f32() * 1000.0;
         self.queue_lum_readback_after_submit(lum_copied);
         self.queue_capture_readback_after_submit();
-        if self.frame_occlusion_queries {
-            self.mesh_occlusion.queue_readback_after_submit();
-        }
         let after_submit_ms = encoder_finish_ms + queue_submit_ms;
 
         // `None` = benchmark frame: nothing was acquired, nothing to present.
@@ -2955,7 +2885,6 @@ impl Renderer {
         let mut lap = frame_start;
         let mut prof = RenderFrameProfile::default();
         let mut draw_acc = FrameDrawAccum::default();
-        self.frame_occlusion_queries = false;
         prof.extract_ms = self.pending_extract_ms;
         prof.prep_ms = self.pending_prep_ms;
         prof.prep_ui_ms = self.pending_prep_ui_ms;
@@ -2970,8 +2899,8 @@ impl Renderer {
         self.frame_mesh_gpu_cached = 0;
         prof.sprite_instances = snapshot.instances.len() as u32;
         prof.hud_instances = snapshot.hud.len() as u32;
-        prof.mesh_draws = snapshot.visible_slots.len() as u32
-            + crate::draw_list::skinned_draw_count(snapshot, None);
+        // Skinned draws only: static candidates are added after the passes.
+        prof.mesh_draws = crate::draw_list::skinned_draw_count(snapshot, None);
         prof.terrain_draws = snapshot.terrain_splat_draws.len() as u32;
         prof.point_lights = snapshot.point_lights.len() as u32;
         prof.width = frame_width();
@@ -3014,6 +2943,7 @@ impl Renderer {
             draw_acc: &mut draw_acc,
             lap: &mut lap,
             primary: true,
+            camera: 0,
         };
 
         crate::frame::executor::run_frame_graph(
@@ -3028,16 +2958,13 @@ impl Renderer {
         );
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
-        let frustum_occluded = if snapshot.frustum_culled {
-            let cs = snapshot.cull_stats;
-            (cs.mesh_total - cs.mesh_visible) + (cs.skinned_total - cs.skinned_visible)
-        } else {
-            0
-        };
-        let (_, gpu_occluded) = self.mesh_occlusion.last_stats();
-        let occluded = frustum_occluded + gpu_occluded;
+        prof.mesh_draws += prof.mesh_stats.indirect_commands;
+        if let Some((candidates, visible)) = self.gpu_cull.last_stats() {
+            prof.scene_candidates = candidates;
+            prof.scene_visible = visible;
+        }
         let visible_instances = snapshot.instances.len() as u32
-            + snapshot.visible_slots.len() as u32
+            + prof.mesh_draws
             + snapshot.skinned_mesh_draws.len() as u32
             + snapshot.terrain_splat_draws.len() as u32;
         prof.speeds_hud = FrameSpeedsHud {
@@ -3053,11 +2980,7 @@ impl Renderer {
             visible_dyn_lights: snapshot.point_lights.len() as u32,
             visible_sun_lights: if self.scene_sun_dir[3] > 0.001 { 1 } else { 0 },
             visible_instances,
-            visible_occluders: {
-                let (queried, occ) = self.mesh_occlusion.last_stats();
-                queried.saturating_sub(occ)
-            },
-            occluded_objects: occluded,
+            visible_occluders: snapshot.visible_occluders,
         };
         self.last_profile = prof;
 

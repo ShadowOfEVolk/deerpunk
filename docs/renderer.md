@@ -102,7 +102,8 @@ flowchart LR
 | **sky** | Procedural sky + clouds into HDR (skipped if no sky) |
 | **clear_hdr** | Solid clear when sky pass absent |
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
-| **mesh** | World static + skinned meshes, depth test |
+| **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
+| **mesh** | Static mesh streams (one `multi_draw_indexed_indirect` per batch group) + skinned meshes, depth test |
 | **viewmodel** | First-person overlay (separate view matrix) |
 | **terrain_splat** | Terrain splat materials |
 | **debug** | Debug line primitives |
@@ -122,59 +123,51 @@ classDiagram
     class RenderScene {
         cameras
         geometry SceneGeometry
-        cull CullOptions
     }
     class SceneGeometry {
-        mesh_draws
         skinned_mesh_draws
         cull_serial
     }
     class CameraRenderSnapshot {
         view_proj
-        visible_mesh indices
+        layer_mask
         visible_skinned indices
     }
     class RenderSnapshot {
-        mesh_draws copy for GPU
+        layer_mask for the GPU cull
         uniforms inputs
+    }
+    class GpuScene {
+        scene_meta SSBO (slots)
+        scene_geo SSBO (index ranges)
     }
     RenderScene --> SceneGeometry
     RenderScene ..> CameraRenderSnapshot : build_snapshots
-    CameraRenderSnapshot ..> RenderSnapshot : gather_visible_draws
+    CameraRenderSnapshot ..> RenderSnapshot : pack_surface_camera
+    GpuScene ..> RenderSnapshot : layer / matrices
 ```
 
-- **`MeshDraw`**: model matrix, material/shader ids, texture slots, **`world_bounds`**, **`batchable`**, optional index sub-range (`first_index`, `index_count`), **`entity_id`** for cull keys.
-- **`SkinnedMeshDraw`**: same idea + **`bone_buffer`** handle into GPU palette uploads.
-- **`RenderSnapshot`**: flattened, camera-specific lists the mesh pass actually draws.
+- **`SkinnedMeshDraw`**: model matrix, material/shader ids, **`world_bounds`**, **`bone_buffer`** handle into GPU palette uploads.
+- **`RenderSnapshot`**: flattened, camera-specific inputs the mesh passes draw with.
+- Static scene geometry lives in **`GpuScene`** (persistent GPU slots + index ranges); the frame never rebuilds a CPU draw list for it.
 
 ---
 
-## Frustum culling
+## Culling
 
-**Where:** `crates/engine-renderer/src/cull.rs`, `frustum.rs`, `octree.rs`, `aabb.rs`.
+**Where:** `crates/engine-renderer/src/cull.rs` (skinned, CPU), `frustum.rs`, `aabb.rs`, `renderer/features/gpu_cull.rs` + `shaders/gpu_scene/cull.wgsl` (static, GPU).
 
-For each camera, **`build_snapshots`** builds a **`Frustum`** from `view_proj` and fills **`visible_mesh`** / **`visible_skinned`** index lists.
+### Static scene: GPU compute cull
 
-### Broad phase: octree vs linear
+Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader, buffer)`) over the persistent geos; per camera, the `cull_compute` pass dispatches `cull.wgsl` (one invocation per geo): frustum test on bounds (camera-relative clip, the exact matrix the mesh vertex shaders use), layer mask, hidden flag and cardinal-face test, then writes each visible geo as a `DrawIndexedIndirectArgs` command (zeroed when culled). The mesh passes draw one `multi_draw_indexed_indirect` per group; the CPU issues exactly the command count the plan knows, so `MULTI_DRAW_INDIRECT_COUNT` is not needed. Stats read back one frame late (`scene visible/candidates` in `r_speeds`).
 
-| Draw count | Algorithm |
-|------------|-----------|
-| **&lt; 64** (`GRID_MIN_DRAWS`) | Linear loop: test each draw’s **`world_bounds`** against frustum |
-| **≥ 64** | **`PersistentOctree`**: entity-keyed loose octree rebuilt when **`cull_serial`** changes |
+### Skinned: small CPU test
 
-The octree stores stable keys (`entity_id`, or a per-frame fallback). **`sync_slice`** rebuilds tree topology from `(key, Aabb)` pairs; **`query_frustum_ids`** returns candidate entities; indices map back through `id_to_index`.
+`build_snapshots` frustum- and layer-tests the (small) skinned draw list per camera into `visible_skinned` indices; the result is cached while the view and the draw-list fingerprint serial are unchanged. The GPU scene covers skinned slots in a later stage.
 
-**Caching:** If `view_proj`, `cull_serial`, and draw counts are unchanged, visible index lists are reused (no redundant frustum work).
+### HiZ occlusion (planned)
 
-**CVars:** `r_frustum_cull`, `r_cull_cell_size` (legacy hint; octree uses object bounds, not uniform grid cells).
-
-### Narrow phase / optional occlusion
-
-**GPU occlusion queries** (`occlusion.rs`, `r_occlusion_cull`) can hide draws that passed frustum. The mesh pass consults `mesh_occlusion` before writing uniforms and issuing draws.
-
-### Extract-time cull
-
-With **`early_cull`**, the same frustum test can skip cache updates for off-screen entities before they enter `SceneGeometry` (cheap win for large worlds).
+Occlusion of the static scene moves to a HiZ depth pyramid of the previous frame (stage 5 of the GPU scene migration); the GPU query-set occlusion path was removed with the CPU visible list it read.
 
 ---
 
@@ -305,9 +298,7 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | `r_showfps` | FPS overlay |
 | `r_fullbright` / `r_lightmap` | Lighting debug modes |
 | `r_exposure`, `r_tonemap`, `r_bloom`, `r_grain` | Post FX |
-| `r_frustum_cull`, `r_occlusion_cull` | Culling toggles |
-| `r_mesh_batch` | Static mesh bind-state batching (default on) |
-| `r_mesh_batch_mdi` | Multi-draw indirect for batches (needs `INDIRECT_FIRST_INSTANCE` + draw slot in WGSL) |
+| `r_drawtransparent` | Skip the alpha-blended mesh stream (default on) |
 | `r_showalloc` | Mesh allocator visualization |
 | `r_drawentities` | Entity draw debug |
 
