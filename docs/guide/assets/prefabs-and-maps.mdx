@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
-import { Fig, Arrows } from '@/components/fig';
 
 # Prefabs and maps
 
@@ -47,72 +42,6 @@ The loader accepts `id`, `icon`, `icon_color` and `meta` as optional tooling fie
 
 `PrefabId` is the FNV-1a hash of the classname, stamped on every spawned entity in both worlds — server, client and local-only alike — so tooling can resolve an entity's classname without network state.
 
-<Arrows />
-
-<Fig label="PREFAB → ENTITY" caption="Server spawn resolves the def, applies each component through the applier chain, then the map tail. The client replays prefabs pushed as PrefabDef and spawned by StreamIn.">
-  <svg class="dp-svg" viewBox="0 0 960 560" role="img" aria-label="A prefab file on disk is resolved through a cache, spawned as an entity whose components are applied by the gamelib applier, engine appliers or layout reflection, then stamped with map origin, keyvalues and the prefab name; the client receives PrefabDef and StreamIn packets and runs the same apply chain">
-    {/* prefab file (server zone) */}
-    <g class="dp-zone--server">
-      <rect x="20" y="40" width="250" height="250" class="dp-box dp-box--zone" />
-      <text x="34" y="64" class="dp-zonetag">prefabs/item_drop.prefab</text>
-      <text x="34" y="92" class="dp-mono">TransformComponent</text>
-      <text x="34" y="116" class="dp-mono">RigidBody</text>
-      <text x="34" y="140" class="dp-mono">Collider</text>
-      <text x="34" y="164" class="dp-mono">ItemDropComponent</text>
-      <text x="34" y="188" class="dp-dim">game-defined</text>
-      <text x="34" y="212" class="dp-mono">NetworkEntity</text>
-      <text x="34" y="236" class="dp-dim">hot/cold field paths</text>
-      <text x="34" y="266" class="dp-dim">JSONC, children allowed</text>
-    </g>
-
-    {/* spawn path (shared zone) */}
-    <g class="dp-zone--shared">
-      <rect x="330" y="40" width="280" height="250" class="dp-box dp-box--zone" />
-      <text x="344" y="64" class="dp-zonetag">Server spawn</text>
-      <text x="344" y="92" class="dp-mono">v1:world:spawn_prefab</text>
-      <text x="344" y="116" class="dp-dim">name + origin/angles/kv opts</text>
-      <text x="344" y="146" class="dp-mono">resolve def</text>
-      <text x="344" y="166" class="dp-dim">cache first, disk fallback</text>
-      <text x="344" y="196" class="dp-mono">apply components</text>
-      <text x="344" y="216" class="dp-dim">applier chain, children, PrefabId</text>
-      <text x="344" y="246" class="dp-mono">map tail</text>
-      <text x="344" y="266" class="dp-dim">transform, MapKv, light</text>
-    </g>
-
-    {/* entity (server zone) */}
-    <g class="dp-zone--server">
-      <rect x="670" y="40" width="270" height="250" class="dp-box dp-box--zone" />
-      <text x="684" y="64" class="dp-zonetag">Entity</text>
-      <text x="684" y="92" class="dp-mono">TransformComponent</text>
-      <text x="684" y="116" class="dp-mono">RigidBody  Collider</text>
-      <text x="684" y="140" class="dp-mono">ItemDropComponent</text>
-      <text x="684" y="164" class="dp-mono">NetworkEntity + PrefabId</text>
-      <text x="684" y="192" class="dp-dim">MapKv holds spawn keyvalues</text>
-      <text x="684" y="212" class="dp-dim">NetworkEntity.prefab = classname</text>
-      <text x="684" y="240" class="dp-dim">world name = classname</text>
-    </g>
-
-    {/* arrows */}
-    <path class="dp-arrow--data" d="M 278 160 H 322" />
-    <path class="dp-arrow--data" d="M 618 160 H 662" />
-
-    {/* client lane */}
-    <g class="dp-zone--client">
-      <rect x="20" y="330" width="920" height="200" class="dp-box dp-box--zone" />
-      <text x="34" y="354" class="dp-zonetag">Client replay</text>
-      <text x="34" y="382" class="dp-mono">PrefabDef</text>
-      <text x="160" y="382" class="dp-dim">server pushes def body + stable wire id</text>
-      <text x="34" y="412" class="dp-mono">StreamIn</text>
-      <text x="160" y="412" class="dp-dim">prefab_id, net_id, cold + hot field values</text>
-      <text x="34" y="442" class="dp-mono">spawn filtered</text>
-      <text x="160" y="442" class="dp-dim">only client-registered components, from cached defs</text>
-      <text x="34" y="472" class="dp-mono">apply net fields</text>
-      <text x="160" y="472" class="dp-dim">cold first, then hot; mesh and material URIs resolve</text>
-      <text x="34" y="502" class="dp-dim">legacy SVC::SpawnPrefab packets decode but are ignored</text>
-    </g>
-  </svg>
-</Fig>
-
 ## Spawn paths
 
 ### Server
@@ -124,15 +53,13 @@ The loader accepts `id`, `icon`, `icon_color` and `meta` as optional tooling fie
 3. Stamp `NetworkEntity.prefab` when the entity carries a `NetworkEntity`.
 4. Apply the map tail: origin/angles onto `TransformComponent`, keyvalues into `MapKv`, then post-`MapKv` hooks (point-light setup from keyvalues, Studio model presentation sync).
 
+The spawned entity's world name is the classname.
+
 Filtered variants exist for replication and tooling: `spawn_prefab_filtered` applies only the allowed component names, the `_with_overrides` variants patch specific net fields before apply (a server moving the spawn point), and the `_with_component_overrides` variants merge a JSON object into the def — this is what the client's `StreamIn` handler uses.
 
 ### Client
 
-The client never reads `prefabs/` for replicated entities by itself. The server pushes each used prefab body once as a `PrefabDef` packet (name + def + a stable wire id), and spawns arrive as `StreamIn` packets carrying the wire id, a net id and cold/hot field values. The handler resolves the def from its cache, computes the allowed component list from the client's layout registry (`client_receives_prefab_component`), spawns through the same apply chain, then writes cold and hot fields and adopts the mesh. `net_id == 0` marks a local-only entity tracked as static.
-
-<Aside type="caution">
-The legacy `SVC::SpawnPrefab` packet still decodes on the client but is ignored — `StreamIn` replaced it. The root document `assets.md` still describes the old path.
-</Aside>
+The client never reads `prefabs/` for replicated entities by itself. The server pushes each used prefab body once as a `PrefabDef` packet (name + def + a stable wire id), and spawns arrive as `StreamIn` packets carrying the wire id, a net id and cold/hot field values. The handler resolves the def from its cache, computes the allowed component list from the client's layout registry (`client_receives_prefab_component`), spawns through the same apply chain, then writes the cold and then the hot fields and adopts the mesh. `net_id == 0` marks a local-only entity tracked as static.
 
 ## The applier chain
 
@@ -190,8 +117,7 @@ The split to keep in mind: the engine guarantees that a classname plus transform
 - `../../../crates/engine-client/network/prefab_rep.rs` — `PrefabDef` / `StreamIn` client handling.
 - `../../../crates/sdk-macro/src/game_component.rs` — the `prefab` applier generation.
 
-## Related
-
+## Related pages
 - [Components and systems](../gamelib/components-and-systems.mdx) — registering your own components and prefab appliers.
 - [Replication](../networking/replication.mdx) — `NetworkEntity` field paths on the wire.
 - [Physics](../world/physics.mdx) — what `RigidBody` and `Collider` fields mean at runtime.

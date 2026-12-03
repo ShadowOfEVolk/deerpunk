@@ -3,7 +3,7 @@ tableOfContents: false
 ---
 
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
-import { Arrows, Fig, Sequence } from '@/components/fig';
+import { Arrows, Fig } from '@/components/fig';
 
 <Arrows />
 
@@ -147,7 +147,7 @@ Every event is either `single` (one clip) or `random` (pick a clip each play):
 }
 ```
 
-From `/Users/theevolk/dev/gamedev/ohmyblock/gamedir/datapacks/ohmyblock/sound_banks/game.json`.
+From the ohmyblock gamedir, `gamedir/datapacks/ohmyblock/sound_banks/game.json`.
 Clip paths are relative to the gamedir; a `file://` path is taken literally.
 
 | Field | Type | Meaning |
@@ -163,8 +163,8 @@ Clip paths are relative to the gamedir; a `file://` path is taken literally.
 Each named parameter maps to a `volume` and/or `pitch` lerp; a param of `0.4` with
 `"volume": {"min": 0.5, "max": 1.0}` multiplies the event volume by `lerp(0.5, 1.0, 0.4)`.
 
-Music events use `stream` plus `loop` — from
-`/Users/theevolk/dev/gamedev/ohmyblock/gamedir/datapacks/ohmyblock/sound_banks/music.json`:
+Music events use `stream` plus `loop` — from the ohmyblock
+`gamedir/datapacks/ohmyblock/sound_banks/music.json`:
 
 ```json
 "music_forest": {
@@ -203,8 +203,7 @@ Game code resolves the namespace through the SDK's
 that follows an entity: on the sim thread the host resolves the entity to its replicated
 `net_id`, so clients can keep the sound glued to the entity as it moves.
 
-From the ohmyblock server gamelib
-(`/Users/theevolk/dev/gamedev/ohmyblock/crates/server/src/sounds.rs`):
+From the ohmyblock server gamelib (`crates/server/src/sounds.rs` in the ohmyblock tree):
 
 ```rust
 /// Authoritative world SFX via engine `SoundPlay` (`api.audio.play_3d` on server).
@@ -226,25 +225,9 @@ for a looping 2D event, that is also how music stops.
 
 ## Server-driven sound
 
-`docs/network.md` says it in one line: gameplay sounds are server-driven. The sim never
+Gameplay sounds are server-driven: the sim never
 outputs audio itself; it assigns a `sound_id` and puts a packet on the wire, and the client's
 backend resolves the event name locally against its own registry.
-
-<Sequence
-  label="SERVER SOUND LIFECYCLE"
-  caption="The server names the event; the client's backend picks the clip and stops it on request."
-  actors={[
-    { id: 'sv', label: 'Server sim', zone: 'server' },
-    { id: 'cl', label: 'Client engine', zone: 'client' },
-    { id: 'be', label: 'Audio backend', zone: 'client' },
-  ]}
-  messages={[
-    { from: 'sv', to: 'cl', label: 'SVC::SoundPlay (sound_id 17, event, origin)', kind: 'data' },
-    { from: 'cl', to: 'be', label: 'play_event_3d footstep_grass', kind: 'control' },
-    { from: 'sv', to: 'cl', label: 'SVC::SoundStop 17', kind: 'control' },
-    { from: 'cl', to: 'be', label: 'stop_instance / stop_attached', kind: 'control' },
-  ]}
-/>
 
 The packet ([`engine-network/src/sound_event.rs`](../../../crates/engine-network/src/sound_event.rs))
 encodes `SVC::SoundPlay` (cmd 2) as: `sound_id` u32, flags u8, `net_id` u16, origin 3×f32,
@@ -287,10 +270,9 @@ one audio listener per client, in world units.
 
 ## Cvars
 
-| Cvar | Default | Meaning |
-|---|---|---|
-| `s_volume` | `1` | Master volume `0..1`, archived, applied to the backend every frame (kira main track / FMOD `bus:/`) |
-| `s_debug` | `0` | Audio debug output — declared, but nothing reads it yet |
+`s_volume` and `s_debug` are listed in the [console reference](../tooling/console-reference.mdx).
+`s_volume` (master volume `0..1`, archived) is applied to the backend every frame — the kira
+main track or the FMOD `bus:/`; `s_debug` is declared but nothing reads it yet.
 
 ## FMOD banks under the gamedir
 
@@ -317,11 +299,9 @@ kira the same call returns the datapack event ids, so tooling sees one list eith
 - [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs), [`crates/engine-host/server_ctx.rs`](../../../crates/engine-host/server_ctx.rs) — `v1:audio:*` binds
 - [`crates/engine-api/src/audio.rs`](../../../crates/engine-api/src/audio.rs) — the SDK wrapper game code calls
 
-## Related
-
+## Related pages
 - [MethodDB](../gamelib/methoddb.mdx) — how `v1:*` resolution works
 - [Replication](../networking/replication.mdx) — the SVC stream these packets ride on
 - [Gamedir](../assets/gamedir.mdx) — datapack layout and `cl_dlls`
 - [Console reference](../tooling/console-reference.mdx) — `s_volume` and friends
-- [network.md](../../network.md) — the root document's sound section
-- [assets.md](../../assets.md) — datapack sound events summary
+- [The gamedir](../assets/gamedir.mdx) — where datapack sound events live

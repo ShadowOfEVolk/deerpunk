@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
-import { Fig } from '@/components/fig';
 
 # UI data and scripting
 
@@ -21,56 +16,6 @@ under that name — your script at load time, or the game library through `v1:ui
 that table. Writes go through RmlUi's Lua proxy, so they dirty exactly the variables whose
 values changed; the next context update re-lays out those elements and recompiles only
 their geometry.
-
-<Fig
-  label="BINDING FLOW"
-  caption="Game state reaches markup only through the Lua model table; event handlers write back the same way."
->
-  <svg
-    class="dp-svg"
-    viewBox="0 0 960 260"
-    role="img"
-    aria-label="The game library pushes batched data model ops over the FFI into a Lua table opened as a data model; RML bindings read that table and dirty variables toward the UiFrame; inline event handlers mutate the table from inside Lua."
-  >
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="24" y="48" width="150" height="56" />
-      <text class="dp-mono" x="99" y="74" text-anchor="middle">game state</text>
-      <text class="dp-dim" x="99" y="90" text-anchor="middle">hp · hotbar · rows</text>
-      <text class="dp-dim dp-zonetag" x="99" y="120" text-anchor="middle">gamelib</text>
-    </g>
-    <g class="dp-zone--shared">
-      <rect class="dp-box dp-box--zone" x="216" y="48" width="180" height="56" />
-      <text class="dp-mono" x="306" y="74" text-anchor="middle">data_model_apply</text>
-      <text class="dp-dim" x="306" y="90" text-anchor="middle">batched dotted paths</text>
-      <text class="dp-dim dp-zonetag" x="306" y="120" text-anchor="middle">v1:ui FFI</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="438" y="48" width="180" height="56" />
-      <text class="dp-mono" x="528" y="74" text-anchor="middle">Lua model table</text>
-      <text class="dp-dim" x="528" y="90" text-anchor="middle">OpenDataModel("hud")</text>
-      <text class="dp-dim dp-zonetag" x="528" y="120" text-anchor="middle">interpreter</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="660" y="48" width="140" height="56" />
-      <text class="dp-mono" x="730" y="74" text-anchor="middle">RML bindings</text>
-      <text class="dp-dim" x="730" y="90" text-anchor="middle">{'{{}}'} · data-if · data-for</text>
-      <text class="dp-dim dp-zonetag" x="730" y="120" text-anchor="middle">markup</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone" x="830" y="48" width="106" height="56" />
-      <text class="dp-mono" x="883" y="74" text-anchor="middle">UiFrame</text>
-      <text class="dp-dim" x="883" y="90" text-anchor="middle">dirty redraw</text>
-      <text class="dp-dim dp-zonetag" x="883" y="120" text-anchor="middle">to ui_pass</text>
-    </g>
-    <line class="dp-arrow" x1="176" y1="76" x2="214" y2="76" />
-    <line class="dp-arrow dp-arrow--data" x1="398" y1="76" x2="436" y2="76" />
-    <line class="dp-arrow dp-arrow--data" x1="620" y1="76" x2="658" y2="76" />
-    <line class="dp-arrow dp-arrow--data dp-flow" x1="802" y1="76" x2="828" y2="76" />
-    <path class="dp-arrow dp-arrow--control dp-arrow--dashed" d="M 528 236 V 106" />
-    <text class="dp-dim" x="528" y="252" text-anchor="middle">event handlers mutate the table</text>
-    <text class="dp-mono" x="700" y="252" text-anchor="middle">onclick · data-event-*</text>
-  </svg>
-</Fig>
 
 Both write paths end in the same place: the host's batched ops and a Lua event handler
 (`slot_up(slot.slot)`) all land as writes into the same table through RmlUi's `__newindex`,
@@ -245,7 +190,7 @@ Two event systems coexist:
 </div>
 ```
 
-Handlers mutate the model table directly (the dashed arrow in the figure above); the write
+Handlers mutate the model table directly; the write
 dirties, and the next update redraws. Cursor and tooltip positions use the same trick with
 `data-style-left`/`data-style-top` on absolutely-positioned divs — no per-frame FFI.
 
@@ -339,9 +284,8 @@ index), `data-class-<name>`, `data-style-<property>`, `data-attr-<attribute>`,
 - [`examples/showcase/gamedir/ui/`](../../../examples/showcase/gamedir/ui) — menu with buffering Lua module, loading progress, `cmd()` wiring
 - `gamedir/ui/` in the ohmyblock tree — HUD models, batched inventory writes, templates, `reload_ui`
 
-## Related
-
+## Related pages
 - [User interface](ui-overview.mdx) — the pipeline these bindings feed
 - [Console reference](../tooling/console-reference.mdx) — commands reachable from `cmd()`
 - [Components and systems](../gamelib/components-and-systems.mdx) — where the game state you bind lives
-- [api.md](../../api.md) — the `v1:ui` method table
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the `v1:ui` method table

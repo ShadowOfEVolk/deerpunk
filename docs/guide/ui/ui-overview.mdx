@@ -3,7 +3,7 @@ tableOfContents: false
 ---
 
 import { Aside } from '@astrojs/starlight/components';
-import { Fig, Pipeline } from '@/components/fig';
+import { Pipeline } from '@/components/fig';
 
 # User interface
 
@@ -23,69 +23,6 @@ models, collect geometry. RmlUi layout never rasterizes; every compiled element 
 mesh (vertices, indices, texture id) and every frame a flat draw list. The renderer uploads
 meshes once and replays draws until the list changes, so a static HUD costs nothing on the
 GPU path.
-
-<Fig
-  label="UI PIPELINE"
-  caption="Documents become GPU triangles through one delta stream per RmlUi context; the main context composites over the frame, surfaces render into their own textures."
->
-  <svg
-    class="dp-svg"
-    viewBox="0 0 960 300"
-    role="img"
-    aria-label="RML documents and RCSS feed the main RmlUi context, which produces a UiFrame delta stream consumed by the UI pass into the HUD render target, composited onto the LDR surface; offscreen surfaces run the same cycle into their own render targets and come back as screen sprites."
-  >
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="24" y="48" width="132" height="56" />
-      <text class="dp-mono" x="90" y="74" text-anchor="middle">ui/*.rml</text>
-      <text class="dp-dim" x="90" y="90" text-anchor="middle">widgets · styles</text>
-      <text class="dp-dim dp-zonetag" x="90" y="120" text-anchor="middle">gamedir</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="192" y="48" width="132" height="56" />
-      <text class="dp-mono" x="258" y="74" text-anchor="middle">RmlUi update</text>
-      <text class="dp-dim" x="258" y="90" text-anchor="middle">main context</text>
-      <text class="dp-dim dp-zonetag" x="258" y="120" text-anchor="middle">client</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="360" y="48" width="132" height="56" />
-      <text class="dp-mono" x="426" y="74" text-anchor="middle">UiFrame</text>
-      <text class="dp-dim" x="426" y="90" text-anchor="middle">delta draw stream</text>
-      <text class="dp-dim dp-zonetag" x="426" y="120" text-anchor="middle">client</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone dp-box--hot" x="528" y="48" width="150" height="56" />
-      <text class="dp-mono" x="603" y="74" text-anchor="middle">ui_pass</text>
-      <text class="dp-dim" x="603" y="90" text-anchor="middle">hud RT + caches</text>
-      <text class="dp-dim dp-zonetag" x="603" y="120" text-anchor="middle">gpu</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone" x="714" y="48" width="150" height="56" />
-      <text class="dp-mono" x="789" y="74" text-anchor="middle">composite</text>
-      <text class="dp-dim" x="789" y="90" text-anchor="middle">blit + sprites</text>
-      <text class="dp-dim dp-zonetag" x="789" y="120" text-anchor="middle">gpu</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="360" y="212" width="150" height="56" />
-      <text class="dp-mono" x="435" y="238" text-anchor="middle">surface_&lt;id&gt;</text>
-      <text class="dp-dim" x="435" y="254" text-anchor="middle">own RmlUi context</text>
-      <text class="dp-dim dp-zonetag" x="435" y="284" text-anchor="middle">client</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone" x="554" y="212" width="150" height="56" />
-      <text class="dp-mono" x="629" y="238" text-anchor="middle">surface RT</text>
-      <text class="dp-dim" x="629" y="254" text-anchor="middle">per-surface cache</text>
-      <text class="dp-dim dp-zonetag" x="629" y="284" text-anchor="middle">gpu</text>
-    </g>
-    <line class="dp-arrow" x1="158" y1="76" x2="190" y2="76" />
-    <line class="dp-arrow" x1="326" y1="76" x2="358" y2="76" />
-    <line class="dp-arrow dp-arrow--data dp-flow" x1="494" y1="76" x2="526" y2="76" />
-    <line class="dp-arrow" x1="680" y1="76" x2="712" y2="76" />
-    <line class="dp-arrow dp-arrow--data" x1="512" y1="240" x2="552" y2="240" />
-    <path class="dp-arrow dp-arrow--data" d="M 706 240 H 789 V 106" />
-    <path class="dp-arrow dp-arrow--dashed" d="M 426 106 V 210" />
-    <text class="dp-dim" x="440" y="166" text-anchor="start">surface_create</text>
-  </svg>
-</Fig>
 
 A frame walks the same stages whether anything changed or not — the skipping happens inside
 each stage:
@@ -237,11 +174,10 @@ and `data-if` — the pattern [UI data and scripting](ui-data-and-scripting.mdx)
 - [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) — the `v1:ui` binds
 - [`3rdparty/rmlui-sys/api.cpp`](../../../3rdparty/rmlui-sys/api.cpp) — the C shim: RmlUi setup, data-model ops, Lua command registration
 
-## Related
-
+## Related pages
 - [UI data and scripting](ui-data-and-scripting.mdx) — data models, Lua, events, widgets
 - [The frame on the GPU](../rendering/frame-pipeline.mdx) — where `ui_pass` and the composite sit in the render graph
 - [MethodDB](../gamelib/methoddb.mdx) — how `v1:ui:*` resolution works
 - [Lifecycle](../gamelib/lifecycle.mdx) — the client exports around these calls
-- [renderer.md](../../renderer.md) — the root document's pass list (`tonemap_ui`, `post_fx`)
-- [api.md](../../api.md) — the `v1:ui` method reference
+- [The frame on the GPU](../rendering/frame-pipeline.mdx) — the pass list (`tonemap_ui`, `post_fx`)
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the `v1:ui` method reference

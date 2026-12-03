@@ -143,7 +143,7 @@ const docs = [
           { id: 'sim', label: 'server_frame', hint: 'Authoritative simulation and the physics step.', zone: 'server' },
           { id: 'replicate', label: 'Replicate', hint: 'Changed net fields leave for the clients.', zone: 'server' },
           { id: 'extract', label: 'Extract', hint: 'World state becomes flat draw lists.', zone: 'client' },
-          { id: 'encode', label: 'Present', hint: 'The render graph records, submits and presents.', zone: 'gpu' },
+          { id: 'encode', label: 'Encode', hint: 'The render graph records, submits and presents.', zone: 'gpu' },
         ]}
       />
       <a class="dp-teaser-link" href={page('guide/rendering/frame-pipeline')}>
@@ -155,7 +155,7 @@ const docs = [
     <p class="dp-label dp-kicker">The manual</p>
     <div class="dp-cards">
       {areas.map((card) => (
-        <a class="dp-card dp-frame dp-rivets" href={card.href}>
+        <a class="dp-card dp-frame" href={card.href}>
           <span class="dp-card-title">{card.title}</span>
           <span class="dp-card-text">{card.text}</span>
         </a>
@@ -166,7 +166,7 @@ const docs = [
     <p class="dp-label dp-kicker">Engine documents</p>
     <div class="dp-cards">
       {docs.map((card) => (
-        <a class="dp-card dp-frame dp-rivets" href={card.href}>
+        <a class="dp-card dp-frame" href={card.href}>
           <span class="dp-card-title">{card.title}</span>
           <span class="dp-card-text">{card.text}</span>
         </a>

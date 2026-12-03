@@ -2,7 +2,7 @@
 tableOfContents: false
 ---
 
-import { Arrows, Fig, Pipeline } from '@/components/fig';
+import { Arrows, Fig } from '@/components/fig';
 import { Aside } from '@astrojs/starlight/components';
 
 <Arrows />
@@ -92,18 +92,6 @@ data at frame 500. After that, calls never touch the resolver again.
   </svg>
 </Fig>
 
-<Pipeline
-  label="RESOLVE THEN CALL"
-  caption="Name resolution happens once, at init; the call path afterwards is a cached pointer and one trampoline."
-  stages={[
-    { id: 'name', label: 'v1:world:spawn', hint: 'A string in the game binary — the only contract the two sides share.', zone: 'client' },
-    { id: 'resolver', label: 'resolver(name,len)', hint: 'install_engine hands the resolver from the init data to EngineApi::new.', zone: 'client' },
-    { id: 'table', label: 'MethodDB table', hint: 'A static HashMap of name → fn pointer, built from inventory at engine compile time.', zone: 'shared' },
-    { id: 'cache', label: 'cached pointer', hint: 'The pointer lands in the matching *Api struct field once; calls never re-resolve.', zone: 'client' },
-    { id: 'call', label: 'host call', hint: 'The tramp derefs ctx and calls the bound Rust method with the converted arguments.', zone: 'server' },
-  ]}
-/>
-
 ## Host-side macros
 
 Three attribute macros generate the table entries. All of them exist only in the engine
@@ -140,8 +128,8 @@ first, converts the ABI arguments, and calls the Rust method:
 - callbacks arrive as `extern "C"` fn types with a `*mut c_void` user slot;
 - the return becomes an `i32` status (or the raw value for methods that return one).
 
-`inventory` collects the tramps at engine link time — there is no runtime registration step,
-and the table is immutable while the process runs.
+`inventory` collects the tramps at engine link time into a static name → fn-pointer table —
+there is no runtime registration step, and it is immutable while the process runs.
 
 ## `ctx` and the server facade
 
@@ -193,7 +181,9 @@ Every field's function pointers are resolved in `EngineApi::new` from the resolv
 init data. `deerpunk_engine_sdk::install_engine(data.ctx, data.resolver)` boxes and leaks the
 API and installs it as the process-wide `engine()` handle, so any code in the gamelib —
 hooks, prefab appliers, console callbacks — reaches it without threading `user_data` around.
-`raw_ctx()` exposes the raw `ctx` for methods no facade covers yet.
+`raw_ctx()` exposes the raw `ctx` for methods no facade covers yet. `v1:particles` is the one
+callable namespace without a facade module in `crates/engine-api/src/` — ohmyblock
+hand-resolves its names for that reason (see `ohmyblock/crates/shared-particles/src/lib.rs`).
 
 ## `GAMELIB_API_VERSION`
 
@@ -216,9 +206,9 @@ Everything that crosses the boundary is C ABI by construction:
 | Out-parameters | `&mut T` becomes `*mut T`; a null out-pointer makes the method return `-1`. |
 | Callbacks | `extern "C"` fn types (`CmdCallback`, `UmHookFn`, …) plus a `*mut c_void` user slot the host passes through verbatim. |
 | Return values | `i32` status where `0` is success and `-1` is failure; methods that return a handle return it raw (`u64`, `0` = invalid). |
-| Ownership | Each side owns its own memory. A pointer handed out by `world.get` points into the host's component storage and is valid for the call only; `v1:world:free_value` exists as the documented no-op companion. |
+| Ownership | Each side owns its own memory. A pointer handed out by `world.get` points into the host's component storage and is valid for the call only. |
 
-The [API catalog](../../api.md) documents each method's exact signature.
+The [API catalog](./methoddb-api.mdx) documents each method's exact signature.
 
 ## Add a method and call it: worked example
 
@@ -279,23 +269,6 @@ matching facade in `crates/engine-api/src/<namespace>.rs` so games reach it as
 namespace does; the pattern is one `extern "C"` fn type, one resolve in `<Ns>Api::new`, one
 safe method.
 
-## Provable gaps in the catalog
-
-The [API catalog](../../api.md) lists every namespace the host registers — except one:
-
-- **`v1:particles` is missing from the catalog.** The host binds `spawn_burst` and
-  `set_world_collider` on `Host`
-  ([engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs)) and `emit` on the
-  server facade ([server_ctx.rs](../../../crates/engine-host/server_ctx.rs)), but no
-  `## v1:particles` section exists in `docs/api.md`.
-- **`v1:particles` also has no facade module** in `crates/engine-api/src/` — every other
-  callable namespace has one. ohmyblock hand-resolves the names for the same reason; see
-  `ohmyblock/crates/shared-particles/src/lib.rs` (`try_resolve(resolver,
-  "v1:particles:spawn_burst")`).
-
-Both gaps are findings of the codebase scouts and verifiable today; they are documentation
-omissions, not broken machinery.
-
 ## Where it lives in the source
 
 | What | File |
@@ -310,6 +283,6 @@ omissions, not broken machinery.
 
 ## Related pages
 
-- [API catalog](../../api.md) — every `v1:…` name with scope and purpose.
+- [API catalog](./methoddb-api.mdx) — every `v1:…` name with scope and purpose.
 - [Game library lifecycle](./lifecycle.mdx) — when the resolver reaches your code.
 - [Console commands and cvars from game code](./console-and-cvars.mdx) — the two namespaces you will call most.

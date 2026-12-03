@@ -149,7 +149,7 @@ The tile index stays per-fragment work: the shader maps a tiled UV into the tile
 
 ## Where the meshes come from
 
-`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; `mesh_compact.rs` has the push helpers for the 20-byte form (`push_compact_vertex`, and `push_compact_vertex_rgba` for overlay meshes). Unpacked `v1:mesh:create` / `create_with` are retired and always fail. `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
+`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; `mesh_compact.rs` has the push helpers for the 20-byte form (`push_compact_vertex`, and `push_compact_vertex_rgba` for overlay meshes). `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
 
 ## Per-draw data
 
@@ -163,7 +163,7 @@ The vertex layout describes only vertex bytes. Per-draw state arrives through gr
 | `face_geo_start` / `face_geo_count` | Index range of this geo in the shared buffer |
 | `layer_mask`, `flags` | Visibility layers; hidden/transparent/skinned bits |
 
-`mesh_view` (group 0 binding 2) carries `view_proj` and `camera_pos` for the whole pass; `mesh_mu_slot(slot)` merges both into the classic `MeshUniform` shape. Every mesh shader must read this through `@builtin(instance_index)` — see [Mesh draw slot](../../shaders/mesh_draw_slot.md).
+`mesh_view` (group 0 binding 2) carries `view_proj` and `camera_pos` for the whole pass; `mesh_mu_slot(slot)` merges both into the classic `MeshUniform` shape. Every mesh shader must read this through `@builtin(instance_index)` — the rules are in [Writing shaders](./shader-authoring.mdx#the-draw-slot-rules).
 
 ## Where it lives in the source
 

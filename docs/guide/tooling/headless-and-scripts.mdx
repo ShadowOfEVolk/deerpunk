@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside, Steps } from '@astrojs/starlight/components';
-import { Fig } from '@/components/fig';
 
 # Headless mode and scripts
 
@@ -14,47 +9,6 @@ Script mode needs a client build (`--features full` or `full-kira`); the flags a
 ## The offscreen path
 
 The window is created but never shown, and stepped frames render without touching the swapchain — which is why a headless frame works with the window hidden, minimized or behind a locked screen.
-
-<Fig label="OFFSCREEN PATH" caption="Stepped frames render on demand at a fixed dt of 1/60; the capture is a GPU readback, not a window screenshot.">
-  <svg class="dp-svg" viewBox="0 0 960 220" role="img" aria-label="Headless offscreen path: the DEERPUNK_HEADLESS environment variable hides the SDL window, the host loop stays paused with no frames of its own, frame.step or a script statement runs frame at dt one sixtieth, the renderer renders offscreen without touching the swapchain, and the readback returns a PNG">
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="24" y="64" width="168" height="64" />
-      <text class="dp-mono" x="108" y="90" text-anchor="middle">hidden window</text>
-      <text class="dp-dim" x="108" y="108" text-anchor="middle">SDL hidden flag</text>
-      <text class="dp-dim dp-zonetag" x="108" y="150" text-anchor="middle">client</text>
-    </g>
-    <g class="dp-zone--server">
-      <rect class="dp-box dp-box--zone" x="208" y="64" width="168" height="64" />
-      <text class="dp-mono" x="292" y="90" text-anchor="middle">loop paused</text>
-      <text class="dp-dim" x="292" y="108" text-anchor="middle">no own frames</text>
-      <text class="dp-dim dp-zonetag" x="292" y="150" text-anchor="middle">server</text>
-    </g>
-    <g class="dp-zone--shared">
-      <rect class="dp-box dp-box--zone" x="392" y="64" width="168" height="64" />
-      <text class="dp-mono" x="476" y="90" text-anchor="middle">frame(1/60)</text>
-      <text class="dp-dim" x="476" y="108" text-anchor="middle">on request only</text>
-      <text class="dp-dim dp-zonetag" x="476" y="150" text-anchor="middle">shared</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone dp-box--hot" x="576" y="64" width="168" height="64" />
-      <text class="dp-mono" x="660" y="90" text-anchor="middle">render offscreen</text>
-      <text class="dp-dim" x="660" y="108" text-anchor="middle">swapchain untouched</text>
-      <text class="dp-dim dp-zonetag" x="660" y="150" text-anchor="middle">gpu</text>
-    </g>
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone" x="760" y="64" width="168" height="64" />
-      <text class="dp-mono" x="844" y="90" text-anchor="middle">readback</text>
-      <text class="dp-dim" x="844" y="108" text-anchor="middle">PNG · MCP image</text>
-      <text class="dp-dim dp-zonetag" x="844" y="150" text-anchor="middle">gpu</text>
-    </g>
-
-    <line class="dp-arrow" x1="194" y1="96" x2="206" y2="96" />
-    <line class="dp-arrow dp-arrow--control" x1="378" y1="96" x2="390" y2="96" />
-    <line class="dp-arrow dp-arrow--control" x1="562" y1="96" x2="574" y2="96" />
-    <path class="dp-arrow dp-arrow--data dp-flow" d="M 744 96 H 758" />
-    <text class="dp-dim" x="480" y="188" text-anchor="middle">capture reuses the inspector frame.step readback path</text>
-  </svg>
-</Fig>
 
 `--headless` sets the environment variable `DEERPUNK_HEADLESS` before the engine boots; that variable — not the flag — is what the subsystems read, so exporting `DEERPUNK_HEADLESS=1` yourself has the same effect. The SDL window is created with the hidden flag (the GPU surface stays valid), and the host starts with the frame loop paused: iterations keep the sim-thread handshake and the inspector poll alive, but no frame runs. In plain `--headless` the pause never lifts on its own — frames advance only through the inspector's `frame.step`, as described in [Inspector and MCP](inspector-and-mcp.mdx).
 

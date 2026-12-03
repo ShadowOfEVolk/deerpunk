@@ -1,4 +1,4 @@
-import { Aside, Steps } from '@astrojs/starlight/components';
+import { Aside } from '@astrojs/starlight/components';
 
 # User messages
 
@@ -15,7 +15,7 @@ the server and the client must register in **the same order**. Sharing one regis
 function between both DLLs is the reliable way to guarantee that.
 
 ```rust
-// /Users/theevolk/dev/gamedev/ohmyblock, crates/shared-net/src/lib.rs
+// ohmyblock, crates/shared-net/src/lib.rs
 pub fn register_user_messages(api: &EngineApi) -> Result<(), String> {
     api.net.um_register(UM_WORLD_READY, 8)?;
     api.net.um_register(UM_CHUNK, -1)?;
@@ -43,22 +43,16 @@ or length-prefixed and validate on decode.
 
 ## Sending and hooking
 
-`v1:net:msg_send(dest, name, data)` resolves the name to its id and routes the packet.
-`dest` is GoldSrc-style: `0` broadcasts to every remote client (and, on a listen server,
-applies locally too); any positive value targets `dest - 1` as the player slot. The SDK
+`v1:net:msg_send(dest, name, data)` is a server-side call: it resolves the name to its id
+and routes the packet. `dest` is GoldSrc-style: `dest <= 0` broadcasts to every remote
+client (and, on a listen server, applies locally too); any positive value targets `dest - 1`
+as the player slot. The SDK
 wraps the two cases as `um_broadcast` and `um_send_slot`.
 
 On the client, `v1:net:msg_hook(name, callback)` installs the handler. The callback is an
 `extern "C" fn(name_ptr, name_len, data_ptr, data_len)` — the name is passed so one
 dispatcher can handle several messages. Hooking a name that was never registered registers
 it automatically; a message arriving with an unknown id is logged and dropped.
-
-<Steps>
-  1. Both DLLs call the shared `register_user_messages` during init.
-  2. The server gamelib sends with `um_send_slot` / `um_broadcast` (server scope).
-  3. The client gamelib hooks each name once, in `client_init`.
-  4. Arriving packets invoke the hook with the payload bytes.
-</Steps>
 
 ## A real example: chat in ohmyblock
 
@@ -150,5 +144,4 @@ and `encode_map_name` (u16-prefixed UTF-8). A gamelib can reuse the same shapes.
 
 - [Replication](replication.mdx) — where user messages sit in the packet stream, and the
   join hooks that fire around them.
-- [network.md](../../network.md) — the original document listing the MethodDB wrappers.
-- [api.md](../../api.md) — the full `v1:net` method table.
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the full `v1:net` method table.

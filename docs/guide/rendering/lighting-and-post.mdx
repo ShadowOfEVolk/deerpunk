@@ -1,24 +1,9 @@
-import { Aside } from '@astrojs/starlight/components';
-import { Pipeline } from '@/components/fig';
-
 # Light, tonemap and post FX
 
-The scene renders linear HDR; a single fullscreen chain turns it into a presentable
-frame: exposure and tonemap with god rays and FXAA, then an optional gamedir-defined
-LDR pass chain. This page covers the light data that feeds it, every stage of the
-chain, and the cvars and commands that drive it.
-
-<Pipeline
-  label="COLOR PIPELINE"
-  caption="Scene math stays linear; gamma is encoded once, by the swapchain format."
-  stages={[
-    { id: 'hdr', label: 'HDR scene', hint: 'Meshes, sky, sprites, particles and HUD render into one Rgba16Float target.', zone: 'gpu' },
-    { id: 'tonemap', label: 'tonemap_ui', hint: 'Exposure, tonemap curve, god rays, FXAA — into the LDR intermediate or straight to the surface.', zone: 'gpu' },
-    { id: 'chain', label: 'post_fx chain', hint: 'Fullscreen WGSL passes from gamedir/shaders/post_fx/chain.toml, ping-ponging two Rgba16Float targets.', zone: 'gpu' },
-    { id: 'capture', label: 'Capture', hint: 'The screenshot copy is recorded here: post-processed scene, no UI.', zone: 'gpu' },
-    { id: 'ui', label: 'UI composite', hint: 'RmlUi draws crisp on top of the post-processed scene.', zone: 'client' },
-  ]}
-/>
+The scene renders linear HDR into one `Rgba16Float` target; a single fullscreen chain
+turns it into a presentable frame: exposure and tonemap with god rays and FXAA, then an
+optional gamedir-defined LDR pass chain. This page covers the light data that feeds it,
+every stage of the chain, and the cvars and commands that drive it.
 
 ## Lights in extract
 
@@ -93,12 +78,6 @@ The parser handles only this tiny documented TOML subset — a missing manifest 
 designed no-chain state (tonemap straight to surface), while a malformed one is a
 visible error, not a silent skip.
 
-<Aside type="note">
-The ohmyblock gamedir ships its 15-pass VHS.V9 port as `chain.toml.disabled` — a WIP
-rename, so the game currently renders with tonemap only. Rename it to `chain.toml` to
-see the tape look.
-</Aside>
-
 ## Sky and clouds
 
 The `sky` pass is one fullscreen feature drawing into HDR before the mesh passes. The
@@ -123,21 +102,6 @@ There is also `v1:renderer:capture_request` for gamelib-driven captures, and a
 post-UI variant (`capture_request_after_ui`) used where the composite should include
 the interface.
 
-## Full cvar table
-
-| Cvar | Default | Effect |
-|------|---------|--------|
-| `r_exposure` | `1` | Exposure multiplier; `-1` = auto |
-| `r_tonemap` | `-1` | Curve: passthrough / ACES / Reinhard / Hable |
-| `r_godrays` | `1` | Screen-space sun shafts in the tonemap pass |
-| `r_godray_intensity` / `_decay` / `_density` | `0.58` / `0.94` / `0.92` | Shaft brightness, per-sample decay, step toward the sun |
-| `r_aa` | `1` | FXAA in the tonemap pass |
-| `r_sky_turbidity` / `r_sky_albedo` | `3.0` / `0.25` | Hosek-Wilkie atmosphere |
-| `r_cloud_mode` / `_scale` / `_speed` | `0` / `1` / `0.04` | Cloud look and wind |
-| `r_drawsky` / `r_drawclouds` | `1` / `1` | Skip the sky or cloud layer |
-| `r_fullbright` | `0` | Albedo only, no mesh lighting |
-| `r_bloom`, `r_grain` | `1`, `1` | Legacy toggles; see the note above |
-
 The shader-side bind layout and the material format are content topics — see the links
 below.
 
@@ -152,6 +116,6 @@ below.
 
 ## Related pages
 
-- [The frame on the GPU](/guide/rendering/frame-pipeline/) — where tonemap and post_fx sit in the graph.
+- [The frame on the GPU](frame-pipeline.mdx) — where tonemap and post_fx sit in the graph.
 - Materials and shaders: [Materials](../materials/materials.mdx) and [Shader authoring](../materials/shader-authoring.mdx).
-- Console reference: [tooling/console-reference](/guide/tooling/console-reference/).
+- Console reference: [tooling/console-reference](../tooling/console-reference.mdx).

@@ -267,7 +267,7 @@ starlight-toc a[aria-current='true'] {
 .sl-markdown-content :is(th, td):not(:where(.not-content *)) {
 	border: 0;
 	border-bottom: 1px dashed var(--dp-border);
-	padding-block: 0.5rem;
+	padding: 0.6rem 0.9rem;
 }
 
 .sl-markdown-content th:not(:where(.not-content *)) {
@@ -472,29 +472,6 @@ site-search .dialog-frame {
 	clip-path: var(--dp-clip);
 }
 
-/* Small square rivets in the four corners of a panel. */
-.dp-rivets {
-	position: relative;
-}
-
-.dp-rivets::after {
-	content: '';
-	position: absolute;
-	inset: 0;
-	pointer-events: none;
-	background-image: linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
-		linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
-		linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
-		linear-gradient(var(--dp-border-strong), var(--dp-border-strong));
-	background-size: 3px 3px;
-	background-repeat: no-repeat;
-	background-position:
-		top 0.5rem left 0.5rem,
-		top 0.5rem right 0.5rem,
-		bottom 0.5rem left 0.5rem,
-		bottom 0.5rem right 0.5rem;
-}
-
 /* Faint noise overlay. Never behind running body text. */
 .dp-grain {
 	position: relative;
@@ -538,6 +515,13 @@ site-search .dialog-frame {
 	position: relative;
 	overflow: hidden;
 	pointer-events: none;
+	/* Flakes fade out towards the edges instead of being cut off by the box. */
+	--dp-snow-mask-x: linear-gradient(to right, transparent, #000 8%, #000 92%, transparent);
+	--dp-snow-mask-y: linear-gradient(to bottom, transparent, #000 8%, #000 90%, transparent);
+	-webkit-mask-image: var(--dp-snow-mask-x), var(--dp-snow-mask-y);
+	-webkit-mask-composite: source-in;
+	mask-image: var(--dp-snow-mask-x), var(--dp-snow-mask-y);
+	mask-composite: intersect;
 }
 
 .dp-snow::before,
@@ -551,7 +535,7 @@ site-search .dialog-frame {
 }
 
 .dp-snow::before {
-	background: color-mix(in srgb, var(--dp-ice-bright) 45%, transparent);
+	background: color-mix(in srgb, var(--dp-snow) 45%, transparent);
 	box-shadow:
 		664px 222px, 664px 542px, 664px 862px, 312px 214px, 312px 534px, 312px 854px, 816px 35px,
 		816px 355px, 816px 675px, 816px 995px, 104px 123px, 104px 443px, 104px 763px, 104px 1083px,
@@ -564,7 +548,7 @@ site-search .dialog-frame {
 }
 
 .dp-snow::after {
-	background: var(--dp-ice-bright);
+	background: var(--dp-snow);
 	animation: dp-snow-near 6.5s steps(40, end) infinite;
 	box-shadow:
 		1200px 60px, 1200px 460px, 1200px 860px, 816px 292px, 816px 692px, 816px 1092px, 104px 157px,
@@ -628,9 +612,10 @@ body:has(.dp-landing) .content-panel + .content-panel {
 	inset: 0;
 	z-index: -1;
 	pointer-events: none;
+	/* Both washes end inside the hero box; a wash that reached the edge would be cut off. */
 	background:
-		radial-gradient(60% 55% at 18% 30%, var(--dp-ice-dim), transparent 70%),
-		radial-gradient(45% 45% at 85% 70%, var(--dp-rust-dim), transparent 70%);
+		radial-gradient(25% 42% at 18% 30%, var(--dp-ice-dim), transparent 70%),
+		radial-gradient(20% 42% at 85% 70%, var(--dp-rust-dim), transparent 70%);
 }
 
 .sl-markdown-content .dp-hero-text {
@@ -713,6 +698,14 @@ body:has(.dp-landing) .content-panel + .content-panel {
 	display: block;
 	width: 100%;
 	height: auto;
+	/* The artwork is a square with a background of its own; feathered edges let it melt into
+	   the page instead of ending on a hard line. */
+	--dp-feather-x: linear-gradient(to right, transparent, #000 16%, #000 84%, transparent);
+	--dp-feather-y: linear-gradient(to bottom, transparent, #000 16%, #000 84%, transparent);
+	-webkit-mask-image: var(--dp-feather-x), var(--dp-feather-y);
+	-webkit-mask-composite: source-in;
+	mask-image: var(--dp-feather-x), var(--dp-feather-y);
+	mask-composite: intersect;
 }
 
 /* Snow falls over the artwork and behind the text; the hero box clips it. */
@@ -853,6 +846,15 @@ body:has(.dp-landing) .content-panel + .content-panel {
 
 .sl-markdown-content .dp-404-text {
 	color: var(--dp-text-muted);
+}
+
+/*
+ * Starlight's flow rule spaces two element siblings. A block nested in a list item or a
+ * blockquote follows the item's inline text instead, so it gets no gap from that rule and
+ * starts right under the line that introduces it. The same gap is restored here.
+ */
+.sl-markdown-content :is(li, blockquote) > :where(.expressive-code, pre, table, blockquote, hr, figure, .starlight-aside, .sl-link-card, .sl-card) {
+	margin-block: var(--sl-content-gap-y);
 }
 
 /*

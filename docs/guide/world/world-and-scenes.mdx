@@ -64,7 +64,7 @@ map entities become entities, and how a transform reaches the renderer.
   </svg>
 </Fig>
 
-The host loop that drives both halves is documented in [Architecture](../../architecture.md);
+The host loop that drives both halves is documented in [Architecture](../intro/architecture.mdx);
 this page stays inside the worlds. The server world lives in `ServerEngine` on the sim thread,
 the client world in `ClientEngine` on the main thread. They are the same type —
 `deerpunk_engine_world::World` — but nothing is shared between them: the client only ever
@@ -212,8 +212,8 @@ graph is on [The frame on the GPU](../rendering/frame-pipeline.mdx).
 
 ## Related pages
 
-- [Architecture](../../architecture.md) — the frame loop and crate map that drive both worlds.
+- [Architecture](../intro/architecture.mdx) — the frame loop and crate map that drive both worlds.
 - [Components and systems](../gamelib/components-and-systems.mdx) — the gamelib-side API for the same machinery.
 - [Physics](./physics.mdx) — the step that runs after every `world.simulate`.
 - [Replication](../networking/replication.mdx) — how the client mirror gets filled.
-- [MethodDB API reference](../../api.md) — the `v1:world:*` signatures.
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the `v1:world:*` signatures.

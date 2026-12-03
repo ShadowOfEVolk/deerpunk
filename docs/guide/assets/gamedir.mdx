@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside } from '@astrojs/starlight/components';
-import { Fig } from '@/components/fig';
 
 # The gamedir
 
@@ -29,98 +24,26 @@ The gamedir is also the working directory of the process. Screenshots, crash dum
 
 ## Anatomy of a gamedir
 
-<Fig label="GAMEDIR ANATOMY" caption="Real layout of the ohmyblock gamedir, grouped by who reads each part. The engine auto-scans only the files in the steel and ice panels; everything under datapacks/ beyond sound banks is game code's job.">
-  <svg class="dp-svg" viewBox="0 0 960 640" role="img" aria-label="The gamedir tree grouped into six panels: identity, runtime state, game code, shared content, render content and datapacks">
-    {/* root */}
-    <rect x="20" y="18" width="200" height="34" rx="0" class="dp-box dp-box--hot" />
-    <text x="120" y="40" text-anchor="middle" class="dp-mono">gamedir/</text>
+```text
+gamedir/
+  gameinfo.txt                      host reads: title, icon
+  gamedir.rc                        host reads: startup commands, named after the folder
+  game.ico                          window icon
+  configs/                          engine writes video.cfg and config.cfg at shutdown; autoexec.cfg is user script
+  logs/  screenshots/               engine writes: runtime state
+  netcode.key                       engine writes: server auth
+  dlls/server/  dlls/client/        the two game cdylibs, loaded by CLI/env or name search
+  maps/  prefabs/  entities/        server reads: game formats — the engine only supplies the spawn path
+  datapacks/<pack>/                 game code loads; the engine scans only sound_banks/ and sound_events/
+  sound/                            optional FMOD bank files, read when the FMOD backend is configured
+  shaders/  materials/  textures/   client reads: WGSL, .mat.json, images — hot reload via reload_shaders
+  shaders/post_fx/                  client reads: chain.toml, fullscreen passes
+  ui/widgets/  ui/styles/           RmlUi: widgets, styles
+  ui/scripts/  ui/fonts/            Luau scripts, fonts
+  particles/                        engine reads particles/*.json directly under the gamedir
+```
 
-    {/* row 1: identity (steel) + runtime state (steel) */}
-    <g class="dp-zone--shared">
-      <rect x="20" y="90" width="285" height="130" class="dp-box dp-box--zone" />
-      <text x="34" y="112" class="dp-zonetag">Identity — host reads</text>
-      <text x="34" y="138" class="dp-mono">gameinfo.txt</text>
-      <text x="252" y="138" class="dp-dim">title, icon</text>
-      <text x="34" y="162" class="dp-mono">gamedir.rc</text>
-      <text x="252" y="162" class="dp-dim">startup cmds</text>
-      <text x="34" y="186" class="dp-mono">game.ico</text>
-      <text x="252" y="186" class="dp-dim">window icon</text>
-      <text x="34" y="210" class="dp-dim">name of this folder names the rc file</text>
-
-      <rect x="338" y="90" width="285" height="130" class="dp-box dp-box--zone" />
-      <text x="352" y="112" class="dp-zonetag">Runtime state — engine writes</text>
-      <text x="352" y="138" class="dp-mono">{'configs/*.cfg'}</text>
-      <text x="570" y="138" class="dp-dim">cvars, binds</text>
-      <text x="352" y="162" class="dp-mono">logs/  screenshots/</text>
-      <text x="352" y="186" class="dp-mono">netcode.key</text>
-      <text x="570" y="186" class="dp-dim">server auth</text>
-      <text x="352" y="210" class="dp-dim">crash dumps land in the gamedir root</text>
-    </g>
-
-    {/* row 1 right: game code */}
-    <g class="dp-zone--server">
-      <rect x="656" y="90" width="284" height="130" class="dp-box dp-box--zone" />
-      <text x="670" y="112" class="dp-zonetag">Game code — gamelibs</text>
-      <text x="670" y="138" class="dp-mono">{'dlls/server/*.dll'}</text>
-      <text x="670" y="162" class="dp-mono">{'dlls/client/*.dll'}</text>
-      <text x="670" y="186" class="dp-dim">two cdylibs per game</text>
-      <text x="670" y="210" class="dp-dim">loaded by CLI/env or name search</text>
-    </g>
-
-    {/* row 2: shared content (bone) + render content (ice) */}
-    <g class="dp-zone--server">
-      <rect x="20" y="254" width="285" height="212" class="dp-box dp-box--zone" />
-      <text x="34" y="276" class="dp-zonetag">Simulation — server reads</text>
-      <text x="34" y="302" class="dp-mono">maps/</text>
-      <text x="150" y="302" class="dp-dim">level.json, regions/</text>
-      <text x="34" y="326" class="dp-mono">prefabs/</text>
-      <text x="150" y="326" class="dp-dim">{'*.prefab JSON'}</text>
-      <text x="34" y="350" class="dp-mono">entities/</text>
-      <text x="150" y="350" class="dp-dim">game skins</text>
-      <text x="34" y="374" class="dp-dim">map saves and prefabs are game formats</text>
-      <text x="34" y="394" class="dp-dim">the engine only supplies the spawn path</text>
-      <text x="34" y="414" class="dp-dim">and the prefab JSON appliers</text>
-      <text x="34" y="442" class="dp-mono">datapacks/&lt;pack&gt;/</text>
-      <text x="34" y="462" class="dp-dim">blocks, biomes, items, generation</text>
-    </g>
-
-    <g class="dp-zone--client">
-      <rect x="338" y="254" width="285" height="212" class="dp-box dp-box--zone" />
-      <text x="352" y="276" class="dp-zonetag">Render — client reads</text>
-      <text x="352" y="302" class="dp-mono">{'shaders/*.wgsl'}</text>
-      <text x="352" y="326" class="dp-mono">shaders/inc/</text>
-      <text x="352" y="350" class="dp-mono">{'materials/*.mat.json'}</text>
-      <text x="352" y="374" class="dp-mono">textures/</text>
-      <text x="352" y="398" class="dp-mono">shaders/post_fx/</text>
-      <text x="352" y="422" class="dp-dim">chain.toml, fullscreen passes</text>
-      <text x="352" y="446" class="dp-dim">hot reload: reload_shaders</text>
-    </g>
-
-    {/* row 2 right: ui + particles */}
-    <g class="dp-zone--client">
-      <rect x="656" y="254" width="284" height="130" class="dp-box dp-box--zone" />
-      <text x="670" y="276" class="dp-zonetag">UI — RmlUi</text>
-      <text x="670" y="302" class="dp-mono">{'ui/widgets/*.rml'}</text>
-      <text x="670" y="326" class="dp-mono">{'ui/styles/*.rcss'}</text>
-      <text x="670" y="350" class="dp-mono">{'ui/scripts/*.lua'}</text>
-      <text x="670" y="374" class="dp-mono">{'ui/fonts/*.ttf'}</text>
-    </g>
-
-    {/* row 3: datapacks (wide) */}
-    <g class="dp-zone--shared">
-      <rect x="20" y="500" width="920" height="118" class="dp-box dp-box--zone" />
-      <text x="34" y="522" class="dp-zonetag">Datapacks — game defines, one engine hook</text>
-      <text x="34" y="548" class="dp-mono">datapacks/&lt;pack&gt;/pack.toml</text>
-      <text x="400" y="548" class="dp-dim">name, version, priority (game-side ordering)</text>
-      <text x="34" y="572" class="dp-mono">sound_banks/  sound_events/</text>
-      <text x="400" y="572" class="dp-dim">the only datapack dirs the engine scans (Kira audio)</text>
-      <text x="34" y="596" class="dp-mono">blocks/ biomes/ items/ generation/ structures/ models/ textures/</text>
-      <text x="760" y="596" class="dp-dim">game-defined</text>
-    </g>
-  </svg>
-</Fig>
-
-The panels above are a map of responsibility, not of obligation: nothing stops a game from reading `materials/` on the server or putting prefabs anywhere else — the paths below are the ones the engine itself opens.
+This grouping is a map of responsibility, not of obligation: nothing stops a game from reading `materials/` on the server or putting prefabs anywhere else — the tree lists the paths the engine itself opens.
 
 ## `gameinfo.txt`
 
@@ -182,7 +105,7 @@ The engine owns the exec order at startup (through the rc file or its fallback) 
 | `sounds/`, `music/` | Ogg files referenced by the sound events. |
 | `sound_banks/`, `sound_events/` | **Engine-read**: event name → clip list, volume, pitch range, parameter ramps, `loop`, `stream`. |
 
-The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. Blocks, biomes, items and generation are loaded by the game's own datapack code (`ohmyblock_shared_datapack::load_all`) during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
+The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. The FMOD backend, when configured instead of Kira, reads its banks from `sound/` under the gamedir. Blocks, biomes, items and generation are loaded by the game's own datapack code (`ohmyblock_shared_datapack::load_all`) during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
 
 <Aside type="caution">
 If a datapack folder contains no `pack.toml`, ohmyblock skips it with a warning; the engine's audio walk, in contrast, reads every JSON under `sound_banks/` and `sound_events/` regardless of manifests. A JSON file placed in the wrong subfolder is silently ignored by one and hard-parsed by the other.
@@ -209,8 +132,7 @@ The full set of schemes and the loader behind each one is the subject of [Resour
 - `../../../crates/engine-host/config_io.rs` — the three cfg files, exec and write-back.
 - `../../../crates/engine-client-kira/lib.rs` — the datapack sound-event walk.
 
-## Related
-
+## Related pages
 - [Resources and loaders](./resource-pipeline.mdx) — what happens after a path is resolved.
 - [Prefabs and maps](./prefabs-and-maps.mdx) — the `prefabs/` JSON format.
 - [Audio](../audio/audio.mdx) — sound banks and events in detail.

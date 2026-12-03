@@ -33,7 +33,7 @@ function pathInside(root, target) {
  * Rewrite the site-only link forms the engine docs use so they resolve on the built site.
  * The Markdown sources keep their relative form and stay usable outside the site.
  *
- * - Docs cross-links (`api.md`, `ARCHITECTURE.md`, `../networking/replication.mdx`) become
+ * - Docs cross-links (`./methoddb.mdx`, `../networking/replication.mdx`) become
  *   links to the built pages under `options.base`, slugged the same way Astro slugs content
  *   file names.
  * - Source links that leave the docs folder (`../../crates/...`) become GitHub blob links to

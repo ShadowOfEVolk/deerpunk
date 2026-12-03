@@ -1,5 +1,4 @@
 import { Aside, Steps } from '@astrojs/starlight/components';
-import { Sequence } from '@/components/fig';
 
 # Prediction and interpolation
 
@@ -14,22 +13,9 @@ the snapshot-interpolation sampler and the timing cvars that tune both.
 Input never reaches the server raw: the client packs it into a fixed 64-byte `UserCmd`,
 the server buffers the latest one per player and applies it inside its own tick, and every
 tick that applied something is acknowledged. The authoritative result comes back through
-replication, so the round trip looks like this:
-
-<Sequence
-  label="CMD ROUND TRIP"
-  caption="Commands are throttled to cl_cmdrate; the server acks the highest sequence applied each tick."
-  actors={[
-    { id: 'cl', label: 'Client', zone: 'client' },
-    { id: 'sv', label: 'Server', zone: 'server' },
-  ]}
-  messages={[
-    { from: 'cl', to: 'sv', label: 'UserCmd seq 42', kind: 'data' },
-    { from: 'cl', to: 'sv', label: 'UserCmd seq 43', kind: 'data' },
-    { from: 'sv', to: 'cl', label: 'UserCmdAck ack 42', kind: 'data' },
-    { from: 'sv', to: 'cl', label: 'StreamUpdate pawn feet', kind: 'data' },
-  ]}
-/>
+replication. The fixed shape is also the server's anti-cheat headroom: everything it accepts
+about a player's input is validated against the command blob (see
+[movement claims](#prediction-and-movement-claims)).
 
 The pawn's replicated transform position is special: while prediction is on, the client
 does *not* write it into the pawn's transform — it is captured as `server_feet`, and the
@@ -91,7 +77,7 @@ The gamelib reads the slot's cmd through `v1:players:get_usercmd` into a 64-byte
 and decodes it itself:
 
 ```rust
-// /Users/theevolk/dev/gamedev/ohmyblock, crates/server/src/lib.rs
+// ohmyblock, crates/server/src/lib.rs
 fn read_usercmd(api: &EngineApi, slot: u32) -> UserCmd {
     let mut buf = [0u8; USERCMD_SIZE];
     if api.net.get_usercmd(slot, &mut buf).is_ok() {

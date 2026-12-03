@@ -1,5 +1,4 @@
 import { Aside } from '@astrojs/starlight/components';
-import { Pipeline } from '@/components/fig';
 
 # Particles
 
@@ -8,18 +7,6 @@ no ECS mesh entities, no per-effect materials. The engine simulates and draws; t
 decides when and where something bursts, and what tint it carries. This page explains the
 effect model, the tick that drives it, the renderer limits, and the split of work between
 engine and game.
-
-<Pipeline
-  label="PARTICLE FRAME"
-  caption="The client particle tick runs inside render extract, so a burst spawned this frame is drawn this frame."
-  stages={[
-    { id: 'trigger', label: 'trigger', hint: 'Bursts queue from v1:particles:spawn_burst or the server emit; stream emitters accumulate on ParticleEmitter components.', zone: 'client' },
-    { id: 'spawn', label: 'spawn', hint: 'The next tick drains queues into the shared pool: cone sampling, payload overrides, per-effect quota.', zone: 'client' },
-    { id: 'simulate', label: 'simulate', hint: 'integrate(dt) advances every live particle once — affectors, then the collide_world segment test.', zone: 'client' },
-    { id: 'pack', label: 'pack', hint: 'pack_into writes 40-byte instances grouped into contiguous per-texture ranges.', zone: 'client' },
-    { id: 'draw', label: 'draw', hint: 'The renderer uploads dirty instance spans and draws one instanced billboard pass per texture.', zone: 'gpu' },
-  ]}
-/>
 
 ## The model
 
@@ -131,8 +118,8 @@ carries, and those upload the same way.
 
 ## The MethodDB namespace
 
-The code registers `v1:particles`, but the [MethodDB reference](../../api.md) does not list it
-yet:
+The code registers `v1:particles` with three methods, also listed in the
+[MethodDB API reference](../gamelib/methoddb-api.mdx):
 
 | Method | Context | Purpose |
 |---|---|---|
@@ -164,4 +151,4 @@ fields behind presence bits, so a server-emitted burst survives the trip verbati
 - [Textures](../materials/textures.mdx) — how sprite textures upload and pool.
 - [The frame on the GPU](../rendering/frame-pipeline.mdx) — where the particle tick sits inside extract.
 - [Replication](../networking/replication.mdx) — the `emit_particles` packet on the wire.
-- [MethodDB API reference](../../api.md) — everything *except* `v1:particles` (see above).
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the `v1:particles` signatures and every other namespace.

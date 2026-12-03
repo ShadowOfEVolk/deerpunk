@@ -1,87 +1,9 @@
----
-tableOfContents: false
----
-
-import { Aside, LinkCard } from '@astrojs/starlight/components';
-import { Fig } from '@/components/fig';
-
 # The GPU scene
 
 Everything the mesh pass draws — statics, skinned meshes, terrain splats — lives in one
 persistent `GpuScene` of slots, not in per-frame draw lists. This page explains the slot
 model, the two storage buffers behind it, and what a game must do to keep its geometry
 drawn: keep the slot alive and remesh it when its content changes.
-
-<Fig label="GPU SCENE" caption="Writers touch the CPU mirror; only dirty rows reach the GPU; the cull turns geos into indirect commands.">
-  <svg class="dp-svg" viewBox="0 0 960 430" role="img" aria-label="Scene slots flow from ECS and the gamelib through the GpuScene mirror into scene_meta, scene_geo, the cull arena and batch groups">
-    <g class="dp-zone--client">
-      <rect class="dp-box" x="20" y="46" width="220" height="110" />
-      <text class="dp-label" x="30" y="34">CLIENT ECS</text>
-      <text class="dp-mono" x="30" y="70">Mesh3D</text>
-      <text class="dp-mono" x="30" y="88">SkinnedMesh3D</text>
-      <text class="dp-mono" x="30" y="106">TerrainSplatMaterial</text>
-      <text class="dp-dim" x="30" y="132">SceneSync diffs per entity,</text>
-      <text class="dp-dim" x="30" y="148">hidden keeps its slot</text>
-
-      <rect class="dp-box" x="20" y="270" width="220" height="96" />
-      <text class="dp-label" x="30" y="258">GAMELIB</text>
-      <text class="dp-mono" x="30" y="294">v1:scene:insert</text>
-      <text class="dp-mono" x="30" y="312">update_aux · update_material</text>
-      <text class="dp-mono" x="30" y="330">set_hidden · remove · epoch</text>
-      <text class="dp-dim" x="30" y="352">voxel chunks, bulk geometry</text>
-    </g>
-
-    <g class="dp-zone--shared">
-      <rect class="dp-box" x="300" y="120" width="210" height="190" />
-      <text class="dp-label" x="310" y="108">CPU MIRROR — GPU SCENE</text>
-      <text class="dp-mono" x="310" y="150">slots: SceneMetaGpu rows</text>
-      <text class="dp-mono" x="310" y="168">geos: SceneGeoGpu ranges</text>
-      <text class="dp-dim" x="310" y="196">stable slot ids, free list</text>
-      <text class="dp-dim" x="310" y="214">epoch bumps on any change</text>
-      <text class="dp-dim" x="310" y="240">DirtyRanges: touching rows</text>
-      <text class="dp-dim" x="310" y="256">coalesce into one upload</text>
-    </g>
-
-    <path class="dp-arrow dp-arrow--data" d="M240 120 V 190 H 296" />
-    <text class="dp-dim" x="246" y="160">upsert / rewrite row</text>
-    <path class="dp-arrow dp-arrow--data" d="M240 318 H 262 V 250 H 296" />
-    <text class="dp-dim" x="246" y="330">SceneSubmit, no copies</text>
-
-    <g class="dp-zone--gpu">
-      <rect class="dp-box dp-box--zone" x="570" y="60" width="180" height="88" />
-      <text class="dp-label" x="580" y="48">scene_meta SSBO</text>
-      <text class="dp-dim" x="580" y="86">128 B / slot: model, bounds,</text>
-      <text class="dp-dim" x="580" y="102">material, layer, flags</text>
-      <text class="dp-dim" x="580" y="126">mesh_uniform_slots[slot]</text>
-
-      <rect class="dp-box dp-box--zone" x="570" y="180" width="180" height="88" />
-      <text class="dp-label" x="580" y="168">scene_geo SSBO</text>
-      <text class="dp-dim" x="580" y="206">32 B / face bin: index range,</text>
-      <text class="dp-dim" x="580" y="222">buffer, batch_key, face, slot</text>
-      <text class="dp-dim" x="580" y="246">first_instance = slot</text>
-
-      <rect class="dp-box dp-box--zone" x="810" y="60" width="130" height="88" />
-      <text class="dp-label" x="820" y="48">cull dispatch</text>
-      <text class="dp-dim" x="820" y="86">reads both arrays,</text>
-      <text class="dp-dim" x="820" y="102">writes the arena</text>
-
-      <rect class="dp-box dp-box--zone dp-box--hot" x="810" y="180" width="130" height="88" />
-      <text class="dp-label" x="820" y="168">batch groups</text>
-      <text class="dp-dim" x="820" y="206">one multi_draw</text>
-      <text class="dp-dim" x="820" y="222">per (stream, shader,</text>
-      <text class="dp-dim" x="820" y="238">buffer, family)</text>
-
-      <path class="dp-arrow dp-arrow--data" d="M510 170 V 104 H 566" />
-      <path class="dp-arrow dp-arrow--data" d="M510 260 V 224 H 566" />
-      <text class="dp-dim" x="516" y="150">sync_gpu: dirty rows only</text>
-      <path class="dp-arrow dp-arrow--data" d="M750 104 H 806" />
-      <path class="dp-arrow dp-arrow--data" d="M750 224 H 806" />
-    </g>
-
-    <text class="dp-dim" x="300" y="392">Slots live as long as their object. A frame where nothing moved uploads nothing,</text>
-    <text class="dp-dim" x="300" y="410">and map change bumps the epoch so stale cached slot ids die.</text>
-  </svg>
-</Fig>
 
 ## Slots: the unit of scene data
 
@@ -114,8 +36,9 @@ index range (face bin) of its mesh. A geo is 32 bytes: pool-absolute index range
 GPU slab (`buffer_id`), the shader it batches under (`batch_key`), a cardinal face
 `0..6`, the owning slot, and the command index the plan assigned most recently. A
 gamelib submit carries up to 64 bins (`SCENE_SUBMIT_MAX_BINS`); a voxel chunk typically
-partitions into six, one per cardinal face, which is what lets the cull drop whole
-chunk faces (see [Culling](/guide/rendering/culling/)).
+partitions into six, one per cardinal face. The cull dispatch reads both arrays and
+writes the surviving geos into the camera's indirect command arena, which is what lets
+it drop whole chunk faces (see [Culling](culling.mdx)).
 
 Geos start **unresolved**: the slot references a registry mesh by `MeshHandle`, and the
 renderer fills the GPU ranges on the first `upload_prep` where that mesh is resident.
@@ -180,11 +103,6 @@ Slots reference meshes; meshes reach the GPU through the pool and allocators
   allocator's slab. `v1:mesh:mark_dirty` / `update_packed` bump `gpu_revision`, and the
   next extract re-uploads and re-resolves.
 
-<Aside type="note">
-`v1:mesh:create` and `create_with` (unpacked float arrays) are retired: they report
-failure. The packed path is the only mesh upload.
-</Aside>
-
 ## What a game must do
 
 1. **Create meshes packed** — `v1:mesh:create_packed` with vertex bytes matching the
@@ -205,13 +123,14 @@ failure. The packed path is the only mesh upload.
 
 - Storage and dirty tracking: [gpu_scene.rs](../../../crates/engine-renderer/src/gpu_scene.rs)
 - ECS diff: [scene_sync.rs](../../../crates/engine-client/scene_sync.rs)
+- Material resolve: [draw_material_resolve.rs](../../../crates/engine-client/draw_material_resolve.rs) — `DrawMaterial` → engine material ids
 - `v1:scene:*` and `v1:mesh:*` FFI: [engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs), [scene_submit.rs](../../../crates/engine-common/scene_submit.rs)
 - Upload prep: [prep.rs](../../../crates/engine-renderer/src/renderer/features/prep.rs)
 - Bone pool: [bone_buffer_pool.rs](../../../crates/engine-client/bone_buffer_pool.rs), [bone_gpu.rs](../../../crates/engine-renderer/src/bone_gpu.rs)
 
 ## Related pages
 
-- [Draw submission](/guide/rendering/draw-submission/) — how geos become batch groups and indirect commands.
-- [Culling](/guide/rendering/culling/) — how slots and face bins are tested per frame.
-- [Light, tonemap and post FX](/guide/rendering/lighting-and-post/) — what the per-slot material row feeds.
-- MethodDB namespaces: <LinkCard title="API" description="The v1:scene, v1:mesh and v1:bone_buffer signatures." href="/api/" />
+- [Draw submission](draw-submission.mdx) — how geos become batch groups and indirect commands.
+- [Culling](culling.mdx) — how slots and face bins are tested per frame.
+- [Light, tonemap and post FX](lighting-and-post.mdx) — what the per-slot material row feeds.
+- MethodDB namespaces: [API](../gamelib/methoddb-api.mdx) — the v1:scene, v1:mesh and v1:bone_buffer signatures.

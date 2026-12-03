@@ -1,5 +1,4 @@
-import { Aside, Steps } from '@astrojs/starlight/components';
-import { Pipeline } from '@/components/fig';
+import { Steps } from '@astrojs/starlight/components';
 
 # Extending the engine
 
@@ -7,18 +6,7 @@ Gamelibs talk to the engine through one contract: name-based MethodDB methods, r
 
 ## The MethodDB round trip
 
-A MethodDB method exists in two halves. The host side declares a Rust method and lets a proc macro generate the FFI trampoline; the gamelib side resolves the method by its `v1:*` name and calls it through a typed facade. Nothing else is shared: no shared structs beyond the FFI contract, no shared build.
-
-<Pipeline
-  label="ADD A METHOD"
-  caption="From a Rust method on a host system to a call inside a gamelib."
-  stages={[
-    { id: 'declare', label: 'Declare', hint: '#[methoddb::bind] on a method inside a #[methoddb::namespace] impl block.', zone: 'server' },
-    { id: 'tramp', label: 'Tramp + submit', hint: 'The macro emits an extern "C" wrapper and an inventory entry with the full name.', zone: 'shared' },
-    { id: 'resolve', label: 'Resolve by name', hint: 'At gamelib init, install_engine resolves v1:ns:name once into EngineApi.', zone: 'client' },
-    { id: 'call', label: 'Call', hint: 'The gamelib calls a typed facade method; the tramp derefs the ctx and runs the Rust body.', zone: 'client' },
-  ]}
-/>
+A MethodDB method exists in two halves. The host side declares a Rust method and lets a proc macro generate the FFI trampoline; the gamelib side resolves the method by its `v1:*` name once at gamelib init — `install_engine` resolves it into `EngineApi` — and calls it through a typed facade. Nothing else is shared: no shared structs beyond the FFI contract, no shared build.
 
 ### Declaring the method
 
@@ -39,7 +27,7 @@ This is the real `v1:profile` block from [`crates/engine-host/engine_methoddb.rs
 
 - `name = "v1:<ns>"` — the prefix of every generated method name.
 - `on_host` for `impl Host`, or `host_field = "cmd"` when the impl block belongs to a subsystem stored on `Host` (as `CmdSystem` does in [`crates/engine-host/cmd.rs`](../../../crates/engine-host/cmd.rs)).
-- `scope = ["server", "client"]` — which gamelib side may call it. The flags travel with the inventory entry and are surfaced in the inspector `methoddb` collection and the [API catalog](../../api.md); resolution itself is purely name-based, so the scope documents intent rather than enforcing it.
+- `scope = ["server", "client"]` — which gamelib side may call it. The flags travel with the inventory entry and are surfaced in the inspector `methoddb` collection and the [API catalog](../gamelib/methoddb-api.mdx); resolution itself is purely name-based, so the scope documents intent rather than enforcing it.
 - `ctx = "server"` — rare variant for methods that must run on the simulation thread: the tramp derefs the gamelib's `ServerThreadCtx` instead of `Host`, registers into the facade override table (`MethodDB::new_facade`), and is what `v1:world`/`v1:server` blocks in [`crates/engine-host/server_ctx.rs`](../../../crates/engine-host/server_ctx.rs) use.
 
 The macro maps a fixed set of ABI shapes between Rust and `extern "C"`: `&str` and `&[u8]` (pointer + length), integers and floats, `&mut f32` and other typed out-pointers, callback function pointers, and a handful of engine-specific `repr(C)` descriptors. Returns map to `i32`/`u64`/`f32`/`bool`, with plain `()` returning a `0` status. If a signature does not classify, the macro errors at compile time instead of generating a broken tramp.
@@ -56,15 +44,13 @@ register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:resources:register"))
 
 Add a field resolved from your name, a wrapper method with a Rust-friendly signature, and the method is consumable from any gamelib. Keep the FFI descriptor types (`repr(C)` structs a gamelib fills in) next to the facade that consumes them, as `ResourceLoaderDesc` does.
 
-### The export attribute and the scripts under `scripts/`
+### The export attribute
 
 `#[methoddb::export(name = "v1:ns:meth", scope = ["server"])]` does one part of the pipeline by hand: it registers an **already-written** `extern "C"` function into MethodDB via `inventory::submit!`, without a namespace impl block. The two paths coexist: `#[bind]` generates the tramp, `#[export]` adopts one.
 
-The scripts in [`scripts/`](../../../scripts) are hygiene tooling left over from migrating the old `inventory::submit!` blocks to attributes: `check_methoddb_export.py` lists `pub extern "C" fn`s missing an `#[export]` attribute, `sync_methoddb_exports.py` re-adds missing attributes by comparing against git HEAD, and `migrate_methoddb_export.py` was the one-shot rewriter for the original migration.
-
-<Aside kind="caution">
-All three scripts still point at `crates/host/engine_api`, a path that no longer exists — the API moved to `crates/engine-host/engine_api`, and no in-tree tramp currently uses `#[export]`. They are inert as shipped; fix the paths before relying on them, and prefer `#[bind]` for new host methods.
-</Aside>
+The hygiene scripts under [`scripts/`](../../../scripts) that list and sync `#[export]`
+attributes still target `crates/host/engine_api`, a path that no longer exists; fix the path
+in the script before relying on it.
 
 ## Adding a resource loader from a game
 
@@ -118,7 +104,6 @@ The [contributing rules](../../../AGENTS.md) bind every engine change. The ones 
 - [`crates/engine-host/engine_api/resources.rs`](../../../crates/engine-host/engine_api/resources.rs) — loader registration; [`callback_loader.rs`](../../../crates/engine-host/engine_api/callback_loader.rs) — the callback adapter
 - [`crates/engine-renderer/src/render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs) — pass list; [`renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) — dispatch
 - [`crates/engine-client/render_sync.rs`](../../../crates/engine-client/render_sync.rs) — cvar-to-renderer application
-- [`scripts/`](../../../scripts) — MethodDB hygiene scripts (stale paths, see the aside above)
 
 ## Related pages
 

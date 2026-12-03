@@ -1,9 +1,5 @@
 ---
-tableOfContents: false
----
-
 import { Aside } from '@astrojs/starlight/components';
-import { Arrows, Fig, Sequence } from '@/components/fig';
 
 # Creating a project
 
@@ -16,56 +12,27 @@ its run script follows the same shape.
 
 ## Anatomy of a game project
 
-<Arrows />
-<Fig label="PROJECT ANATOMY" caption="Game repo and content directory. The build installs the two cdylibs into the gamedir; the engine mounts the gamedir and loads the libraries from it.">
-  <svg class="dp-svg" viewBox="0 0 960 360" role="img" aria-label="A game project: a Cargo workspace with a server and a client cdylib crate next to a gamedir holding gameinfo.txt, the startup rc script, configs, shaders, UI files and the built libraries.">
-    <g>
-      <rect class="dp-box" x="40" y="40" width="430" height="280" />
-      <text class="dp-mono" x="56" y="64">game repo — cargo workspace</text>
-      <text class="dp-zonetag" x="454" y="64" text-anchor="end">RUST</text>
+A game project is a Cargo workspace with a gamedir inside it. The build copies the two
+libraries into the gamedir's `dlls/` folders, and the engine mounts the gamedir and loads the
+libraries from there:
 
-      <text class="dp-mono" x="56" y="94">mygame/</text>
-      <text class="dp-mono" x="76" y="120">Cargo.toml</text>
-      <text class="dp-dim" x="454" y="120" text-anchor="end">workspace: two cdylib crates</text>
-      <text class="dp-mono" x="76" y="146">crates/server/</text>
-      <text class="dp-dim" x="454" y="146" text-anchor="end">cdylib mygame_amd64</text>
-      <text class="dp-mono" x="76" y="172">crates/client/</text>
-      <text class="dp-dim" x="454" y="172" text-anchor="end">cdylib client_amd64</text>
-      <text class="dp-mono" x="76" y="198">crates/shared/</text>
-      <text class="dp-dim" x="454" y="198" text-anchor="end">types both libraries import</text>
-      <text class="dp-mono" x="76" y="224">deerpunk.toml</text>
-      <text class="dp-dim" x="454" y="224" text-anchor="end">Studio project file</text>
-      <text class="dp-mono" x="76" y="250">gamedir/</text>
-      <text class="dp-dim" x="454" y="250" text-anchor="end">content the engine mounts</text>
-    </g>
-
-    <g>
-      <rect class="dp-box" x="520" y="40" width="400" height="280" />
-      <text class="dp-mono" x="536" y="64">gamedir/</text>
-      <text class="dp-zonetag" x="904" y="64" text-anchor="end">CONTENT</text>
-
-      <text class="dp-mono" x="536" y="94">gameinfo.txt</text>
-      <text class="dp-dim" x="904" y="94" text-anchor="end">window title · icon</text>
-      <text class="dp-mono" x="536" y="120">gamedir.rc</text>
-      <text class="dp-dim" x="904" y="120" text-anchor="end">startup; name = folder name</text>
-      <text class="dp-mono" x="536" y="146">configs/</text>
-      <text class="dp-dim" x="904" y="146" text-anchor="end">config.cfg is engine-written</text>
-      <text class="dp-mono" x="536" y="172">shaders/</text>
-      <text class="dp-dim" x="904" y="172" text-anchor="end">SHADER_DIR; required set</text>
-      <text class="dp-mono" x="536" y="198">ui/ · fonts/</text>
-      <text class="dp-dim" x="904" y="198" text-anchor="end">RmlUi widgets, styles, fonts</text>
-      <text class="dp-mono" x="536" y="224">dlls/server/</text>
-      <text class="dp-dim" x="904" y="224" text-anchor="end">host loads the server dylib</text>
-      <text class="dp-mono" x="536" y="250">dlls/client/</text>
-      <text class="dp-dim" x="904" y="250" text-anchor="end">host loads the client dylib</text>
-      <text class="dp-mono" x="536" y="276">maps/ materials/ textures/</text>
-      <text class="dp-dim" x="904" y="276" text-anchor="end">your content</text>
-    </g>
-
-    <path class="dp-arrow" d="M 470 148 L 495 148 L 495 237 L 520 237" />
-    <text class="dp-dim" x="495" y="132" text-anchor="middle">build + copy</text>
-  </svg>
-</Fig>
+```text
+mygame/                         game repo, a cargo workspace
+  Cargo.toml                    workspace: two cdylib crates
+  crates/server/                cdylib mygame_amd64
+  crates/client/                cdylib client_amd64
+  crates/shared/                types both libraries import
+  deerpunk.toml                 Studio project file
+  gamedir/                      content the engine mounts
+    gameinfo.txt                window title, icon
+    gamedir.rc                  startup script, named after the folder
+    configs/                    config.cfg is engine-written
+    shaders/                    SHADER_DIR; the required set
+    ui/, fonts/                 RmlUi widgets, styles, fonts
+    dlls/server/                the host loads the server dylib from here
+    dlls/client/                the host loads the client dylib from here
+    maps/, materials/, textures/ your content
+```
 
 The workspace crates are yours to shape — most games factor shared simulation types into a
 `shared` crate both libraries import, as ohmyblock does with a dozen `shared-*` crates. The
@@ -206,37 +173,18 @@ Everything else is convention with teeth in specific places:
 
 ## Load order
 
-The sequence below is what happens between your terminal command and the first frame. Note
-that the client library initializes first even though the server thread is spawned earlier —
-the host loads it from `main`, then hands the server library path to the already-running
-simulation thread.
-
-<Sequence
-  label="GAMELIB LOAD ORDER"
-  caption="Startup, then the steady-state frame calls. Config exec and the inspector start once the server library reports in."
-  actors={[
-    { id: 'host', label: 'Host · main', zone: 'shared' },
-    { id: 'clg', label: 'Client gamelib', zone: 'client' },
-    { id: 'sim', label: 'Sim thread', zone: 'server' },
-    { id: 'svg', label: 'Server gamelib', zone: 'server' },
-  ]}
-  messages={[
-    { from: 'host', to: 'clg', label: 'load dylib · client_init', kind: 'control' },
-    { from: 'host', to: 'sim', label: 'load server DLL', kind: 'control' },
-    { from: 'sim', to: 'svg', label: 'server_init · resolver', kind: 'control' },
-    { from: 'sim', to: 'host', label: 'server DLL started', kind: 'control' },
-    { from: 'host', to: 'host', label: 'exec rc · inspector', kind: 'control' },
-    { from: 'host', to: 'clg', label: 'client_frame', kind: 'control' },
-    { from: 'sim', to: 'svg', label: 'server_frame (fixed tick)', kind: 'control' },
-  ]}
-/>
-
-After `server DLL started` arrives, the main thread executes your `{gamename}.rc` and opens
-the inspector WebSocket — which is why cvars your `server_init` registers are already
+Startup, from your terminal command to the first frame, runs in this order: the host loads
+the client library and calls `client_init` on the main thread — the client initializes
+first even though the server thread is spawned earlier — then hands the server library
+path to the already-running simulation thread, which calls `server_init` there. When the
+server DLL reports started, the main thread executes your `{gamename}.rc` and opens the
+inspector WebSocket — which is why cvars your `server_init` registers are already
 available to the rc script, and why tools should wait for the inspector port instead of
 polling earlier. The host also passes the resolver to `client_init` and `server_init` with
 the same version check: a library built against a different API generation fails at init,
-not somewhere random later.
+not somewhere random later. From then on the loop takes over: `server_frame` on the sim
+thread once per fixed tick and `client_frame` on the main thread once per frame — every
+hook is listed in [lifecycle](../gamelib/lifecycle.mdx).
 
 ## How the host finds the libraries
 

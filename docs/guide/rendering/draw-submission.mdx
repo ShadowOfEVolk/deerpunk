@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside } from '@astrojs/starlight/components';
-import { Fig, Pipeline } from '@/components/fig';
 
 # Draw submission
 
@@ -12,63 +7,12 @@ into batch groups, the GPU cull fills one indirect command arena per camera, and
 pass issues exactly one `multi_draw_indexed_indirect` per group. This page explains the
 plan, the arena, how binds are ordered, and what the counters mean.
 
-<Pipeline
-  label="SUBMISSION"
-  caption="Rebuilt only when the scene changes; every frame otherwise reuses the plan."
-  stages={[
-    { id: 'plan', label: 'Plan', hint: 'CommandGroups::build groups geos by (stream, shader, buffer, family) — only when the scene epoch moved.', zone: 'client' },
-    { id: 'sort', label: 'Sort', hint: 'The active transparent strategy assigns back-to-front command positions per camera.', zone: 'client' },
-    { id: 'cull', label: 'Cull', hint: 'cull_compute writes DrawIndexedIndirectArgs into the camera\'s arena; culled commands are zeroed.', zone: 'gpu' },
-    { id: 'bind', label: 'Bind', hint: 'Pipeline per (family, shader), buffers per slab, family group 0/1 — each changes as rarely as the key order allows.', zone: 'gpu' },
-    { id: 'draw', label: 'Multi-draw', hint: 'One multi_draw_indexed_indirect per group, straight from the arena.', zone: 'gpu' },
-  ]}
-/>
-
 ## The arena: one buffer of commands per camera
 
 The arena is a `wgpu` storage buffer holding `DrawIndexedIndirectArgs` records (20
-bytes: `index_count, instance_count, first_index, base_vertex, first_instance`). Its
-layout is decided by the plan, not by visibility:
-
-<Fig label="ARENA LAYOUT" caption="Groups are contiguous runs; the GPU zeroes culled commands in place, so the CPU issues every candidate.">
-  <svg class="dp-svg" viewBox="0 0 960 380" role="img" aria-label="The indirect command arena split into an opaque run of three batch groups and a transparent run of two, each drawn by one multi draw">
-    <g class="dp-zone--gpu">
-      <text class="dp-label" x="20" y="28">OPAQUE RUN</text>
-      <rect x="20" y="40" width="280" height="72" class="dp-box dp-box--zone" />
-      <text class="dp-mono" x="160" y="64" text-anchor="middle">g0 · static · shader A</text>
-      <text class="dp-dim" x="160" y="88" text-anchor="middle">commands 0..N</text>
-
-      <rect x="310" y="40" width="220" height="72" class="dp-box dp-box--zone" />
-      <text class="dp-mono" x="420" y="64" text-anchor="middle">g1 · palette 7</text>
-      <text class="dp-dim" x="420" y="88" text-anchor="middle">skinned family</text>
-
-      <rect x="540" y="40" width="220" height="72" class="dp-box dp-box--zone" />
-      <text class="dp-mono" x="650" y="64" text-anchor="middle">g2 · splat material</text>
-      <text class="dp-dim" x="650" y="88" text-anchor="middle">terrain family</text>
-
-      <text class="dp-label" x="20" y="168">TRANSPARENT RUN</text>
-      <rect x="20" y="180" width="280" height="72" class="dp-box dp-box--zone" />
-      <text class="dp-mono" x="160" y="204" text-anchor="middle">g3 · glass · shader B</text>
-      <text class="dp-dim" x="160" y="228" text-anchor="middle">positions from the sort</text>
-
-      <rect x="310" y="180" width="220" height="72" class="dp-box dp-box--zone" />
-      <text class="dp-mono" x="420" y="204" text-anchor="middle">g4 · water · shader C</text>
-      <text class="dp-dim" x="420" y="228" text-anchor="middle">groups never interleave</text>
-
-      <rect x="20" y="118" width="44" height="26" class="dp-box dp-box--hot" />
-      <rect x="68" y="118" width="44" height="26" class="dp-box dp-box--hot" />
-      <rect x="116" y="118" width="44" height="26" class="dp-box" />
-      <path class="dp-arrow dp-arrow--dashed" d="M42 112 V 118" />
-      <text class="dp-dim" x="190" y="136">DrawIndexedIndirectArgs: drawn · drawn · zeroed</text>
-      <path class="dp-arrow dp-arrow--data" d="M300 260 H 620 V 320 H 652" />
-      <text class="dp-dim" x="330" y="292">first_instance = scene slot</text>
-
-      <rect x="660" y="292" width="290" height="56" class="dp-box" />
-      <text class="dp-mono" x="805" y="316" text-anchor="middle">multi_draw_indexed_indirect</text>
-      <text class="dp-dim" x="805" y="336" text-anchor="middle">per group: byte offset + command count</text>
-    </g>
-  </svg>
-</Fig>
+bytes: `index_count, instance_count, first_index, base_vertex, first_instance`); each
+record's `first_instance` is the scene slot of the geo it draws. Its layout is decided
+by the plan, not by visibility:
 
 ## Batch groups: the key is bind state
 
@@ -184,6 +128,6 @@ one frame late. `scene_bench.mjs` in `scripts/perf/` samples exactly these rows.
 
 ## Related pages
 
-- [The GPU scene](/guide/rendering/gpu-scene/) — where the geos and their `cmd_index` live.
-- [Culling](/guide/rendering/culling/) — who writes and zeroes the arena.
-- [The frame on the GPU](/guide/rendering/frame-pipeline/) — where the mesh pass sits.
+- [The GPU scene](gpu-scene.mdx) — where the geos and their `cmd_index` live.
+- [Culling](culling.mdx) — who writes and zeroes the arena.
+- [The frame on the GPU](frame-pipeline.mdx) — where the mesh pass sits.

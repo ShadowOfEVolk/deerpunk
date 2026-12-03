@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside } from '@astrojs/starlight/components';
-import { Fig } from '@/components/fig';
 
 # Debugging and profiling
 
@@ -11,52 +6,13 @@ The engine ships its own diagnostics: a fixed-capacity log ring, a panic hook th
 
 ## Pick the tool by symptom
 
-Broken behavior starts at the log; wrong runtime values live in the inspector; slow frames start at `r_speeds` and end in a profiler. Each lane below names where to look first.
+Broken behavior starts at the log; wrong runtime values live in the inspector; slow frames start at `r_speeds` and end in a profiler. Every stop in the table is readable without a debugger attached.
 
-<Fig label="WHERE TO LOOK" caption="Triage by symptom: every lane is readable without a debugger attached.">
-  <svg class="dp-svg" viewBox="0 0 960 400" role="img" aria-label="Decision map: crash or log spam goes to the log and headless scripts, wrong values go to the inspector, slow frames go to r_speeds and profilers">
-    <g class="dp-zone--shared">
-      <rect class="dp-box" x="350" y="20" width="260" height="44" />
-      <text class="dp-label" x="480" y="47" text-anchor="middle">Something is wrong</text>
-    </g>
-
-    <g class="dp-zone--server">
-      <path class="dp-arrow" d="M 470 64 V 88 H 170 V 108" />
-      <text class="dp-mono" x="170" y="102" text-anchor="middle">CRASH OR ERROR SPAM</text>
-      <rect class="dp-box dp-box--zone" x="40" y="112" width="260" height="64" />
-      <text class="dp-label" x="170" y="138" text-anchor="middle">Log ring + latest.log</text>
-      <text class="dp-dim" x="170" y="160" text-anchor="middle">panic writes crash_world_dump.txt</text>
-      <path class="dp-arrow--control" d="M 170 176 V 226" />
-      <rect class="dp-box dp-box--zone" x="40" y="230" width="260" height="64" />
-      <text class="dp-label" x="170" y="256" text-anchor="middle">Reproduce with <tspan>-</tspan><tspan>-script</tspan></text>
-      <text class="dp-dim" x="170" y="278" text-anchor="middle">wait_log, shot, exit code 1 on fail</text>
-    </g>
-
-    <g class="dp-zone--client">
-      <path class="dp-arrow" d="M 480 64 V 108" />
-      <text class="dp-mono" x="480" y="102" text-anchor="middle">WRONG VALUES</text>
-      <rect class="dp-box dp-box--zone" x="350" y="112" width="260" height="64" />
-      <text class="dp-label" x="480" y="138" text-anchor="middle">Studio inspector</text>
-      <text class="dp-dim" x="480" y="160" text-anchor="middle">facts, entities, systems on :9000</text>
-      <path class="dp-arrow--control" d="M 480 176 V 226" />
-      <rect class="dp-box dp-box--zone" x="350" y="230" width="260" height="64" />
-      <text class="dp-label" x="480" y="256" text-anchor="middle">MCP reads the same</text>
-      <text class="dp-dim" x="480" y="278" text-anchor="middle">agents query facts.list</text>
-    </g>
-
-    <g class="dp-zone--gpu">
-      <path class="dp-arrow" d="M 490 64 V 88 H 790 V 108" />
-      <text class="dp-mono" x="790" y="102" text-anchor="middle">SLOW FRAME</text>
-      <rect class="dp-box dp-box--zone" x="660" y="112" width="260" height="64" />
-      <text class="dp-label" x="790" y="138" text-anchor="middle">r_speeds 1-4 HUD</text>
-      <text class="dp-dim" x="790" y="160" text-anchor="middle">graph nodes, draws, cull, VRAM</text>
-      <path class="dp-arrow--control" d="M 790 176 V 226" />
-      <rect class="dp-box dp-box--zone" x="660" y="230" width="260" height="64" />
-      <text class="dp-label" x="790" y="256" text-anchor="middle">tracy / puffin + scene_bench</text>
-      <text class="dp-dim" x="790" y="278" text-anchor="middle">CPU zones, sampled facts, CSV</text>
-    </g>
-  </svg>
-</Fig>
+| Symptom | First stop | Then |
+|---|---|---|
+| Crash or error spam | Log ring + `{gamedir}/logs/latest.log`; a panic writes `crash_world_dump.txt` | Reproduce with `--script` — `wait_log`, `shot`, exit code 1 on fail |
+| Wrong values | Studio inspector — facts, entities, systems on `:9000` | MCP reads the same; agents query `facts.list` |
+| Slow frame | `r_speeds 1`–`4` HUD — graph nodes, draws, cull, VRAM | tracy / puffin + `scene_bench` — CPU zones, sampled facts, CSV |
 
 ## Logging and the log ring
 
@@ -111,6 +67,24 @@ The same numbers are available programmatically through the inspector `facts` co
 
 Row names are the flattened field paths of their source structs (`mesh_stats_indirect_batches`, `node_cull_compute_ms`). Studio's facts panel and the MCP server read exactly these rows — see [Inspector and MCP](../tooling/inspector-and-mcp.mdx).
 
+`r_speeds 3` prints the scene and render counters; the `facts` collection mirrors them row by row:
+
+| Counter | `r_speeds` line | `facts` rows |
+|---|---|---|
+| Live scene slots / geos | `scene slots: N upload X+Y B`, `extract … slots N` | `scene.persistent_slots`, `scene.geos` |
+| Dirty bytes uploaded this frame | `upload meta+geo B` | `scene.upload_meta_bytes`, `scene.upload_geo_bytes` |
+| Cull dispatch CPU time | `cull_compute` graph row | `render.node_cull_compute_ms` |
+| Indirect batches / arena commands | `mesh: batches=N cmds=M` | `render.mesh_stats_indirect_batches`, `render.mesh_stats_indirect_commands` |
+| Culled (zeroed) commands | `zero cmds` in the scene line | `render.scene_zero_cmds` |
+| Scene candidates → visible | `scene total→visible v/c` | `render.scene_candidates`, `render.scene_visible` |
+| HiZ-occluded commands | `hiz-occluded N` | `render.scene_occluded` |
+| Transparent sort mode / geos / time | `transparent sort <mode> <geos> <ms>` | `render.transparent_sort_gpu` (bit), `render.transparent_sorted`, `render.transparent_sort_ms` |
+| Particle upload bytes | `particles … upload N B` | `render.particle_upload_bytes` |
+
+The cull counters are explained line by line in [Culling](../rendering/culling.mdx) and the
+mesh and transparent-sort counters in [Draw submission](../rendering/draw-submission.mdx);
+`scene_bench.mjs` samples exactly these rows.
+
 ## Screenshots
 
 Three paths produce PNGs, all through the same renderer readback:
@@ -125,19 +99,7 @@ Script `shot` paths resolve against the directory the process was **launched fro
 
 ## Headless scripts for reproductions
 
-`--script "<statements>"` or `--script-file <path>` runs a whole check in one process: the script implies `--headless`, renders offscreen at a fixed dt of 1/60, and exits with a machine-readable status. Statements are `;`-separated; `//` comments to end of line; double quotes group one token.
-
-| Statement | Behavior |
-|---|---|
-| `wait_frames N` | Hold N frame boundaries |
-| `wait_log "<substring>" [budget]` | Succeed when a log line containing the substring appears; budget in frames, default 6000 |
-| `shot <file.png>` | Capture the next frame without UI |
-| `shot_ui <file.png>` | Capture the next frame with HUD/menu |
-| anything else | A console command, executed verbatim (`+map start`, `+cvar value`, …) |
-
-The runner arms after `gamedir.rc` has executed (the server gamelib is up) and gives startup a 6000-frame budget. The frame budget bounds a *stuck* wait, not wall time — script frames run as fast as the GPU allows. `wait_log` consumes the ring from a mark, so a later `wait_log` never rescans old lines but still sees anything logged while earlier statements ran.
-
-Exit codes: `0` when the last statement finishes, `1` when a statement fails (the `script: FAILED at …` line names the statement and reason), `2` for boot failures before the loop. That makes a reproduction a one-liner in CI:
+`--script "<statements>"` or `--script-file <path>` runs a whole check in one process: the script implies `--headless`, renders offscreen at a fixed dt of 1/60, and exits with a machine-readable status — `0` when every statement finished, `1` when one failed (the `script: FAILED at …` line names the statement and reason), `2` for boot failures before the loop. `wait_log` consumes the ring from a mark, so a later `wait_log` never rescans old lines but still sees anything logged while earlier statements ran. That makes a reproduction a one-liner in CI:
 
 ```sh
 deerpunk --gamedir mygame --script "+map start; wait_frames 120; \

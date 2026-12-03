@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside, Tabs, TabItem, Steps, Card, CardGrid, LinkCard, Badge } from '@astrojs/starlight/components';
-import { Fig, Pipeline } from '@/components/fig';
 
 # Writing shaders
 
@@ -11,23 +6,11 @@ deerpunk shaders are WGSL files with a handful of `#@` annotation lines that dec
 
 ## From source to pipeline
 
-<Pipeline
-  label="SHADER LOAD"
-  caption="What happens to a .wgsl file between the material load and the first draw."
-  stages={[
-    { id: 'src', label: 'Source', hint: 'The raw .wgsl with #@ annotations, includes and defines.', zone: 'shared' },
-    { id: 'pre', label: 'Preprocess', hint: 'Expand #include, evaluate #ifdef, strip every #@ and # line.', zone: 'client' },
-    { id: 'compile', label: 'Compile', hint: 'naga parses and validates the clean WGSL.', zone: 'client' },
-    { id: 'reflect', label: 'Reflect', hint: 'Bind group entries, binding_array kinds and discard detection come out of the module.', zone: 'client' },
-    { id: 'pipe', label: 'Pipeline', hint: 'The mesh feature builds the wgpu pipeline from meta and layout.', zone: 'gpu' },
-  ]}
-/>
-
 The registry caches the result by `(path, sorted defines)`, so a shader used with two define sets compiles twice and keeps two ids. All of this runs once per variant; the frame only picks pipelines and bind groups.
 
 ## The annotations
 
-The ohmyblock voxel shader (`/Users/theevolk/dev/gamedev/ohmyblock/gamedir/shaders/voxel.wgsl`) shows all three at work:
+The ohmyblock voxel shader (`gamedir/shaders/voxel.wgsl`) shows all three at work:
 
 ```wgsl
 enable wgpu_binding_array;
@@ -77,56 +60,6 @@ The binding index is **not** part of the line. `#@prop` lines queue up and attac
 
 Declares the vertex buffer layout the pipeline will use; the engine derives locations (in order, starting at 0) and the byte stride from it. Channels, packed types and the presets are covered in [Vertex layouts](./vertex-layouts.mdx).
 
-<Fig label="ANNOTATION ANATOMY" caption="What each #@ line contributes, and where the binding numbers really come from.">
-  <svg class="dp-svg" viewBox="0 0 960 420" role="img" aria-label="A WGSL source listing with callouts explaining the shader, vertex and prop annotations">
-    <g>
-      {/* code panel */}
-      <rect class="dp-box" x="24" y="40" width="500" height="330"></rect>
-      <text class="dp-mono" x="40"  y="70">{'#@shader pass=mesh_opaque queue=1000 filter=linear'}</text>
-      <text class="dp-mono" x="40"  y="110">{'#@vertex position packed_u20x3, uv packed_u16x2'}</text>
-      <text class="dp-mono" x="40"  y="150">{'#@prop _BaseColor color [1,1,1,1]'}</text>
-      <text class="dp-mono" x="40"  y="170">{'@group(0) @binding(0) var u_material: Uniform;'}</text>
-      <text class="dp-mono" x="40"  y="210">{'#@prop _BaseMap texture2d white'}</text>
-      <text class="dp-mono" x="40"  y="230">{'@group(1) @binding(1) var u_albedo: binding_array<...>;'}</text>
-      <text class="dp-mono" x="40"  y="270">{'@vertex fn vs_main(@location(0) p: vec2<u32>)'}</text>
-      <text class="dp-mono" x="40"  y="310">{'@fragment fn fs_main(...)'}</text>
-      <text class="dp-dim" x="40"  y="350">all #@ and # lines are stripped before compile</text>
-
-      {/* callouts */}
-      <g class="dp-zone--gpu">
-        <path class="dp-arrow--dashed" d="M 524 62 L 580 62"></path>
-        <rect class="dp-box" x="580" y="40" width="356" height="60"></rect>
-        <text class="dp-label" x="592" y="62">ShaderMeta</text>
-        <text class="dp-dim" x="592" y="82">pass picks the pipeline, queue sorts,</text>
-        <text class="dp-dim" x="592" y="98">filter marks every texture slot</text>
-      </g>
-      <g class="dp-zone--client">
-        <path class="dp-arrow--dashed" d="M 524 104 L 580 118"></path>
-        <rect class="dp-box" x="580" y="106" width="356" height="60"></rect>
-        <text class="dp-label" x="592" y="128">VertexLayoutSpec</text>
-        <text class="dp-dim" x="592" y="148">locations 0,1,2… in list order;</text>
-        <text class="dp-dim" x="592" y="164">stride is the sum, aligned to 4 B</text>
-      </g>
-      <g class="dp-zone--client">
-        <path class="dp-arrow--dashed" d="M 524 148 L 580 176"></path>
-        <path class="dp-arrow--dashed" d="M 524 224 L 580 186"></path>
-        <rect class="dp-box" x="580" y="172" width="356" height="68"></rect>
-        <text class="dp-label" x="592" y="194">props queue FIFO onto bindings</text>
-        <text class="dp-dim" x="592" y="214">{'_BaseColor pairs with @binding(0),'}</text>
-        <text class="dp-dim" x="592" y="230">{'_BaseMap with @binding(1) — the index'}</text>
-      </g>
-      <g class="dp-zone--gpu">
-        <path class="dp-arrow--dashed" d="M 524 288 L 580 288"></path>
-        <rect class="dp-box" x="580" y="246" width="356" height="60"></rect>
-        <text class="dp-label" x="592" y="268">naga module</text>
-        <text class="dp-dim" x="592" y="288">compile + validate; reflection walks</text>
-        <text class="dp-dim" x="592" y="304">the @group/@binding globals</text>
-      </g>
-      <text class="dp-dim" x="580" y="330">comes from the @binding line, never from #@prop</text>
-    </g>
-  </svg>
-</Fig>
-
 ## The preprocessor
 
 `ShaderPreprocessor` (`crates/engine-common/material/preprocessor.rs`) is a line-based, single pass over the expanded source. It:
@@ -173,12 +106,27 @@ Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the en
 
 ## The draw-slot rules
 
-The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull writes one command per visible scene geo with `first_instance` = scene slot. The full contract lives in the root document [Mesh draw slot](../../shaders/mesh_draw_slot.md); the rules a new mesh shader must follow:
+The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull writes one command per visible scene geo — statics, skinned meshes and terrain splat slots alike — with `first_instance` = scene slot. A shader that reads per-draw data from a fixed slot therefore has no per-object data and gets no scene slots. The reference implementation ships inside the engine as the embedded include `internal://shaders/inc/mesh_uniform_slot.wgsl` (see [the shipped includes](#the-shipped-includes)); game shaders include it by URI and need no gamedir copy — ohmyblock includes the same file. The rules a new mesh shader must follow:
 
 1. Take `@builtin(instance_index) draw_slot: u32` in the vertex entry point.
 2. Read per-draw data from `mesh_mu_slot(draw_slot)` — never from a fixed slot 0.
 3. Pass `draw_slot` to the fragment stage (`@interpolate(flat)`) when it reads `material_data` or other per-draw fields.
-4. Do not assume an identity model matrix: vertices stay chunk-local and `mu.model` carries the chunk transform.
+4. Do not assume an identity model matrix: vertices stay chunk-local and `mu.model` carries the chunk transform set on extract.
+
+In a vertex stage:
+
+```wgsl
+#include "internal://shaders/inc/mesh_uniform_slot.wgsl"
+
+@vertex
+fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
+    let mu = mesh_mu_slot(draw_slot);
+    let world_pos = mu.model * vec4(in.position, 1.0);
+    // mu.view_proj, mu.material_data, mu.camera_pos …
+}
+```
+
+After fixing a shader that read slot 0, check `r_speeds`: `scene visible` / `scene candidates` are the GPU cull counters, `indirect_batches` / `indirect_commands` / `submitted(arena)` show the indirect draws (one indirect call per `(stream, shader, buffer, family)` group), and the DIP count drops.
 
 ## Where it lives in the source
 
@@ -193,5 +141,4 @@ The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull 
 
 - [Materials](./materials.mdx) — the files that reference these shaders
 - [Vertex layouts](./vertex-layouts.mdx) — the `#@vertex` types in detail
-- [Mesh draw slot](../../shaders/mesh_draw_slot.md) — the per-draw data contract
 - [Frame pipeline](../rendering/frame-pipeline.mdx) — where shader compilation sits in the frame

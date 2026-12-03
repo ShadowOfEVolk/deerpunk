@@ -1,11 +1,5 @@
 ---
-tableOfContents: false
----
-
-import { Arrows, Fig, Pipeline } from '@/components/fig';
 import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
-
-<Arrows />
 
 # Components and systems
 
@@ -20,23 +14,11 @@ and what each registration hands to the inspector.
 
 Both macros generate a plain `register(api: &EngineApi) -> ComponentId` function — the
 macro does no work at load time. Registration happens when your init code calls it, either
-directly per type or through the inventory batch helpers:
-
-<Pipeline
-  label="COMPONENT REGISTRATION"
-  caption="Everything happens once at init; the DPK1 blob is what later turns a name into a replication decision."
-  stages={[
-    { id: 'macro', label: '#[game_component]', hint: 'The macro submits a GameComponentRegistrar into the inventory and generates register().', zone: 'shared' },
-    { id: 'batch', label: 'inventory batch', hint: 'register_server_inventory_components / register_client_inventory_components pick the right subset per DLL.', zone: 'shared' },
-    { id: 'desc', label: 'component_register', hint: 'The generated register() fills a ComponentRegisterDesc: name, size, align, apply and inspect callbacks, DPK1 blob.', zone: 'shared' },
-    { id: 'world', label: 'world ECS', hint: 'Flecs registers the type by name; the layout registry stores the decoded blob next to the component id.', zone: 'server' },
-    { id: 'role', label: 'role decided', hint: 'The role on the blob lets the client allow-list the type for replicated prefab spawns.', zone: 'client' },
-  ]}
-/>
+directly per type or through the inventory batch helpers.
 
 A component registered on the server world and one registered on the client world connect
 only through the DPK1 metadata — two separate Flecs registries, one name-and-layout
-contract.
+contract, with the host storing the decoded blob next to the component id.
 
 ## `#[game_component]`
 
@@ -86,65 +68,13 @@ The DPK1 layout blob carries a `ComponentRole`, stamped from the macro's world a
 default or `client` → `ServerOnly` / `ClientOnly`; `both` → `Replicated`. The role decides
 which worlds instantiate the type and what replication does with it:
 
-<Fig
-  label="ROLE MATRIX"
-  caption="A role is a promise about where the type may exist; the client allow-list reads it on every replicated prefab spawn."
->
-  <svg
-    class="dp-svg"
-    viewBox="0 0 960 210"
-    role="img"
-    aria-label="Role matrix: ServerOnly exists on the server world only and is never applied on the client; ClientOnly exists on the client world only and never replicates; Replicated exists on both worlds, spawns on the client from replicated prefabs and carries net fields."
-  >
-    <g class="dp-zone--server">
-      <rect class="dp-box dp-box--zone" x="24" y="32" width="200" height="48" />
-      <text class="dp-mono" x="124" y="53" text-anchor="middle">ServerOnly</text>
-      <text class="dp-dim" x="124" y="70" text-anchor="middle">default · no attr</text>
-    </g>
-    <g class="dp-zone--client">
-      <rect class="dp-box dp-box--zone" x="24" y="92" width="200" height="48" />
-      <text class="dp-mono" x="124" y="113" text-anchor="middle">ClientOnly</text>
-      <text class="dp-dim" x="124" y="130" text-anchor="middle">client attr</text>
-    </g>
-    <g class="dp-zone--shared">
-      <rect class="dp-box dp-box--zone" x="24" y="152" width="200" height="48" />
-      <text class="dp-mono" x="124" y="173" text-anchor="middle">Replicated</text>
-      <text class="dp-dim" x="124" y="190" text-anchor="middle">both attr</text>
-    </g>
+| Role | Macro argument | Server world | Client world | Client prefab spawn | Net fields |
+| --- | --- | --- | --- | --- | --- |
+| `ServerOnly` | *(default, no attribute)* | yes | no | never | n/a |
+| `ClientOnly` | `client` | no | yes | yes | n/a |
+| `Replicated` | `both` | yes | yes | when in prefab | flags decide |
 
-    <g class="dp-zone--shared">
-      <text class="dp-dim" x="264" y="28">server world</text>
-      <text class="dp-dim" x="392" y="28">client world</text>
-      <text class="dp-dim" x="520" y="28">client prefab spawn</text>
-      <text class="dp-dim" x="718" y="28">net fields</text>
-      <rect class="dp-box" x="264" y="40" width="112" height="32" />
-      <text class="dp-mono" x="320" y="60" text-anchor="middle">yes</text>
-      <rect class="dp-box" x="392" y="40" width="112" height="32" />
-      <text class="dp-mono" x="448" y="60" text-anchor="middle">no</text>
-      <rect class="dp-box" x="520" y="40" width="170" height="32" />
-      <text class="dp-mono" x="605" y="60" text-anchor="middle">never</text>
-      <rect class="dp-box" x="718" y="40" width="150" height="32" />
-      <text class="dp-mono" x="793" y="60" text-anchor="middle">n/a</text>
-      <rect class="dp-box" x="264" y="92" width="112" height="32" />
-      <text class="dp-mono" x="320" y="112" text-anchor="middle">no</text>
-      <rect class="dp-box" x="392" y="92" width="112" height="32" />
-      <text class="dp-mono" x="448" y="112" text-anchor="middle">yes</text>
-      <rect class="dp-box" x="520" y="92" width="170" height="32" />
-      <text class="dp-mono" x="605" y="112" text-anchor="middle">yes</text>
-      <rect class="dp-box" x="718" y="92" width="150" height="32" />
-      <text class="dp-mono" x="793" y="112" text-anchor="middle">n/a</text>
-      <rect class="dp-box" x="264" y="152" width="112" height="32" />
-      <text class="dp-mono" x="320" y="172" text-anchor="middle">yes</text>
-      <rect class="dp-box" x="392" y="152" width="112" height="32" />
-      <text class="dp-mono" x="448" y="172" text-anchor="middle">yes</text>
-      <rect class="dp-box" x="520" y="152" width="170" height="32" />
-      <text class="dp-mono" x="605" y="172" text-anchor="middle">when in prefab</text>
-      <rect class="dp-box" x="718" y="152" width="150" height="32" />
-      <text class="dp-mono" x="793" y="172" text-anchor="middle">flags decide</text>
-    </g>
-    <text class="dp-dim" x="264" y="200">net fields: REPLICATE_HOT / REPLICATE_COLD flags on the layout's fields</text>
-  </svg>
-</Fig>
+Net fields carry the `REPLICATE_HOT` / `REPLICATE_COLD` flags on the layout's fields.
 
 In the server world the role changes nothing — the server keeps every type it registered. In
 the client world the role is a filter: when a replicated prefab spawn streams in
@@ -305,4 +235,4 @@ inspectable, and be inspectable without participating in prefabs.
 
 - [MethodDB in depth](./methoddb.mdx) — the ABI the registration descriptors travel over.
 - [Replication](../networking/replication.mdx) — how the role and the net-field flags reach the wire.
-- [Networking](../../network.md) — the authoritative model the roles serve.
+- [Networking](../networking/replication.mdx) — the authoritative model the roles serve.

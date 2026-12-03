@@ -63,6 +63,9 @@
   --dp-ok: #7bd08f;
   --dp-danger: #e5605a;
 
+  /* Pixel snow on the landing hero. */
+  --dp-snow: var(--dp-ice-bright);
+
   --dp-grain-opacity: 0.08;
   --dp-scanline: rgb(0 0 0 / 0.14);
 }
@@ -98,6 +101,9 @@
   --dp-amber: #8a5200;
   --dp-ok: #176a38;
   --dp-danger: #b3261e;
+
+  /* On the snowfield page opaque dark flakes read as dirt; steel at half strength does not. */
+  --dp-snow: rgb(79 98 111 / 0.45);
 
   --dp-grain-opacity: 0.05;
   --dp-scanline: rgb(255 255 255 / 0.04);

@@ -94,7 +94,6 @@ Rules the pools live by:
 | Path | Input | Notes |
 |---|---|---|
 | `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). The CPU builds the mip chain. The atlas-baked-in-memory path — ohmyblock uploads its block atlas this way. |
-| `v1:renderer:load_texture` | image file path | Legacy: decodes any `image`-crate format and uploads. |
 | `MaterialStore` texture URI | any ResourceManager URI | Loaded through a gamelib loader or from disk; the store caches slots by `(role, URI)` so the same texture serves several materials. |
 
 Materials can also point at `slot:N` directly, which is how a gamelib-built atlas lands in a `.mat.json`-authored material without a file.
@@ -126,7 +125,7 @@ Both end in the same call: the texture-set helpers sample `u_albedo[class]` at l
 
 ## Lightmaps as material URIs
 
-Lightmap references are texture properties pointing into map assets, for example `file://maps/oldlifehome.bsp#lightmap:world` in `_Lightmap`. The loader keeps them out of `_BaseMap` ([the lightmap guard](./materials.mdx#the-lightmap-guard)) and the resolver currently substitutes the white slot: no code uploads lightmap arrays yet, so the root documents' `upload_lightmap_uri` / `upload_lightmap_raw` methods describe an unwired path.
+Lightmap references are texture properties pointing into map assets, for example `file://maps/oldlifehome.bsp#lightmap:world` in `_Lightmap` — nothing uploads lightmap arrays directly; the URI reference is the only supported path.
 
 ## Where it lives in the source
 
@@ -141,5 +140,4 @@ Lightmap references are texture properties pointing into map assets, for example
 
 - [Materials](./materials.mdx) — how slots land in material properties
 - [Vertex layouts](./vertex-layouts.mdx) — `atlas_rect` and the `light_tile` word
-- [Textures and atlases](../../assets.md) — the root asset document
 - [GPU scene](../rendering/gpu-scene.mdx) — where the texture set is bound

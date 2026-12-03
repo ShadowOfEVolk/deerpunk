@@ -1,9 +1,4 @@
----
-tableOfContents: false
----
-
 import { Aside } from '@astrojs/starlight/components';
-import { Walkthrough } from '@/components/fig';
 
 # Culling
 
@@ -11,78 +6,6 @@ Culling is a GPU compute pass, twice per camera: a frustum dispatch fills the in
 command arena, and the primary camera gets a second, occlusion dispatch against a depth
 pyramid built from the same frame's depth prepass. This page explains what each dispatch
 tests, why the verdict is exact, and how to read the counters.
-
-<Walkthrough
-  label="HIZ CULL"
-  caption="Occluder depth first, verdict before the mesh pass opens — no frame of latency."
-  steps={[
-    { title: 'Occluder depth', body: 'depth_prepass renders the opaque stream depth-only into the camera\'s depth (depth-only pipeline variants, small positive bias, cutout discards still run). The camera\'s clear moves here from the mesh pass.', focus: ['g-prepass'] },
-    { title: 'Build the pyramid', body: 'hiz_build downsamples that depth into an R32Float mip chain storing the maximum (farthest) depth per texel — level 0 copies depth pixels, every level maxes its 2x2 block. Primary camera only.', focus: ['g-pyramid'] },
-    { title: 'Frustum dispatch', body: 'cull_compute runs one invocation per persistent geo: camera-relative clip frustum test with the exact matrix the mesh shaders clip with, layer mask, hidden flag, cardinal-face test. Visible geos write DrawIndexedIndirectArgs into the arena; culled geos zero theirs.', focus: ['g-cull'] },
-    { title: 'The HiZ test', body: 'cull_occlusion re-dispatches the primary camera\'s opaque run: project the AABB, take the inclusive level-0 pixel rectangle, pick the smallest mip as wide as the rectangle, tap at most 2x2 texels. Every tap farther than the box means the box is hidden.', focus: ['g-test'] },
-    { title: 'Rewrite and draw', body: 'the re-check rewrites every command of the run — the provisional prepass set is replaced before the mesh pass opens, and the accounting stays exact. The mesh pass draws one multi_draw per batch group and Metal skips zeroed commands cheaply.', focus: ['g-arena'] },
-  ]}
->
-  <svg class="dp-svg" viewBox="0 0 960 430" role="img" aria-label="Depth prepass, HiZ pyramid, frustum dispatch with HiZ test, and the command arena feeding multi draws">
-    <g class="dp-zone--gpu">
-      <rect id="g-prepass" class="dp-box dp-box--zone" x="20" y="40" width="200" height="92" />
-      <text class="dp-mono" x="120" y="66" text-anchor="middle">depth_prepass</text>
-      <text class="dp-dim" x="120" y="92" text-anchor="middle">opaque stream, depth only</text>
-      <text class="dp-dim" x="120" y="110" text-anchor="middle">occluder depth first</text>
-
-      <g id="g-pyramid">
-        <rect class="dp-box dp-box--zone" x="20" y="220" width="200" height="150" />
-        <text class="dp-label" x="30" y="208">HIZ PYRAMID — max per texel</text>
-        <rect x="34" y="234" width="120" height="120" class="dp-box" />
-        <rect x="160" y="234" width="52" height="52" class="dp-box" />
-        <rect x="160" y="292" width="24" height="24" class="dp-box" />
-        <rect x="160" y="322" width="12" height="12" class="dp-box" />
-        <text class="dp-dim" x="94" y="300" text-anchor="middle">R32Float</text>
-        <text class="dp-dim" x="34" y="374">ring of 2: build writes</text>
-        <text class="dp-dim" x="34" y="390">what this frame's cull reads</text>
-      </g>
-
-      <rect id="g-cull" class="dp-box dp-box--zone" x="300" y="40" width="250" height="130" />
-      <text class="dp-mono" x="425" y="66" text-anchor="middle">cull_compute · cull.wgsl</text>
-      <text class="dp-dim" x="315" y="94">1 invocation per geo, workgroup 64</text>
-      <text class="dp-dim" x="315" y="112">camera-relative clip frustum test</text>
-      <text class="dp-dim" x="315" y="130">layer mask · hidden · cardinal face</text>
-      <text class="dp-dim" x="315" y="152">opaque + transparent streams</text>
-
-      <rect id="g-test" class="dp-box dp-box--zone" x="300" y="220" width="250" height="130" />
-      <text class="dp-mono" x="425" y="246" text-anchor="middle">hiz_occluded (opaque run)</text>
-      <text class="dp-dim" x="315" y="274">AABB → inclusive pixel rect</text>
-      <text class="dp-dim" x="315" y="292">mip = ceil_log2(larger edge)</text>
-      <text class="dp-dim" x="315" y="310">at most 2x2 textureLoad taps</text>
-      <text class="dp-dim" x="315" y="332">near-plane boxes never culled;</text>
-      <text class="dp-dim" x="315" y="350">a miss draws, never the reverse</text>
-
-      <rect id="g-arena" class="dp-box dp-box--zone dp-box--hot" x="620" y="130" width="320" height="130" />
-      <text class="dp-label" x="630" y="118">COMMAND ARENA (camera, ring slot)</text>
-      <rect x="632" y="140" width="86" height="30" class="dp-box" />
-      <rect x="722" y="140" width="86" height="30" class="dp-box" />
-      <rect x="812" y="140" width="86" height="30" class="dp-box" />
-      <text class="dp-mono" x="675" y="160" text-anchor="middle">cmd</text>
-      <text class="dp-mono" x="765" y="160" text-anchor="middle">0</text>
-      <text class="dp-mono" x="855" y="160" text-anchor="middle">cmd</text>
-      <text class="dp-dim" x="632" y="192">DrawIndexedIndirectArgs x20 B,</text>
-      <text class="dp-dim" x="632" y="210">first_instance = slot;</text>
-      <text class="dp-dim" x="632" y="228">zeroed = culled, never drawn</text>
-
-      <rect class="dp-box dp-box--zone" x="620" y="300" width="320" height="70" />
-      <text class="dp-mono" x="780" y="328" text-anchor="middle">mesh pass</text>
-      <text class="dp-dim" x="780" y="352" text-anchor="middle">one multi_draw_indexed_indirect per batch group</text>
-
-      <path class="dp-arrow dp-arrow--data" d="M120 132 V 216" />
-      <text class="dp-dim" x="128" y="180">depth</text>
-      <path class="dp-arrow dp-arrow--data" d="M220 285 H 296" />
-      <path class="dp-arrow dp-arrow--control" d="M550 105 H 640 V 126" />
-      <path class="dp-arrow dp-arrow--data" d="M550 285 H 700 V 264" />
-      <path class="dp-arrow dp-arrow--data" d="M780 260 V 296" />
-      <text class="dp-dim" x="560" y="300">verdict rewrites the run</text>
-    </g>
-  </svg>
-</Walkthrough>
 
 ## The frustum test clips what the shaders clip
 
@@ -105,11 +28,13 @@ The order inside one encode is the point. `cull_compute`'s primary-camera opaque
 dispatch is **provisional**: it writes visible commands with counting disabled so the
 depth prepass has something to draw. `depth_prepass` renders that stream depth-only
 (pipelines are depth-only variants of the material pipelines; the fragment stage
-survives only where the shader `discard`s, so cutout texels never write depth). A small
-positive depth bias (`constant: 8`, `slope_scale: 8.0`) exists because the depth-only
+survives only where the shader `discard`s, so cutout texels never write depth) — the
+camera's depth clear moved here from the mesh pass. A small positive depth bias
+(`constant: 8`, `slope_scale: 8.0`) exists because the depth-only
 vertex paths compile to a slightly different z on Metal — without it the main pass's
-coplanar fragments reject in large-triangle blocks. `hiz_build` rebuilds the pyramid
-from that depth, and `cull_occlusion` re-dispatches the run, rewriting every command
+coplanar fragments reject in large-triangle blocks. `hiz_build` downsamples that depth
+into an `R32Float` max pyramid — level 0 copies the depth pixels, each level maxes its
+2×2 block — and `cull_occlusion` re-dispatches the run, rewriting every command
 with the verdict — before the mesh pass opens. No frame of latency anywhere.
 
 Both the prepass depth and the pyramid live in rings of two. Within a frame the build
@@ -184,6 +109,6 @@ the run's accounting. With `r_occlusion 0` the numbers you see are frustum-only,
 
 ## Related pages
 
-- [The GPU scene](/guide/rendering/gpu-scene/) — the slots and geos being tested.
-- [Draw submission](/guide/rendering/draw-submission/) — what happens to the surviving commands.
-- [The frame on the GPU](/guide/rendering/frame-pipeline/) — where the passes sit in the frame.
+- [The GPU scene](gpu-scene.mdx) — the slots and geos being tested.
+- [Draw submission](draw-submission.mdx) — what happens to the surviving commands.
+- [The frame on the GPU](frame-pipeline.mdx) — where the passes sit in the frame.

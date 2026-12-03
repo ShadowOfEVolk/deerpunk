@@ -1,8 +1,13 @@
+---
+draft: true
+---
+
 # deerpunk design language
 
 The visual identity of the documentation site and of every figure in it. Anyone who writes a
 page, a component or an infographic for `docs/` follows this file, so that work by different
-people reads as one product.
+people reads as one product. This file is a contributor document: `draft: true` keeps it out
+of the published site.
 
 ## 1. Concept
 
@@ -43,6 +48,7 @@ Core tokens:
 | `--dp-ice`, `--dp-ice-bright`, `--dp-ice-deep`, `--dp-ice-dim` | Second accent and its variants |
 | `--dp-bone`, `--dp-bone-fill` | Third tone and its fill |
 | `--dp-steel` | Machinery shapes, neutral arrows |
+| `--dp-snow` | Pixel snow on the landing hero |
 | `--dp-amber`, `--dp-ok`, `--dp-danger` | Status lamps |
 | `--dp-grain-opacity`, `--dp-scanline` | Strength of the grain and scanline overlays |
 
@@ -68,8 +74,6 @@ Handjet comes from the `@fontsource-variable/handjet` package and is self-hosted
 
 - **Pixel corners.** Panels, buttons, cards and figure frames are clipped with stepped corners
   (`--dp-corner` is the step). This is the signature retro motif; rounded corners are not used.
-- **Rivets.** Feature cards and figure frames carry small dots in the corners
-  (`--dp-border-strong`).
 - **Grain.** A faint noise overlay (`--dp-grain-opacity`) on the header, the hero and cards.
   Never behind body text.
 - **Scanlines.** Thin horizontal lines (`--dp-scanline`) on code blocks and figure canvases.
@@ -97,8 +101,12 @@ A figure is any diagram that explains the engine: structure, flow, data format o
 |---|---|
 | A process with an order (frame loop, handshake, hot reload, cull) | `<Pipeline>`, `<Sequence>` or `<Walkthrough>` |
 | A structure (crate map, memory layout, directory tree, render graph) | Bespoke inline SVG in `<Fig>` |
-| A simple branch or small graph that is not worth a custom drawing | A `mermaid` fence |
 | Prose that must be read in order | Starlight `<Steps>` |
+
+No figure for what the text already says. A diagram earns its place only when it shows
+something prose cannot: a bit or byte layout, a topology with branching or several actors,
+a spatial arrangement. A grid of cells is a table, a directory is a `text` tree, a straight
+line of steps is a list.
 
 ### Rules for every figure
 
@@ -181,12 +189,13 @@ import { Fig, Pipeline, Sequence, Walkthrough } from '@/components/fig';
 
 ## 7. Pages
 
-- Pages of the manual are MDX files under `docs/guide/<section>/`. The engine's original
-  Markdown documents stay where they are, at the root of `docs/`.
+- Pages of the manual are MDX files under `docs/guide/<section>/`. There is no second layer
+  of reference documents: what a page needs lives in the guide, and the site's sidebar lists
+  every page.
 - The first `#` heading is the page title; do not repeat it in the body.
 - Open with a lead of two or three sentences: what the page explains and when you need it.
-- Sections follow the order: how it works (with the main figure), the details, where it lives
-  in the source, related pages.
+- Sections follow the order: how it works (with a figure only where section 6 allows one),
+  the details, where it lives in the source, related pages.
 - Use Starlight components freely: `<Aside>` for notes and warnings, `<Tabs>` for
   alternatives, `<Steps>` for tutorials, tables for references.
 - Links between pages are relative and keep their file extension (`../networking/replication.mdx`);

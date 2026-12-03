@@ -119,7 +119,7 @@ In Rust you never touch the resolver by hand. Call
 export and you receive an [`EngineApi`](../../../crates/engine-api/src/lib.rs): a struct of
 roughly twenty resolved namespaces (`world`, `net`, `renderer`, `ui`, `audio`, …) plus
 helpers such as `install_gamelib_logger`, which routes your `log` output into the host log
-over `v1:log:write`. The full method list lives in [api.md](../../api.md); how to organize
+over `v1:log:write`. The full method list lives in [MethodDB API reference](../gamelib/methoddb-api.mdx); how to organize
 game code around it in [lifecycle](../gamelib/lifecycle.mdx).
 
 ## Design principles
@@ -173,13 +173,10 @@ The rough edges, stated plainly:
   workspace by hand. [creating-a-project](./creating-a-project.mdx) walks through the pieces,
   and [examples/showcase](../../../examples/showcase/README.md) is the smallest complete
   reference.
-- The DLL fallback search in [`src/main.rs`](../../../src/main.rs) still probes candidate
-  paths named after `darkdemo` — an unrelated xash3d project — and a `dlls/` folder at the
-  engine root. Without explicit `--svlib` / `--cllib` flags you can end up loading a stale
-  library or a confusing "not found" path.
-- The gamedir fallback when no `--gamedir` is given points at
-  `examples/deathmatch/gamedir`, which does not exist in the tree; only `examples/showcase`
-  does.
+- The automatic gamedir and library resolution in [`src/main.rs`](../../../src/main.rs) has
+  stale fallback candidates — pass `--gamedir`, `--svlib` and `--cllib` explicitly; see the
+  resolution tables and the warning in
+  [getting-started](./getting-started.mdx#running-the-binary).
 - [`sdk-client`](../../../crates/sdk-client) is an empty stub — a manifest and a zero-byte
   `lib.rs`. Depend on `sdk-common` instead.
 - [`crates/README.md`](../../../crates/README.md) is out of date: its crate table misses
@@ -223,5 +220,5 @@ engine source alongside the manual, it is built for exactly that.
 - [Getting started](./getting-started.mdx) — toolchain, submodules, first build and first run.
 - [Creating a project](./creating-a-project.mdx) — the anatomy of a game workspace, the
   gamelib exports, and the load order.
-- [Architecture](../../ARCHITECTURE.md) — crate map, startup sequence, frame loop,
-  server vs client (root document).
+- [Architecture](./architecture.mdx) — the crate map, the dependency rules and
+  server vs client.

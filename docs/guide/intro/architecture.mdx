@@ -1,0 +1,60 @@
+---
+title: Architecture
+description: The crate map and the boundary rules — what each layer owns, what may depend on what, and how the server half differs from the client half.
+---
+
+# Architecture
+
+deerpunk splits **simulation** (server), **presentation** (client) and **GPU** (renderer) into separate crates. A single **host** process loads your game libraries — client and server — and drives the frame loop: `Host::run` alternates a game half and a render half while the server sim ticks on its own thread in parallel. The [frame pipeline](../rendering/frame-pipeline.mdx) page walks the render half pass by pass.
+
+## Crate map
+
+| Crate | Responsibility |
+|-------|----------------|
+| `engine-host` | Owns subsystems, loads game DLLs, exposes MethodDB |
+| `engine-server` | Server sim thread: tick, networking glue, no window |
+| `engine-client` | Window, input, scene extract, audio backend hook |
+| `engine-renderer` | wgpu: snapshots → HDR frame → tonemap |
+| `engine-common` | ECS world, components, physics, materials types |
+| `engine-network` | Packets, user cmds, replication messages |
+| `engine-resource` | Files, meshes, shaders, WAD loaders |
+| `engine-particles` | Engine-side particle sim + catalog + net spawn |
+| `engine-ui` | RmlUi runtime (`deerpunk-ui`) |
+| `engine-gltf` | glTF scenes → client-world meshes |
+| `engine-api` | Safe Rust API for game libraries |
+
+The layering around that table: `engine-host` sits on top — it owns the MethodDB table and the game library loader, and every call from your game into the engine goes through it. The server and the client are subsystems the host loads and drives; both build on `engine-common`'s ECS and physics. Only the client drives `engine-renderer`: the renderer sees the snapshot the client extracts, never the ECS. `engine-network` carries the server's replication out and the client's packet intake in. The SDK crates (`deerpunk-sdk-common`, `engine-api`, `engine-ffi`) are what a game library links.
+
+The host resolves the gamedir and loads the client library before the server one; the [load order](./creating-a-project.mdx#load-order) section of the project page walks that sequence.
+
+### Dependency rules
+
+- **Game libraries** link the SDK (`deerpunk-sdk-common`, `engine-api`, `engine-ffi`) — never `engine-host` or `engine-server`. The rule says no direct `engine-common` either; in practice the showcase **client** library does link it for shared component and `SceneSubmit` types (`examples/showcase/client/Cargo.toml`), while the showcase **server** stays SDK-only.
+- **Renderer** consumes `RenderSnapshot` only; it does not query ECS.
+- **Client** reads the world through extractors; it does not run authoritative gameplay.
+
+Three contracts:
+
+1. **MethodDB ABI** — string methods + opaque `ctx`. Every cross-boundary call is a `v1:namespace:method` name resolved at init and implemented in `engine-host`; the full table lives in [MethodDB](../gamelib/methoddb.mdx). Game code never sees a `Host` pointer — only the `ctx: *mut u8` passed into each callback.
+2. **Internal Rust API** — `World`, schedules, physics inside the host.
+3. **Render contract** — `RenderScene` / mesh draws / cameras ([GPU scene](../rendering/gpu-scene.mdx)).
+
+## Server vs client
+
+| | Server | Client |
+|---|--------|--------|
+| **World** | Authoritative ECS + physics | Replica + `client_world` for local FX |
+| **Code entry** | `server_frame` | `client_frame`, `client_pre_render`, … |
+| **Input** | Reads `UserCmd` per player slot | Samples keyboard/mouse → sends `UserCmd` |
+| **Rendering** | May call renderer for dedicated tools | Full window, cameras, UI |
+| **Truth** | Decides gameplay outcomes | Predicts locally, accepts corrections |
+
+In a **listen server**, the host runs server and client in one process: the server simulates, the client draws and sends its commands to localhost. The client **must not** treat local-only actions as authoritative for other players — gameplay decisions reach it through replication or user messages.
+
+## Related pages
+
+- [Introduction](./introduction.mdx) — the runtime in one picture: threads, libraries, MethodDB.
+- [Creating a project](./creating-a-project.mdx) — the game workspace and the load order.
+- [Frame pipeline](../rendering/frame-pipeline.mdx) — the render half, pass by pass.
+- [MethodDB](../gamelib/methoddb.mdx) — how `v1:*` names resolve and what they return.
+- [Replication](../networking/replication.mdx) — the wire between the two halves.

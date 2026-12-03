@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import starlight from '@astrojs/starlight';
 import mdx from '@astrojs/mdx';
 import { unified } from '@astrojs/markdown-remark';
-import remarkMermaid from './src/plugins/mermaid.mjs';
 import remarkRepoLinks from './src/plugins/repo-links.mjs';
 import remarkStripTitle from './src/plugins/strip-title.mjs';
 
@@ -52,11 +51,6 @@ async function repairCodeStylesheets(outDir) {
 const siteScripts = {
   name: 'deerpunk-docs-site',
   hooks: {
-    'astro:config:setup': ({ injectScript }) => {
-      // `injectScript` takes script source, not a file path: inject an import shim, which
-      // Vite resolves against the project root.
-      injectScript('page', 'import "/src/scripts/mermaid.js";');
-    },
     'astro:build:done': async ({ dir }) => {
       await repairCodeStylesheets(fileURLToPath(dir));
     },
@@ -108,7 +102,7 @@ export default defineConfig({
             { slug: 'guide/intro/introduction', label: 'Introduction' },
             { slug: 'guide/intro/getting-started', label: 'Getting started' },
             { slug: 'guide/intro/creating-a-project', label: 'Creating a project' },
-            { slug: 'architecture', label: 'Architecture' },
+            { slug: 'guide/intro/architecture', label: 'Architecture' },
           ],
         },
         {
@@ -134,7 +128,6 @@ export default defineConfig({
             { slug: 'guide/networking/replication', label: 'Replication' },
             { slug: 'guide/networking/prediction-and-interpolation', label: 'Prediction and interpolation' },
             { slug: 'guide/networking/user-messages', label: 'User messages' },
-            { slug: 'network', label: 'Wire protocol' },
           ],
         },
         {
@@ -145,7 +138,6 @@ export default defineConfig({
             { slug: 'guide/rendering/culling', label: 'Culling' },
             { slug: 'guide/rendering/draw-submission', label: 'Draw submission' },
             { slug: 'guide/rendering/lighting-and-post', label: 'Light, tonemap and post FX' },
-            { slug: 'renderer', label: 'Renderer' },
           ],
         },
         {
@@ -155,7 +147,6 @@ export default defineConfig({
             { slug: 'guide/materials/shader-authoring', label: 'Writing shaders' },
             { slug: 'guide/materials/vertex-layouts', label: 'Vertex layouts' },
             { slug: 'guide/materials/textures', label: 'Textures' },
-            { slug: 'shaders/mesh_draw_slot', label: 'Mesh draw slot' },
           ],
         },
         {
@@ -165,7 +156,6 @@ export default defineConfig({
             { slug: 'guide/assets/resource-pipeline', label: 'Resources and loaders' },
             { slug: 'guide/assets/meshes', label: 'Meshes' },
             { slug: 'guide/assets/prefabs-and-maps', label: 'Prefabs and maps' },
-            { slug: 'assets', label: 'Assets and content' },
           ],
         },
         {
@@ -190,7 +180,7 @@ export default defineConfig({
           items: [
             { slug: 'guide/advanced/debugging', label: 'Debugging and profiling' },
             { slug: 'guide/advanced/extending', label: 'Extending the engine' },
-            { slug: 'api', label: 'MethodDB API' },
+            { slug: 'guide/gamelib/methoddb-api', label: 'MethodDB API' },
           ],
         },
       ],
@@ -207,7 +197,7 @@ export default defineConfig({
       // Technical prose is full of double dashes, straight quotes and ellipses that must
       // stay exactly as written.
       smartypants: false,
-      remarkPlugins: [[remarkRepoLinks, { base: BASE }], remarkStripTitle, remarkMermaid],
+      remarkPlugins: [[remarkRepoLinks, { base: BASE }], remarkStripTitle],
     }),
   },
   vite: {

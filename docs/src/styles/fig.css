@@ -42,7 +42,8 @@
   );
 
   position: relative;
-  margin: 0;
+  /* Figures take a little more air than the text flow, whose sibling gap is 1rem. */
+  margin-block: 1.5rem;
   /* The 1 px steel border is painted by the background; ::before lays the surface over it,
      both clipped by the same polygon, which leaves the pixel-corner ring visible. */
   background: var(--dp-border-strong);
@@ -62,11 +63,21 @@
   position: relative;
 }
 
-/* Corner brackets, two steel strips per corner. */
-.dp-fig::after {
+/*
+ * Starlight spaces page flow with a sibling rule (`a + b { margin-top: var(--sl-content-gap-y) }`),
+ * which also lands on the parts of a figure and pushes them apart. The kit sets its own
+ * spacing; `:where` keeps this reset below any explicit margin in the kit.
+ */
+:where(.dp-fig) * {
+  margin-top: 0;
+}
+
+/* Corner brackets around the canvas: two steel strips per corner, inside the canvas padding
+   and clear of the clipped corners of the frame. */
+.dp-fig__canvas::before {
   content: '';
   position: absolute;
-  inset: 0;
+  inset: 4px;
   pointer-events: none;
   background-image:
     linear-gradient(var(--dp-steel), var(--dp-steel)),
@@ -78,23 +89,23 @@
     linear-gradient(var(--dp-steel), var(--dp-steel)),
     linear-gradient(var(--dp-steel), var(--dp-steel));
   background-size:
-    10px 2px,
-    2px 10px,
-    10px 2px,
-    2px 10px,
-    10px 2px,
-    2px 10px,
-    10px 2px,
-    2px 10px;
+    12px 2px,
+    2px 12px,
+    12px 2px,
+    2px 12px,
+    12px 2px,
+    2px 12px,
+    12px 2px,
+    2px 12px;
   background-position:
-    5px 5px,
-    5px 5px,
-    calc(100% - 15px) 5px,
-    calc(100% - 7px) 5px,
-    5px calc(100% - 7px),
-    5px calc(100% - 15px),
-    calc(100% - 15px) calc(100% - 7px),
-    calc(100% - 7px) calc(100% - 15px);
+    0 0,
+    0 0,
+    100% 0,
+    100% 0,
+    0 100%,
+    0 100%,
+    100% 100%,
+    100% 100%;
   background-repeat: no-repeat;
 }
 
@@ -149,6 +160,8 @@
   background: var(--dp-surface);
   border: 1px solid var(--dp-border-strong);
   clip-path: var(--dp-clip-notch);
+  flex: none;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     color 140ms steps(2, end),
@@ -166,6 +179,7 @@
 }
 
 .dp-fig__canvas {
+  position: relative;
   overflow-x: auto;
   padding: 16px;
 }

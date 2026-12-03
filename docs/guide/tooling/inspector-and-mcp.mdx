@@ -3,7 +3,7 @@ tableOfContents: false
 ---
 
 import { Aside } from '@astrojs/starlight/components';
-import { Fig, Sequence } from '@/components/fig';
+import { Fig } from '@/components/fig';
 
 # Inspector and MCP
 
@@ -14,7 +14,7 @@ The engine needs no client to run; the inspector is a service it starts alongsid
 ## Topology
 
 <Fig label="TOOL TOPOLOGY" caption="The engine serves one WebSocket; Studio and the MCP server connect as plain clients, and agents reach the MCP server over HTTP — on this machine or across the LAN.">
-  <svg class="dp-svg" viewBox="0 0 960 288" role="img" aria-label="Coding agent talks MCP over HTTP to deerpunk-mcp on port 9100; deerpunk-mcp and the Studio desktop app both talk JSON-RPC over WebSocket to the engine inspector on port 9000; the Studio spawns and monitors deerpunk-mcp; the old deerpunk-inspector web UI speaks a superseded push protocol">
+  <svg class="dp-svg" viewBox="0 0 960 288" role="img" aria-label="Coding agent talks MCP over HTTP to deerpunk-mcp on port 9100; deerpunk-mcp and the Studio desktop app both talk JSON-RPC over WebSocket to the engine inspector on port 9000; the Studio spawns and monitors deerpunk-mcp">
     <g class="dp-zone--client">
       <rect class="dp-box dp-box--zone" x="24" y="40" width="180" height="64" />
       <text class="dp-mono" x="114" y="68" text-anchor="middle">coding agent</text>
@@ -41,12 +41,6 @@ The engine needs no client to run; the inspector is a service it starts alongsid
       <text class="dp-mono" x="480" y="208" text-anchor="middle">deerpunk-studio</text>
       <text class="dp-dim" x="480" y="226" text-anchor="middle">GPUI app</text>
       <text class="dp-dim dp-zonetag" x="480" y="262" text-anchor="middle">client</text>
-    </g>
-    <g class="dp-zone--shared">
-      <rect class="dp-box dp-box--zone" x="24" y="180" width="180" height="64" />
-      <text class="dp-mono" x="114" y="202" text-anchor="middle">deerpunk-inspector</text>
-      <text class="dp-dim" x="114" y="220" text-anchor="middle">stale web UI — dead protocol</text>
-      <text class="dp-dim dp-zonetag" x="114" y="262" text-anchor="middle">legacy</text>
     </g>
 
     <path class="dp-arrow dp-arrow--control dp-flow" d="M 206 72 H 378" />
@@ -184,32 +178,6 @@ Claude Desktop style:
 ```
 
 For a stdio client, launch `deerpunk-mcp --stdio --inspector <host:port>` as the command instead of a URL. The URL must be reachable from where the agent runs — use the LAN address, not `localhost`, when the agent executes on another machine.
-
-## A frame.step round trip
-
-<Sequence
-  label="FRAME STEP"
-  caption="An agent asks for 30 stepped frames with a capture; the engine steps between frames and the PNG comes back as an image block."
-  actors={[
-    { id: 'agent', label: 'Agent', zone: 'client' },
-    { id: 'mcp', label: 'deerpunk-mcp', zone: 'shared' },
-    { id: 'engine', label: 'Engine', zone: 'server' },
-  ]}
-  messages={[
-    { from: 'agent', to: 'mcp', label: 'tools/call frame_step', kind: 'control' },
-    { from: 'mcp', to: 'engine', label: 'frame.step {frames:30, capture}', kind: 'control' },
-    { from: 'engine', to: 'mcp', label: '{frames, paused, capture{png}}', kind: 'return' },
-    { from: 'mcp', to: 'agent', label: 'image block + result', kind: 'data' },
-    { from: 'agent', to: 'mcp', label: 'tools/call frame_resume', kind: 'control' },
-    { from: 'mcp', to: 'engine', label: 'frame.resume', kind: 'control' },
-  ]}
-/>
-
-Between the second and third message the engine's main loop is paused and its main thread is busy stepping 30 offscreen frames; the WebSocket thread just waits. Looping without `frame.resume` leaves the game frozen — that is the contract, not a bug.
-
-## The stale sibling: deerpunk-inspector
-
-The repository `deerpunk-inspector` holds an older React web UI. It speaks a superseded push protocol (`hello`, `components.schema`, `entity.schema`, `events.one` messages over the socket) that the current engine no longer serves, and it targets a component-schema model the collections API replaced. It does not work against today's engine; use Studio or `deerpunk-mcp`. It is kept only as a reference for that older wire format.
 
 ## Where it lives in the source
 
