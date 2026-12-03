@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deerpunk_engine_common::components::{SoundEmitter, TransformComponent};
+use deerpunk_engine_common::components::{NetworkEntity, SoundEmitter, TransformComponent};
 use deerpunk_engine_common::input::Input;
 use deerpunk_engine_common::material::ShaderPreprocessor;
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
@@ -105,6 +105,9 @@ pub struct ClientEngine {
     server_sound_loops: HashMap<u32, ServerLoopSound>,
     audio_query: Option<QueryId>,
     audio_scene_query: Option<QueryId>,
+    /// Prepared `NetworkEntity + TransformComponent` query for the
+    /// snapshot-interpolation sampling pass (see `network::interp`).
+    net_interp_query: Option<QueryId>,
     /// Entity whose mesh was passed to the gamelib audio scene hook.
     audio_scene_entity: Option<u64>,
     /// Optional `client_audio_world_scene` from the client gamelib DLL.
@@ -207,6 +210,7 @@ impl ClientEngine {
             server_sound_loops: HashMap::new(),
             audio_query: None,
             audio_scene_query: None,
+            net_interp_query: None,
             audio_scene_entity: None,
             audio_world_scene_hook: None,
             audio_volume: 1.0,
@@ -488,9 +492,24 @@ impl ClientEngine {
     /// Single client [`ecs_progress`] for this frame (after net apply, before gamelib `pre_render`).
     pub fn tick_world(&mut self, dt: f32) {
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.ecs.simulate");
+        self.sample_net_interp();
         self.particle_dt = dt.max(0.0);
         self.world.simulate(dt.max(0.0));
         deerpunk_engine_renderer::gamelib_profile::zone_end();
+    }
+
+    /// Snapshot-interpolation pass: blend captured net poses at
+    /// `now - cl_interp` into `TransformComponent` (local pawn excluded —
+    /// prediction owns it).
+    fn sample_net_interp(&mut self) {
+        let exclude = self.rep.view_entity();
+        if self.net_interp_query.is_none() {
+            let ne_id = self.world.component_init::<NetworkEntity>();
+            let tc_id = self.world.component_init::<TransformComponent>();
+            self.net_interp_query = Some(self.world.query_prepare_ids(&[ne_id, tc_id]));
+        }
+        let query = self.net_interp_query.unwrap();
+        crate::network::interp::sample_world(&self.world, query, exclude);
     }
 
     // --- Engine particles ---
@@ -651,6 +670,8 @@ impl ClientEngine {
         for id in ids {
             self.world.destroy(id);
         }
+        // All entities are gone — release every interpolation arena slot.
+        crate::network::interp::clear_all();
         meshes.clear();
         self.renderer.scene.clear();
         self.world.simulate(0.0);

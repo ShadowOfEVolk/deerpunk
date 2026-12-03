@@ -6,13 +6,57 @@ use std::path::Path;
 use deerpunk_engine_common::components::NetworkEntity;
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
-use deerpunk_engine_common::network::{mark_replication_dirty, take_replication_dirty};
+use deerpunk_engine_common::network::{
+    mark_replication_dirty, take_replication_dirty,
+};
 use deerpunk_engine_common::network::{
     PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate, StreamInRpc, StreamOutRpc,
     StreamUpdateBatchRpc,
 };
+use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::scene::PrefabManager;
 use deerpunk_engine_common::world::{EntityId, WatchEvent, World};
+
+/// One replication target's AOI state: player slot + pawn anchor.
+#[derive(Clone, Copy, Debug)]
+pub struct AoiSlot {
+    pub slot: u32,
+    /// Pawn position in world coords; `None` → slot is unfiltered (full stream).
+    pub anchor: Option<[f32; 3]>,
+}
+
+/// Per-tick replication output: broadcast packets plus AOI-gated per-slot packets.
+#[derive(Default)]
+pub struct ReplicationOutput {
+    pub broadcast: Vec<Vec<u8>>,
+    /// `(slot, packets)` — delivered via the per-slot S2C path only.
+    pub per_slot: Vec<(u32, Vec<Vec<u8>>)>,
+}
+
+impl ReplicationOutput {
+    fn push_slot(&mut self, slot: u32, packet: Vec<u8>) {
+        if let Some(entry) = self.per_slot.iter_mut().find(|(s, _)| *s == slot) {
+            entry.1.push(packet);
+        } else {
+            self.per_slot.push((slot, vec![packet]));
+        }
+    }
+}
+
+/// Relevance of an entity at `pos` for one slot. `radius <= 0` disables AOI.
+fn aoi_relevant(anchor: Option<[f32; 3]>, pos: Option<[f32; 3]>, radius: f32) -> bool {
+    if radius <= 0.0 {
+        return true;
+    }
+    match (anchor, pos) {
+        // No pawn anchor or no entity position → cannot gate, stay relevant.
+        (None, _) | (_, None) => true,
+        (Some(a), Some(p)) => {
+            let d2 = (a[0] - p[0]).powi(2) + (a[1] - p[1]).powi(2) + (a[2] - p[2]).powi(2);
+            d2 <= radius * radius
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct ServerPrefabReplication {
@@ -25,6 +69,8 @@ pub struct ServerPrefabReplication {
     last_hot: HashMap<u16, Vec<(NetFieldId, FieldValue)>>,
     /// `net_id` → stream generation (bumps on each `stream.in`).
     generation: HashMap<u16, u8>,
+    /// AOI: which net_ids each player slot currently holds (non-dormant entities).
+    per_slot_spawned: HashMap<u32, HashSet<u16>>,
     prefab_ids: PrefabNetRegistry,
     /// Extra classnames registered before connect (dynamic spawns).
     catalog_prefabs: HashSet<String>,
@@ -125,12 +171,50 @@ impl ServerPrefabReplication {
     }
 
     /// Per-frame: new NetworkEntity spawns, destroys (before hot), hot deltas.
-    pub fn tick(&mut self, world: &World) -> Vec<Vec<u8>> {
-        let mut packets = Vec::new();
-        packets.extend(self.emit_network_spawns(world, false));
-        packets.extend(self.emit_destroys(world));
-        packets.extend(self.emit_hot_deltas(world));
-        packets
+    #[cfg(test)]
+    pub(crate) fn tick(&mut self, world: &World) -> Vec<Vec<u8>> {
+        // Unfiltered reference path: one virtual slot that already holds the
+        // full join snapshot, AOI disabled (radius 0 = relevant everywhere).
+        self.mark_slot_full(0);
+        let out = self.tick_aoi(
+            world,
+            &[AoiSlot {
+                slot: 0,
+                anchor: None,
+            }],
+            0.0,
+        );
+        let mut all = out.broadcast;
+        for (_, packets) in out.per_slot {
+            all.extend(packets);
+        }
+        all
+    }
+
+    /// AOI-aware replication tick: destroys (broadcast), per-slot spawn
+    /// gating, per-slot hot deltas. `radius <= 0` disables AOI (everything
+    /// relevant everywhere, packets still split per slot).
+    pub fn tick_aoi(
+        &mut self,
+        world: &World,
+        slots: &[AoiSlot],
+        radius: f32,
+    ) -> ReplicationOutput {
+        let mut out = ReplicationOutput::default();
+        // Prune state for disconnected slots.
+        self.per_slot_spawned
+            .retain(|slot, _| slots.iter().any(|s| s.slot == *slot));
+        out.broadcast.extend(self.emit_destroys(world));
+        self.emit_spawn_gating(world, slots, radius, &mut out);
+        self.emit_hot_deltas_aoi(world, slots, &mut out);
+        out
+    }
+
+    /// Record that `slot` received the full join snapshot (its AOI set starts
+    /// at "everything bound"); later out-of-radius ticks trim it via StreamOut.
+    pub fn mark_slot_full(&mut self, slot: u32) {
+        let all: HashSet<u16> = self.net_to_entity.keys().copied().collect();
+        self.per_slot_spawned.insert(slot, all);
     }
 
     fn drop_binding(&mut self, entity: EntityId, net_id: u16) {
@@ -138,6 +222,9 @@ impl ServerPrefabReplication {
         self.net_to_entity.remove(&net_id);
         self.last_hot.remove(&net_id);
         self.generation.remove(&net_id);
+        for set in self.per_slot_spawned.values_mut() {
+            set.remove(&net_id);
+        }
     }
 
     /// True when `entity_to_net` still refers to this live [`NetworkEntity`] (guards id reuse).
@@ -163,6 +250,42 @@ impl ServerPrefabReplication {
             self.next_net_id = 1;
         }
         id
+    }
+
+    /// Build (and record) one `stream.in` packet for a bound entity.
+    fn build_stream_in(
+        &mut self,
+        world: &World,
+        entity: EntityId,
+        net: &NetworkEntity,
+    ) -> Option<Vec<u8>> {
+        let net_id = net.net_id;
+        let prefab = net.prefab_str();
+        if prefab.is_empty() {
+            return None;
+        }
+        let prefab_id = self.prefab_ids.id_of(prefab).unwrap_or(PrefabNetId::INVALID);
+        if !prefab_id.is_valid() {
+            log::warn!(
+                "[prefab_rep] unknown prefab id for '{prefab}' ent={entity:#x} — skip stream.in"
+            );
+            return None;
+        }
+        let (cold, hot) = stream_in_field_snapshot(world, entity, net);
+        self.last_hot.insert(net_id, hot.clone());
+        let generation = *self
+            .generation
+            .entry(net_id)
+            .and_modify(|g| *g = g.wrapping_add(1))
+            .or_insert(0);
+        Some(StreamInRpc {
+            net_id,
+            generation,
+            prefab_id,
+            cold,
+            hot,
+        })
+        .map(|rpc| rpc.to_packet())
     }
 
     fn emit_network_spawns(&mut self, world: &World, resend_all: bool) -> Vec<Vec<u8>> {
@@ -191,6 +314,14 @@ impl ServerPrefabReplication {
                 s.to_string()
             };
 
+            let prefab_id = self.prefab_ids.id_of(&prefab).unwrap_or(PrefabNetId::INVALID);
+            if !prefab_id.is_valid() {
+                log::warn!(
+                    "[prefab_rep] unknown prefab id for '{prefab}' ent={entity:#x} — skip stream.in"
+                );
+                return;
+            }
+
             let net_id = if let Some(&id) = self.entity_to_net.get(&entity) {
                 id
             } else if net.net_id != 0 {
@@ -200,37 +331,129 @@ impl ServerPrefabReplication {
             };
             net.net_id = net_id;
 
-            let (cold, hot) = stream_in_field_snapshot(world, entity, net);
-            let prefab_id = self
-                .prefab_ids
-                .id_of(&prefab)
-                .unwrap_or(PrefabNetId::INVALID);
-            if !prefab_id.is_valid() {
+            self.entity_to_net.insert(entity, net_id);
+            self.net_to_entity.insert(net_id, entity);
+            if let Some(packet) = self.build_stream_in(world, entity, net) {
+                out.push(packet);
+            }
+        });
+        out
+    }
+
+    /// AOI spawn gating: bind new [`NetworkEntity`] bindings, then per slot
+    /// stream in / stream out non-dormant entities by pawn distance. Dormant
+    /// entities broadcast once at bind (unchanged, never hot).
+    fn emit_spawn_gating(
+        &mut self,
+        world: &World,
+        slots: &[AoiSlot],
+        radius: f32,
+        out: &mut ReplicationOutput,
+    ) {
+        struct Binding {
+            entity: EntityId,
+            net_id: u16,
+            dormant: bool,
+            newly_bound: bool,
+        }
+
+        let ne_id = world.component_init::<NetworkEntity>();
+        self.ensure_change_observer(world);
+
+        // Bind new entities first (net_id assignment is global and stable).
+        let mut bindings: Vec<Binding> = Vec::new();
+        world.for_each_with_component(ne_id, |entity| {
+            let ptr = world.get_raw(entity, ne_id) as *mut NetworkEntity;
+            if ptr.is_null() {
+                return;
+            }
+            let net = unsafe { &mut *ptr };
+            if net.prefab_str().is_empty() {
                 log::warn!(
-                    "[prefab_rep] unknown prefab id for '{prefab}' ent={entity:#x} — skip stream.in"
+                    "[prefab_rep] NetworkEntity {:#x} has empty prefab name — skip",
+                    entity
                 );
                 return;
             }
-
+            let prefab_id = self
+                .prefab_ids
+                .id_of(net.prefab_str())
+                .unwrap_or(PrefabNetId::INVALID);
+            if !prefab_id.is_valid() {
+                log::warn!(
+                    "[prefab_rep] unknown prefab id for '{}' ent={entity:#x} — skip stream.in",
+                    net.prefab_str()
+                );
+                return;
+            }
+            let newly_bound = !self.entity_to_net.contains_key(&entity);
+            let net_id = if let Some(&id) = self.entity_to_net.get(&entity) {
+                id
+            } else if net.net_id != 0 {
+                net.net_id
+            } else {
+                self.alloc_net_id()
+            };
+            net.net_id = net_id;
             self.entity_to_net.insert(entity, net_id);
             self.net_to_entity.insert(net_id, entity);
-            self.last_hot.insert(net_id, hot.clone());
-            let generation = *self
-                .generation
-                .entry(net_id)
-                .and_modify(|g| *g = g.wrapping_add(1))
-                .or_insert(0);
-
-            let rpc = StreamInRpc {
+            bindings.push(Binding {
+                entity,
                 net_id,
-                generation,
-                prefab_id,
-                cold,
-                hot,
-            };
-            out.push(rpc.to_packet());
+                dormant: net.is_dormant(),
+                newly_bound,
+            });
         });
-        out
+
+        for b in &bindings {
+            let ptr = world.get_raw(b.entity, ne_id) as *const NetworkEntity;
+            if ptr.is_null() {
+                continue;
+            }
+            let net = unsafe { &*ptr };
+            if b.dormant {
+                // Always streamed in, never hot: broadcast once at bind.
+                if b.newly_bound {
+                    if let Some(packet) = self.build_stream_in(world, b.entity, net) {
+                        out.broadcast.push(packet);
+                    }
+                }
+                continue;
+            }
+            let pos = read_field(world, b.entity, PropertyId::TRANSFORM_POSITION).and_then(|v| {
+                match v {
+                    FieldValue::Vec3(p) => Some(p),
+                    _ => None,
+                }
+            });
+            for slot in slots {
+                let relevant = aoi_relevant(slot.anchor, pos, radius);
+                let spawned = self
+                    .per_slot_spawned
+                    .get(&slot.slot)
+                    .is_some_and(|s| s.contains(&b.net_id));
+                if relevant && !spawned {
+                    if let Some(packet) = self.build_stream_in(world, b.entity, net) {
+                        out.push_slot(slot.slot, packet);
+                    }
+                    self.per_slot_spawned
+                        .entry(slot.slot)
+                        .or_default()
+                        .insert(b.net_id);
+                } else if !relevant && spawned {
+                    if let Some(set) = self.per_slot_spawned.get_mut(&slot.slot) {
+                        set.remove(&b.net_id);
+                    }
+                    out.push_slot(
+                        slot.slot,
+                        StreamOutRpc {
+                            net_id: b.net_id,
+                        }
+                        .to_packet(),
+                    );
+                }
+            }
+        }
     }
 
     /// Register the Flecs `OnSet` observer that marks written entities dirty.
@@ -254,7 +477,8 @@ impl ServerPrefabReplication {
         }
     }
 
-    fn emit_hot_deltas(&mut self, world: &World) -> Vec<Vec<u8>> {
+    /// Compare bindings against `last_hot`; push changed fields as updates.
+    fn collect_hot_updates(&mut self, world: &World) -> Vec<StreamEntityUpdate> {
         let ne_id = world.component_init::<NetworkEntity>();
         let mut batch = Vec::new();
         if self.change_tracking {
@@ -273,10 +497,34 @@ impl ServerPrefabReplication {
                 self.emit_entity_delta(world, entity, net_id, ne_id, &mut batch);
             }
         }
-        if batch.is_empty() {
-            Vec::new()
-        } else {
-            vec![StreamUpdateBatchRpc { updates: batch }.to_packet()]
+        batch
+    }
+
+    /// Per-slot hot deltas: an update reaches exactly the slots currently
+    /// holding that entity (AOI set). Unfiltered slots hold everything.
+    fn emit_hot_deltas_aoi(
+        &mut self,
+        world: &World,
+        slots: &[AoiSlot],
+        out: &mut ReplicationOutput,
+    ) {
+        let updates = self.collect_hot_updates(world);
+        if updates.is_empty() {
+            return;
+        }
+        for slot in slots {
+            let Some(spawned) = self.per_slot_spawned.get(&slot.slot) else {
+                continue;
+            };
+            let for_slot: Vec<StreamEntityUpdate> = updates
+                .iter()
+                .filter(|u| spawned.contains(&u.net_id))
+                .cloned()
+                .collect();
+            if for_slot.is_empty() {
+                continue;
+            }
+            out.push_slot(slot.slot, StreamUpdateBatchRpc { updates: for_slot }.to_packet());
         }
     }
 
@@ -390,7 +638,7 @@ fn field_eq(a: &FieldValue, b: &FieldValue) -> bool {
 mod dirty_delta_tests {
     use super::*;
     use deerpunk_engine_common::components::TransformComponent;
-    use deerpunk_engine_common::network::StreamInRpc;
+    use deerpunk_engine_common::network::{StreamInRpc, StreamOutRpc};
     use deerpunk_engine_common::property::{register_engine_layout_properties, PropertyRegistry};
     use glam::Vec3;
 
@@ -468,5 +716,128 @@ mod dirty_delta_tests {
         // Idle again: nothing.
         assert!(rep.tick(&world).is_empty());
         let _ = e2;
+    }
+
+    /// AOI: near slot gets `stream.in` + hot deltas, far slot gets nothing,
+    /// leaving the radius emits `stream.out`, re-entering re-streams in.
+    #[test]
+    fn aoi_gates_spawns_and_hot_per_slot() {
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let pos = PropertyRegistry::global()
+            .lock()
+            .unwrap()
+            .resolve_path("TransformComponent.position")
+            .expect("position property registered");
+
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+
+        let t_id = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let e = world.spawn();
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(0.0, 1.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let mut ne = NetworkEntity::from_paths(&[pos], &[]);
+        ne.set_prefab("test_ent");
+        world.set(e, ne_id, ne);
+
+        let near = AoiSlot {
+            slot: 1,
+            anchor: Some([0.0, 0.0, 0.0]),
+        };
+        let far = AoiSlot {
+            slot: 2,
+            anchor: Some([100.0, 0.0, 0.0]),
+        };
+        let net_id = |p: &[(u32, Vec<Vec<u8>>)], slot: u32| {
+            p.iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, pkts)| pkts.len())
+                .unwrap_or(0)
+        };
+
+        // Spawn: near slot receives stream.in, far slot nothing.
+        let out = rep.tick_aoi(&world, &[near, far], 64.0);
+        assert!(out.broadcast.is_empty());
+        assert_eq!(net_id(&out.per_slot, 1), 1, "near slot gets stream.in");
+        assert_eq!(net_id(&out.per_slot, 2), 0, "far slot gets nothing");
+        let pkt = &out
+            .per_slot
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .unwrap()
+            .1[0];
+        let stream_in = StreamInRpc::decode(&pkt[1..]).expect("decode stream.in");
+        assert_eq!(stream_in.net_id, rep.net_id_of(e).unwrap());
+
+        // No writes: idle.
+        let out = rep.tick_aoi(&world, &[near, far], 64.0);
+        assert!(out.broadcast.is_empty() && out.per_slot.is_empty());
+
+        // Hot write: only the near slot sees the delta.
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(1.0, 1.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let out = rep.tick_aoi(&world, &[near, far], 64.0);
+        assert_eq!(net_id(&out.per_slot, 1), 1, "near slot gets hot delta");
+        assert_eq!(net_id(&out.per_slot, 2), 0, "far slot gets no hot delta");
+
+        // Entity walks out of the near slot's radius → stream.out to slot 1.
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(90.0, 1.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let out = rep.tick_aoi(&world, &[near, far], 64.0);
+        let pkt = &out
+            .per_slot
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .expect("slot 1 gets a packet")
+            .1[0];
+        // Hot delta for the move + stream.out (batch order: hot first).
+        let decoded = StreamOutRpc::decode(&pkt[1..]);
+        assert!(decoded.is_some(), "far move emits stream.out to slot 1");
+
+        // Walk back in → re-stream in.
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(2.0, 1.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let out = rep.tick_aoi(&world, &[near, far], 64.0);
+        assert_eq!(
+            net_id(&out.per_slot, 1),
+            1,
+            "re-entry: stream.in carries the current pose (no redundant delta)"
+        );
+
+        // Unfiltered slot (no pawn anchor) gets everything.
+        let any = AoiSlot {
+            slot: 3,
+            anchor: None,
+        };
+        let out = rep.tick_aoi(&world, &[any], 64.0);
+        assert_eq!(net_id(&out.per_slot, 3), 1, "unfiltered slot gets stream.in");
     }
 }

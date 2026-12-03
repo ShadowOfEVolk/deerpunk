@@ -67,6 +67,9 @@ bitflags::bitflags! {
         const SAVE = 1 << 4;
         /// Console, scripts, cheats (future).
         const SCRIPT = 1 << 5;
+        /// Client renders this hot field via snapshot interpolation
+        /// (net apply captures snapshots; a sampling system lerps into the component).
+        const INTERPOLATE = 1 << 6;
     }
 }
 

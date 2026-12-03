@@ -235,11 +235,20 @@ impl ServerThreadCtx {
             self.gamelib_schedule.run(dt);
         }
         let _ = self.engine.frame(dt);
-        let packets = self.engine.replication_packets();
-        if !packets.is_empty() {
-            self.deliver_s2c_broadcast(&packets);
+        let aoi_radius = self.aoi_radius();
+        let out = self.engine.replication_packets_aoi(aoi_radius);
+        if !out.broadcast.is_empty() {
+            self.deliver_s2c_broadcast(&out.broadcast);
+        }
+        for (slot, packets) in out.per_slot {
+            self.deliver_s2c_to_slot(slot, &packets);
         }
         self.deliver_usercmd_acks();
+    }
+
+    /// AOI radius (`sv_aoi_radius`); `<= 0` disables distance gating.
+    fn aoi_radius(&self) -> f32 {
+        self.cvar.get_f32_or("sv_aoi_radius", 64.0)
     }
 
     /// Overload warning shared by per-tick and catch-up checks (5s throttle,
@@ -541,11 +550,16 @@ impl ServerThreadCtx {
         for &slot in slots {
             self.send_join_init(slot);
         }
-        let catchup = {
-            let engine = &mut self.engine;
-            engine.rep.tick(&mut engine.world)
-        };
-        self.deliver_s2c_broadcast(&catchup);
+        // Catch-up tick after join init, routed through AOI like the per-tick
+        // path (new bindings since snapshot go out gated).
+        let aoi_radius = self.aoi_radius();
+        let out = self.engine.replication_packets_aoi(aoi_radius);
+        if !out.broadcast.is_empty() {
+            self.deliver_s2c_broadcast(&out.broadcast);
+        }
+        for (slot, packets) in out.per_slot {
+            self.deliver_s2c_to_slot(slot, &packets);
+        }
     }
 
     /// Join init bundle for one slot (then play via `InitDone`).
@@ -564,6 +578,9 @@ impl ServerThreadCtx {
             }
         }
         self.deliver_s2c_to_slot(slot, &snap);
+        // Join snapshot = full state; the slot's AOI set starts at everything
+        // bound, then out-of-radius ticks trim it via `stream.out`.
+        self.engine.rep.mark_slot_full(slot);
         if let Some(ref dll) = self.engine.dll {
             unsafe {
                 dll.join_init(slot, 1);

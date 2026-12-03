@@ -43,6 +43,10 @@ fn player_query_filter(exclude_body: Option<RigidBodyHandle>) -> QueryFilter<'st
 /// disjoint and tells them apart at every use site.
 const VOXEL_HANDLE_FLAG: u32 = 1 << 31;
 
+/// Tolerance for the voxel collider pose invariant `debug_assert!`s (see
+/// `upsert_body`).
+const VOXEL_POSE_EPSILON: f32 = 1e-3;
+
 fn tag_voxel_shape_handle(handle: ShapeHandle) -> ShapeHandle {
     handle | VOXEL_HANDLE_FLAG
 }
@@ -119,14 +123,11 @@ pub struct RapierPhysicsBackend {
     /// stay uniform. A voxel-volume shape handle is present in exactly one of
     /// `shapes` or `voxel_shapes`.
     voxel_shapes: Arena<super::voxel_query::VoxelVolume>,
-    /// Entities whose `Collider` is a single voxel-volume part: they have no
-    /// bridge body; `cast_ray`/`cast_capsule` query the DDA volumes directly.
+    /// Entities whose `Collider` is a single voxel-volume part: their Rapier
+    /// body uses a parry `Voxels` shape built through the generic
+    /// `build_shared_shape`/`insert_body` pipeline, AND these volumes stay
+    /// registered here for the DDA sweeps in `cast_ray`/`cast_capsule`.
     voxel_entities: HashMap<u64, Vec<ShapeHandle>>,
-    /// Static Rapier contact bodies for voxel-only entities (parry `Voxels`
-    /// shape built from the same bitset the DDA queries sweep). Deliberately
-    /// NOT in `body_map`: prepare/writeback key off `body_map` and voxel
-    /// entities must stay excluded from that bridge.
-    voxel_contact_bodies: HashMap<u64, RigidBodyHandle>,
     /// Flecs world + component ids for observers (ecs_get_id fallback).
     transform_id: u64,
     collider_id: u64,
@@ -167,7 +168,6 @@ impl RapierPhysicsBackend {
             parts: Arena::new(),
             voxel_shapes: Arena::new(),
             voxel_entities: HashMap::new(),
-            voxel_contact_bodies: HashMap::new(),
             characters: HashMap::new(),
             transform_id: 0,
             collider_id: 0,
@@ -251,15 +251,18 @@ impl RapierPhysicsBackend {
                 }
             }
             ShapeGeom::VoxelVolume { .. } => {
-                // Voxel volumes are not Rapier shapes; they live in `voxel_shapes`
-                // and are queried by DDA in `cast_ray`/`cast_capsule`.
+                // Voxel volumes never enter `shapes` (see `create_shape`); the
+                // DDA volumes in `voxel_shapes` are converted to parry `Voxels`
+                // shapes in `build_shared_shape` via `voxels_shape_by_handle`.
                 None
             }
         }
     }
 
     /// True if `parts_handle` is a single voxel-volume part (voxel-only path:
-    /// DDA queries + static `Voxels` contact body, no bridge body).
+    /// DDA registration + a static Rapier body with a parry `Voxels` shape,
+    /// built through the same `build_shared_shape`/`insert_body` pipeline as
+    /// every other collider).
     fn is_voxel_only(&self, parts_handle: PartsHandle) -> bool {
         let Some(parts) = self.parts.get(parts_handle) else {
             return false;
@@ -268,6 +271,13 @@ impl RapierPhysicsBackend {
             return false;
         }
         parts[0].shape & VOXEL_HANDLE_FLAG != 0
+    }
+
+    /// True if any part of `parts_handle` is a voxel-volume shape.
+    fn has_voxel_part(&self, parts_handle: PartsHandle) -> bool {
+        self.parts
+            .get(parts_handle)
+            .is_some_and(|parts| parts.iter().any(|p| p.shape & VOXEL_HANDLE_FLAG != 0))
     }
 
     /// parry `Voxels` shape for a [`super::voxel_query::VoxelVolume`], with
@@ -279,16 +289,17 @@ impl RapierPhysicsBackend {
     /// - parry (`Voxels::new`): the voxel at grid coord `(x,y,z)` spans the
     ///   shape-local AABB `[(x,y,z) * cell_size, ((x,y,z)+1) * cell_size)`.
     ///
-    /// With `cell_size = 1` and the body posed at `volume.origin` with identity
-    /// rotation (see `replace_voxel_contact_body`), the two grids coincide
-    /// cell-for-cell in world space, so DDA ray hits and contact geometry
-    /// describe the same surface. The entity `TransformComponent` and the
-    /// `ColliderPart` local pose are deliberately ignored — the DDA path
-    /// ignores them too (it only reads `volume.origin`).
-    fn voxels_shape(vol: &super::voxel_query::VoxelVolume) -> SharedShape {
-        let mut cells = Vec::with_capacity(
-            VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE / 4,
-        );
+    /// With `cell_size = 1` and the body posed from the entity's
+    /// `TransformComponent` with identity rotation — which the game guarantees
+    /// to equal `volume.origin` for voxel colliders (asserted in
+    /// `upsert_body`) — the two grids coincide cell-for-cell in world space,
+    /// so DDA ray hits and contact geometry describe the same surface.
+    ///
+    /// Returns `None` when the volume has no solid cells (e.g. an emptied
+    /// chunk) so the caller's generic empty/invalid handling applies.
+    fn voxels_shape(vol: &super::voxel_query::VoxelVolume) -> Option<SharedShape> {
+        let mut cells =
+            Vec::with_capacity(VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE / 4);
         for z in 0..VOXEL_VOLUME_SIZE {
             for y in 0..VOXEL_VOLUME_SIZE {
                 for x in 0..VOXEL_VOLUME_SIZE {
@@ -298,7 +309,17 @@ impl RapierPhysicsBackend {
                 }
             }
         }
-        SharedShape::new(Voxels::new(Vector::ONE, &cells))
+        if cells.is_empty() {
+            return None;
+        }
+        Some(SharedShape::new(Voxels::new(Vector::ONE, &cells)))
+    }
+
+    /// Resolve the volume registered under a tagged voxel shape handle and
+    /// build its parry `Voxels` shape (see `voxels_shape`).
+    fn voxels_shape_by_handle(&self, handle: ShapeHandle) -> Option<SharedShape> {
+        let vol = self.voxel_shapes.get(shape_arena_index(handle))?;
+        Self::voxels_shape(vol)
     }
 
     /// Rapier compares sleep thresholds against velocity in meters
@@ -312,62 +333,8 @@ impl RapierPhysicsBackend {
         let lu = self.world.inner.integration_parameters.length_unit;
         if lu > 0.0 {
             if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                body.activation_mut().normalized_linear_threshold =
-                    SLEEP_THRESHOLD_UNITS / lu;
+                body.activation_mut().normalized_linear_threshold = SLEEP_THRESHOLD_UNITS / lu;
             }
-        }
-    }
-
-    /// Destroy + recreate the static contact body for a voxel-only entity.
-    /// Called on every `PhysCollider` OnSet, so a chunk rebuild (block change)
-    /// replaces the contact geometry from the fresh bitset — the same
-    /// destroy-then-insert pattern `insert_body` uses for other bodies.
-    fn replace_voxel_contact_body(&mut self, entity: u64, collider: &Collider) {
-        self.destroy_voxel_contact_body(entity);
-        let Some(vol) = self
-            .voxel_entities
-            .get(&entity)
-            .and_then(|handles| handles.first().copied())
-            .and_then(|h| self.voxel_shapes.get(shape_arena_index(h)))
-            .cloned()
-        else {
-            return;
-        };
-        let solid_cells: u32 = vol.solid.iter().map(|b| b.count_ones()).sum();
-        // All-empty chunk: nothing to collide with; keep it contact-free.
-        if solid_cells == 0 {
-            return;
-        }
-        // Body pose = volume origin (identity rotation): pins the parry grid
-        // exactly onto the DDA grid (see `voxels_shape`).
-        let origin = Vec3::new(
-            vol.origin[0] as f32,
-            vol.origin[1] as f32,
-            vol.origin[2] as f32,
-        );
-        let rb = RigidBodyBuilder::fixed().translation(origin);
-        let groups = InteractionGroups {
-            memberships: Group::from(collider.category_bits),
-            filter: Group::from(collider.mask_bits),
-            test_mode: InteractionTestMode::default(),
-        };
-        let cb = ColliderBuilder::new(Self::voxels_shape(&vol))
-            .friction(collider.friction)
-            .restitution(collider.restitution)
-            .collision_groups(groups);
-        let (handle, _) = self.world.inner.insert(rb, cb);
-        self.voxel_contact_bodies.insert(entity, handle);
-        log::info!(
-            "[physics] voxel contact body entity={entity:#x} origin={:?} cells={solid_cells} bodies={}",
-            vol.origin,
-            self.world.inner.bodies.len()
-        );
-    }
-
-    /// Destroy the voxel contact body of `entity` (no-op when absent).
-    fn destroy_voxel_contact_body(&mut self, entity: u64) {
-        if let Some(handle) = self.voxel_contact_bodies.remove(&entity) {
-            self.world.inner.remove_body(handle);
         }
     }
 
@@ -391,8 +358,12 @@ impl RapierPhysicsBackend {
         }
         if parts.len() == 1 {
             let p = &parts[0];
-            let geom = self.shapes.get(p.shape)?;
-            let shape = Self::shared_shape(geom)?;
+            let shape = if p.shape & VOXEL_HANDLE_FLAG != 0 {
+                self.voxels_shape_by_handle(p.shape)?
+            } else {
+                let geom = self.shapes.get(p.shape)?;
+                Self::shared_shape(geom)?
+            };
             if p.local_pos == [0.0; 3] && p.local_rot == [0.0, 0.0, 0.0, 1.0] {
                 return Some(shape);
             }
@@ -400,11 +371,18 @@ impl RapierPhysicsBackend {
         }
         let mut compound = Vec::with_capacity(parts.len());
         for p in parts {
-            let Some(geom) = self.shapes.get(p.shape) else {
-                log::warn!("[physics] missing shape handle {}", p.shape);
-                continue;
+            let shape = if p.shape & VOXEL_HANDLE_FLAG != 0 {
+                self.voxels_shape_by_handle(p.shape)
+            } else {
+                match self.shapes.get(p.shape) {
+                    Some(geom) => Self::shared_shape(geom),
+                    None => {
+                        log::warn!("[physics] missing shape handle {}", p.shape);
+                        None
+                    }
+                }
             };
-            let Some(shape) = Self::shared_shape(geom) else {
+            let Some(shape) = shape else {
                 continue;
             };
             compound.push((Self::part_pose(p), shape));
@@ -469,12 +447,15 @@ impl RapierPhysicsBackend {
         let (handle, _) = self.world.inner.insert(rb, cb);
         self.world.body_map.insert(entity, handle);
         self.apply_units_sleep_threshold(handle);
-        // Only real Rapier bodies land here (voxel volumes and characters take
-        // other paths), so this stays one line per dynamic entity, not spam.
-        log::info!(
-            "[physics] dynamic body entity={entity:#x} handle={handle:?} bodies={}",
-            self.world.inner.bodies.len()
-        );
+        // One line per *dynamic* body only: static colliders (including voxel
+        // volume terrain) and kinematic bodies would spam this on every chunk
+        // load / prefab apply.
+        if matches!(Self::body_type(collider.body_type), BodyType::Dynamic) {
+            log::info!(
+                "[physics] dynamic body entity={entity:#x} handle={handle:?} bodies={}",
+                self.world.inner.bodies.len()
+            );
+        }
     }
 
     fn upsert_character(&mut self, entity: u64, position: [f32; 3], cc: &CharacterController) {
@@ -559,14 +540,6 @@ impl RapierPhysicsBackend {
             return 0;
         };
         for (entity, handle) in &self.world.body_map {
-            if *handle == rb {
-                return *entity;
-            }
-        }
-        // Voxel contact bodies live outside `body_map` (they must stay out of
-        // the prepare/writeback bridge); resolve them here so Rapier-side
-        // ray/capsule hits attribute the same chunk entity as the DDA path.
-        for (entity, handle) in &self.voxel_contact_bodies {
             if *handle == rb {
                 return *entity;
             }
@@ -713,7 +686,6 @@ impl RapierPhysicsBackend {
         if self.world.body_map.contains_key(&entity)
             || self.characters.contains_key(&entity)
             || self.voxel_entities.contains_key(&entity)
-            || self.voxel_contact_bodies.contains_key(&entity)
         {
             // Body already exists: static/kinematic teleports to Transform,
             // dynamic gets its Velocity component copied in (set_linvel wakes).
@@ -861,9 +833,7 @@ impl RapierPhysicsBackend {
             let handle = self.world.inner.insert_body(rb);
             self.world.body_map.insert(entity, handle);
             self.apply_units_sleep_threshold(handle);
-            log::info!(
-                "[physics] bridge body entity={entity:#x} handle={handle:?} (no collider)"
-            );
+            log::info!("[physics] bridge body entity={entity:#x} handle={handle:?} (no collider)");
             return handle;
         };
         let Some(c) = collider else {
@@ -1021,7 +991,6 @@ impl PhysicsBackend for RapierPhysicsBackend {
         self.shapes.clear();
         self.voxel_shapes.clear();
         self.voxel_entities.clear();
-        self.voxel_contact_bodies.clear();
         self.applied_linvel.clear();
         self.parts.clear();
         self.world.body_map.clear();
@@ -1093,7 +1062,6 @@ impl PhysicsBackend for RapierPhysicsBackend {
         }
         d /= dlen;
 
-
         let shape = SharedShape::capsule_z(half_height, radius);
         let pose = Pose::from_parts(Vec3::from_array(center), Quat::IDENTITY);
         let exclude = if exclude_entity != 0 {
@@ -1160,7 +1128,6 @@ impl PhysicsBackend for RapierPhysicsBackend {
         }
         d /= dlen;
 
-
         let exclude = if exclude_entity != 0 {
             self.world.body_map.get(&exclude_entity).copied()
         } else {
@@ -1194,23 +1161,84 @@ impl PhysicsBackend for RapierPhysicsBackend {
         rotation_xyzw: [f32; 4],
         collider: &Collider,
     ) {
-        // Voxel-volume-only colliders: registered for the DDA sweeps in
-        // `cast_ray`/`cast_capsule` AND backed by a real static Rapier body
-        // (parry `Voxels`, see `voxel_contact_bodies`) so dynamic bodies get
-        // contact physics against terrain. The contact body is rebuilt on every
-        // OnSet (chunk bitset rebuild on block change).
-        if self.is_voxel_only(collider.parts) {
+        let voxel_only = self.is_voxel_only(collider.parts);
+        if !voxel_only && self.has_voxel_part(collider.parts) {
+            // Mixed Rapier + voxel parts aren't supported; drop any DDA
+            // registration left over from a previous voxel-only upsert.
+            self.voxel_entities.remove(&entity);
+            log::warn!(
+                "[physics] upsert_body entity={entity:#x}: mixed voxel + non-voxel parts unsupported, skipping"
+            );
             self.world.destroy_body(entity);
+            return;
+        }
+        if voxel_only {
+            // Voxel-volume-only colliders: registered for the DDA sweeps in
+            // `cast_ray`/`cast_capsule` AND backed by a real static Rapier body
+            // (parry `Voxels`) inserted through the generic pipeline below, so
+            // dynamic bodies get contact physics against terrain. The body is
+            // rebuilt on every OnSet (chunk bitset rebuild on block change);
+            // `insert_body` destroys the previous body first.
             let parts = self.parts.get(collider.parts).cloned().unwrap_or_default();
             let handles: Vec<ShapeHandle> = parts.iter().map(|p| p.shape).collect();
             self.voxel_entities.insert(entity, handles);
-            self.replace_voxel_contact_body(entity, collider);
-            return;
+            // Invariant (game-side): a voxel collider's `TransformComponent`
+            // position equals its `VoxelVolume` origin and its rotation — like
+            // every part's local pose — is identity. This pins the parry grid
+            // onto the DDA grid (see `voxels_shape`); no runtime fallback.
+            if let Some(vol) = self
+                .voxel_entities
+                .get(&entity)
+                .and_then(|hs| hs.first())
+                .and_then(|h| self.voxel_shapes.get(shape_arena_index(*h)))
+            {
+                let origin = Vec3::new(
+                    vol.origin[0] as f32,
+                    vol.origin[1] as f32,
+                    vol.origin[2] as f32,
+                );
+                debug_assert!(
+                    (Vec3::from_array(position) - origin).length() < VOXEL_POSE_EPSILON,
+                    "voxel collider invariant violated: entity position {position:?} != volume origin {origin:?}"
+                );
+                let rot = Quat::from_xyzw(
+                    rotation_xyzw[0],
+                    rotation_xyzw[1],
+                    rotation_xyzw[2],
+                    rotation_xyzw[3],
+                );
+                debug_assert!(
+                    rot.dot(Quat::IDENTITY).abs() > 1.0 - VOXEL_POSE_EPSILON,
+                    "voxel collider invariant violated: entity rotation must be identity, got {rotation_xyzw:?}"
+                );
+                for p in &parts {
+                    debug_assert!(
+                        p.local_pos.iter().all(|v| v.abs() < VOXEL_POSE_EPSILON)
+                            && Quat::from_xyzw(
+                                p.local_rot[0],
+                                p.local_rot[1],
+                                p.local_rot[2],
+                                p.local_rot[3],
+                            )
+                            .dot(Quat::IDENTITY)
+                            .abs()
+                                > 1.0 - VOXEL_POSE_EPSILON,
+                        "voxel collider invariant violated: part local pose must be identity, got {p:?}"
+                    );
+                }
+                // An all-air chunk is a legitimate streaming state (sky columns
+                // above the generated stack), not invalid input: register it for
+                // DDA but skip the contact body — same outcome as the pre-unify
+                // special path, without the generic empty-parts warning. A chunk
+                // edited from solid to all-air must drop its previous body.
+                if vol.solid.iter().all(|b| *b == 0) {
+                    self.world.destroy_body(entity);
+                    return;
+                }
+            }
+        } else {
+            self.voxel_entities.remove(&entity);
         }
-        // Mixed Rapier + voxel parts aren't supported; drop the voxel handles
-        // and any contact body left over from a previous voxel-only upsert.
-        self.voxel_entities.remove(&entity);
-        self.destroy_voxel_contact_body(entity);
         let Some(shape) = self.build_shared_shape(collider.parts) else {
             log::warn!(
                 "[physics] upsert_body entity={entity:#x}: empty/invalid parts={}",
@@ -1223,22 +1251,19 @@ impl PhysicsBackend for RapierPhysicsBackend {
     }
 
     fn remove_body(&mut self, entity: u64) {
-        self.destroy_voxel_contact_body(entity);
         if self.characters.contains_key(&entity) {
             self.remove_character(entity);
-        } else if self.voxel_entities.remove(&entity).is_some() {
-            // voxel-only body: DDA registration removed; the static contact
-            // body was destroyed above.
-        } else {
-            self.world.destroy_body(entity);
+            return;
         }
+        // Deregister DDA volumes (absent for non-voxel entities), then destroy
+        // the regular Rapier body: voxel entities live in `body_map` like every
+        // other collider, and `destroy_body` is a safe no-op when the entity
+        // has none.
+        self.voxel_entities.remove(&entity);
+        self.world.destroy_body(entity);
     }
 
     fn set_body_transform(&mut self, entity: u64, position: [f32; 3], rotation_xyzw: [f32; 4]) {
-        // Voxel volumes are static (chunk-local); ignore ECS transform writes.
-        if self.voxel_entities.contains_key(&entity) {
-            return;
-        }
         let Some(&handle) = self.world.body_map.get(&entity) else {
             return;
         };
@@ -1555,10 +1580,7 @@ fn pod_shared_shape(c: &PodCollider) -> Option<SharedShape> {
                 desc.params[2],
             )),
             SHAPE_DESC_KIND_BALL => Some(SharedShape::ball(desc.params[0])),
-            SHAPE_DESC_KIND_CAPSULE => Some(SharedShape::capsule_z(
-                desc.params[0],
-                desc.params[1],
-            )),
+            SHAPE_DESC_KIND_CAPSULE => Some(SharedShape::capsule_z(desc.params[0], desc.params[1])),
             other => {
                 log::warn!("[physics] unknown POD collider shape kind {other}");
                 None
@@ -1605,5 +1627,223 @@ extern "C-unwind" fn observer_rigid_body_remove(
         backend.applied_linvel.remove(&e);
         // PhysBodyHandle is removed together with the body.
         world.remove(e, backend.phys_handle_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{
+        encode_shape_box, encode_shape_voxel_volume, ColliderPart, VOXEL_VOLUME_BITSET_BYTES,
+        VOXEL_VOLUME_SIZE,
+    };
+
+    const ENTITY: u64 = 0xA11CE;
+    const ORIGIN: [i32; 3] = [100, 200, -50];
+
+    /// Bitset with `i = x + y*S + z*S*S` (LSB-first in `solid[i >> 3]`), same
+    /// encoding the game's `voxel_solid_bitset` produces.
+    fn solid_bitset(cells: &[[usize; 3]]) -> Box<[u8; VOXEL_VOLUME_BITSET_BYTES]> {
+        let mut bits = [0u8; VOXEL_VOLUME_BITSET_BYTES];
+        for &[x, y, z] in cells {
+            let i = x + y * VOXEL_VOLUME_SIZE + z * VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE;
+            bits[i >> 3] |= 1 << (i & 7);
+        }
+        Box::new(bits)
+    }
+
+    /// One solid cell at (5,5,0) in a chunk at `ORIGIN`: its top face sits at
+    /// `z = ORIGIN.z + 1`, so a downward ray from 5 units above must hit it.
+    fn upsert_floor_chunk(backend: &mut RapierPhysicsBackend, entity: u64) {
+        let abi = encode_shape_voxel_volume(ORIGIN, &solid_bitset(&[[5, 5, 0]]));
+        let shape = backend.create_shape(&abi);
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            entity,
+            [ORIGIN[0] as f32, ORIGIN[1] as f32, ORIGIN[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+    }
+
+    #[test]
+    fn voxel_upsert_creates_static_body_in_body_map() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+
+        // Native pipeline: the body lands in `body_map` like every other
+        // collider, is static/fixed, and its collider carries a `Voxels` shape.
+        let &handle = backend.world.body_map.get(&ENTITY).expect("body_map entry");
+        let rb = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(rb.is_fixed(), "voxel body must be fixed/static");
+        let ch = rb.colliders()[0];
+        assert!(
+            matches!(
+                backend
+                    .world
+                    .inner
+                    .colliders
+                    .get(ch)
+                    .unwrap()
+                    .shape()
+                    .shape_type(),
+                rapier3d::parry::shape::ShapeType::Voxels
+            ),
+            "voxel body collider must carry a parry Voxels shape"
+        );
+
+        // Rapier-side ray attribution resolves the chunk entity via body_map.
+        assert_eq!(backend.entity_for_collider(ch), ENTITY);
+
+        // DDA registration is intact (cast_ray merges Rapier + DDA hits).
+        assert!(backend.voxel_entities.contains_key(&ENTITY));
+        let hit = backend
+            .cast_ray(
+                [
+                    ORIGIN[0] as f32 + 5.5,
+                    ORIGIN[1] as f32 + 5.5,
+                    ORIGIN[2] as f32 + 5.0,
+                ],
+                [0.0, 0.0, -1.0],
+                10.0,
+                0,
+            )
+            .expect("ray must hit the voxel floor");
+        assert_eq!(hit.entity, ENTITY);
+        assert!(
+            (hit.point[2] - (ORIGIN[2] as f32 + 1.0)).abs() < 1e-3,
+            "hit at the solid cell top face, got {:?}",
+            hit.point
+        );
+    }
+
+    #[test]
+    fn voxel_reupsert_replaces_body_without_leak() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+        let bodies_before = backend.world.inner.bodies.len();
+
+        // Block edit → fresh bitset/shape/parts, same entity: the body must be
+        // replaced, not duplicated.
+        let abi = encode_shape_voxel_volume(ORIGIN, &solid_bitset(&[[5, 5, 0], [6, 5, 0]]));
+        let shape = backend.create_shape(&abi);
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            ENTITY,
+            [ORIGIN[0] as f32, ORIGIN[1] as f32, ORIGIN[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+
+        assert!(backend.world.body_map.contains_key(&ENTITY));
+        assert_eq!(
+            backend.world.inner.bodies.len(),
+            bodies_before,
+            "second upsert must replace the body, not leak one"
+        );
+        // Fresh geometry: two solid cells.
+        let &handle = backend.world.body_map.get(&ENTITY).unwrap();
+        let rb = backend.world.inner.bodies.get(handle).unwrap();
+        let voxels = rb
+            .colliders()
+            .iter()
+            .filter_map(|&ch| backend.world.inner.colliders.get(ch))
+            .find_map(|col| match col.shape().shape_type() {
+                rapier3d::parry::shape::ShapeType::Voxels => Some(()),
+                _ => None,
+            });
+        assert!(voxels.is_some());
+        // Old shape handle deregistered, exactly one DDA registration.
+        assert_eq!(backend.voxel_entities.get(&ENTITY).map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn remove_body_clears_body_and_dda_registration() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+
+        backend.remove_body(ENTITY);
+
+        assert!(!backend.world.body_map.contains_key(&ENTITY));
+        assert!(!backend.voxel_entities.contains_key(&ENTITY));
+        assert!(
+            backend
+                .cast_ray(
+                    [
+                        ORIGIN[0] as f32 + 5.5,
+                        ORIGIN[1] as f32 + 5.5,
+                        ORIGIN[2] as f32 + 5.0
+                    ],
+                    [0.0, 0.0, -1.0],
+                    10.0,
+                    0,
+                )
+                .is_none(),
+            "no hit after remove_body"
+        );
+    }
+
+    #[test]
+    fn mixed_voxel_and_non_voxel_parts_warn_and_bail() {
+        let mut backend = RapierPhysicsBackend::new();
+        // Start from a valid voxel-only entity, then flip it to mixed: the
+        // stale DDA registration must be cleaned.
+        upsert_floor_chunk(&mut backend, ENTITY);
+        assert!(backend.voxel_entities.contains_key(&ENTITY));
+
+        let box_abi = encode_shape_box([1.0, 1.0, 1.0]);
+        let box_shape = backend.create_shape(&box_abi);
+        let voxel_shape = backend.voxel_entities.get(&ENTITY).unwrap()[0];
+        let parts = backend.create_parts(&[
+            ColliderPart::identity(box_shape),
+            ColliderPart::identity(voxel_shape),
+        ]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            ENTITY,
+            [ORIGIN[0] as f32, ORIGIN[1] as f32, ORIGIN[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+
+        assert!(!backend.world.body_map.contains_key(&ENTITY));
+        assert!(!backend.voxel_entities.contains_key(&ENTITY));
+    }
+
+    #[test]
+    fn empty_voxel_volume_creates_no_body_and_hits_nothing() {
+        let mut backend = RapierPhysicsBackend::new();
+        let abi = encode_shape_voxel_volume(ORIGIN, &solid_bitset(&[]));
+        let shape = backend.create_shape(&abi);
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            ENTITY,
+            [ORIGIN[0] as f32, ORIGIN[1] as f32, ORIGIN[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+
+        assert!(!backend.world.body_map.contains_key(&ENTITY));
+        // DDA registration stays (mirrors today's empty-chunk skip), but the
+        // volume has no solid cells so nothing is hit.
+        assert!(backend.voxel_entities.contains_key(&ENTITY));
+        assert!(backend
+            .cast_ray(
+                [
+                    ORIGIN[0] as f32 + 5.5,
+                    ORIGIN[1] as f32 + 5.5,
+                    ORIGIN[2] as f32 + 5.0
+                ],
+                [0.0, 0.0, -1.0],
+                10.0,
+                0,
+            )
+            .is_none());
+        // Removing an empty-volume entity must not panic.
+        backend.remove_body(ENTITY);
+        assert!(!backend.voxel_entities.contains_key(&ENTITY));
     }
 }

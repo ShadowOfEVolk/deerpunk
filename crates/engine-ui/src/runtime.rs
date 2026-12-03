@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deerpunk_engine_common::ui_draw::UiFrame;
 
@@ -656,6 +656,22 @@ impl UiRuntime {
             ffi::rmlui_context_render(self.ctx);
         }
         with_geom(|g| g.take_frame_if_changed()).flatten()
+    }
+
+    /// Time until the context's next update is due — the pacing an external
+    /// frame loop (studio preview) should sleep for before asking for the
+    /// next [`UiRuntime::frame`]. `None` when idle: no pending animations or
+    /// timers, and input / data-model writes / resize force frames through
+    /// the dirty flag instead of a delay. Mirrors `surface_frame`'s contract
+    /// (`Context::GetNextUpdateDelay`, infinity = idle).
+    pub fn next_update_delay(&self) -> Option<Duration> {
+        if !self.is_ready() {
+            return None;
+        }
+        let delay = unsafe { ffi::rmlui_context_next_update_delay(self.ctx) };
+        delay
+            .is_finite()
+            .then(|| Duration::from_secs_f64(delay.clamp(0.0, 3600.0)))
     }
 }
 

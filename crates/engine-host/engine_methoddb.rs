@@ -1402,7 +1402,9 @@ impl crate::Host {
     #[methoddb::bind(name = "set_parent")]
     pub fn api_client_world_set_parent(&mut self, entity: u64, parent: u64, has_parent: bool) {
         let Some(ce) = self.client_engine.as_mut() else {
-            log::error!("[client_world] set_parent entity {entity:#x}: client engine not initialized");
+            log::error!(
+                "[client_world] set_parent entity {entity:#x}: client engine not initialized"
+            );
             return;
         };
         deerpunk_engine_common::ecs_validate::assert_entity_alive(

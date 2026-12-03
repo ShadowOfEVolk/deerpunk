@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use deerpunk_engine_common::components::NetworkEntity;
+use deerpunk_engine_common::layout_meta::FieldFlags;
 use deerpunk_engine_common::network::field_apply::apply_field_ex;
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
 use deerpunk_engine_common::network::protocol::SVC;
+use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::network::{
     NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, PrefabNetRegistry, SpawnPrefabRpc, StreamInRpc,
     StreamOutRpc, StreamUpdateBatchRpc,
@@ -24,6 +26,38 @@ fn client_prefab_component_allowed(world: &World, name: &str) -> bool {
     world
         .layout_registry()
         .client_receives_prefab_component(name)
+}
+
+/// Fields the interpolation sampler knows how to apply. `INTERPOLATE`-marked
+/// fields outside this set keep the direct-apply path until the sampler
+/// learns to write them.
+pub const INTERP_SUPPORTED_FIELDS: &[PropertyId] = &[
+    PropertyId::TRANSFORM_POSITION,
+    PropertyId::TRANSFORM_ROTATION,
+];
+
+/// `Some((field, value))` when a net field should be captured for snapshot
+/// interpolation: sampler-supported, `INTERPOLATE`-marked, lerp-able wire value.
+fn interp_capture(path: PropertyId, value: &FieldValue) -> Option<(PropertyId, crate::network::interp::InterpVal)> {
+    if !INTERP_SUPPORTED_FIELDS.contains(&path) {
+        return None;
+    }
+    let marked = {
+        let reg = PropertyRegistry::global().lock().ok();
+        reg.as_deref()
+            .and_then(|r| r.get(path))
+            .is_some_and(|d| d.flags.contains(FieldFlags::INTERPOLATE))
+    };
+    if !marked {
+        return None;
+    }
+    use crate::network::interp::InterpVal;
+    let val = match value {
+        FieldValue::Vec3(v) => InterpVal::V3(*v),
+        FieldValue::Quat(q) => InterpVal::Q(*q),
+        _ => return None,
+    };
+    Some((path, val))
 }
 
 #[derive(Default)]
@@ -298,12 +332,12 @@ impl ClientPrefabReplication {
         if trace_drop {
             log::info!("[stream/item_drop] 4 cold_fields");
         }
-        self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.cold);
+        self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.cold, true);
 
         if trace_drop {
             log::info!("[stream/item_drop] 5 hot_fields");
         }
-        self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.hot);
+        self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.hot, true);
 
         if trace_drop {
             log::info!("[stream/item_drop] 6 resolve_draw_material");
@@ -334,6 +368,7 @@ impl ClientPrefabReplication {
         meshes: &mut MeshRegistry,
         entity: EntityId,
     ) {
+        crate::network::interp::free_handle(&client.world, entity);
         client.mesh_release_entity(meshes, entity);
         client.drop_heap_mesh_components(meshes, entity);
         client.world.destroy(entity);
@@ -388,9 +423,13 @@ impl ClientPrefabReplication {
         resources: &ResourceManager,
         entity: EntityId,
         fields: &[(NetFieldId, FieldValue)],
+        stream_in: bool,
     ) {
         use glam::Vec3;
         let world = &client.world;
+        // The local pawn keeps prediction: its pose must apply in place
+        // (no interpolation lag on the view entity).
+        let is_view = Some(entity) == self.view_entity();
         for (path, value) in fields {
             if matches!(value, FieldValue::PrefabDefault) {
                 continue;
@@ -402,6 +441,22 @@ impl ClientPrefabReplication {
                     client.local_sim.set_server_feet(Vec3::from_array(*v));
                 }
                 continue;
+            }
+            if let Some((field, val)) =
+                interp_capture(*path, value).filter(|_| !is_view)
+            {
+                let handle = crate::network::interp::ensure_handle(world, entity);
+                if handle != 0 {
+                    if stream_in {
+                        crate::network::interp::seed(handle, field, val);
+                        // Fall through: the first pose is written directly so
+                        // the entity never lerps from identity.
+                    } else {
+                        crate::network::interp::push(handle, field, val);
+                        // The sampling system owns the component after net apply.
+                        continue;
+                    }
+                }
             }
             apply_field_ex(
                 world,
@@ -424,6 +479,6 @@ impl ClientPrefabReplication {
         entity: EntityId,
         fields: &[(NetFieldId, FieldValue)],
     ) {
-        self.apply_net_fields(client, meshes, gamedir, resources, entity, fields);
+        self.apply_net_fields(client, meshes, gamedir, resources, entity, fields, false);
     }
 }

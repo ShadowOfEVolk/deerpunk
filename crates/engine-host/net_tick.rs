@@ -18,6 +18,20 @@ deerpunk_engine_common::cvar_def!(
     deerpunk_engine_common::cvar_def::ARCHIVE
 );
 
+deerpunk_engine_common::cvar_def!(
+    "cl_interp",
+    "0.1",
+    "Client snapshot-interpolation delay in seconds (0 = apply remote poses directly).",
+    deerpunk_engine_common::cvar_def::ARCHIVE
+);
+
+deerpunk_engine_common::cvar_def!(
+    "sv_aoi_radius",
+    "64.0",
+    "Area-of-interest radius (world units) for per-player entity replication. 0 = replicate everything.",
+    deerpunk_engine_common::cvar_def::ARCHIVE
+);
+
 impl Host {
     /// Client render thread: remote UDP client only.
     #[cfg(any(feature = "client", feature = "full"))]

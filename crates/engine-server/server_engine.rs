@@ -11,11 +11,15 @@ deerpunk_engine_common::cvar_def!(
      Smaller = tighter collision (voxel 1-unit scale), larger = air cushion (HL scale)."
 );
 
+use deerpunk_engine_common::network::field_apply::read_field;
+use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::SlotPlayGate;
 use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend, RapierPhysicsBackend};
+use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::world::World;
 
 use crate::lan_advertiser::LanAdvertiser;
+use crate::network::prefab_rep::{AoiSlot, ReplicationOutput};
 use crate::network::ServerPrefabReplication;
 use crate::players::PlayerConnections;
 use crate::server_net::ServerNet;
@@ -98,12 +102,29 @@ impl ServerEngine {
         log::info!("[server] world enabled={on}");
     }
 
-    /// Prefab replication tick → SVC payloads for all connected clients (listen / dedicated).
-    pub fn replication_packets(&mut self) -> Vec<Vec<u8>> {
+    /// Prefab replication tick with AOI gating → per-slot classified SVC payloads.
+    ///
+    /// `radius`: AOI radius in world units (≤ 0 disables gating). Anchors come
+    /// from each player's pawn `TransformComponent.position`.
+    pub fn replication_packets_aoi(&mut self, radius: f32) -> ReplicationOutput {
         if !self.enabled {
-            return Vec::new();
+            return ReplicationOutput::default();
         }
-        self.rep.tick(&self.world)
+        let slots: Vec<AoiSlot> = self
+            .players
+            .list()
+            .iter()
+            .map(|p| AoiSlot {
+                slot: p.slot,
+                anchor: p.entity.and_then(|entity| {
+                    match read_field(&self.world, entity, PropertyId::TRANSFORM_POSITION) {
+                        Some(FieldValue::Vec3(pos)) => Some(pos),
+                        _ => None,
+                    }
+                }),
+            })
+            .collect();
+        self.rep.tick_aoi(&self.world, &slots, radius)
     }
 
     pub fn on_udp_player_connected(&mut self, slot: u32) {

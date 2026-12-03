@@ -18,7 +18,7 @@ pub fn transform_component_layout() -> LayoutMeta {
                 size: 12,
                 align: 4,
                 wire: WireKind::Vec3,
-                flags: FieldFlags::REPLICATE_HOT,
+                flags: FieldFlags::REPLICATE_HOT | FieldFlags::INTERPOLATE,
                 doc: Some("World position (Z-up)".into()),
             },
             FieldMeta {
@@ -28,7 +28,7 @@ pub fn transform_component_layout() -> LayoutMeta {
                 size: 16,
                 align: 4,
                 wire: WireKind::Quat,
-                flags: FieldFlags::REPLICATE_HOT,
+                flags: FieldFlags::REPLICATE_HOT | FieldFlags::INTERPOLATE,
                 doc: None,
             },
             FieldMeta {

@@ -370,4 +370,3 @@ fn other_axes(axis: usize) -> (usize, usize) {
         _ => (0, 1),
     }
 }
-
