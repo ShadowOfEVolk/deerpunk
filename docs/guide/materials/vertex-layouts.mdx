@@ -1,0 +1,181 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem, Steps, Card, CardGrid, LinkCard, Badge } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# Vertex layouts
+
+A shader's `#@vertex` line declares the mesh vertex buffer it consumes: which channels arrive, in what encoding, at which locations. The engine builds the pipeline's vertex buffer layout from that line and validates uploaded meshes against it. This page lists the channels and packed types, the four presets, and the 20-byte compact encoding that chunk meshes use.
+
+## Declaring the layout
+
+The line is a comma-separated list of `channel type` pairs:
+
+```wgsl
+#@vertex position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile
+```
+
+Parsing (`VertexLayoutSpec::parse_vertex_line` in `crates/engine-common/material/vertex_layout.rs`) assigns locations in list order starting at 0, accumulates byte offsets, and rounds the stride up to 4 bytes. A channel that does not accept the given type fails the shader load — `position` is the only channel that may be `packed_u20x3`, `uv` the only one that may be `packed_u16x2`.
+
+### Channels
+
+| Channel | Also spelled | Mesh array it maps to | Default type |
+|---|---|---|---|
+| `position` | `pos` | `positions` | `float3` (or `packed_u20x3`) |
+| `normal` | `nrm` | `normals` | `float3` |
+| `uv` | `texcoord`, `texcoord0` | `uvs` | `float2` (or `packed_u16x2`) |
+| `atlas_rect` | `atlas` | `atlas_rects` | `float4` |
+| `ext_float2_0` | `float2_0`, `user_float2_0` | `lightmap_uvs` | `float2` |
+| `ext_float4_0` | `float4_0`, `user_float4_0` | `lightmap_styles` | `float4` |
+| `baked_color` | `color` | baked tint×AO | `unorm8x4` |
+| `light_tile` | `light_data` | `atlas_tile` + light bytes | `light_tile` |
+| `joints` | — | `joint_indices` | `joints` |
+| `weights` | — | `joint_weights` | `weights` |
+
+The engine assigns no game-specific meaning to the two extension channels; `ext_float2_0` / `ext_float4_0` are just optional per-vertex float slots (BSP lightmap data today).
+
+### Types
+
+| Type | Bytes | WGSL input |
+|---|---|---|
+| `float2` / `float3` / `float4` | 8 / 12 / 16 | `vec2<u32>`-style float vectors |
+| `uint32` | 4 | per-vertex tag bits |
+| `joints` | 16 | four joint indices (`Uint32x4`) |
+| `weights` | 16 | four weights (`Float32x4`) |
+| `packed_u20x3` | 8 | `vec2<u32>`, three 20-bit coordinates in two words |
+| `unorm8x4` | 4 | `vec4<f32>`, four UNORM8 |
+| `packed_u16x2` | 4 | `u32`, two 16-bit UV halves |
+| `light_tile` | 4 | `u32`, tile index + two light bytes |
+
+## Presets
+
+Shaders without a `#@vertex` line get one picked by heuristic (`legacy_from_shader_source`): `skinned` meta wins, then a compact marker in the source (`packed_u20x3` or `baked_color`), then lightmap markers (`atlas_rect`, `lm_uv`, `lm_styles`), then the plain default. Write the line explicitly; the heuristic exists for the built-in shaders.
+
+| Preset | Line | Stride |
+|---|---|---|
+| `legacy_basic` | `position float3, normal float3, uv float2` | 32 B |
+| `legacy_skinned` | `position float3, normal float3, uv float2, joints uint4, weights float4` | 64 B |
+| `legacy_extended` | basic + `atlas_rect float4, ext_float2_0 float2, ext_float4_0 float4` | 80 B (attributes end at 72; 8 bytes pad) |
+| `compact_chunk` | `position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile` | 20 B |
+
+## The 20-byte compact vertex
+
+Chunk meshes quantize everything. The Rust encoder lives in `crates/engine-resource/src/mesh_compact.rs`, the WGSL decoder in ohmyblock's `gamedir/shaders/inc/compact_mesh.wgsl`; the two mirror each other field for field.
+
+<Fig label="COMPACT VERTEX" caption="The 20-byte chunk vertex: position lanes, baked tint, packed UV, tile and light bits.">
+  <svg class="dp-svg" viewBox="0 0 960 470" role="img" aria-label="Byte layout of the 20-byte compact vertex: two u32 position words with 10-bit x y z lanes, four unorm8 bytes, a u32 with two 16-bit UV halves, and a light-tile u32 with tile, block and sky fields">
+    <g class="dp-zone--gpu">
+      {/* byte ruler */}
+      <text class="dp-label" x="24" y="26">20 B · one chunk vertex</text>
+      <g>
+        <rect class="dp-box dp-box--hot" x="24" y="36" width="64" height="34"></rect>
+        <rect class="dp-box dp-box--hot" x="88" y="36" width="64" height="34"></rect>
+        <rect class="dp-box" x="152" y="36" width="64" height="34"></rect>
+        <rect class="dp-box" x="216" y="36" width="64" height="34"></rect>
+        <rect class="dp-box" x="280" y="36" width="64" height="34"></rect>
+        <text class="dp-mono" x="56"  y="58" text-anchor="middle">pos.w0</text>
+        <text class="dp-mono" x="120" y="58" text-anchor="middle">pos.w1</text>
+        <text class="dp-mono" x="184" y="58" text-anchor="middle">tint</text>
+        <text class="dp-mono" x="248" y="58" text-anchor="middle">uv</text>
+        <text class="dp-mono" x="312" y="58" text-anchor="middle">l/t</text>
+        <text class="dp-dim" x="360" y="58">locations 0..3, stride 20</text>
+      </g>
+
+      {/* position words detail */}
+      <g>
+        <text class="dp-label" x="24" y="106">{'packed_u20x3 — two u32, three 10-bit lanes each'}</text>
+        <rect class="dp-box" x="24" y="118" width="192" height="34"></rect>
+        <rect class="dp-box" x="218" y="118" width="192" height="34"></rect>
+        <line class="dp-arrow" x1="88"  y1="118" x2="88"  y2="152"></line>
+        <line class="dp-arrow" x1="152" y1="118" x2="152" y2="152"></line>
+        <line class="dp-arrow" x1="282" y1="118" x2="282" y2="152"></line>
+        <line class="dp-arrow" x1="346" y1="118" x2="346" y2="152"></line>
+        <text class="dp-mono" x="56"  y="140" text-anchor="middle">x lo</text>
+        <text class="dp-mono" x="120" y="140" text-anchor="middle">y lo</text>
+        <text class="dp-mono" x="185" y="140" text-anchor="middle">z lo</text>
+        <text class="dp-mono" x="250" y="140" text-anchor="middle">x hi</text>
+        <text class="dp-mono" x="314" y="140" text-anchor="middle">y hi</text>
+        <text class="dp-mono" x="378" y="140" text-anchor="middle">z hi</text>
+        <text class="dp-dim" x="424" y="128">q = (p + 8) / 32 × (2²⁰ − 1)</text>
+        <text class="dp-dim" x="424" y="146">covers −8 .. 24 per axis</text>
+        <text class="dp-dim" x="424" y="164">step ≈ 3.05e−5 units</text>
+        <text class="dp-dim" x="24" y="178">decode: (hi &lt;&lt; 10 | lo) × 32/(2²⁰−1) − 8 · no per-vertex normals</text>
+      </g>
+
+      {/* tint detail */}
+      <g>
+        <text class="dp-label" x="24" y="226">unorm8x4 — baked tint × shade × AO</text>
+        <rect class="dp-box" x="24" y="238" width="48" height="34"></rect>
+        <rect class="dp-box" x="74" y="238" width="48" height="34"></rect>
+        <rect class="dp-box" x="124" y="238" width="48" height="34"></rect>
+        <rect class="dp-box" x="174" y="238" width="48" height="34"></rect>
+        <text class="dp-mono" x="48"  y="260" text-anchor="middle">R·m</text>
+        <text class="dp-mono" x="98"  y="260" text-anchor="middle">G·m</text>
+        <text class="dp-mono" x="148" y="260" text-anchor="middle">B·m</text>
+        <text class="dp-mono" x="198" y="260" text-anchor="middle">255</text>
+        <text class="dp-dim" x="240" y="248">m = shade × AO, baked at remesh time;</text>
+        <text class="dp-dim" x="240" y="266">overlay meshes store a mask index 1..=15 in the alpha byte</text>
+      </g>
+
+      {/* uv detail */}
+      <g>
+        <text class="dp-label" x="24" y="322">{'packed_u16x2 — face UV 0..1'}</text>
+        <rect class="dp-box" x="24" y="334" width="96" height="34"></rect>
+        <rect class="dp-box" x="122" y="334" width="96" height="34"></rect>
+        <text class="dp-mono" x="72"  y="356" text-anchor="middle">u &amp; 0xFFFF</text>
+        <text class="dp-mono" x="170" y="356" text-anchor="middle">v &lt;&lt; 16</text>
+        <text class="dp-dim" x="240" y="356">u, v = round(uv × 32767) — 15 bits used, decode divides by 32767</text>
+      </g>
+
+      {/* light tile detail */}
+      <g>
+        <text class="dp-label" x="24" y="418">{'light_tile — atlas tile + two light bytes'}</text>
+        <rect class="dp-box" x="24" y="430" width="192" height="34"></rect>
+        <rect class="dp-box" x="218" y="430" width="96" height="34"></rect>
+        <rect class="dp-box" x="316" y="430" width="96" height="34"></rect>
+        <text class="dp-mono" x="120" y="452" text-anchor="middle">atlas tile 0..65535</text>
+        <text class="dp-mono" x="266" y="452" text-anchor="middle">block light</text>
+        <text class="dp-mono" x="364" y="452" text-anchor="middle">sky light</text>
+        <text class="dp-dim" x="424" y="446">each light byte = level/15 × 255</text>
+        <text class="dp-dim" x="424" y="464">tile index selects one atlas tile at sample time</text>
+      </g>
+    </g>
+  </svg>
+</Fig>
+
+The tile index stays per-fragment work: the shader maps a tiled UV into the tile's rectangle of the albedo array (`sample_albedo_atlas_tile` in ohmyblock's `inc/voxel_atlas_sample.wgsl`) with mip 0 to avoid atlas-bleed artifacts. Block and sky light feed the voxel lighting term in the fragment stage.
+
+## Where the meshes come from
+
+`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; `mesh_compact.rs` has the push helpers for the 20-byte form (`push_compact_vertex`, and `push_compact_vertex_rgba` for overlay meshes). Unpacked `v1:mesh:create` / `create_with` are retired and always fail. `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
+
+## Per-draw data
+
+The vertex layout describes only vertex bytes. Per-draw state arrives through group 0: `mesh_uniform_slots` (`internal://shaders/inc/mesh_uniform_slot.wgsl`) is one 128-byte row per scene slot:
+
+| Field | Meaning |
+|---|---|
+| `model` | Slot transform; chunk-local vertices become world here |
+| `material_data` | `.x` = row in the `materials` SSBO, `.y` = game aux (crack stage, reveal time) |
+| `bounds_min` / `bounds_max` | World AABB the GPU cull tests |
+| `face_geo_start` / `face_geo_count` | Index range of this geo in the shared buffer |
+| `layer_mask`, `flags` | Visibility layers; hidden/transparent/skinned bits |
+
+`mesh_view` (group 0 binding 2) carries `view_proj` and `camera_pos` for the whole pass; `mesh_mu_slot(slot)` merges both into the classic `MeshUniform` shape. Every mesh shader must read this through `@builtin(instance_index)` — see [Mesh draw slot](../../shaders/mesh_draw_slot.md).
+
+## Where it lives in the source
+
+- [`crates/engine-common/material/vertex_layout.rs`](../../../crates/engine-common/material/vertex_layout.rs) — `#@vertex` parsing, channels, types, presets
+- [`crates/engine-resource/src/mesh_compact.rs`](../../../crates/engine-resource/src/mesh_compact.rs) — the 20-byte encoder
+- [`crates/engine-resource/src/mesh.rs`](../../../crates/engine-resource/src/mesh.rs) — `Mesh` SoA / packed storage
+- [`crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl) — per-draw rows
+- `ohmyblock gamedir/shaders/inc/compact_mesh.wgsl` — the WGSL decoder mirror
+
+## Related pages
+
+- [Writing shaders](./shader-authoring.mdx) — where `#@vertex` sits among the annotations
+- [Meshes](../assets/meshes.mdx) — mesh upload and streaming
+- [Draw submission](../rendering/draw-submission.mdx) — scene slots and indirect draws
+- [Textures](./textures.mdx) — the atlas the tile index points into

@@ -1,0 +1,347 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# UI data and scripting
+
+Documents stay static; data makes them live. You bind a document to a Lua table (a **data
+model**), write that table from the game library in batched ops, and RmlUi re-lays out only
+what changed. This page covers the binding flow, the Lua environment inside the UI, events,
+the widget and RCSS conventions both shipped gamedirs use, and the pitfalls the code
+documents.
+
+## How it works
+
+A document opts in with `data-model="name"` on its `<body>`. Something opens a Lua table
+under that name — your script at load time, or the game library through `v1:ui` — and every
+`{{field}}` placeholder and `data-*` attribute in the markup subscribes to a variable of
+that table. Writes go through RmlUi's Lua proxy, so they dirty exactly the variables whose
+values changed; the next context update re-lays out those elements and recompiles only
+their geometry.
+
+<Fig
+  label="BINDING FLOW"
+  caption="Game state reaches markup only through the Lua model table; event handlers write back the same way."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 260"
+    role="img"
+    aria-label="The game library pushes batched data model ops over the FFI into a Lua table opened as a data model; RML bindings read that table and dirty variables toward the UiFrame; inline event handlers mutate the table from inside Lua."
+  >
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="48" width="150" height="56" />
+      <text class="dp-mono" x="99" y="74" text-anchor="middle">game state</text>
+      <text class="dp-dim" x="99" y="90" text-anchor="middle">hp · hotbar · rows</text>
+      <text class="dp-dim dp-zonetag" x="99" y="120" text-anchor="middle">gamelib</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="216" y="48" width="180" height="56" />
+      <text class="dp-mono" x="306" y="74" text-anchor="middle">data_model_apply</text>
+      <text class="dp-dim" x="306" y="90" text-anchor="middle">batched dotted paths</text>
+      <text class="dp-dim dp-zonetag" x="306" y="120" text-anchor="middle">v1:ui FFI</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="438" y="48" width="180" height="56" />
+      <text class="dp-mono" x="528" y="74" text-anchor="middle">Lua model table</text>
+      <text class="dp-dim" x="528" y="90" text-anchor="middle">OpenDataModel("hud")</text>
+      <text class="dp-dim dp-zonetag" x="528" y="120" text-anchor="middle">interpreter</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="660" y="48" width="140" height="56" />
+      <text class="dp-mono" x="730" y="74" text-anchor="middle">RML bindings</text>
+      <text class="dp-dim" x="730" y="90" text-anchor="middle">{'{{}}'} · data-if · data-for</text>
+      <text class="dp-dim dp-zonetag" x="730" y="120" text-anchor="middle">markup</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="830" y="48" width="106" height="56" />
+      <text class="dp-mono" x="883" y="74" text-anchor="middle">UiFrame</text>
+      <text class="dp-dim" x="883" y="90" text-anchor="middle">dirty redraw</text>
+      <text class="dp-dim dp-zonetag" x="883" y="120" text-anchor="middle">to ui_pass</text>
+    </g>
+    <line class="dp-arrow" x1="176" y1="76" x2="214" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="398" y1="76" x2="436" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="620" y1="76" x2="658" y2="76" />
+    <line class="dp-arrow dp-arrow--data dp-flow" x1="802" y1="76" x2="828" y2="76" />
+    <path class="dp-arrow dp-arrow--control dp-arrow--dashed" d="M 528 236 V 106" />
+    <text class="dp-dim" x="528" y="252" text-anchor="middle">event handlers mutate the table</text>
+    <text class="dp-mono" x="700" y="252" text-anchor="middle">onclick · data-event-*</text>
+  </svg>
+</Fig>
+
+Both write paths end in the same place: the host's batched ops and a Lua event handler
+(`slot_up(slot.slot)`) all land as writes into the same table through RmlUi's `__newindex`,
+so dirtying, array iteration and bindings behave identically no matter who wrote.
+
+## Data models
+
+### Opening one
+
+The markup side:
+
+```xml
+<!-- ohmyblock, gamedir/ui/widgets/hud_base.rml -->
+<body data-model="hud">
+  <div class="hotbar">
+    <div class="item-slot" data-for="slot : hotbar"
+         data-class-selected="slot.selected" data-class-empty="slot.empty">
+      <template src="item_slot_face"/>
+    </div>
+  </div>
+</body>
+```
+
+The Lua side — ohmyblock wraps RmlUi's context API in a small helper
+(`gamedir/ui/scripts/init.lua` in the ohmyblock tree):
+
+```lua
+function Ui.rml_open_model(model_name, model_table)
+  local ctx = rmlui.contexts["main"]
+  local ok = ctx:OpenDataModel(model_name, model_table)
+  if ok == false then
+    ctx:CloseDataModel(model_name)   -- stale registration after hot reload
+    ok = ctx:OpenDataModel(model_name, model_table)
+  end
+  return ok == false and nil or ok
+end
+```
+
+Order matters: open the model before loading the document, so the document finds it at
+parse time.
+
+### Writing one
+
+The game library has two ways in. Scalar setters write one root variable; the batched
+`data_model_apply` walks dotted paths and is what real HUDs use:
+
+```rust
+// ohmyblock, crates/client/src/features/inventory/ui.rs
+let mut ops = Vec::new();
+for (i, s) in hotbar.iter().enumerate() {
+    let prefix = format!("hotbar.{}", i + 1);       // 1-based Lua indices
+    ops.push(DataModelOp { path: format!("{prefix}.slot"), value: DataModelOpValue::Number(i as f64) });
+    ui_slots::push_slot_ops(&mut ops, &prefix, s);  // hotbar.N.icon, .count, …
+}
+ops.push(DataModelOp { path: "rows".into(), value: DataModelOpValue::Resize(3) });
+let _ = api.ui.data_model_apply("inventory", &ops);
+```
+
+The rules, straight from the shim (`3rdparty/rmlui-sys/api.cpp`):
+
+- **Digit-only path segments are 1-based Lua array indices** — `hotbar.2.icon` is
+  `hotbar[2].icon`. Anything else is a string key. The root segment must be a variable name.
+- **Ops apply in order; the first failure stops the batch.** Earlier ops stay applied. The
+  return value encodes the failure as `-(index + 1)` (0-based), so `-1` means op 0 failed —
+  which is also what a missing or unknown `data-model` on the document looks like.
+- **`Resize` sets the Lua array length** at the op's path: growth fills empty tables, a
+  shrink drops the tail. That is how a fixed 3-row inventory grid tracks a variable row
+  count without rebuilding markup.
+- **Scalar setters deduplicate on the host side** (`UiDocument` remembers the last value
+  per field and skips unchanged writes), the batched path does not — RmlUi itself only
+  dirties variables that actually changed.
+
+<Tabs>
+  <TabItem label="When to batch">
+    Anything that changes per frame or per event burst: hotbar slots, health, inventories,
+    server lists. One FFI call, one dirty pass, atomic ordering.
+  </TabItem>
+  <TabItem label="When scalars are fine">
+    Low-frequency toggles — `loading_visible`, `gamemode_creative`. One call, no path
+    building, host-side dedup keeps repeats free.
+  </TabItem>
+</Tabs>
+
+<Aside title="Keep model tables field-complete">
+  RmlUi's Lua proxy only dirties keys it has seen before. A write to a key that was absent
+  from the table when the model opened may store silently. The batched path re-writes the
+  root variable as a fallback (a deliberate over-dirty), but the scalar setters have no
+  such fallback — the cursor-item model in ohmyblock ships every slot field pre-initialized
+  for exactly this reason. Build tables from a `default_model()` and never grow new keys at
+  runtime.
+</Aside>
+
+## Lua in the UI
+
+One shared PUC-Lua 5.4 interpreter backs every context — main and surfaces. Documents load
+their scripts with `<script type="text/lua" src="../scripts/main_menu.lua"/>`; the
+interpreter also hosts the data-model tables. Globals persist across document loads, which
+is what makes the buffering pattern work:
+
+```lua
+-- examples/showcase, gamedir/ui/scripts/main_menu.lua (abridged)
+TestMenu = TestMenu or {}
+TestMenu._rows = nil
+
+function TestMenu.set_tests(rows)
+  TestMenu._rows = rows                -- may arrive before the document exists
+  if TestMenu._document and not TestMenu._loading then
+    render_list(TestMenu._document)    -- applied immediately otherwise
+  end
+end
+
+function TestMenu.init(document)       -- body onload=
+  TestMenu._document = document
+  apply_state(document)                -- replay everything buffered
+end
+```
+
+The engine registers these globals in every context (`rmlui-sys/api.cpp`):
+
+| Global | Meaning |
+|---|---|
+| `cmd(line)` | Queue an engine console command; the host drains the queue each frame and executes in order |
+| `in_game()` | True once the listen server is in a map — the host flips it on server state |
+| `cvar_float(name)` / `cvar_string(name)` | Read console variables |
+| `in_background()` | The `cl_background` cvar as a boolean |
+| `eng_get_files_list(pattern)` | Gamedir files matching a glob as a JSON array (`"lan://servers"` returns the LAN browser list) |
+| `eng_load_file(path)` | Read a gamedir file, or nil |
+| `eng_time()` | Seconds since UI startup |
+| `eng_dp_ratio()` | Current layout scale — convert event mouse coordinates (context pixels) to CSS lengths |
+| `rmlui.contexts` | RmlUi contexts by name: `main`, `surface_<id>` |
+
+On top of that, RmlUi's own Lua plugin exposes documents and elements:
+`document:GetElementById("load-fill")`, `element.inner_rml = "..."`,
+`element.style.width = "42%"`, `element:SetClass("full", true)` — the showcase loading bar
+and ohmyblock's pixel hearts are driven this way.
+
+The game library pushes snippets in with `v1:ui:lua_eval`. Guard every call — the module
+may not be loaded yet:
+
+```rust
+// examples/showcase, client/src/lib.rs
+api.ui.lua_eval(&format!(
+    "if TestMenu then TestMenu.set_progress({}, {}) end",
+    progress.fraction(),
+    lua_str(&label)
+));
+```
+
+<Aside title="cmd() lines are console commands, not function calls">
+  `cmd('quit')` and `cmd('test bistro')` go through the engine console: parsing, cvar and
+  command resolution, and gamelib registrations all apply. Quote arguments like on a
+  console line, and remember the command runs on the next host frame — never in the click
+  handler itself.
+</Aside>
+
+## Events
+
+Two event systems coexist:
+
+- **Inline RML handlers** — `onclick="cmd('quit')"` on any element, plus the document-level
+  `onload` and `onshow` on `<body>`. Handlers are Lua snippets evaluated with the global
+  `event` and, for document handlers, `document` bound.
+- **Data-model events** — `data-event-<event>="expr"` calls a Lua function with the model
+  in scope, and loop variables from enclosing `data-for`s are passed as arguments:
+
+```xml
+<!-- ohmyblock, gamedir/ui/widgets/inventory.rml (abridged) -->
+<div class="item-slot" data-for="slot : hotbar"
+     data-event-mouseup="slot_up(slot.slot)"
+     data-event-mouseover="slot_over(slot.tip_title, slot.tip_body)">
+  <template src="item_slot_face"/>
+</div>
+```
+
+Handlers mutate the model table directly (the dashed arrow in the figure above); the write
+dirties, and the next update redraws. Cursor and tooltip positions use the same trick with
+`data-style-left`/`data-style-top` on absolutely-positioned divs — no per-frame FFI.
+
+## Widgets and templates
+
+Both gamedirs organize the UI root the same way:
+
+```
+gamedir/ui/
+├── widgets/    one .rml per document (main_menu, hud_base, inventory, …)
+├── templates/  reusable fragments (<template name="item_slot_face">)
+├── styles/     .rcss sheets
+├── scripts/    .lua modules loaded by documents
+├── fonts/      .ttf files (loaded by the engine at startup)
+└── art/        images referenced by styles and <img>
+```
+
+The document id is the widget id: `v1:ui:load("inventory")` resolves to
+`widgets/inventory.rml` unless the id already contains a `/` or ends with `.rml`. Templates
+keep slot faces consistent across HUD, inventory and palette — one `item_slot_face`
+template bound three times, with `data-alias-slot` rebinding the inner scope to a different
+table (`cursor` instead of the loop's `slot`):
+
+```xml
+<!-- ohmyblock, gamedir/ui/templates/item_slot_face.rml -->
+<template name="item_slot_face">
+  <img class="slot-icon" data-if="slot.show_icon" data-attr-src="slot.icon"/>
+  <span class="slot-count" data-if="slot.show_count">{{slot.count}}</span>
+  <div class="slot-durability" data-if="slot.show_dur">
+    <div class="slot-dur-fill" data-style-width="slot.dur_width"></div>
+  </div>
+</template>
+```
+
+The `data-*` attribute family in use: `data-if`, `data-for` (with `it_index` for the loop
+index), `data-class-<name>`, `data-style-<property>`, `data-attr-<attribute>`,
+`data-event-<event>` and `data-alias-*`.
+
+## RCSS notes
+
+- **There are no default element rules.** RmlUi loads no user-agent sheet, so `display`,
+  size and margins are explicit on every element; a plain `<div>` is inline and
+  zero-sized. The document body does not auto-size to the window — absolutely-positioned
+  children need `width: 100%; height: 100%` on it.
+- **Borders have no style component**: `border-left: 4dp #7fb3e0` — width and colour only,
+  always solid.
+- **Units**: `dp`/`px` scale by the context's dp ratio, and the context lives in
+  framebuffer pixels, so a HUD is pixel-identical across DPIs when layouts use `dp`.
+- **Images and decorators**: sheets declare `@spritesheet` blocks with `src` and `resolution`
+  (see ohmyblock's `theme.rcss`); `<img src>` resolves UI-relative paths first, then
+  gamedir-relative, and `file://textures/…` URIs sample nearest-neighbor for pixel art.
+- **Fonts**: the engine scans `ui/fonts/` at startup for `LatoLatin-Regular`,
+  `LatoLatin-Bold`, `VT323-Regular` or `font.ttf` and loads what it finds. Reference faces
+  by name in `font-family`. With no font at all the UI runtime refuses to start, and the
+  session runs without UI.
+
+<Aside title="RmlUi caches templates and style sheets">
+  Reload flows (ohmyblock's `reload_ui` command unloads and re-loads documents) re-read the
+  document, but RmlUi caches templates and style sheets by content. An edited `.rcss` or
+  `<template>` file may not show up until the caches clear — the shim exposes
+  `rmlui_template_cache_clear` and `rmlui_style_sheet_cache_clear`, and nothing calls them
+  today. Data models are the other half: close the old model before reopening the name
+  (`Ui.rml_close_model`), or `OpenDataModel` fails on the stale registration.
+</Aside>
+
+## Pitfalls
+
+- **Field-complete tables** (see the aside above) — the single most common source of "the
+  value changed but the UI didn't".
+- **One interpreter, one namespace.** Every document's `<script>` and every `lua_eval` call
+  share globals. Namespace modules (`TestMenu`, `HudBase`, `Inventory`); the engine prefixes
+  surface models `surface_<id>_<model>` precisely so they cannot collide with main-context
+  globals.
+- **A document loads hidden.** The shim loads documents without showing them — every
+  explicit `show()` in markup or via `v1:ui` is required, and `UiController` tracks
+  visibility to skip the whole RmlUi update when nothing is on screen.
+- **Surfaces share the interpreter but not the context.** `surface_data_model_open` opens
+  the model strictly on `rmlui.contexts['surface_<id>']`; a main-context document cannot
+  bind it, and `v1:ui:data_model_apply` with a document id never touches a surface.
+- **Failure returns are positional.** A `-1` from `load` and a `-1` from `data_model_apply`
+  mean different things (method failed vs op 0 failed); check the log line — the host logs
+  every failed op with its path.
+
+## Where it lives in the source
+
+- [`crates/engine-ui/src/runtime.rs`](../../../crates/engine-ui/src/runtime.rs) — `UiDocument` model setters, batched op encoding, Lua eval
+- [`crates/engine-ui/src/surface.rs`](../../../crates/engine-ui/src/surface.rs) — surface model open (`surface_<id>_<model>` globals) and apply
+- [`3rdparty/rmlui-sys/api.cpp`](../../../3rdparty/rmlui-sys/api.cpp) — the path walker, dirty semantics, Lua global registration
+- [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) — `v1:ui` FFI surface and op conversion
+- [`crates/engine-client/ui_controller.rs`](../../../crates/engine-client/ui_controller.rs) — document list, id resolution, visibility
+- [`examples/showcase/gamedir/ui/`](../../../examples/showcase/gamedir/ui) — menu with buffering Lua module, loading progress, `cmd()` wiring
+- `gamedir/ui/` in the ohmyblock tree — HUD models, batched inventory writes, templates, `reload_ui`
+
+## Related
+
+- [User interface](ui-overview.mdx) — the pipeline these bindings feed
+- [Console reference](../tooling/console-reference.mdx) — commands reachable from `cmd()`
+- [Components and systems](../gamelib/components-and-systems.mdx) — where the game state you bind lives
+- [api.md](../../api.md) — the `v1:ui` method table

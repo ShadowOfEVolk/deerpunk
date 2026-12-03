@@ -1,0 +1,231 @@
+---
+tableOfContents: false
+---
+
+import { Fig, Pipeline } from '@/components/fig';
+
+# Studio
+
+Studio (`deerpunk-studio`) is a native desktop IDE, written in Rust on GPUI, that wraps the whole edit → build → run → inspect loop for a deerpunk game. You open a game project, press Play, and the same window shows the live inspector, the engine console, the profiler flame graph and rustc diagnostics while the game runs.
+
+Studio is a separate repository from the engine and expects to sit next to it: it compiles engine crates (`deerpunk-ui`, `deerpunk-engine-common`) as path dependencies on `../deerpunk`. The engine itself needs no Studio — everything Studio shows over the wire is the inspector protocol described in [Inspector and MCP](inspector-and-mcp.mdx).
+
+## How it works
+
+One window, five regions. The left rail switches the left dock; the center holds tabbed viewers; the bottom dock is the console; the status bar carries the connection chips.
+
+<Fig label="STUDIO LAYOUT" caption="The rail is the only view switcher; the center dock shows whichever viewer a click summoned; the status bar chips drive the engine connection.">
+  <svg class="dp-svg" viewBox="0 0 960 412" role="img" aria-label="Studio window layout: a top bar with the Play button and profile picker, a left rail with Files, Live inspector, Cvars, Launch settings and Puffin, a center tab area, a bottom console panel and a status bar with the inspector, run state, MCP and scan chips">
+    <rect x="16" y="12" width="928" height="388" class="dp-box" />
+
+    {/* top bar */}
+    <rect x="32" y="28" width="896" height="46" class="dp-box dp-box--hot" />
+    <text class="dp-mono" x="48" y="55">Play</text>
+    <text class="dp-dim" x="98" y="55">build · install · run</text>
+    <text class="dp-dim" x="380" y="55">profile Dev · scenario Default</text>
+    <text class="dp-dim dp-zonetag" x="912" y="55" text-anchor="end">top bar</text>
+
+    {/* rail */}
+    <rect x="32" y="86" width="56" height="244" class="dp-box" />
+    <text class="dp-dim" x="60" y="110" text-anchor="middle">files</text>
+    <text class="dp-dim" x="60" y="132" text-anchor="middle">live</text>
+    <text class="dp-dim" x="60" y="154" text-anchor="middle">cvars</text>
+    <text class="dp-dim" x="60" y="176" text-anchor="middle">launch</text>
+    <text class="dp-dim" x="60" y="198" text-anchor="middle">puffin</text>
+    <text class="dp-dim dp-zonetag" x="60" y="318" text-anchor="middle">rail</text>
+
+    {/* center tabs */}
+    <rect x="100" y="86" width="828" height="132" class="dp-box dp-box--zone" />
+    <g class="dp-zone--client">
+      <text class="dp-zonetag" x="116" y="108">center tabs</text>
+    </g>
+    <text class="dp-mono" x="116" y="136">files viewer</text>
+    <text class="dp-dim" x="248" y="136">textures · rml canvas</text>
+    <text class="dp-mono" x="116" y="162">inspector detail</text>
+    <text class="dp-dim" x="268" y="162">component JSON</text>
+    <text class="dp-mono" x="116" y="188">puffin flame</text>
+    <text class="dp-dim" x="236" y="188">frame history · scopes</text>
+    <text class="dp-dim" x="116" y="210">rmlui editor — the game's ui.wgsl rasterizes on the GPU</text>
+
+    {/* console */}
+    <rect x="100" y="230" width="828" height="100" class="dp-box dp-box--zone" />
+    <g class="dp-zone--gpu">
+      <text class="dp-zonetag" x="116" y="252">console</text>
+    </g>
+    <text class="dp-mono" x="116" y="278">PTY stream</text>
+    <text class="dp-dim" x="236" y="278">ANSI colors · stdin input</text>
+    <text class="dp-dim" x="116" y="300">build output and the engine's own stdout/stderr land here, one line at a time</text>
+
+    {/* status bar */}
+    <rect x="32" y="342" width="896" height="42" class="dp-box" />
+    <text class="dp-dim dp-zonetag" x="912" y="367" text-anchor="end">status bar</text>
+    <text class="dp-dim" x="48" y="367">inspector 127.0.0.1:9000</text>
+    <text class="dp-dim" x="268" y="367">run: idle</text>
+    <text class="dp-dim" x="368" y="367">mcp :9100</text>
+    <text class="dp-dim" x="472" y="367">1204 files · 381 MB</text>
+
+    {/* flows */}
+    <path class="dp-arrow dp-arrow--control dp-flow" d="M 150 74 V 228" />
+    <text class="dp-dim" x="162" y="156">run output (PTY)</text>
+    <path class="dp-arrow dp-arrow--data" d="M 240 342 V 220" />
+    <text class="dp-dim" x="252" y="286">inspector WS</text>
+  </svg>
+</Fig>
+
+The window talks to three things: the game project folder on disk, the running engine over the inspector WebSocket, and the `deerpunk-mcp` child process it manages. Nothing in Studio edits game code; it reads, builds and runs it.
+
+## Build and run
+
+Studio is a cargo workspace with the toolkit-agnostic core in the root library and the frontend in `crates/studio-gpui`:
+
+```sh
+cd deerpunk-studio
+cargo build --release
+./target/release/deerpunk-studio /path/to/game-project
+```
+
+The first build also compiles RmlUi through cmake, so cmake and libclang must be on the machine. The engine checkout is expected at `../deerpunk`; a project's `deerpunk.toml` can point somewhere else.
+
+Launching with no argument opens the folder you are standing in when it contains a `deerpunk.toml`, otherwise the last project. Pass `--run` to start the game instance immediately on open.
+
+## The project file: deerpunk.toml
+
+A game project is a folder with a `deerpunk.toml` at its root. Studio parses it, reads `gameinfo.txt` from the gamedir, and indexes the gamedir assets in a background scan.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `project.name` | Display name of the project. | empty |
+| `engine.gamedir` | The gamedir, resolved relative to the project root. | `./gamedir` |
+| `engine.path` | Engine checkout used for building and running. | `../deerpunk` |
+| `launch.gamelibs` | Game libraries to build and install (see below). | none |
+| `launch.commands` | Console commands queued at launch. | none |
+
+Each `launch.gamelibs` entry has three fields:
+
+| Field | Meaning | Example |
+|---|---|---|
+| `package` | Cargo package to build. | `ohmyblock-server` |
+| `artifact` | cdylib file base name. | `ohmyblock_amd64` |
+| `slot` | Install slot and CLI mapping: `server` or `client`. | `server` |
+
+Keys Studio does not know are preserved and shown as dotted extras in the raw view instead of being dropped. The `gamedir` counts as valid only when it contains `gameinfo.txt`.
+
+## Connecting to the engine
+
+The status bar is the connection surface. Every chip opens something:
+
+| Chip | Shows | Click does |
+|---|---|---|
+| Inspector | Address, colored by `ConnState` (`Disconnected`, `Connecting`, `Connected`, `Error`). | Opens a hover card with an editable `host:port`, connect/disconnect, and the refresh cadence. |
+| Run state | `Idle`, `Building` (with spinner), `Running`, `Failed` + engine exit code. | Nothing — it mirrors the Play pipeline. |
+| MCP | `mcp :9100`, dot green while the child process is alive. | Opens the MCP modal: server status, tool list, LAN IP, agent configuration snippet. |
+| Scan | `N files · size` of the gamedir index. | Opens a popover with the gamedir path and walk errors. |
+
+Studio auto-connects when a project opens, to `127.0.0.1:9000` unless you changed the address. The refresh cadence defaults to 250 ms; the inspector replies carry collection revisions, so unchanged entity lists are not re-rendered. The socket runs on its own thread with a 2 s connect timeout, and commands typed while connecting are queued until the socket is live.
+
+The engine side of the address is `sv_inspector_host` and `sv_inspector_port`; changing it there is described in [Inspector and MCP](inspector-and-mcp.mdx).
+
+## The views
+
+### Files
+
+A hierarchical browser over the gamedir with tabbed asset viewers. Viewers come from a declarative registry — extension lists, hex magic prefixes, content sniffing, first match wins — so extensionless texture files still decode. Text previews render monospace; png, jpg, bmp, tga and webp decode in-app; svg goes through the vector loader. Opening a `.rml` file summons the RmlUi widget editor: the document loads with the same `UiDirAssets` resolver the game uses, and the draw list rasterizes on the GPU through the engine's own `UiPass` and `shaders/ui.wgsl` on an offscreen device. The canvas supports wheel/pinch zoom (0.1–8×), drag pan, double-click fit, and a DataModel panel listing the document's data-model fields.
+
+### Live inspector
+
+One tab per inspector collection in the left dock, each with a single-line filter over entity rows. Clicking a row opens the shared Inspector center tab with the component detail. Entity detail replies carry a revision, and the studio caches them per entity — repeated clicks on an unchanged entity do not re-render JSON. `cliententities` answers from the client world on the main thread; `serverentities` and `players` are served from snapshots the sim thread publishes, so they lag a poll cycle.
+
+### Cvars
+
+A searchable table over `config/cvars_catalog.json` in the gamedir, grouped by the catalog's categories with counts. The catalog is a game-authored file — the engine never reads it — so this view shows what the game chose to expose, not every cvar the engine defines (those live in the [console reference](console-reference.mdx)).
+
+### Launch settings
+
+Launch profiles come from `.deerpunk/profiles.toml` in the project folder. A profile sets the cargo profiles for engine and game builds (`debug`/`release`), the cargo features for both, and extra environment variables. Without the file there is one built-in `dev` profile: debug builds, engine features `full-kira` + `puffin`, game feature `puffin`. Scenarios from `.deerpunk/scenarios.toml` are lighter: a named list of extra engine arguments, for example `["--inspector-port", "9000"]`. Both are editable in the view and switchable from the toolbar dropdown next to Play.
+
+### Puffin flame graph
+
+A center-tab profiler fed by the game's `puffin_http` server (default `127.0.0.1:8585`, feature `puffin`). It auto-connects, keeps a frame history, shows a scope stats table with substring filtering. Gamelib zones land in the same timeline because they open scopes through the host's collector.
+
+### Console
+
+The bottom dock is a PTY of the launched process, with ANSI colors and an input line. Input is forwarded only while the engine runs. Because the runner builds with `--message-format=json`, cargo's human progress stays on stderr and its diagnostics flow into the Diagnostics panel instead.
+
+### Diagnostics
+
+Studio's Problems view: rustc warnings and errors parsed out of the build stream, grouped errors-first with severity filter chips. Expanding a row shows the rendered code snippet; clicking a row opens the file in the viewer.
+
+## The Play pipeline
+
+Pressing Play runs four steps in one PTY-pumped pipeline; every step's output streams into the console and its rustc diagnostics into the Diagnostics panel.
+
+<Pipeline
+  label="PLAY"
+  caption="One click builds the game, installs it, builds the engine and launches it, all output streamed to the console."
+  stages={[
+    { id: 'libs', label: 'Build game libs', hint: 'cargo build -p each [launch].gamelibs package, --message-format=json.', zone: 'server' },
+    { id: 'install', label: 'Install libs', hint: 'Copy target/<profile>/<artifact> into gamedir/dlls/<slot>/.', zone: 'server' },
+    { id: 'engine', label: 'Build engine', hint: 'cargo build with the profile\'s engine features.', zone: 'shared' },
+    { id: 'launch', label: 'Launch engine', hint: 'cargo run -- --gamedir --svlib --cllib + scenario args.', zone: 'client' },
+  ]}
+/>
+
+Details worth knowing:
+
+- Skipping is allowed: an empty `launch.gamelibs` marks the game steps done and logs that nothing was built.
+- The engine launches via `cargo run` from the engine repo — a direct binary exec misses the SDL2 `@rpath` on macOS.
+- The launched process gets the gamedir's `cl_dlls` directory and the engine's target directory prepended to `PATH`, then the profile's `env` on top.
+- Any step failing (non-zero exit, missing artifact, copy error) stops the pipeline and the run state shows what failed.
+- Stopping a run kills the PTY; the console keeps what was already printed.
+
+## The MCP indicator
+
+The rail's bottom plug and the status bar `mcp` chip both track one child process: `deerpunk-mcp`, spawned on port 9100 when the project opens. Studio polls its `GET /status`, respawns it after a 10 s cooldown if it dies, and adopts an externally started server when the port already answers. The modal shows the tool list and a copy-pasteable client configuration pointing at the machine's LAN address — the how-to lives in [Inspector and MCP](inspector-and-mcp.mdx).
+
+## Headless helpers: shot and tree
+
+The studio binary doubles as a no-window CLI for UI iteration and agents. Both commands load one `.rml` document through the same resolver as the live preview, settle it for a few frames, and work without a running engine:
+
+```sh
+# Render a widget to PNG (1280x720 default), injecting data-model fields
+deerpunk-studio shot path/to/gamedir/ui/widgets/loading_screen.rml \
+  --state state.toml --size 1280x720 -o loading.png
+
+# Print the post-layout component tree of a widget
+deerpunk-studio tree path/to/gamedir/ui/inventory.rml --max-depth 12
+```
+
+| Flag | Applies to | Meaning |
+|---|---|---|
+| `--state <toml>` | both | Flat TOML table (`title = "…"`, `progress = 0.7`, `visible = true`) injected into the document's data model; nested tables flatten to dotted paths, arrays to 1-based indices. |
+| `-o, --out <file>` | both | Output file; default is `<rml stem>.png` in the current dir for `shot`, stdout for `tree`. |
+| `--size <WxH>` | `shot` | Render size, default `1280x720`. |
+| `--frames <N>` | `shot` | Max settle frames, default 30. |
+| `--max-depth <N>` | `tree` | Nesting levels printed; default unlimited. |
+
+The UI asset root for a document is its nearest ancestor directory named `ui` — the engine's `<gamedir>/ui` layout. `shot` rasterizes on the CPU on purpose: the output is deterministic and needs no GPU, unlike the GPU path the in-app editor uses. Both exit 0 on success and 1 with the reason on stderr; `tree` also fails when no usable fonts exist under the UI root (`fonts/*.ttf`).
+
+## Studio settings
+
+`studio.toml` in the OS config dir remembers `last_project`, the recents list, and per project the last selected profile and scenario — so reopening a project restores the toolbar state. The native File menu carries Open Project and the recents submenu.
+
+## Where it lives in the source
+
+Studio lives in its own repository, `deerpunk-studio`, next to the engine checkout:
+
+- `src/project.rs` — `deerpunk.toml` parsing and the extras walk.
+- `src/runner.rs` — the four-step Play pipeline and the PTY pump.
+- `src/net.rs`, `src/protocol.rs` — the inspector WebSocket client and its deserialize-side protocol mirror.
+- `src/profiles.rs`, `src/scenarios.rs`, `src/config.rs` — launch profiles, scenarios, `studio.toml`.
+- `src/mcp.rs` — the `deerpunk-mcp` child process manager.
+- `src/widgetshot.rs`, `src/widgettree.rs` — the `shot` and `tree` CLI modes.
+- `crates/studio-gpui/src/` — the GPUI frontend: `app.rs`, `rail.rs`, `statusbar.rs`, the panels.
+- `crates/deerpunk-mcp/` — the MCP server binary Studio manages.
+
+## Related pages
+
+- [Inspector and MCP](inspector-and-mcp.mdx) — the protocol behind the Live view and the MCP tools.
+- [Headless mode and scripts](headless-and-scripts.mdx) — running the engine itself without a window.
+- [Console reference](console-reference.mdx) — what the console input line accepts.
+- [Creating a project](../intro/creating-a-project.mdx) — the game side of `deerpunk.toml`.
+- [Debugging](../advanced/debugging.mdx) — what the profiler and facts rows mean.

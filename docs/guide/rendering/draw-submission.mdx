@@ -1,0 +1,189 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig, Pipeline } from '@/components/fig';
+
+# Draw submission
+
+The mesh pass never builds a CPU draw list. A per-frame plan groups the scene's geos
+into batch groups, the GPU cull fills one indirect command arena per camera, and the
+pass issues exactly one `multi_draw_indexed_indirect` per group. This page explains the
+plan, the arena, how binds are ordered, and what the counters mean.
+
+<Pipeline
+  label="SUBMISSION"
+  caption="Rebuilt only when the scene changes; every frame otherwise reuses the plan."
+  stages={[
+    { id: 'plan', label: 'Plan', hint: 'CommandGroups::build groups geos by (stream, shader, buffer, family) — only when the scene epoch moved.', zone: 'client' },
+    { id: 'sort', label: 'Sort', hint: 'The active transparent strategy assigns back-to-front command positions per camera.', zone: 'client' },
+    { id: 'cull', label: 'Cull', hint: 'cull_compute writes DrawIndexedIndirectArgs into the camera\'s arena; culled commands are zeroed.', zone: 'gpu' },
+    { id: 'bind', label: 'Bind', hint: 'Pipeline per (family, shader), buffers per slab, family group 0/1 — each changes as rarely as the key order allows.', zone: 'gpu' },
+    { id: 'draw', label: 'Multi-draw', hint: 'One multi_draw_indexed_indirect per group, straight from the arena.', zone: 'gpu' },
+  ]}
+/>
+
+## The arena: one buffer of commands per camera
+
+The arena is a `wgpu` storage buffer holding `DrawIndexedIndirectArgs` records (20
+bytes: `index_count, instance_count, first_index, base_vertex, first_instance`). Its
+layout is decided by the plan, not by visibility:
+
+<Fig label="ARENA LAYOUT" caption="Groups are contiguous runs; the GPU zeroes culled commands in place, so the CPU issues every candidate.">
+  <svg class="dp-svg" viewBox="0 0 960 380" role="img" aria-label="The indirect command arena split into an opaque run of three batch groups and a transparent run of two, each drawn by one multi draw">
+    <g class="dp-zone--gpu">
+      <text class="dp-label" x="20" y="28">OPAQUE RUN</text>
+      <rect x="20" y="40" width="280" height="72" class="dp-box dp-box--zone" />
+      <text class="dp-mono" x="160" y="64" text-anchor="middle">g0 · static · shader A</text>
+      <text class="dp-dim" x="160" y="88" text-anchor="middle">commands 0..N</text>
+
+      <rect x="310" y="40" width="220" height="72" class="dp-box dp-box--zone" />
+      <text class="dp-mono" x="420" y="64" text-anchor="middle">g1 · palette 7</text>
+      <text class="dp-dim" x="420" y="88" text-anchor="middle">skinned family</text>
+
+      <rect x="540" y="40" width="220" height="72" class="dp-box dp-box--zone" />
+      <text class="dp-mono" x="650" y="64" text-anchor="middle">g2 · splat material</text>
+      <text class="dp-dim" x="650" y="88" text-anchor="middle">terrain family</text>
+
+      <text class="dp-label" x="20" y="168">TRANSPARENT RUN</text>
+      <rect x="20" y="180" width="280" height="72" class="dp-box dp-box--zone" />
+      <text class="dp-mono" x="160" y="204" text-anchor="middle">g3 · glass · shader B</text>
+      <text class="dp-dim" x="160" y="228" text-anchor="middle">positions from the sort</text>
+
+      <rect x="310" y="180" width="220" height="72" class="dp-box dp-box--zone" />
+      <text class="dp-mono" x="420" y="204" text-anchor="middle">g4 · water · shader C</text>
+      <text class="dp-dim" x="420" y="228" text-anchor="middle">groups never interleave</text>
+
+      <rect x="20" y="118" width="44" height="26" class="dp-box dp-box--hot" />
+      <rect x="68" y="118" width="44" height="26" class="dp-box dp-box--hot" />
+      <rect x="116" y="118" width="44" height="26" class="dp-box" />
+      <path class="dp-arrow dp-arrow--dashed" d="M42 112 V 118" />
+      <text class="dp-dim" x="190" y="136">DrawIndexedIndirectArgs: drawn · drawn · zeroed</text>
+      <path class="dp-arrow dp-arrow--data" d="M300 260 H 620 V 320 H 652" />
+      <text class="dp-dim" x="330" y="292">first_instance = scene slot</text>
+
+      <rect x="660" y="292" width="290" height="56" class="dp-box" />
+      <text class="dp-mono" x="805" y="316" text-anchor="middle">multi_draw_indexed_indirect</text>
+      <text class="dp-dim" x="805" y="336" text-anchor="middle">per group: byte offset + command count</text>
+    </g>
+  </svg>
+</Fig>
+
+## Batch groups: the key is bind state
+
+`CommandGroups::build` walks the persistent geos of the CPU mirror in arena order and
+groups them by the tuple **`(stream, shader, buffer, family)`**:
+
+- **stream** — opaque prefix run, transparent suffix run;
+- **shader** — the shader id each geo batches under (`batch_key`);
+- **buffer** — the GPU slab the geos' index ranges live in;
+- **family** — what the group's draws need bound per slot beyond the pass-constant
+  groups (below).
+
+Groups sort by the tuple, so binds change as little as possible, and each geo's command
+index is its offset inside its stream's run — stable while group membership is stable.
+The plan is **rebuilt only when the scene epoch moved**: inserts, removes, material
+changes across shaders, resolves that made a drawable appear or disappear. A frame
+where nothing changed reuses the plan and allocates nothing.
+
+| Family | Group 0 | Group 1 |
+|--------|---------|---------|
+| static (`FAMILY_STATIC`) | scene globals | the pass texture set |
+| skinned, one per bone palette | that palette's globals + bones | the pass texture set |
+| terrain splat, one per splat material | scene globals | the material's five splat textures |
+
+## The draw loop: bind order is the optimizer
+
+`encode_group_stream_pass` opens one render pass per stream and walks the sorted groups,
+changing state only when the key demands it:
+
+1. `set_bind_group(2, lights)` and `set_bind_group(1, texture set)` once per pass —
+   both are pass-constant.
+2. Per group: pipeline first (`(family, shader)` key; a switch resets the family
+   binds), then the family's group 0/1, then the vertex + index buffers when the slab
+   id changed.
+3. `multi_draw_indexed_indirect(arena, group.byte_offset, group.cmd_count)` — one call,
+   even for a single command.
+
+The commands themselves are **GPU-assembled**: the CPU never writes per-draw data, it
+only issues the count the plan knows. `MULTI_DRAW_INDIRECT_COUNT` is not needed
+because every command of the covered run is rewritten by each cull dispatch — there are
+no stale commands and no zero-fill; Metal skips zeroed draws cheaply.
+
+<Aside type="note">
+Every mesh draw is an arena command; a group's `index_count` in the plan is the sum of
+its geos' ranges — the upper bound the CPU reports before the GPU zeroes the culled
+ones.
+</Aside>
+
+## Face bins and what actually merges
+
+Face bins arrive from the submitter and stay as submitted: the engine does not merge
+neighbouring index ranges into fewer geos. Three merge-adjacent facts live elsewhere:
+
+- **Empty bin list = whole mesh.** A submit with no bins resolves to one geo covering
+  the full index range (`index_count == 0` means "to the end of the mesh"), so a
+  simple prop costs one command, not dozens.
+- **Face merging is the mesher's job.** Coplanar neighbouring faces that a voxel
+  mesher merges become longer index ranges inside one mesh — one geo each. The
+  renderer just batches the result: a chunk that submits six face bins costs six
+  invocations in the cull and up to six commands per group, however many quads the
+  ranges hold.
+- **Upload ranges coalesce.** The only range merge in the engine is `DirtyRanges`:
+  changed rows are recorded as sorted disjoint spans and touching spans become one
+  range, so a rewritten run of geos uploads once.
+
+`SceneSync` also dedupes repeated mesh handles across chunk face splits during the
+per-frame upload scan (epoch-marked, no hashing) so a hundred slots sharing one mesh
+upload it once.
+
+## Transparent sorting
+
+Transparency is ordered back-to-front per camera, with groups never interleaving: a geo
+only takes a command position inside its own group's range, so each `(shader, buffer)`
+group stays one multi-draw and water behind glass of another shader keeps the
+groups-in-shader-order behaviour. The strategy is one `r_transparent_sort` cvar,
+dispatched through a `TransparentSortStrategy` trait object:
+
+| | `cpu` (default) | `gpu` |
+|---|---|---|
+| Key | view-space distance of the slot's world AABB centre, f32 bits, farthest first | same distance quantized to its top 16 bits (HiZ-style), packed `u64`: group rank (top) · inverted distance quantum · geo index |
+| Order | stable sort per group on the CPU mirror | one global bitonic network over the power-of-two padded run (one dispatch per `(k, j)`), group bits keep groups contiguous |
+| Output | one `u32` per transparent geo — the command position — uploaded with a single `write_buffer` into the camera's positions buffer | a scatter writes `positions[geo] = sorted index` into the same buffer |
+| Read | the cull reads binding 8 for its transparent stream instead of `geo.cmd_index`; the opaque stream is untouched | same |
+
+Ties keep arena order on both strategies. The GPU path can order near-equal distances
+differently than the CPU path (16-bit quantization), and it has caps: a group rank at
+or above `0xFFFE` or a run beyond 64 K geos falls back to the plan's order. The CPU
+strategy has no caps.
+
+`r_speeds 3` reports `transparent sort <mode> <geos> <ms>`; the transparent pass itself
+runs after opaque and loads depth, because depth write is off.
+
+## What the counters mean
+
+`r_speeds 4` prints `mesh: batches=N cmds=M submitted(arena)=K`:
+
+| Counter | Meaning |
+|---------|---------|
+| `batches` (`indirect_batches`) | Batch groups in the plan — the number of `multi_draw_indexed_indirect` calls the mesh pass issued this frame |
+| `cmds` (`indirect_commands`) | Sum of the groups' command counts — every candidate command in the arena, before the cull's verdict is known |
+| `submitted(arena)` (`draws_submitted`) | The command count the draw loop actually passed to the multi-draws. It equals `cmds` by construction: the CPU always issues the whole plan and relies on zeroed commands. A divergence would mean an accounting bug |
+
+Because candidates are counted, not survivors, these numbers do not shrink when you
+hide a wall — the *visible* count lives in the cull counters (`scene total→visible`),
+one frame late. `scene_bench.mjs` in `scripts/perf/` samples exactly these rows.
+
+## Where it lives in the source
+
+- Plan and groups: [gpu_cull.rs](../../../crates/engine-renderer/src/renderer/features/gpu_cull.rs) (`CommandGroups`)
+- Draw loop: [mesh.rs](../../../crates/engine-renderer/src/renderer/features/mesh.rs) (`encode_group_stream_pass`)
+- Transparent strategies: [transparent.rs](../../../crates/engine-renderer/src/renderer/features/transparent.rs), [transparent_sort.wgsl](../../../crates/engine-resource/assets/internal/shaders/gpu_scene/transparent_sort.wgsl)
+- Counter formatting: [lib.rs](../../../crates/engine-host/lib.rs) (`r_speeds` HUD)
+
+## Related pages
+
+- [The GPU scene](/guide/rendering/gpu-scene/) — where the geos and their `cmd_index` live.
+- [Culling](/guide/rendering/culling/) — who writes and zeroes the arena.
+- [The frame on the GPU](/guide/rendering/frame-pipeline/) — where the mesh pass sits.

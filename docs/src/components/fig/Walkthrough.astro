@@ -1,0 +1,127 @@
+---
+/**
+ * Walkthrough figure: a drawing (the default slot, usually an `svg.dp-svg` whose top-level
+ * groups carry ids) stays in view while the reader scrolls past the steps. The step nearest
+ * the reading line is active; its `focus` groups catch an ice glint and the rest dim.
+ * Clicking a step or pressing the arrow keys moves between steps.
+ */
+interface Step {
+  title: string;
+  body: string;
+  /** Ids of SVG groups this step highlights. */
+  focus: string[];
+}
+interface Props {
+  label: string;
+  caption?: string;
+  steps: Step[];
+}
+
+const { label, caption, steps = [] } = Astro.props;
+---
+
+<figure class="dp-fig dp-walkthrough">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">{label}</span>
+  </div>
+  <div class="dp-walkthrough__layout">
+    <div class="dp-fig__canvas dp-walkthrough__drawing">
+      <slot />
+    </div>
+    <ol class="dp-walkthrough__steps" aria-label={`Steps of the ${label} walkthrough`}>
+      {steps.map((step, index) => (
+        <li class="dp-walkthrough__step">
+          <button
+            type="button"
+            class="dp-walkthrough__stepbtn"
+            data-dp-step={index}
+            data-focus={step.focus.join(' ')}
+          >
+            <span class="dp-walkthrough__stepnum" aria-hidden="true">
+              {String(index + 1).padStart(2, '0')}
+            </span>
+            <span class="dp-walkthrough__steptext">
+              <span class="dp-walkthrough__steptitle">{step.title}</span>
+              <span class="dp-walkthrough__stepbody">{step.body}</span>
+            </span>
+          </button>
+        </li>
+      ))}
+    </ol>
+  </div>
+  {caption && <figcaption class="dp-fig__caption">{caption}</figcaption>}
+</figure>
+
+<script>
+  import { prefersReducedMotion } from './runtime.js';
+
+  for (const fig of document.querySelectorAll('.dp-walkthrough')) {
+    const drawing = fig.querySelector('.dp-walkthrough__drawing');
+    const buttons = [...fig.querySelectorAll('.dp-walkthrough__stepbtn')];
+    if (!drawing || buttons.length === 0) continue;
+
+    // The focus ids address the SVG groups of this figure's drawing only.
+    const groups = new Map();
+    for (const el of drawing.querySelectorAll('[id]')) groups.set(el.id, el);
+    const svg = drawing.querySelector('svg');
+
+    let active = -1;
+
+    const apply = (index) => {
+      if (index === active) return;
+      active = index;
+      buttons.forEach((button, k) => {
+        button.classList.toggle('is-active', k === index);
+        if (k === index) button.setAttribute('aria-current', 'step');
+        else button.removeAttribute('aria-current');
+      });
+      const focus = (buttons[index]?.dataset.focus ?? '').split(/\s+/).filter(Boolean);
+      svg?.classList.toggle('has-focus', focus.length > 0);
+      for (const [id, el] of groups) el.classList.toggle('is-focus', focus.includes(id));
+    };
+
+    const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+
+    const goTo = (index, scroll) => {
+      const k = Math.max(0, Math.min(buttons.length - 1, index));
+      if (scroll) {
+        buttons[k].focus({ preventScroll: true });
+        buttons[k].scrollIntoView({ block: 'center', behavior });
+      }
+      apply(k);
+    };
+
+    buttons.forEach((button, index) => {
+      button.addEventListener('click', () => goTo(index, true));
+    });
+    fig.querySelector('.dp-walkthrough__steps')?.addEventListener('keydown', (event) => {
+      const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      const current = buttons.findIndex((button) => button.classList.contains('is-active'));
+      goTo((current < 0 ? 0 : current) + step, true);
+    });
+
+    // Scrollspy: the last step whose top is above the 40 % line of the viewport is active.
+    // The rAF throttle keeps one layout read per frame.
+    let queued = false;
+    const spy = () => {
+      queued = false;
+      const line = window.innerHeight * 0.4;
+      let index = 0;
+      buttons.forEach((button, k) => {
+        if (button.getBoundingClientRect().top <= line) index = k;
+      });
+      apply(index);
+    };
+    const queueSpy = () => {
+      if (!queued) {
+        queued = true;
+        requestAnimationFrame(spy);
+      }
+    };
+    window.addEventListener('scroll', queueSpy, { passive: true });
+    window.addEventListener('resize', queueSpy);
+    spy();
+  }
+</script>

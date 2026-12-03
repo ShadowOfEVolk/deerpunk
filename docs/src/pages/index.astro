@@ -1,60 +1,187 @@
 ---
-import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import { Image } from 'astro:assets';
 import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+import { Pipeline } from '@/components/fig';
+import hero from '@/assets/brand/hero-deer.png';
 
 // `BASE_URL` has no trailing slash, so every page link is built from this form.
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 const page = (slug: string) => `${base}/${slug}/`;
 const description =
   'Modular game engine: authoritative server simulation, client-side rendering, MethodDB API for game libraries.';
+
+const areas = [
+  {
+    href: page('guide/intro/introduction'),
+    title: 'Introduction',
+    text: 'What deerpunk is and how the server, client and renderer crates fit under one host process.',
+  },
+  {
+    href: page('guide/gamelib/lifecycle'),
+    title: 'Gamelib',
+    text: 'The lifecycle of a game library: how your code is loaded, initialized and driven by the frame loop.',
+  },
+  {
+    href: page('guide/world/world-and-scenes'),
+    title: 'World',
+    text: 'How the server builds a world out of scenes and entities and hands it to the client.',
+  },
+  {
+    href: page('guide/networking/replication'),
+    title: 'Networking',
+    text: 'How authoritative state reaches clients: message kinds, packet layout and what happens each tick.',
+  },
+  {
+    href: page('guide/rendering/frame-pipeline'),
+    title: 'Rendering',
+    text: 'The frame pipeline end to end: extract, cull, encode and submit — from entities to wgpu command buffers.',
+  },
+  {
+    href: page('guide/materials/materials'),
+    title: 'Materials',
+    text: 'How materials pair shaders with textures and what draw state each mesh carries.',
+  },
+  {
+    href: page('guide/assets/gamedir'),
+    title: 'Assets',
+    text: 'The gamedir: where content lives, which URI schemes resolve it and how the engine loads it.',
+  },
+  {
+    href: page('guide/ui/ui-overview'),
+    title: 'UI',
+    text: 'The interface stack a game library can draw with, from host UI to in-game surfaces.',
+  },
+  {
+    href: page('guide/audio/audio'),
+    title: 'Audio',
+    text: 'How sounds are stored in the gamedir, played by game libraries and mixed by the host.',
+  },
+  {
+    href: page('guide/tooling/studio'),
+    title: 'Tooling',
+    text: 'Studio and the developer tooling: inspectors, consoles and profilers that ship with the engine.',
+  },
+];
+
+const docs = [
+  {
+    href: page('architecture'),
+    title: 'Architecture',
+    text: 'Simulation, presentation and GPU live in separate crates; a single host process drives the frame loop.',
+  },
+  {
+    href: page('network'),
+    title: 'Networking',
+    text: 'The wire protocol: SVC and CLC message kinds over UDP, from the first connect packet to disconnect.',
+  },
+  {
+    href: page('assets'),
+    title: 'Assets and content',
+    text: 'Everything under gamedir: paths in JSON and scripts, the internal:// scheme and resource loading.',
+  },
+  {
+    href: page('renderer'),
+    title: 'Renderer',
+    text: 'The GPU stack in crates/engine-renderer: RenderScene snapshots become wgpu command buffers while game code stays out of wgpu.',
+  },
+  {
+    href: page('api'),
+    title: 'MethodDB API',
+    text: 'Every v1:* method with its name, source file and DLL scope, looked up once and cached by the game library.',
+  },
+  {
+    href: page('shaders/mesh_draw_slot'),
+    title: 'Mesh draw slot',
+    text: 'Why mesh shaders must read per-draw data from mesh_uniform_slots[instance_index] under indirect multi-draw.',
+  },
+];
 ---
 
 <StarlightPage
   frontmatter={{
-    title: 'Documentation',
+    title: 'deerpunk documentation',
     description,
     tableOfContents: false,
-    hero: {
-      title: 'deerpunk',
-      tagline: description,
-      actions: [
-        { link: page('architecture'), text: 'Get started' },
-        { link: page('api'), text: 'API reference' },
-      ],
-    },
   }}
   template="splash"
 >
-  <CardGrid>
-    <LinkCard
-      title="Architecture"
-      description="Process model, host loop, client versus server, and how rendering is driven."
-      href={page('architecture')}
-    />
-    <LinkCard
-      title="Networking"
-      description="Wire protocol, replication, user messages, and sounds."
-      href={page('network')}
-    />
-    <LinkCard
-      title="Assets and content"
-      description="Gamedir layout, materials, meshes, and resources."
-      href={page('assets')}
-    />
-    <LinkCard
-      title="Renderer"
-      description="GPU pipeline: extract, prepare, cull, mesh allocators, indirect draw."
-      href={page('renderer')}
-    />
-    <LinkCard
-      title="MethodDB API"
-      description="Every v1:* method with its source file and DLL scope."
-      href={page('api')}
-    />
-    <LinkCard
-      title="Mesh draw slot"
-      description="How mesh shaders read per-draw data through instance_index."
-      href={page('shaders/mesh_draw_slot')}
-    />
-  </CardGrid>
+  <main class="dp-landing">
+    <section class="dp-hero">
+      <div class="dp-snow" aria-hidden="true"></div>
+      <div class="dp-hero-text">
+        <p class="dp-label dp-kicker">Engine manual</p>
+        <h1 class="dp-wordmark">deerpunk</h1>
+        <p class="dp-tagline">
+          A retro engine from a frozen world. Authoritative server simulation, client-side
+          rendering and a MethodDB API for game libraries — every page of the manual lives here.
+        </p>
+        <div class="dp-actions">
+          <a class="dp-btn" href={page('guide/intro/introduction')}>Get started</a>
+          <a class="dp-btn dp-btn--ghost" href={page('api')}>API reference</a>
+        </div>
+      </div>
+      <div class="dp-hero-art">
+        <Image
+          src={hero}
+          alt="Pixel-art deer in a snowfall: one half is living fur and bone, the other a rusted machine with a glowing ice-blue eye"
+          width={720}
+          height={720}
+          loading="eager"
+          class="dp-hero-image"
+        />
+      </div>
+    </section>
+
+    <hr class="dp-rule" />
+    <section class="dp-teaser">
+      <p class="dp-label dp-kicker">How one frame flows</p>
+      <Pipeline
+        label="ONE FRAME"
+        caption="The host loop from input to the swapchain. The rendering pages take it apart stage by stage."
+        stages={[
+          { id: 'input', label: 'Poll input', hint: 'Keyboard, mouse and network packets are read.', zone: 'client' },
+          { id: 'sim', label: 'server_frame', hint: 'Authoritative simulation and the physics step.', zone: 'server' },
+          { id: 'replicate', label: 'Replicate', hint: 'Changed net fields leave for the clients.', zone: 'server' },
+          { id: 'extract', label: 'Extract', hint: 'World state becomes flat draw lists.', zone: 'client' },
+          { id: 'encode', label: 'Present', hint: 'The render graph records, submits and presents.', zone: 'gpu' },
+        ]}
+      />
+      <a class="dp-teaser-link" href={page('guide/rendering/frame-pipeline')}>
+        Follow the frame on the GPU
+      </a>
+    </section>
+
+    <hr class="dp-rule" />
+    <p class="dp-label dp-kicker">The manual</p>
+    <div class="dp-cards">
+      {areas.map((card) => (
+        <a class="dp-card dp-frame dp-rivets" href={card.href}>
+          <span class="dp-card-title">{card.title}</span>
+          <span class="dp-card-text">{card.text}</span>
+        </a>
+      ))}
+    </div>
+
+    <hr class="dp-rule" />
+    <p class="dp-label dp-kicker">Engine documents</p>
+    <div class="dp-cards">
+      {docs.map((card) => (
+        <a class="dp-card dp-frame dp-rivets" href={card.href}>
+          <span class="dp-card-title">{card.title}</span>
+          <span class="dp-card-text">{card.text}</span>
+        </a>
+      ))}
+    </div>
+
+    <footer class="dp-strip dp-frame">
+      <span class="dp-label">A retro engine from a frozen world</span>
+      <a
+        class="dp-label dp-strip-link"
+        href="https://github.com/ShadowOfEVolk/deerpunk"
+        rel="noopener noreferrer"
+      >
+        Source on GitHub
+      </a>
+    </footer>
+  </main>
 </StarlightPage>

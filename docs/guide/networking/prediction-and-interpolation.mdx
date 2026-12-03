@@ -1,0 +1,243 @@
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Sequence } from '@/components/fig';
+
+# Prediction and interpolation
+
+The client renders at 60+ fps but learns about the world in server ticks and network
+packets. Two mechanisms hide that: the gamelib predicts the local pawn from its own input,
+and the engine interpolates every other entity between replicated snapshots. This page
+follows the `UserCmd` from sampling to server application and its acknowledgement, then
+the snapshot-interpolation sampler and the timing cvars that tune both.
+
+## How it works
+
+Input never reaches the server raw: the client packs it into a fixed 64-byte `UserCmd`,
+the server buffers the latest one per player and applies it inside its own tick, and every
+tick that applied something is acknowledged. The authoritative result comes back through
+replication, so the round trip looks like this:
+
+<Sequence
+  label="CMD ROUND TRIP"
+  caption="Commands are throttled to cl_cmdrate; the server acks the highest sequence applied each tick."
+  actors={[
+    { id: 'cl', label: 'Client', zone: 'client' },
+    { id: 'sv', label: 'Server', zone: 'server' },
+  ]}
+  messages={[
+    { from: 'cl', to: 'sv', label: 'UserCmd seq 42', kind: 'data' },
+    { from: 'cl', to: 'sv', label: 'UserCmd seq 43', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'UserCmdAck ack 42', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'StreamUpdate pawn feet', kind: 'data' },
+  ]}
+/>
+
+The pawn's replicated transform position is special: while prediction is on, the client
+does *not* write it into the pawn's transform — it is captured as `server_feet`, and the
+game's predicted feet own the component instead.
+
+## The UserCmd
+
+`UserCmd` is declared in
+[crates/engine-network/src/usercmd.rs](../../../crates/engine-network/src/usercmd.rs) and
+is a plain little-endian 64-byte blob. The schema is shared by both sides through
+`engine-network`, so no negotiation is needed at this API generation:
+
+| Offset | Field | Meaning |
+|---:|---|---|
+| 0 | `version: u16` | `USERCMD_VERSION` = 1; mismatched blobs are dropped |
+| 2 | `flags: u16` | bit 0 = `claimed_feet` present |
+| 4 | `yaw`, `pitch: f32` | view angles (game-defined convention) |
+| 12 | `buttons: u64` | up to 64 button bits |
+| 20 | `axes: [f32; 4]` | 0 forward, 1 side, 2 up, 3 reserved |
+| 36 | `sequence: u32` | monotonic per client; echoed in the ack |
+| 40 | `claimed_feet: [f32; 3]` | when flagged: the feet the client claims to stand at |
+| 52 | pad | to 64 bytes |
+
+Buttons are engine constants (`BUTTON_ATTACK`, `BUTTON_JUMP`, `BUTTON_DUCK`,
+`BUTTON_MOVELEFT`, `BUTTON_MOVERIGHT`, `BUTTON_USE`, `BUTTON_SPEED`, `BUTTON_ATTACK2`,
+`BUTTON_ATTACK3`, `BUTTON_DROP`, `BUTTON_FORWARD`, `BUTTON_BACK`) so a client and a
+server gamelib agree without sharing struct layouts.
+
+The gamelib builds the cmd each frame and hands the 64 bytes to
+`v1:net:send_usercmd`. The engine then:
+
+1. rejects blobs shorter than 64 bytes or with the wrong version;
+2. throttles to `cl_cmdrate` (default 30 per second) — inside the window it returns
+   `Ok(UsercmdSend::Throttled)` and nothing is sent;
+3. stamps `sequence` with the next value from the outbound ring (`usercmd_channel`),
+   recording the send time per slot in a 64-entry ring indexed by
+   `sequence & 63`;
+4. encodes `CLC::UserCmd` and queues it — the unreliable renet channel over UDP, the
+   loopback queue on a listen server. Before `InitDone` the send is a silent no-op.
+
+<Steps>
+  1. In `client_frame`, the gamelib samples input: `v1:move:snapshot` fills the four axes
+     and the button mask, the game adds its own yaw/pitch from mouse look.
+  2. It attaches claimed feet with `UserCmd::set_claimed_feet` when it wants the server to
+     apply its local feet (see [movement claims](#prediction-and-movement-claims)).
+  3. It calls `api.net.send_usercmd(&cmd.encode())` — one 64-byte buffer.
+  4. The engine throttles, sequences and queues the packet.
+</Steps>
+
+## Server application and acknowledgement
+
+On the server thread, `CLC::UserCmd` packets are decoded and stored per player slot — only
+the newest cmd per slot is kept (`PlayerConnection::usercmd`); there is no per-cmd queue in
+the engine. Two gates protect the phase: cmds from a slot are ignored until the join
+finished (`SlotPlayGate`), and while the world is disabled the gamelib never runs, so
+stored cmds are simply never read.
+
+The gamelib reads the slot's cmd through `v1:players:get_usercmd` into a 64-byte buffer
+and decodes it itself:
+
+```rust
+// /Users/theevolk/dev/gamedev/ohmyblock, crates/server/src/lib.rs
+fn read_usercmd(api: &EngineApi, slot: u32) -> UserCmd {
+    let mut buf = [0u8; USERCMD_SIZE];
+    if api.net.get_usercmd(slot, &mut buf).is_ok() {
+        UserCmd::decode(&buf).unwrap_or_default()
+    } else {
+        UserCmd::default()
+    }
+}
+```
+
+Each server tick that saw a new sequence sends one `UserCmdAck`: `ack_sequence` (the last
+applied `UserCmd::sequence` for that slot) and `server_tick` (a monotonic counter bumped
+every tick). The ack is a plain SVC packet (`SVC::UserCmdAck`, 8-byte payload) on the
+reliable channel, so it is never lost silently.
+
+The client stores the ack in its `usercmd_channel` (`incoming_acknowledged`, advanced
+monotonically) and exposes it to the game:
+
+| Method | Returns |
+|---|---|
+| `v1:players:usercmd_ack` | last acknowledged sequence |
+| `v1:players:usercmd_outgoing` | next sequence to be sent |
+| `v1:players:usercmd_sent_time` | host time a sequence left the client (`-1` if unknown or overwritten in the ring) |
+| `v1:players:usercmd_lookup` | a copy of a previously sent cmd by sequence |
+
+Sequences between `ack + 1` and `outgoing` are in flight
+(`UsercmdChannel::pending_sequences`). Ring slots older than 64 cmds are overwritten, so
+`usercmd_sent_time` / `usercmd_lookup` on very old sequences report unknown — that is the
+signal for a gamelib to stop replaying them.
+
+## Prediction and movement claims
+
+The engine itself predicts nothing: there is no command replay and no re-simulation
+inside the host. Prediction is a gamelib technique, and the engine only provides the
+plumbing around it — you can predict exactly the state your client also simulates.
+
+- **Two positions for the pawn.** `LocalSimOrg` (the `cl.simorg` of classic engines) keeps
+  the game's predicted feet (`set_simorg`) next to the last authoritative feet. While
+  `cl_predict` is on, replication never writes the pawn's `TransformComponent.position`:
+  the net-apply path routes that field into `server_feet` instead.
+- **Display smoothing.** After the gamelib's `pre_render`, the engine eases the display
+  position toward the predicted feet (`cl_viewsmooth`, disabled by `cl_nosmooth`) and
+  stamps it into the pawn's transform (`stamp_simorg_on_entity`). Camera and view rays
+  read this display position.
+- **Correction.** When the game compares its predicted feet against authoritative ones it
+  calls `v1:players:prediction_correction(predicted, authoritative)`; the engine eases the
+  error out over `cl_smoothtime` — but only when it exceeds 0.45 units, so jitter is
+  ignored and real desync is smoothed instead of snapping.
+- **Movement claims.** A client that fully simulates its own movement can send its result
+  along with the cmd (`claimed_feet`). ohmyblock's server pawn applies the claim directly
+  and only takes the yaw from the cmd (`ohmyblock`, `crates/server/src/player.rs`). The shared
+  `ohmyblock_shared_voxel_move::validate_claimed_feet` helper (solid overlap, horizontal
+  speed, vertical bounds) exists for servers that want to reject impossible claims; it is
+  not wired up in the current game, so trusting claims is a per-game decision.
+
+ohmyblock is the working example: `ohmyblock_shared_voxel_move::simulate` is one step
+function used by both DLLs. The client runs it every frame from the latest sampled cmd
+(`crates/client/src/features/player/local_move.rs`) and reports the result via
+`set_simorg`; the server never runs the motor — it takes the client's claim. A gamelib
+that wants server-side authority instead simulates the motor on both sides and uses the
+correction API to blend out the error.
+
+<Aside title="Only predict what exists">
+Prediction duplicates simulation code on the client. If the client cannot run the same
+simulation (no voxel data yet, different physics), do not fake it: skip prediction for
+that state and let interpolation or a direct apply handle it. ohmyblock does exactly this
+when the chunks around the pawn are not loaded — it freezes `simorg` instead of stepping.
+</Aside>
+
+## Interpolation
+
+Remote entities are not predicted — they are sampled between snapshots. The sampler lives
+in [crates/engine-client/network/interp.rs](../../../crates/engine-client/network/interp.rs)
+with its neighbours: capture happens in the client net apply
+([network/prefab_rep.rs](../../../crates/engine-client/network/prefab_rep.rs)), the
+`cl_interp` cvar is bridged into the sampler by
+[engine-host/client_sync.rs](../../../crates/engine-host/client_sync.rs), and the sampling
+pass runs from `ClientEngine::tick_world`.
+
+**Storage.** One global `InterpArena`: a contiguous `Vec` of slots (a `prev` and a `curr`
+snapshot per entity) plus a freelist. Handles are 1-based indices stored in the
+`NetworkEntity.interp` field — allocated on the first captured field, released on
+stream-out and destroy, and the whole arena cleared on scene teardown. No per-entity heap
+and no sidecar map.
+
+**Capture rules.** A field is captured only when *all* of these hold:
+
+- it is in `INTERP_SUPPORTED_FIELDS` — today `TransformComponent.position` and
+  `TransformComponent.rotation` (the sampler writes only these);
+- its descriptor carries `FieldFlags::INTERPOLATE`;
+- the wire value is lerp-able (`Vec3` or `Quat`);
+- the entity is not the local pawn (the view entity — prediction owns it).
+
+**Snapshots.** On `StreamIn` both snapshots are seeded with the value at *now*, and the
+first pose is also written directly into the component — a freshly spawned entity never
+lerps from identity or from the origin. On `StreamUpdate` an update arriving within 5 ms
+of `curr` merges into `curr` (fields of one batched tick land in the same snapshot);
+otherwise a new snapshot opens, carrying the previous values of fields the update did not
+touch. A newer value for the same field replaces the old one.
+
+**Sampling.** Each frame `tick_world` runs the sampler before the ECS simulate. The
+sample time is `now() - cl_interp` and the fraction is clamped to `0..=1` between
+`prev.t` and `curr.t`. There is no extrapolation: when the connection stalls the entity
+freezes on its last snapshot instead of drifting into walls. Positions lerp linearly,
+rotations slerp along the shortest arc (sign flip at 90°, with a normalized-lerp
+fallback for near-identical quaternions).
+
+<Aside title="Interpolation adds delay by design">
+With the default `cl_interp = 0.1` a remote entity's rendered pose is a tenth of a second
+behind the server. That is the cost of smooth motion under jitter and loss; `cl_interp 0`
+switches back to direct apply (every packet writes the transform immediately).
+</Aside>
+
+## Timing cvars
+
+| Cvar | Default | Effect |
+|---|---|---|
+| `sv_tickrate` | 60 | Server tick rate; the fixed timestep for simulation and replication. |
+| `cl_cmdrate` | 30 | Max `UserCmd` sends per second from the client. |
+| `cl_interp` | 0.1 | Interpolation delay in seconds, clamped to `0..0.25`. `0` = direct apply. |
+| `cl_predict` | 1 | When on, the pawn's replicated position is captured, not applied. |
+| `cl_smoothtime` | 0.12 | Window the prediction correction eases over. |
+| `cl_viewsmooth` | 18.0 | Exponential rate for the display-position ease. |
+| `cl_nosmooth` | 0 | `1` snaps display to predicted feet (debugging). |
+
+`sv_tickrate`, `cl_cmdrate`, `cl_interp` and the archive-registered network cvars are
+declared with `cvar_def!`; `cl_predict`, `cl_smoothtime`, `cl_viewsmooth` and
+`cl_nosmooth` are read with fallback defaults, so they behave sanely even before the user
+sets them.
+
+## Where it lives in the source
+
+| File | What it holds |
+|---|---|
+| [engine-network/src/usercmd.rs](../../../crates/engine-network/src/usercmd.rs) | `UserCmd` layout, buttons, encode/decode |
+| [engine-network/src/move_ack.rs](../../../crates/engine-network/src/move_ack.rs) | `UserCmdAckRpc` payload |
+| [engine-client/usercmd_channel.rs](../../../crates/engine-client/usercmd_channel.rs) | Outbound ring, ack tracking |
+| [engine-client/local_sim.rs](../../../crates/engine-client/local_sim.rs) | Predicted feet, server feet, display ease |
+| [engine-client/network/interp.rs](../../../crates/engine-client/network/interp.rs) | Snapshot arena and sampler |
+| [engine-host/engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs) | `send_usercmd` throttle, ack/lookup methods |
+| [engine-host/lib.rs](../../../crates/engine-host/lib.rs) | Per-frame order: net, apply, gamelib frame, simulate, display |
+
+## Related pages
+
+- [Replication](replication.mdx) — the packet families the ack rides beside and the apply
+  path that feeds the sampler.
+- [Console reference](../tooling/console-reference.mdx) — the full cvar list.
+- [Components and systems](../gamelib/components-and-systems.mdx) — where gamelib
+  systems sample input and simulate.

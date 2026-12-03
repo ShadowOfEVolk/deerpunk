@@ -1,0 +1,247 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig, Pipeline } from '@/components/fig';
+
+# User interface
+
+The UI is [RmlUi](https://mikke89.github.io/RmlUiDoc/) behind a thin engine shim: you author
+documents (`.rml`) and styles (`.rcss`) under `{gamedir}/ui`, bind them to live values through
+data models, and the renderer draws the result as textured triangles over the finished frame.
+This page walks the pipeline from markup to pixels, the offscreen surfaces, and the parts a
+game library implements. The binding and Lua details live in
+[UI data and scripting](ui-data-and-scripting.mdx).
+
+## How it works
+
+The engine keeps one process-global RmlUi interpreter and one **main context**. The host
+creates it at startup from `{gamedir}/ui` — before the client gamelib loads, so `client_init`
+can already call `v1:ui:*` — and the client drives it once per frame: feed input, run data
+models, collect geometry. RmlUi layout never rasterizes; every compiled element becomes a
+mesh (vertices, indices, texture id) and every frame a flat draw list. The renderer uploads
+meshes once and replays draws until the list changes, so a static HUD costs nothing on the
+GPU path.
+
+<Fig
+  label="UI PIPELINE"
+  caption="Documents become GPU triangles through one delta stream per RmlUi context; the main context composites over the frame, surfaces render into their own textures."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 300"
+    role="img"
+    aria-label="RML documents and RCSS feed the main RmlUi context, which produces a UiFrame delta stream consumed by the UI pass into the HUD render target, composited onto the LDR surface; offscreen surfaces run the same cycle into their own render targets and come back as screen sprites."
+  >
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="48" width="132" height="56" />
+      <text class="dp-mono" x="90" y="74" text-anchor="middle">ui/*.rml</text>
+      <text class="dp-dim" x="90" y="90" text-anchor="middle">widgets · styles</text>
+      <text class="dp-dim dp-zonetag" x="90" y="120" text-anchor="middle">gamedir</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="192" y="48" width="132" height="56" />
+      <text class="dp-mono" x="258" y="74" text-anchor="middle">RmlUi update</text>
+      <text class="dp-dim" x="258" y="90" text-anchor="middle">main context</text>
+      <text class="dp-dim dp-zonetag" x="258" y="120" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="360" y="48" width="132" height="56" />
+      <text class="dp-mono" x="426" y="74" text-anchor="middle">UiFrame</text>
+      <text class="dp-dim" x="426" y="90" text-anchor="middle">delta draw stream</text>
+      <text class="dp-dim dp-zonetag" x="426" y="120" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="528" y="48" width="150" height="56" />
+      <text class="dp-mono" x="603" y="74" text-anchor="middle">ui_pass</text>
+      <text class="dp-dim" x="603" y="90" text-anchor="middle">hud RT + caches</text>
+      <text class="dp-dim dp-zonetag" x="603" y="120" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="714" y="48" width="150" height="56" />
+      <text class="dp-mono" x="789" y="74" text-anchor="middle">composite</text>
+      <text class="dp-dim" x="789" y="90" text-anchor="middle">blit + sprites</text>
+      <text class="dp-dim dp-zonetag" x="789" y="120" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="360" y="212" width="150" height="56" />
+      <text class="dp-mono" x="435" y="238" text-anchor="middle">surface_&lt;id&gt;</text>
+      <text class="dp-dim" x="435" y="254" text-anchor="middle">own RmlUi context</text>
+      <text class="dp-dim dp-zonetag" x="435" y="284" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="554" y="212" width="150" height="56" />
+      <text class="dp-mono" x="629" y="238" text-anchor="middle">surface RT</text>
+      <text class="dp-dim" x="629" y="254" text-anchor="middle">per-surface cache</text>
+      <text class="dp-dim dp-zonetag" x="629" y="284" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="158" y1="76" x2="190" y2="76" />
+    <line class="dp-arrow" x1="326" y1="76" x2="358" y2="76" />
+    <line class="dp-arrow dp-arrow--data dp-flow" x1="494" y1="76" x2="526" y2="76" />
+    <line class="dp-arrow" x1="680" y1="76" x2="712" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="512" y1="240" x2="552" y2="240" />
+    <path class="dp-arrow dp-arrow--data" d="M 706 240 H 789 V 106" />
+    <path class="dp-arrow dp-arrow--dashed" d="M 426 106 V 210" />
+    <text class="dp-dim" x="440" y="166" text-anchor="start">surface_create</text>
+  </svg>
+</Fig>
+
+A frame walks the same stages whether anything changed or not — the skipping happens inside
+each stage:
+
+<Pipeline
+  label="UI FRAME"
+  caption="From a gamelib write to pixels; every stage is skipped when the previous one produced nothing."
+  stages={[
+    { id: 'drive', label: 'v1:ui', hint: 'The gamelib loads documents, writes data models, evaluates Lua. Writes mark the UI dirty.', zone: 'client' },
+    { id: 'layout', label: 'update', hint: 'RmlUi Context::Update runs only when input, a write, a resize or a timer asked for it — GetNextUpdateDelay is infinity while idle.', zone: 'client' },
+    { id: 'collect', label: 'UiFrame', hint: 'The geometry bridge collects compile/draw callbacks; a render identical to the last one emits no frame at all.', zone: 'client' },
+    { id: 'encode', label: 'ui_pass', hint: 'The renderer folds the pending delta, uploads new meshes and textures once, and draws into the HUD render target.', zone: 'gpu' },
+    { id: 'composite', label: 'blit', hint: 'A fullscreen blit puts the HUD on the LDR surface; screen sprites draw last.', zone: 'gpu' },
+  ]}
+/>
+
+## The UI pass in the renderer
+
+[`ui_pass.rs`](../../../crates/engine-renderer/src/ui_pass.rs) owns one UI pipeline used by
+every stream. The geometry pipeline renders premultiplied-vertex triangles with alpha
+blending into a **HUD render target** (`Rgba8UnormSrgb`, cleared transparent, sized to the
+framebuffer); the composite pipeline blits that texture onto the LDR surface after tonemap
+and the post chain, so the post-processed scene keeps its look and the UI stays crisp on
+top. Three details carry the performance:
+
+- **Meshes upload once.** A compiled mesh lands in its own VBO/IBO and stays until RmlUi
+  releases it. Buffers grow but never shrink — dirty text meshes recompile every frame and
+  per-frame reallocation dominated the pass in profiles.
+- **Draws are one line each.** Per-draw translations pack into a storage buffer (one
+  `write_buffer` per flush; element 0 stays zero for the blit quad), and the vertex shader
+  adds `draw_translation[instance_index]` — so a draw is a `draw_indexed` with an instance
+  index, sorted only to minimize texture and scissor binds.
+- **Identical frames emit nothing.** `UiGeometryBuilder` compares the draw list against the
+  previous render; when nothing changed and no mesh or texture was released or uploaded, the
+  frame is `None` and the GPU caches stand. The renderer folds a newer frame into the
+  pending one (`UiFrame::absorb_delta`) when a fast producer outruns the render thread, so
+  resource deltas are never lost.
+
+Two throttles sit in front of the pass: `r_ui_fps` (default `30`, `0` = every frame) paces
+the main-context flush on the client, and RmlUi's own update-delay keeps the context idle
+until input, a data-model write, a resize or a pending animation. `r_drawui 0` skips both
+the layout and the pass.
+
+## Surfaces
+
+A **UI surface** is a second RmlUi context (`surface_<id>`) with its own geometry builder,
+rendered into its own offscreen render target. The geometry bridge is global, so the engine
+routes every compile/draw/texture callback by a target id: `0` is the main builder, any
+other value addresses a surface. Mesh ids are per-stream — a surface mesh never collides
+with a main-context mesh — while texture ids come from one shared counter (a gamelib keeps
+one texture table; id `1` is the white fallback every stream ships once).
+
+Surfaces run their own update cycle: `surface_frame` is dirty-only, throttled by the
+context's update delay and independent of `r_ui_fps`. The renderer keeps a per-surface
+`SurfaceCache` (meshes, textures, draws buffer) plus the render target; `surface_texture(id)`
+hands the result back as a sampled texture. The gamelib-facing consumer is
+`v1:ui:screen_sprite`: push a rectangle (framebuffer pixels, top-left origin) referencing a
+surface id, and the sprite pass draws it topmost right after the UI composite — that is how
+a drag-the-item cursor floats above everything without being part of any document.
+
+Surfaces tear down in order on both sides: `surface_destroy` closes the document and context
+in the registry, then frees the render target and GPU caches. Destroying the `UiRuntime`
+destroys every surface before RmlUi shuts down.
+
+<Aside title="Set the layout scale before creating surfaces">
+  New RmlUi contexts default to a `dp` ratio of 1.0. The client sets the main context from
+  the window's content scale at init and on every resize, and surfaces inherit the last
+  ratio — but code that boots a `UiRuntime` itself (studio preview, tests) must call
+  `set_dp_ratio` before `surface_create`, or the surface lays out at half size on a 2x
+  screen.
+</Aside>
+
+## What a game library implements
+
+Game UI is data-driven; the gamelib never touches RmlUi directly. It resolves these
+`v1:ui:*` methods through MethodDB (see [MethodDB](../gamelib/methoddb.mdx)):
+
+| Method | Purpose |
+|---|---|
+| `load` / `unload` / `show` / `hide` | Documents by id; `main_menu` resolves to `widgets/main_menu.rml` |
+| `lua_eval` | Run Lua in the shared UI interpreter |
+| `data_model_set_bool` / `_number` / `_string` | Write one root variable of a document's model |
+| `data_model_apply` | Batch dotted-path writes (`rows.2.icon`) with array resize; negative return = `-(failed op index + 1)` |
+| `surface_create` / `surface_destroy` | Offscreen contexts |
+| `surface_load_document` / `surface_data_model_open` / `surface_data_model_apply` | Populate a surface; returns `Err` strings on unknown ids |
+| `screen_sprite` | Queue one screen-space sprite for this frame (re-push every frame — the list drains per flush) |
+
+All of them route to the client engine; on a dedicated server they log and return `-1`.
+
+Separately, a client DLL may export `client_gamelib_ui_build` and
+`client_gamelib_ui_render`. These optional hooks are for **debug overlays drawn through the
+host Nuklear context**, not game UI: `build` receives a
+[`GamelibUiBuildArgs`](../../../crates/engine-ffi/gamelib_ui.rs) with the host device,
+swapchain format token and a `NuklearDrawHost` (window begin/end, label, separator), and
+`render` receives the encoder and color view to draw into. RmlUi game UI does not use them —
+if your DLL exports neither, the engine returns 0 and moves on.
+
+## Input
+
+The client owns input and feeds RmlUi; RmlUi never reads the OS. Each client tick the
+engine latches clicks, wheel, keys and typed text — but only while at least one document is
+visible; with no document shown the mouse belongs to the game. The latch flushes right
+before `UiRuntime::frame`:
+
+- **Mouse** moves and clicks arrive in framebuffer pixels — the same space the RmlUi
+  context uses, so no scaling. CSS lengths inside the layout scale by the `dp` ratio; the
+  cursor does not.
+- **Wheel** flips sign: the engine convention is positive = scroll up, RmlUi wants positive
+  = down.
+- **Keys** map from SDL scancodes to RmlUi `Input::KeyIdentifier` values; typed text feeds
+  per-character text input for fields.
+- **The console wins.** While the Nuklear console is open, wheel and keys stay with it and
+  the HUD gets only clicks. Relative mouse (mouse look) is the game's decision — the
+  showcase menu, for example, releases relative mouse while visible and recaptures when
+  hidden.
+
+Clicks land in documents through RmlUi hit-testing; handlers run in Lua — see
+[UI data and scripting](ui-data-and-scripting.mdx) for `onclick`, `data-event-*` and the
+`cmd()` bridge into the engine console.
+
+## The showcase UI, end to end
+
+`examples/showcase` is the smallest complete wiring ([`client/src/lib.rs`](../../../examples/showcase/client/src/lib.rs)):
+
+1. `client_init` loads the document: `api.ui.load("main_menu")` — still hidden.
+2. The first `client_frame` shows it and pushes the scene list into the menu's Lua module
+   with `api.ui.lua_eval("if TestMenu then TestMenu.set_tests({...}) end")`.
+3. Picking a row runs `onclick="cmd('test <name>')"`. The queue lands in the engine console,
+   which invokes the `test` command the gamelib registered — the menu never calls the
+   gamelib directly.
+4. During the staged glTF load the gamelib streams progress back the same way:
+   `TestMenu.set_progress(0.42, 'Textures 214 / 405')` mutates DOM elements from Lua.
+5. Esc toggles `api.ui.show/hide` and flips relative mouse with it.
+
+ohmyblock's HUD is the data-model alternative: one `hud` model written as batched
+`data_model_apply` ops (`hotbar.3.icon`, `stamina_bar_width`), markup driven by `data-for`
+and `data-if` — the pattern [UI data and scripting](ui-data-and-scripting.mdx) documents.
+
+## Where it lives in the source
+
+- [`crates/engine-ui/src/runtime.rs`](../../../crates/engine-ui/src/runtime.rs) — `UiRuntime`, `UiDocument`, the `rust_*` geometry-bridge exports, Lua eval and the command queue
+- [`crates/engine-ui/src/surface.rs`](../../../crates/engine-ui/src/surface.rs) — surface registry, `GEOM_TARGET` routing, per-surface update cycle
+- [`crates/engine-ui/src/draw_list.rs`](../../../crates/engine-ui/src/draw_list.rs) — `UiGeometryBuilder` and the delta contract
+- [`crates/engine-ui/src/assets.rs`](../../../crates/engine-ui/src/assets.rs) — UI base path, `file://` texture resolve, `ui://` resource loader
+- [`crates/engine-common/ui_draw.rs`](../../../crates/engine-common/ui_draw.rs) — `UiFrame`/`UiDraw` wire types and delta folding
+- [`crates/engine-renderer/src/ui_pass.rs`](../../../crates/engine-renderer/src/ui_pass.rs) — pipelines, HUD target, surface caches, screen sprites
+- [`crates/engine-renderer/src/renderer/features/post.rs`](../../../crates/engine-renderer/src/renderer/features/post.rs), [`features/surface.rs`](../../../crates/engine-renderer/src/renderer/features/surface.rs) — where the passes sit in the frame
+- [`crates/engine-client/client_engine.rs`](../../../crates/engine-client/client_engine.rs) — `init_ui`, input latch, flush, surface pump; [`ui_controller.rs`](../../../crates/engine-client/ui_controller.rs) — document list
+- [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) — the `v1:ui` binds
+- [`3rdparty/rmlui-sys/api.cpp`](../../../3rdparty/rmlui-sys/api.cpp) — the C shim: RmlUi setup, data-model ops, Lua command registration
+
+## Related
+
+- [UI data and scripting](ui-data-and-scripting.mdx) — data models, Lua, events, widgets
+- [The frame on the GPU](../rendering/frame-pipeline.mdx) — where `ui_pass` and the composite sit in the render graph
+- [MethodDB](../gamelib/methoddb.mdx) — how `v1:ui:*` resolution works
+- [Lifecycle](../gamelib/lifecycle.mdx) — the client exports around these calls
+- [renderer.md](../../renderer.md) — the root document's pass list (`tonemap_ui`, `post_fx`)
+- [api.md](../../api.md) — the `v1:ui` method reference

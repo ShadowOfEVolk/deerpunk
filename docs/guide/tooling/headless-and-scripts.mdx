@@ -1,0 +1,152 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# Headless mode and scripts
+
+Two launch modes run the engine without a visible window: `--headless` starts the frame loop paused, and frames advance only when a tool asks via the inspector; `--script` (or `--script-file`) runs a whole list of statements — waits, console commands, screenshots — in one process invocation and exits with a status code. Both exist so CI jobs and agents can exercise the real renderer without a display.
+
+Script mode needs a client build (`--features full` or `full-kira`); the flags are rejected otherwise. It implies `--headless`.
+
+## The offscreen path
+
+The window is created but never shown, and stepped frames render without touching the swapchain — which is why a headless frame works with the window hidden, minimized or behind a locked screen.
+
+<Fig label="OFFSCREEN PATH" caption="Stepped frames render on demand at a fixed dt of 1/60; the capture is a GPU readback, not a window screenshot.">
+  <svg class="dp-svg" viewBox="0 0 960 220" role="img" aria-label="Headless offscreen path: the DEERPUNK_HEADLESS environment variable hides the SDL window, the host loop stays paused with no frames of its own, frame.step or a script statement runs frame at dt one sixtieth, the renderer renders offscreen without touching the swapchain, and the readback returns a PNG">
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="64" width="168" height="64" />
+      <text class="dp-mono" x="108" y="90" text-anchor="middle">hidden window</text>
+      <text class="dp-dim" x="108" y="108" text-anchor="middle">SDL hidden flag</text>
+      <text class="dp-dim dp-zonetag" x="108" y="150" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="208" y="64" width="168" height="64" />
+      <text class="dp-mono" x="292" y="90" text-anchor="middle">loop paused</text>
+      <text class="dp-dim" x="292" y="108" text-anchor="middle">no own frames</text>
+      <text class="dp-dim dp-zonetag" x="292" y="150" text-anchor="middle">server</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="392" y="64" width="168" height="64" />
+      <text class="dp-mono" x="476" y="90" text-anchor="middle">frame(1/60)</text>
+      <text class="dp-dim" x="476" y="108" text-anchor="middle">on request only</text>
+      <text class="dp-dim dp-zonetag" x="476" y="150" text-anchor="middle">shared</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="576" y="64" width="168" height="64" />
+      <text class="dp-mono" x="660" y="90" text-anchor="middle">render offscreen</text>
+      <text class="dp-dim" x="660" y="108" text-anchor="middle">swapchain untouched</text>
+      <text class="dp-dim dp-zonetag" x="660" y="150" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="760" y="64" width="168" height="64" />
+      <text class="dp-mono" x="844" y="90" text-anchor="middle">readback</text>
+      <text class="dp-dim" x="844" y="108" text-anchor="middle">PNG · MCP image</text>
+      <text class="dp-dim dp-zonetag" x="844" y="150" text-anchor="middle">gpu</text>
+    </g>
+
+    <line class="dp-arrow" x1="194" y1="96" x2="206" y2="96" />
+    <line class="dp-arrow dp-arrow--control" x1="378" y1="96" x2="390" y2="96" />
+    <line class="dp-arrow dp-arrow--control" x1="562" y1="96" x2="574" y2="96" />
+    <path class="dp-arrow dp-arrow--data dp-flow" d="M 744 96 H 758" />
+    <text class="dp-dim" x="480" y="188" text-anchor="middle">capture reuses the inspector frame.step readback path</text>
+  </svg>
+</Fig>
+
+`--headless` sets the environment variable `DEERPUNK_HEADLESS` before the engine boots; that variable — not the flag — is what the subsystems read, so exporting `DEERPUNK_HEADLESS=1` yourself has the same effect. The SDL window is created with the hidden flag (the GPU surface stays valid), and the host starts with the frame loop paused: iterations keep the sim-thread handshake and the inspector poll alive, but no frame runs. In plain `--headless` the pause never lifts on its own — frames advance only through the inspector's `frame.step`, as described in [Inspector and MCP](inspector-and-mcp.mdx).
+
+## Script mode
+
+`--script` takes the statements as one argument, `--script-file <path>` reads them from a file; the two are mutually exclusive. The loop runs unpaused with manual stepping: frames render offscreen at a fixed dt of 1/60, as fast as the GPU allows. Statements execute in order, and each one may hold across many frame boundaries — a `wait_log` that is waiting for a map load simply keeps rendering frames until the line shows up. The script arms at startup and begins once `gamedir.rc` has executed and the client gamelib is loaded, so gamelib-registered console commands work immediately.
+
+```sh
+deerpunk --headless --script "<statements separated by ;>" \
+  --gamedir … --cllib … --svlib …
+```
+
+Progress prints one line per statement to stdout, then a final timing line:
+
+```text
+script: cmd "test bistro"
+script: wait_log "test 'bistro' loaded" 42 frames
+script: shot /tmp/bistro.png 1280x720
+script: done in 3.41s
+```
+
+### Statements
+
+| Statement | Effect | Fails when |
+|---|---|---|
+| `wait_frames N` | Runs `N` frames. | Never (a non-number argument is a parse error). |
+| `wait_log "substring" [budget]` | Runs frames until a log line contains the substring (scanned from the log ring). Quotes are optional for a single token. | No matching line within `budget` frames. |
+| `shot file.png` | Captures the next rendered frame at native resolution, without UI, and writes the PNG. | The capture readback does not land within 2 s. |
+| `shot_ui file.png` | Same, but the post-UI copy — menu and HUD included. | Same as `shot`. |
+| anything else | A console command line, executed verbatim (`map test`, `r_occlusion 0`, `test bistro`). | The engine logs `Unknown command:` — a nonexistent command fails the script. |
+
+### Syntax
+
+- `;` separates statements, outside double quotes.
+- `//` comments out the rest of a line, outside quotes.
+- Double quotes group one token; an explicit `""` stays one empty token. Unterminated quotes are a parse error.
+- Capture paths may be absolute or relative to the directory the process was launched from — the engine has `chdir`ed into the gamedir, so relative paths are not gamedir-relative.
+- `wait_log`'s budget must be a bare number; the default is 6000 frames. Script frames run as fast as the GPU allows, so the budget bounds a stuck wait, not wall time — a healthy 1000-frame wait can finish in well under a second.
+
+### Budgets, quit, and exit codes
+
+The default budget is 6000 frames (`DEFAULT_WAIT_BUDGET_FRAMES`), which is roughly 100 s of sim time at 60 fps; the same budget bounds the startup gate that waits for `gamedir.rc` to execute. A budget run out, an unknown command, a failed capture, or the engine stopping before the last statement finishes all fail the script. `quit` is implicit after the last statement; an explicit `quit` console command also succeeds.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Every statement finished. |
+| `1` | A statement failed — stdout carries `script: FAILED at <statement>: <reason>`. |
+| `2` | Parse error (`--script` text, unreadable `--script-file`, empty script, both flags given) — exits before the engine starts. |
+
+<Aside type="note">
+The inspector still runs in script mode. Pass `--inspector-port` and you can attach Studio or an agent to a running script to watch what it is doing — the README's showcase example does exactly this.
+</Aside>
+
+## Examples
+
+Load a scene and capture three frames:
+
+```sh
+deerpunk --headless --inspector-port 9555 \
+  --script "wait_frames 3; shot /tmp/menu.png; test bistro; \
+            wait_log \"test 'bistro' loaded\"; wait_frames 10; shot /tmp/bistro.png" \
+  --gamedir examples/showcase/gamedir \
+  --cllib examples/showcase/gamedir/dlls/client/client_amd64.dylib \
+  --svlib examples/showcase/gamedir/dlls/server/showcase_amd64.dylib
+```
+
+## A scripted CI check
+
+<Steps>
+  1. Build once: the engine binary (`cargo build --features full-kira`) and the game libraries. Script mode renders on the GPU, so the CI machine needs a working wgpu backend — on a headless Linux runner that means a software or lavapipe adapter, not a display.
+  2. Write the script file, `;`-separated with `//` comments. Load the map, wait for its log line, exercise the feature, capture evidence:
+     ```text
+     // smoke.ci — map load and one screenshot
+     wait_log "loaded"
+     wait_frames 30
+     shot_ui build/menu.png
+     ```
+  3. Run it with the same flags the game launches with, plus `--script-file` and `--headless`. Capture paths relative to the CI workspace work because the engine has not chdir'd yet when you launch it — the script resolves them against the launch directory.
+  4. Let the exit code gate the job: `0` passes, `1` fails with the `script: FAILED at …` line already on stdout, `2` means the script itself was broken — treat that as a config error, not a game failure.
+</Steps>
+
+## Where it lives in the source
+
+- `src/main.rs` — argument parsing, `DEERPUNK_HEADLESS` export, script load (exit code 2 paths), final exit code.
+- `crates/engine-host/script.rs` — the statement parser (`split_statements`, `tokenize_statement`, `parse_script`), the frame-boundary `ScriptRunner`, budgets.
+- `crates/engine-host/lib.rs` — `Host::run`: the paused loop, manual stepping, `run_step_job` (shared with the inspector).
+- `crates/engine-host/screenshot.rs` — the capture queue, `CAPTURE_TIMEOUT`, PNG write.
+- `crates/engine-client/app.rs` — the hidden-window creation reading `DEERPUNK_HEADLESS`.
+
+## Related pages
+
+- [Inspector and MCP](inspector-and-mcp.mdx) — the `frame.step` path script captures reuse.
+- [Studio](studio.mdx) — the interactive way to do the same things.
+- [Console reference](console-reference.mdx) — what a bare statement line can invoke.
+- [Debugging](../advanced/debugging.mdx) — attaching to a live run when a script misbehaves.

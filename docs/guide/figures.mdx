@@ -1,0 +1,317 @@
+---
+tableOfContents: false
+title: Figure kit
+description: The figure components and the bespoke SVG vocabulary of the deerpunk manual.
+sidebar: { hidden: true }
+---
+import { Arrows, Fig, Pipeline, Sequence, Walkthrough } from '@/components/fig';
+
+<Arrows />
+
+Every figure in the manual is built from this kit: four MDX components for the moving
+diagrams and a small SVG vocabulary for bespoke drawings. The binding conventions live in
+[DESIGN.md](../DESIGN.md); this page shows each part with real engine content, so it doubles
+as the cutting table for new manual pages.
+
+## Rules in short
+
+- One idea per figure. The label strip states the takeaway, the caption adds one sentence at
+  most.
+- At most eight boxes in a static drawing and six stages in a `Pipeline`. Split larger
+  systems across figures.
+- Use the real names from the code: crate, function, cvar, MethodDB method.
+- SVG text is 13–14px at the figure's natural width and never below 12px; labels are six
+  words at most, the explanation lives in the prose. `dp-mono` keeps ProggyClean at its 16px
+  bitmap size and is never resized.
+- Colors come from tokens only — never hard-code a color. Every zone also carries its label,
+  color is never the only carrier of meaning.
+- Every animated figure keeps a static reading: at its final state all boxes, arrows and
+  labels are visible.
+- Animated figures start when scrolled into view, pause while off screen, stop and show the
+  final state under `prefers-reduced-motion`, and carry play/pause/restart controls that are
+  keyboard-operable.
+- Bespoke SVG carries `role="img"` and an `aria-label`. No emoji as icons, no external
+  images.
+
+## Fig — the frame around a drawing
+
+`Fig` wraps a bespoke SVG: a pixel-corner plate with corner brackets, a ProggyClean label
+strip, scanlines over the canvas and an optional caption.
+
+```mdx
+import { Fig } from '@/components/fig';
+
+<Fig label="…" caption="…">
+  <svg class="dp-svg" viewBox="0 0 720 176" role="img" aria-label="…">…</svg>
+</Fig>
+```
+
+The drawing below is the frame data path — the shape every bespoke figure takes: boxes from
+the vocabulary, zone groups for color, arrows for direction, one animated `dp-flow` edge for
+the signal that never stops.
+
+<Fig
+  label="FRAME DATA PATH"
+  caption="Authoritative state leaves the server as packets and comes back as pixels; the loop restarts next frame."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 176"
+    role="img"
+    aria-label="Frame data path: server_frame produces authoritative state, replicate sends it as SVC packets, extract builds the RenderScene, encode_frame records the render graph and present writes the swapchain; the loop restarts next frame."
+  >
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="24" y="48" width="112" height="56" />
+      <text class="dp-mono" x="80" y="74" text-anchor="middle">server_frame</text>
+      <text class="dp-dim" x="80" y="90" text-anchor="middle">rules + physics</text>
+      <text class="dp-dim dp-zonetag" x="80" y="120" text-anchor="middle">server</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="164" y="48" width="112" height="56" />
+      <text class="dp-mono" x="220" y="74" text-anchor="middle">replicate</text>
+      <text class="dp-dim" x="220" y="90" text-anchor="middle">SVC packets</text>
+      <text class="dp-dim dp-zonetag" x="220" y="120" text-anchor="middle">net</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="304" y="48" width="112" height="56" />
+      <text class="dp-mono" x="360" y="74" text-anchor="middle">extract</text>
+      <text class="dp-dim" x="360" y="90" text-anchor="middle">RenderScene</text>
+      <text class="dp-dim dp-zonetag" x="360" y="120" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="444" y="48" width="112" height="56" />
+      <text class="dp-mono" x="500" y="74" text-anchor="middle">encode_frame</text>
+      <text class="dp-dim" x="500" y="90" text-anchor="middle">render graph</text>
+      <text class="dp-dim dp-zonetag" x="500" y="120" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="584" y="48" width="112" height="56" />
+      <text class="dp-mono" x="640" y="74" text-anchor="middle">present</text>
+      <text class="dp-dim" x="640" y="90" text-anchor="middle">swapchain</text>
+      <text class="dp-dim dp-zonetag" x="640" y="120" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="138" y1="76" x2="162" y2="76" />
+    <line class="dp-arrow" x1="278" y1="76" x2="302" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="418" y1="76" x2="442" y2="76" />
+    <line class="dp-arrow" x1="558" y1="76" x2="582" y2="76" />
+    <path class="dp-arrow dp-flow" d="M 696 76 H 708 V 146 H 12 V 76 H 26" />
+    <text class="dp-dim" x="360" y="164" text-anchor="middle">next frame</text>
+  </svg>
+</Fig>
+
+### Vocabulary
+
+| Class | Element | Purpose |
+|---|---|---|
+| `dp-svg` | `<svg>` | Root: body font, text color, `viewBox` width 720 or 960. |
+| `dp-zone--server` / `--client` / `--gpu` / `--shared` | `<g>` | Sets `--dp-zone` for everything inside. |
+| `dp-box` | `<rect>` | Steel panel. `dp-box--zone` colors it by zone, `dp-box--hot` marks the hot path in rust. |
+| `dp-arrow`, `dp-arrow--data`, `dp-arrow--control`, `dp-arrow--dashed` | `<path>` / `<line>` | Connectors; data is ice, control is rust, plain and dashed are steel. |
+| `dp-flow` | `<path>` | Animated dashes — a signal travelling along the path. |
+| `dp-label`, `dp-mono`, `dp-dim` | `<text>` | Sans label at 14px, ProggyClean at 16px, secondary text at 13px. |
+| `dp-zonetag` | `<text>` | The zone label under a box, tinted by `--dp-zone`. |
+| `dp-token` | `<rect>` | The square that travels in a bespoke animation. |
+
+Zones and their colors (both themes flip the tokens, the meaning stays):
+
+| Zone | Token | Reads as |
+|---|---|---|
+| `server` | `--dp-bone` | Antler bone — authoritative simulation. |
+| `client` | `--dp-ice` | Ice — presentation and data flow. |
+| `gpu` | `--dp-rust` | Rust — the hot path to the swapchain. |
+| `shared` | `--dp-steel` | Steel — machinery both sides touch. |
+
+## Pipeline — a process with an order
+
+`Pipeline` lays stage plates in a row (a vertical stack below 720px) joined by traces. A
+square token travels through them in stepped motion; the active stage lights up in its zone
+color and its hint shows beneath. The run loops while the figure is on screen.
+
+```mdx
+<Pipeline label="…" caption="…" stages={[…]} speed={2000} />
+```
+
+Each entry of `stages` is `{ id, label, hint, zone }`; `zone` is one of `server`, `client`,
+`gpu`, `shared`. `speed` is milliseconds per stage and defaults to 2200.
+
+<Pipeline
+  label="HOST FRAME"
+  caption="One tick of the host loop, from the authoritative simulation to the swapchain."
+  speed={2000}
+  stages={[
+    { id: 'sim', label: 'server_frame', hint: 'Authoritative tick: game rules and the physics step.', zone: 'server' },
+    { id: 'net', label: 'replicate', hint: 'Dirty NetworkEntity fields go out as SVC packets.', zone: 'shared' },
+    { id: 'extract', label: 'extract', hint: 'The client walks the ECS and builds the RenderScene draw lists.', zone: 'client' },
+    { id: 'encode', label: 'encode_frame', hint: 'The forward render graph records every pass into one command encoder.', zone: 'gpu' },
+    { id: 'present', label: 'present', hint: 'queue.submit and the swapchain present run on the submit thread.', zone: 'gpu' },
+  ]}
+/>
+
+## Sequence — a conversation
+
+`Sequence` gives every actor a lane and plays the messages in order: a token travels along
+the wire in stepped hops, the message it carries appears, then the next one departs. Data
+messages are ice, control messages are rust, returns are dashed steel.
+
+```mdx
+<Sequence label="…" actors={[…]} messages={[…]} />
+```
+
+`actors` entries are `{ id, label, zone }`; `messages` entries are `{ from, to, label, kind }`
+with `kind` one of `data`, `control`, `return`. `speed` is milliseconds per message and
+defaults to 2200.
+
+<Sequence
+  label="JOIN HANDSHAKE"
+  caption="Connecting, receiving the prefab catalog, then entering the game with user commands."
+  actors={[
+    { id: 'cl', label: 'Client', zone: 'client' },
+    { id: 'sv', label: 'Server', zone: 'server' },
+  ]}
+  messages={[
+    { from: 'cl', to: 'sv', label: 'connect', kind: 'control' },
+    { from: 'sv', to: 'cl', label: 'PrefabDef', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'SpawnPrefab', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'InitDone', kind: 'control' },
+    { from: 'cl', to: 'sv', label: 'UserCmd', kind: 'control' },
+    { from: 'sv', to: 'cl', label: 'UserCmdAck', kind: 'return' },
+  ]}
+/>
+
+## Walkthrough — a drawing explained in steps
+
+`Walkthrough` keeps a drawing in view while the reader scrolls past the steps. The step at
+the reading line is active: its `focus` groups catch an ice glint, the rest of the drawing
+dims. Clicking a step or pressing the arrow keys moves between steps; on narrow screens the
+drawing sticks to the top while the steps scroll beneath it.
+
+```mdx
+<Walkthrough label="…" steps={[…]}>
+  <svg class="dp-svg" viewBox="0 0 720 240" role="img" aria-label="…">
+    <g id="slots">…</g>
+    <g id="cull">…</g>
+  </svg>
+</Walkthrough>
+```
+
+Each entry of `steps` is `{ title, body, focus }`; `focus` lists the ids of the SVG groups
+the step highlights.
+
+<Walkthrough
+  label="GPU SCENE"
+  caption="Every draw on the GPU is a persistent slot; culling and occlusion decide which commands survive."
+  steps={[
+    {
+      title: 'Slots',
+      body: 'Static, skinned and terrain geometry live in GpuScene as persistent slots. Only dirty scene_meta rows upload — a frame where nothing moved writes nothing.',
+      focus: ['sources', 'slots'],
+    },
+    {
+      title: 'Frustum cull',
+      body: 'cull_compute dispatches cull.wgsl once per camera: bounds, layer mask, hidden flag. Visible geos become indirect commands, culled ones are zeroed.',
+      focus: ['cull'],
+    },
+    {
+      title: 'Occlusion',
+      body: 'depth_prepass draws occluder depth first, hiz_build builds the pyramid, cull_occlusion rewrites the opaque run before the mesh pass opens.',
+      focus: ['hiz'],
+    },
+    {
+      title: 'Indirect draws',
+      body: 'The mesh pass draws one multi_draw_indexed_indirect per batch group — a fixed number of encode calls that does not scale with the world.',
+      focus: ['mesh'],
+    },
+    {
+      title: 'Present',
+      body: 'tonemap_ui applies exposure and FXAA; the post_fx chain or the direct path reaches the swapchain.',
+      focus: ['out'],
+    },
+  ]}
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 240"
+    role="img"
+    aria-label="GPU scene walkthrough: ECS and gamelib sources feed the persistent GpuScene slots, cull_compute and the HiZ occlusion rewrite indirect commands, the mesh pass draws them and tonemap reaches the swapchain."
+  >
+    <g id="sources">
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="16" y="20" width="150" height="40" />
+        <text class="dp-mono" x="91" y="39" text-anchor="middle">SceneSync</text>
+        <text class="dp-dim" x="91" y="54" text-anchor="middle">ECS diff</text>
+      </g>
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="16" y="80" width="150" height="40" />
+        <text class="dp-mono" x="91" y="99" text-anchor="middle">v1:scene:insert</text>
+        <text class="dp-dim" x="91" y="114" text-anchor="middle">gamelib chunks</text>
+      </g>
+      <path class="dp-arrow dp-arrow--data" d="M 168 40 H 206" />
+      <path class="dp-arrow dp-arrow--control" d="M 168 100 H 206" />
+    </g>
+    <g id="slots" class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="210" y="24" width="200" height="112" />
+      <text class="dp-mono" x="310" y="44" text-anchor="middle">GpuScene</text>
+      <rect class="dp-box" x="222" y="52" width="176" height="40" />
+      <text class="dp-mono" x="230" y="68">scene_meta</text>
+      <text class="dp-dim" x="230" y="84">model · bounds · material</text>
+      <rect class="dp-box" x="222" y="96" width="176" height="34" />
+      <text class="dp-mono" x="230" y="110">scene_geo</text>
+      <text class="dp-dim" x="230" y="123">index range · batch key</text>
+    </g>
+    <g id="cull" class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="470" y="24" width="230" height="64" />
+      <text class="dp-mono" x="585" y="50" text-anchor="middle">cull_compute</text>
+      <text class="dp-dim" x="585" y="68" text-anchor="middle">frustum · layer · hidden → cmds</text>
+    </g>
+    <path class="dp-arrow dp-arrow--data" d="M 414 56 H 466" />
+    <path class="dp-arrow dp-arrow--data" d="M 585 88 V 146" />
+    <g id="hiz" class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="474" y="150" width="230" height="72" />
+      <text class="dp-mono" x="589" y="172" text-anchor="middle">depth_prepass</text>
+      <text class="dp-dim" x="589" y="190" text-anchor="middle">hiz_build → cull_occlusion</text>
+      <text class="dp-dim" x="589" y="206" text-anchor="middle">occluder depth first</text>
+    </g>
+    <g id="mesh" class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="215" y="150" width="220" height="72" />
+      <text class="dp-mono" x="325" y="172" text-anchor="middle">mesh</text>
+      <text class="dp-dim" x="325" y="190" text-anchor="middle">one multi_draw_indexed_indirect</text>
+      <text class="dp-dim" x="325" y="206" text-anchor="middle">per batch group</text>
+    </g>
+    <g id="out" class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="16" y="150" width="160" height="72" />
+      <text class="dp-mono" x="96" y="172" text-anchor="middle">tonemap_ui</text>
+      <text class="dp-dim" x="96" y="190" text-anchor="middle">exposure · FXAA</text>
+      <text class="dp-dim" x="96" y="206" text-anchor="middle">post_fx → swapchain</text>
+    </g>
+    <path class="dp-arrow dp-arrow--data" d="M 470 186 H 447" />
+    <path class="dp-arrow dp-arrow--data" d="M 211 186 H 188" />
+  </svg>
+</Walkthrough>
+
+## Arrowheads for `.md` pages
+
+The `dp-arrow` classes point at three markers — `#dp-arrow`, `#dp-arrow-data`,
+`#dp-arrow-control` — defined once per document. MDX pages render `<Arrows />` from the kit
+(`import { Arrows } from '@/components/fig'`). Markdown pages cannot import components, so
+they paste the same definitions before the first SVG that uses arrows:
+
+```html
+<svg class="dp-defs" width="0" height="0" aria-hidden="true" focusable="false"><defs>
+  <marker id="dp-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10"
+    markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-steel)"/>
+  </marker>
+  <marker id="dp-arrow-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10"
+    markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-ice)"/>
+  </marker>
+  <marker id="dp-arrow-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10"
+    markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-rust)"/>
+  </marker>
+</defs></svg>
+```
+
+The heads are filled through CSS custom properties, so they follow the theme switch without
+a reload. Do not hide the carrier with `display: none` — a zero-size absolutely positioned
+SVG keeps the markers resolvable.

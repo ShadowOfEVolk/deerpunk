@@ -1,0 +1,165 @@
+import { Aside } from '@astrojs/starlight/components';
+
+# Console reference
+
+Every command and cvar the engine itself registers — the surface you reach from the in-game console (`~`), the Studio console input line, `cmd.execute` over the inspector, or a `--script` statement. Games add their own commands on top; those are documented by the game, not here.
+
+Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `configs/config.cfg`, and RENDERINFO cvars are saved to `configs/video.cfg`. Unmarked cvars reset each launch unless something sets them. Quake-style `+command args` sequences on the process command line are captured at startup and replayed by `stuffcmds` after the configs execute.
+
+## Built-in commands
+
+### Console core
+
+| Command | Effect |
+|---|---|
+| `exec <file>` | Runs each non-comment line of a cfg file as a console command; the path resolves through the engine's filesystem (gamedir-relative). |
+| `echo <text>` | Prints the text to the console and the log. |
+| `toggle <cvar>` | Flips a cvar between `0` and `1`. |
+| `toggle_smart <min> <max> <cvar>` | Cycles an integer cvar through `[min, max]`, wrapping to `min`; a missing or out-of-range value snaps to `min`. |
+| `alias` | Lists all session aliases. |
+| `alias <name> "<body>"` | Defines a console macro; refuses names that collide with real commands. Aliases do not survive the session. |
+| `unalias <name>`, `unaliasall` | Removes one or all aliases. |
+| `stuffcmds` | Replays the `+command` sequences from the process command line; runs at most once, intended at the end of `gamedir.rc`. |
+| `quit` | Requests shutdown. |
+
+### Client and rendering
+
+| Command | Effect |
+|---|---|
+| `bind <key> <command>` | Binds a key. `unbind <key>` and `unbindall` remove bindings. |
+| `reload_shaders` | Reloads `{gamedir}/shaders`; the dither mode comes from `r_dither`. |
+| `screenshot [name]` | Writes the next rendered frame to `screenshots/<name>.png` under the gamedir (UTC-timestamp name when omitted). |
+| `shot <file.png>`, `shot_ui <file.png>` | Capture to an explicit file — absolute, or relative to the launch cwd; `shot_ui` includes HUD and UI. Same capture path as the script statements and `frame.step`. |
+
+### Networking
+
+| Command | Effect |
+|---|---|
+| `listen [port]` | Starts the server thread; port defaults to `sv_port`. |
+| `connect <ip[:port]>` | Joins a server; the default port is 28015. Connecting to a local listen server stays in-process. |
+| `net_disconnect` | Leaves the current session and stops a listen server. |
+| `lan_refresh` | Sends a LAN broadcast query and refreshes the server list. |
+| `lan_stop` | Stops LAN discovery. |
+
+### Audio
+
+| Command | Effect |
+|---|---|
+| `s_play <event_path>` | Plays a 2D audio event once at `s_volume`, e.g. `s_play event:/ambient/fan`. |
+
+### Demos
+
+| Command | Effect |
+|---|---|
+| `record <name>` | Records a demo. |
+| `playdemo <name>` (alias `play <name>`) | Plays a recorded demo back. |
+| `stop` | Stops recording or playback. |
+
+### Developer helpers
+
+| Command | Effect |
+|---|---|
+| `hook log "<substring>" "<command>" [-once]` | Runs a command when a log line contains the substring; without `-once` it refires on every match. |
+| `hook after <frames> "<command>"` | Runs a command once after N frames. |
+| `hook list`, `unhook <id>` , `unhook all` | Inspect and remove hooks. |
+| `particles_test <effect> [count]` | Client-side burst of a catalog effect 2.5 units in front of the camera. |
+| `sv_particles_test <effect> [count]` | Server-side burst emitted through the replication path at the world origin. |
+
+## Cvars by system
+
+### Client
+
+| Cvar | Default | Meaning | Read in |
+|---|---|---|---|
+| `cl_showfps` | `0` | FPS in the client infobox (0 = off, 1 = on). RENDERINFO. | `engine-client/cvars.rs` |
+| `cl_showpos` | `0` | Position/angles infobox: 0 off, 1 pos+angles, 2 +speed, 3 +velocity. RENDERINFO. | `engine-client/cvars.rs` |
+| `net_show` | `0` | Net infobox: 0 off, 1 role+rtt+throughput, 2 +loss+players. RENDERINFO. | `engine-client/cvars.rs` |
+| `cl_render_thread` | `0` | 0 = sync submit/present on the main thread, 1 = encode on main and submit on the `deerpunk-submit` worker; present stays on the main thread. RENDERINFO. | `engine-host/lib.rs` |
+| `cl_console_show` | `0` | Shows the in-game Nuklear console; toggled with `~`. | `engine-client/console.rs` |
+| `cl_cmdrate` | `30` | Max UserCmd sends per second from the client (0 = every frame). ARCHIVE. | `engine-host/engine_methoddb.rs` |
+| `cl_predict` | `1` | Client-side prediction on/off (read with a fallback; no static definition). | `engine-host/client_sync.rs` |
+| `cl_interp` | `0.1` | Snapshot interpolation delay in seconds; 0 applies remote poses directly. ARCHIVE. | `engine-host/net_tick.rs` |
+| `cl_smoothtime` | `0.1` | Pose smoothing window in seconds (read with a fallback). | `engine-host/engine_methoddb.rs` |
+
+### Renderer
+
+All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `crates/engine-renderer/src/cvars.rs` unless noted.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `r_speeds` | `0` | Render HUD levels: 1 GPU+draw stats, 2 +render graph+CPU encode, 3 +extract/cull, 4 +shader diagnostics. |
+| `r_showalloc` | `0` | Nuklear mesh GPU-pool bars; N>1 shows only allocator N-1. |
+| `r_vram_budget_mb` | `1024` | VRAM assumed for the `r_speeds` memory bar. |
+| `r_fullbright` | `0` | Skip mesh lighting (albedo only). |
+| `r_vsync` | `1` | Vertical sync; 0 = uncapped where the GPU supports Immediate present. |
+| `r_benchmark` | `0` | Every frame renders offscreen; the swapchain is presented at most every 250 ms so fps counters show the uncapped rate. |
+| `r_drawworld` | `1` | Draw world meshes (0 skips the scene mesh extract; UI and sky stay). |
+| `r_drawsky` | `1` | Draw the sky pass. |
+| `r_drawclouds` | `1` | Draw the cloud pass. |
+| `r_drawtransparent` | `1` | Draw the alpha-blended mesh queue. |
+| `r_drawui` | `1` | Run and draw RmlUi. |
+| `r_drawentities` | `0` | Client-entity debug draw: 1 bboxes, 2 eye lines, 3 both, 4 mesh AABBs. |
+| `r_occlusion` | `1` | HiZ occlusion after the depth prepass; 0 keeps the prepass but culls nothing (for A/B checks). |
+| `r_transparent_sort` | `cpu` | `cpu` = CPU depth sort of the scene mirror, `gpu` = compute bitonic sort. |
+| `r_exposure` | `1` | Tonemap exposure; -1 = auto-exposure. |
+| `r_tonemap` | `-1` | -1 passthrough (GoldSrc-style raw), 0 ACES, 1 Reinhard, 2 Hable. |
+| `r_aa` | `1` | Screen-space FXAA in the tonemap pass. |
+| `r_bloom` | `1` | HDR bloom. `r_bloom_threshold` `0.7`, `r_bloom_intensity` `1`, `r_bloom_downscale` `2` tune it. |
+| `r_grain` | `1` | Film grain. `r_grain_strength` `0.025`, `r_grain_downscale` `3` tune it. |
+| `r_godrays` | `1` | Screen-space sun shafts. `r_godray_intensity` `0.58`, `r_godray_decay` `0.94`, `r_godray_density` `0.92` tune them. |
+| `r_cloud_speed` | `0.04` | Procedural cloud wind speed (shader time scale). |
+| `r_cloud_mode` | `0` | 0 soft volumetric blend, 1 cheap Bayer dither. |
+| `r_cloud_scale` | `1` | Cloud pattern scale. |
+| `r_sky_turbidity` | `3.0` | Hosek-Wilkie atmosphere turbidity 1..10. |
+| `r_sky_albedo` | `0.25` | Hosek-Wilkie ground albedo 0..1. |
+| `r_sky_debug` | `0` | Log the Hosek sky each scene extract. |
+| `r_phys_debug` | `0` | Wireframe the collider part under the crosshair. |
+| `r_particles_max` | `1048576` | Particle pool capacity (applied by recreating the pool). Defined in `engine-client/cvars.rs`. |
+| `r_loggpu` | `0` | Log GPU resource uploads. |
+| `r_logbindgroups` | `0` | Log each mesh-pass bind group with repeat detection. |
+| `r_log_uploads` | `0` | Log mesh/material/shader/texture uploads. |
+| `r_showfps` | `0` | Legacy alias of `cl_showfps`. |
+| `r_dither` | `0` | Dither mode used by `reload_shaders` (read with a fallback; no static definition). |
+
+### Server and net
+
+| Cvar | Default | Meaning | Read in |
+|---|---|---|---|
+| `sv_port` | `28015` | UDP listen port for multiplayer. ARCHIVE. | `engine-server/lan_advertiser.rs`, `engine-host/net_console.rs` |
+| `hostname` | `DarkDemo` | Server name shown in the LAN browser. ARCHIVE. | `engine-server/lan_advertiser.rs` |
+| `sv_tickrate` | `60` | Server simulation ticks per second (fixed timestep). ARCHIVE. | `engine-host/net_tick.rs` |
+| `sv_thread_profile` | `1` | Log server ticks slower than 1.5× the tickrate budget. ARCHIVE. | `engine-host/net_tick.rs` |
+| `sv_aoi_radius` | `64.0` | Area-of-interest radius for per-player replication, in world units; 0 replicates everything. ARCHIVE. | `engine-host/server_ctx.rs` |
+| `net_showpackets` | `0` | Packet dump logging. | `engine-host/net_packet_log.rs` |
+
+### Audio
+
+| Cvar | Default | Meaning | Read in |
+|---|---|---|---|
+| `s_volume` | `1` | Master audio volume, 0..1. ARCHIVE. | `engine-client/cvars.rs` |
+| `s_debug` | `0` | Audio debug output. | `engine-client/cvars.rs` |
+
+### Inspector
+
+| Cvar | Default | Meaning | Read in |
+|---|---|---|---|
+| `sv_inspector_host` | `127.0.0.1` | Bind address of the inspector WebSocket (`0.0.0.0` serves the LAN). | `engine-host/lib.rs` `start_inspector` |
+| `sv_inspector_port` | `9000` | Inspector WebSocket port; `0` disables the inspector. ARCHIVE — but `--inspector-port` overrides it for one run without touching the saved value. | `engine-host/lib.rs` `start_inspector` |
+
+<Aside type="note">
+The `--inspector-host` and `--inspector-port` command-line flags are queued as cvar overrides and forced in when the WebSocket starts, so they beat `config.cfg` values for that run only.
+</Aside>
+
+## Where it lives in the source
+
+- `crates/engine-host/cmd.rs` — the command registrations: core, `s_play`, `reload_shaders`, aliases, toggles.
+- `crates/engine-host/binds.rs`, `net_console.rs`, `demo_console.rs`, `screenshot.rs`, `hooks.rs`, `particles_net.rs` — the rest of the command tables above.
+- `crates/engine-common/cvar_def.rs` — the `cvar_def!` macro and the ARCHIVE/RENDERINFO flags.
+- `crates/engine-client/cvars.rs`, `crates/engine-renderer/src/cvars.rs`, `crates/engine-host/net_tick.rs`, `crates/engine-server/lan_advertiser.rs` — the static cvar tables.
+
+## Related pages
+
+- [Console and cvars](../gamelib/console-and-cvars.mdx) — registering your own commands and cvars from a gamelib.
+- [Headless mode and scripts](headless-and-scripts.mdx) — running these commands as a script.
+- [Inspector and MCP](inspector-and-mcp.mdx) — `cmd.execute` over the wire.
+- [Lighting and post](../rendering/lighting-and-post.mdx) — what the `r_` post-processing knobs control.

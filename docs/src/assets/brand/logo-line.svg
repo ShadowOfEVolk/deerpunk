@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="deerpunk">
+  <!-- deerpunk mark: geometric line deer. Left antler bone, right antler rust, one ice eye. -->
+  <!-- head: steel outline -->
+  <path
+    d="M12 9h8l1 8-4 9h-2l-4-9z"
+    fill="none"
+    stroke="#6f8291"
+    stroke-width="2"
+    stroke-linejoin="miter"
+  />
+  <!-- left antler: bone -->
+  <path
+    d="M13 9 12 4l-3-2M13 9l4-3"
+    fill="none"
+    stroke="#e2d6bf"
+    stroke-width="2"
+    stroke-linejoin="miter"
+  />
+  <!-- right antler: rust -->
+  <path
+    d="M19 9l1-5 3-2M19 9l-4-3"
+    fill="none"
+    stroke="#e0753c"
+    stroke-width="2"
+    stroke-linejoin="miter"
+  />
+  <!-- ears -->
+  <path d="M10 11 8 8M22 11l2-3" fill="none" stroke="#6f8291" stroke-width="2" />
+  <!-- ice eye: the machine side sees -->
+  <circle cx="17.5" cy="14" r="1.6" fill="#7fdcef"/>
+</svg>

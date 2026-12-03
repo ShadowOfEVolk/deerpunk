@@ -1,0 +1,229 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig, Sequence } from '@/components/fig';
+
+# Inspector and MCP
+
+Every tool that watches a running deerpunk engine — Studio's Live view, the `deerpunk-mcp` server that coding agents connect to — speaks one protocol: JSON-RPC 2.0 over a WebSocket that the engine itself serves. This page specifies that protocol, the cvars that control it, and the MCP server that turns it into agent tools.
+
+The engine needs no client to run; the inspector is a service it starts alongside the frame loop. Anything you can do from Studio or an agent — browse entities, run a console command, step frames, grab a screenshot — is a WebSocket message away.
+
+## Topology
+
+<Fig label="TOOL TOPOLOGY" caption="The engine serves one WebSocket; Studio and the MCP server connect as plain clients, and agents reach the MCP server over HTTP — on this machine or across the LAN.">
+  <svg class="dp-svg" viewBox="0 0 960 288" role="img" aria-label="Coding agent talks MCP over HTTP to deerpunk-mcp on port 9100; deerpunk-mcp and the Studio desktop app both talk JSON-RPC over WebSocket to the engine inspector on port 9000; the Studio spawns and monitors deerpunk-mcp; the old deerpunk-inspector web UI speaks a superseded push protocol">
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="40" width="180" height="64" />
+      <text class="dp-mono" x="114" y="68" text-anchor="middle">coding agent</text>
+      <text class="dp-dim" x="114" y="86" text-anchor="middle">MCP client</text>
+      <text class="dp-dim dp-zonetag" x="114" y="122" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="380" y="40" width="200" height="64" />
+      <text class="dp-mono" x="480" y="62" text-anchor="middle">deerpunk-mcp</text>
+      <text class="dp-dim" x="480" y="80" text-anchor="middle">HTTP :9100 · WS client</text>
+      <text class="dp-dim dp-zonetag" x="480" y="122" text-anchor="middle">shared</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="700" y="40" width="236" height="152" />
+      <text class="dp-mono" x="818" y="66" text-anchor="middle">deerpunk engine</text>
+      <text class="dp-dim" x="818" y="86" text-anchor="middle">Host · frame loop</text>
+      <text class="dp-dim" x="818" y="104" text-anchor="middle">inspector WS :9000</text>
+      <text class="dp-dim" x="818" y="126" text-anchor="middle">collections · cmd.execute</text>
+      <text class="dp-dim" x="818" y="144" text-anchor="middle">frame.step · log.tail</text>
+      <text class="dp-dim dp-zonetag" x="818" y="170" text-anchor="middle">server</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="380" y="180" width="200" height="64" />
+      <text class="dp-mono" x="480" y="208" text-anchor="middle">deerpunk-studio</text>
+      <text class="dp-dim" x="480" y="226" text-anchor="middle">GPUI app</text>
+      <text class="dp-dim dp-zonetag" x="480" y="262" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="24" y="180" width="180" height="64" />
+      <text class="dp-mono" x="114" y="202" text-anchor="middle">deerpunk-inspector</text>
+      <text class="dp-dim" x="114" y="220" text-anchor="middle">stale web UI — dead protocol</text>
+      <text class="dp-dim dp-zonetag" x="114" y="262" text-anchor="middle">legacy</text>
+    </g>
+
+    <path class="dp-arrow dp-arrow--control dp-flow" d="M 206 72 H 378" />
+    <text class="dp-dim" x="238" y="62">tools/call (HTTP)</text>
+    <path class="dp-arrow dp-arrow--control" d="M 582 72 H 698" />
+    <text class="dp-dim" x="606" y="62">JSON-RPC over WS</text>
+    <path class="dp-arrow dp-arrow--control" d="M 582 212 H 698" />
+    <text class="dp-dim" x="606" y="202">JSON-RPC over WS</text>
+    <path class="dp-arrow dp-arrow--dashed" d="M 480 178 V 106" />
+    <text class="dp-dim" x="492" y="148">spawns · /status</text>
+  </svg>
+</Fig>
+
+One consequence of the hub-and-spoke shape: the MCP server is replaceable. Point a different MCP client at the engine's WebSocket directly, or drive the protocol from a script — Studio holds no privileged access.
+
+## The protocol
+
+A client connects to `ws://<host>:<port>` (root path, no URL path) and must call `inspector.initialize` first:
+
+```json
+--> {"jsonrpc":"2.0","id":1,"method":"inspector.initialize",
+     "params":{"proto":1,"client":"my-tool","clientVersion":"0.1"}}
+<-- {"jsonrpc":"2.0","id":1,"result":{"proto":1,"server":"deerpunk",
+     "serverVersion":"0.5.0","collections":[…],"capabilities":{…}}}
+```
+
+A `proto` below 1 is rejected with `-32602`. After the reply the client sends an `inspector.initialized` notification, then calls methods. The reply's `capabilities` object lists what this server supports: `componentFields`, `deltas`, `cmd`, `frameControl`, `logTail` (booleans; `eventsStream` is `false` — there is no event push).
+
+### Collections
+
+Read-only state is organized in collections. `collections` in the initialize reply is an array of descriptors: `id`, `label`, `group` (`runtime` or `definitions`), `modes` (`list`, `get`, `stream`, `catalog`), and `idField`, the row field that acts as the get key. Each collection answers two methods:
+
+| Method | Params | Reply |
+|---|---|---|
+| `<collection>.list` | `since?` (revision number) | `{time, count, <rowsField>: [rows], revision?}` — or a delta, see below |
+| `<collection>.get` | `index` (the collection's `idField` value) | the full row, entity gets include component snapshots |
+
+The engine registers these collections: `serverentities`, `cliententities`, `prefabs`, `assets`, `systems` (frame profile), `players`, `fmod_events`, `methoddb`, and `facts`. The `facts` collection answers `list` with flat `{name, group, value}` rows grouped `frame`/`surface`/`scene`/`render`/`memory`/`gpu`/`cvars`, computed on demand on the main thread — the numbers behind [Debugging](../advanced/debugging.mdx).
+
+<Aside type="note">
+Entity collections answer from live ECS worlds: `cliententities` synchronously on the main thread, `serverentities` and `players` from snapshots the sim thread publishes (a reply may take one extra poll, capped at 2 s). Both entity collections support deltas: pass the `revision` from a previous list as `since` and the reply becomes `{full: false, added: [], updated: [], removed: [], revision}` — removed rows are bare ids. A stale or unknown `since` silently falls back to a full snapshot. The other collections ignore `since` and always answer full.
+</Aside>
+
+### Control methods
+
+Control requests need the whole `Host` mutable, so the WebSocket thread queues them as jobs and the frame loop executes each between frames, replying only when the work is done. A client that stops reading will not see the reply until the engine finishes the job.
+
+| Method | Params | Reply |
+|---|---|---|
+| `cmd.execute` | `line` (string, required) | `{line, output: [string]}` — the log lines appended while the command ran, newest 256 when more |
+| `frame.step` | `frames?` (0..=600, default 1), `capture?` (bool), `ui?` (default true), `name?`, `inline?` (default true), `max_width?` (default 0 = native) | `{frames, paused: true, capture}` |
+| `frame.resume` | none | `{paused: false}` |
+| `log.tail` | `since?` (a previous `mark`, default 0), `max_lines?` (default 128, cap 512) | `{lines: [string], mark}` |
+
+`frame.step` is the workhorse. It advances `frames` frames at a fixed dt of 1/60, rendered offscreen: the swapchain is neither acquired nor presented, so stepping works with the window hidden, minimized or behind a locked screen. The loop then stays paused — no frames of its own — until `frame.resume` arrives, or until the stepping client disconnects (the host auto-resumes so a crashed tool cannot leave the game frozen; `--headless` is the exception and stays paused on purpose).
+
+With `capture: true` the capture rides the last stepped frame and the reply's `capture` field is `{width, height, path, png?}`: `path` is the absolute path of `screenshots/<name>.png` under the gamedir, and `png` is base64 when `inline` is true. `ui: false` captures the scene without menu and HUD; `max_width` downscales from the native 2560x1440. A refused capture (renderer busy, no surface) comes back as an `error` string instead.
+
+`log.tail` reads the engine log ring, which keeps the last 512 lines. Pass the `mark` from a reply as `since` next time to get only lines appended since — the standard way to check what a `cmd.execute` actually logged.
+
+### Errors
+
+JSON-RPC error codes are standard plus one engine code: `-32600` invalid request, `-32601` unknown method or collection, `-32602` invalid params, `-32603` internal (including "world not running (load a map first)" for world-dependent collections), and `-32000` entity not found.
+
+## Starting the inspector
+
+The WebSocket server starts during host startup, after configs execute. Two cvars control it:
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `sv_inspector_host` | `127.0.0.1` | Bind address. Set `0.0.0.0` to serve the LAN. |
+| `sv_inspector_port` | `9000` | Listen port; `0` disables the inspector. |
+
+Both have `--inspector-host` / `--inspector-port` command-line equivalents, which are queued as overrides and forced in when the server starts — beating values from `config.cfg`, so a one-off `--inspector-port 9555` does not permanently move the port. The protocol wire format is specified in the `engine-inspector-protocol` crate docs; the server lives in `engine-host/inspector/`.
+
+## deerpunk-mcp
+
+`deerpunk-mcp` is a small server that proxies the inspector as MCP tools, so any MCP client (Claude Desktop, Cursor, your own agent harness) can drive the engine without knowing the protocol. It is developed in the Studio repository (`crates/deerpunk-mcp`), and Studio spawns it automatically as a child process on port 9100 — or you run it standalone:
+
+```sh
+deerpunk-mcp --port 9100 --inspector 127.0.0.1:9000   # streamable HTTP
+deerpunk-mcp --stdio --inspector 127.0.0.1:9000      # stdio transport
+```
+
+- **Streamable HTTP** (default): `POST /mcp` for everything, plus a plain `GET /status` that returns a JSON health document — version, port, uptime, inspector connection state, and the tool list. Studio's MCP chip polls exactly that endpoint. Sessions are best-effort: the server echoes your `Mcp-Session-Id` and mints one on `initialize`, keeping no server-side session state.
+- **stdio**: one JSON-RPC message per line on stdin/stdout, for clients that launch the server as a subprocess. `--parent-pid <pid>` adds an anti-orphan watch — the process exits when the given pid disappears — which is how Studio spawns it.
+
+The server holds one inspector WebSocket behind a mutex and reconnects lazily with a 500 ms backoff. Read-only collection calls time out after 5 s; control calls wait up to 300 s, because a `frame.step` may legally absorb a scene load plus 600 frames.
+
+### The tools
+
+| Tool | Parameters | Returns |
+|---|---|---|
+| `inspector_status` | none | `{connected, addr, server, server_version, protocol}` |
+| `collections_list` | none | `{server, server_version, collections: [descriptor]}` |
+| `collection_items` | `collection` (required), `offset`, `limit` (1..=200, default 200), `parent` (rows with this parent id), `name` (substring filter), `since` (revision → delta) | Full: `{collection, revision, full: true, total_count, returned, has_more, items}`. Delta: `{…, full: false, added, updated, removed, total_count, has_more}` |
+| `collection_item_get` | `collection`, `index` (required) | `{collection, item}` — unknown index surfaces as a tool error |
+| `console_cmd` | `line` (required) | `{line, output: [string]}` |
+| `frame_step` | `frames`, `capture`, `ui`, `name`, `inline`, `max_width` | `{frames, paused: true, capture}` |
+| `frame_resume` | none | `{paused: false}` |
+| `screenshot` | `name`, `ui`, `max_width` | `{frames: 1, paused: true, capture}` — shorthand for `frame_step {frames: 1, capture: true}` |
+| `log_tail` | `since`, `max_lines` | `{lines, mark}` |
+
+Two conveniences are layered on top of the raw protocol: captures default to inline with `max_width: 1280` (the native 2560x1440 PNG is needlessly heavy for a chat reply), and when a `frame_step` or `screenshot` returns an inline capture the MCP reply carries it as an image content block, so the agent sees the frame, not base64 text.
+
+<Aside type="caution">
+`console_cmd` output only captures log lines. Gamelib prints that bypass the engine log are invisible to the tool; follow up with `log_tail` when a command's effect is unclear. And after a command that loads a scene, issue a generous `frame_step` — the load completes inside a stepped frame and can block the main thread for tens of seconds in debug builds.
+</Aside>
+
+### Pointing an agent at it
+
+Studio's MCP modal shows the machine's LAN IP and the same snippets. Generic MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "deerpunk": {
+      "url": "http://192.168.1.20:9100/mcp"
+    }
+  }
+}
+```
+
+Claude Desktop style:
+
+```json
+{
+  "mcpServers": {
+    "deerpunk": {
+      "type": "http",
+      "url": "http://192.168.1.20:9100/mcp"
+    }
+  }
+}
+```
+
+For a stdio client, launch `deerpunk-mcp --stdio --inspector <host:port>` as the command instead of a URL. The URL must be reachable from where the agent runs — use the LAN address, not `localhost`, when the agent executes on another machine.
+
+## A frame.step round trip
+
+<Sequence
+  label="FRAME STEP"
+  caption="An agent asks for 30 stepped frames with a capture; the engine steps between frames and the PNG comes back as an image block."
+  actors={[
+    { id: 'agent', label: 'Agent', zone: 'client' },
+    { id: 'mcp', label: 'deerpunk-mcp', zone: 'shared' },
+    { id: 'engine', label: 'Engine', zone: 'server' },
+  ]}
+  messages={[
+    { from: 'agent', to: 'mcp', label: 'tools/call frame_step', kind: 'control' },
+    { from: 'mcp', to: 'engine', label: 'frame.step {frames:30, capture}', kind: 'control' },
+    { from: 'engine', to: 'mcp', label: '{frames, paused, capture{png}}', kind: 'return' },
+    { from: 'mcp', to: 'agent', label: 'image block + result', kind: 'data' },
+    { from: 'agent', to: 'mcp', label: 'tools/call frame_resume', kind: 'control' },
+    { from: 'mcp', to: 'engine', label: 'frame.resume', kind: 'control' },
+  ]}
+/>
+
+Between the second and third message the engine's main loop is paused and its main thread is busy stepping 30 offscreen frames; the WebSocket thread just waits. Looping without `frame.resume` leaves the game frozen — that is the contract, not a bug.
+
+## The stale sibling: deerpunk-inspector
+
+The repository `deerpunk-inspector` holds an older React web UI. It speaks a superseded push protocol (`hello`, `components.schema`, `entity.schema`, `events.one` messages over the socket) that the current engine no longer serves, and it targets a component-schema model the collections API replaced. It does not work against today's engine; use Studio or `deerpunk-mcp`. It is kept only as a reference for that older wire format.
+
+## Where it lives in the source
+
+- `crates/engine-inspector-protocol/src/lib.rs` — the wire protocol documentation, `default_collections`, `initialize_result`, capabilities.
+- `crates/engine-inspector-protocol/src/types.rs` — descriptors, snapshots, `RPC_*` method name constants.
+- `crates/engine-host/inspector/mod.rs` — the WebSocket server, method dispatch, control-job queue, param parsing.
+- `crates/engine-host/inspector/facts.rs` — the `facts` collection.
+- `crates/engine-host/lib.rs` — `start_inspector`, `run_inspector_jobs`, `run_step_job` (the offscreen step and capture).
+- `deerpunk-studio/src/net.rs` + `src/protocol.rs` — Studio's client and its protocol mirror (sibling repository).
+- `deerpunk-studio/crates/deerpunk-mcp/src/` — `main.rs` (transports, `/status`), `tools.rs` (tool definitions and handlers), `inspector.rs` (the WS client with timeouts).
+
+## Related pages
+
+- [Studio](studio.mdx) — the desktop client for the same protocol.
+- [Headless mode and scripts](headless-and-scripts.mdx) — the no-inspector alternative for one-shot checks.
+- [Console reference](console-reference.mdx) — what `cmd.execute` can run.
+- [Debugging](../advanced/debugging.mdx) — reading the `facts` rows in practice.

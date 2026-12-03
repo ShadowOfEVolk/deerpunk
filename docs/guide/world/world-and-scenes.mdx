@@ -1,0 +1,219 @@
+import { Aside } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# Worlds and scenes
+
+deerpunk keeps two ECS worlds per running game: the server world that owns the truth and a
+client world that mirrors it for rendering. This page explains what each world contains, how
+entities, components, systems and stages work in the `engine-world` wrapper, how prefabs and
+map entities become entities, and how a transform reaches the renderer.
+
+<Fig
+  label="TWO WORLDS"
+  caption="One frame: the server tick simulates and replicates, the client applies packets, simulates its mirror and hands world poses to the renderer."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 640 300"
+    role="img"
+    aria-label="In one frame the server tick runs the gamelib frame, world.simulate and physics.advance, then replicates with AOI; the client applies the packets by spawning prefabs, simulates its own world, extracts transforms and particles, then runs the renderer.prepare stage."
+  >
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="16" y="56" width="130" height="64" />
+      <text class="dp-mono" x="81" y="86" text-anchor="middle">gamelib frame</text>
+      <text class="dp-dim" x="81" y="104" text-anchor="middle">dll.frame</text>
+
+      <rect class="dp-box dp-box--zone dp-box--hot" x="166" y="56" width="300" height="64" />
+      <text class="dp-mono" x="316" y="86" text-anchor="middle">world.simulate</text>
+      <text class="dp-dim" x="316" y="104" text-anchor="middle">ecs_progress · physics.advance</text>
+
+      <rect class="dp-box dp-box--zone" x="486" y="56" width="138" height="64" />
+      <text class="dp-mono" x="555" y="86" text-anchor="middle">replicate</text>
+      <text class="dp-dim" x="555" y="104" text-anchor="middle">AOI → SVC out</text>
+
+      <text class="dp-dim dp-zonetag" x="320" y="144" text-anchor="middle">server · sim thread · sv_tickrate</text>
+    </g>
+
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="16" y="192" width="130" height="64" />
+      <text class="dp-mono" x="81" y="222" text-anchor="middle">net apply</text>
+      <text class="dp-dim" x="81" y="240" text-anchor="middle">prefab + fields</text>
+
+      <rect class="dp-box dp-box--zone" x="166" y="192" width="150" height="64" />
+      <text class="dp-mono" x="241" y="222" text-anchor="middle">world.simulate</text>
+      <text class="dp-dim" x="241" y="240" text-anchor="middle">client ECS tick</text>
+
+      <rect class="dp-box dp-box--zone" x="336" y="192" width="130" height="64" />
+      <text class="dp-mono" x="401" y="222" text-anchor="middle">extract</text>
+      <text class="dp-dim" x="401" y="240" text-anchor="middle">poses · particles</text>
+
+      <rect class="dp-box dp-box--zone" x="486" y="192" width="138" height="64" />
+      <text class="dp-mono" x="555" y="222" text-anchor="middle">renderer.prepare</text>
+      <text class="dp-dim" x="555" y="240" text-anchor="middle">after extract</text>
+
+      <text class="dp-dim dp-zonetag" x="320" y="280" text-anchor="middle">client · main thread</text>
+    </g>
+
+    <line class="dp-arrow" x1="148" y1="88" x2="164" y2="88" />
+    <line class="dp-arrow" x1="468" y1="88" x2="484" y2="88" />
+    <path class="dp-arrow dp-arrow--data dp-flow" d="M 555 122 V 158 H 81 V 190" />
+    <text class="dp-dim" x="280" y="170" text-anchor="start">SVC packets</text>
+    <line class="dp-arrow" x1="148" y1="224" x2="164" y2="224" />
+    <line class="dp-arrow" x1="318" y1="224" x2="334" y2="224" />
+    <line class="dp-arrow" x1="468" y1="224" x2="484" y2="224" />
+  </svg>
+</Fig>
+
+The host loop that drives both halves is documented in [Architecture](../../architecture.md);
+this page stays inside the worlds. The server world lives in `ServerEngine` on the sim thread,
+the client world in `ClientEngine` on the main thread. They are the same type —
+`deerpunk_engine_world::World` — but nothing is shared between them: the client only ever
+learns about server state through replication.
+
+## Entities and components
+
+`engine-world` wraps Flecs (`flecs_ecs_sys`) behind `World` and keeps every Flecs type
+private. Your callbacks see plain integers: `EntityId` and `ComponentId` are both `u64`
+aliases from `engine-ffi`. Flecs recycles entity ids, so the same number can name a different
+entity later; keep components, not ids, if you need to detect that.
+
+| Operation | Method | Notes |
+|---|---|---|
+| Create | `spawn`, `spawn_child(parent)` | `spawn_child` writes a native `(ChildOf, parent)` pair. |
+| Reparent | `set_parent(child, parent)` | `None` detaches; `get_parent` reads the pair. |
+| Read / write | `get::<T>`, `set`, `get_raw`, `set_raw` | Values move by bitwise copy — components are POD. |
+| Test | `has`, `is_alive` | |
+| Delete | `destroy`, `destroy_deferred` | The deferred queue flushes after `simulate` — the safe form inside an `OnUpdate` system. |
+
+Components are registered with `component_init::<T>()`, which uses the Rust type name as the
+Flecs symbol. The raw form, `component_init_raw(&ComponentDescriptor)`, carries the extras a
+game library needs: an optional prefab applier, a JSON Schema for the inspector, and a DPK1
+layout blob (field names, offsets, wire kinds) that lets the engine patch the component from
+prefab JSON without calling into the DLL. Games declare components once with
+`#[game_component]`; the macro generates the registration call. Registration panics on
+zero-sized types — add a dummy byte like `MeshDrawHidden` does.
+
+## Systems and stages
+
+`register_progress_system(name, query, run, user_data, interval_secs)` installs a callback as
+a Flecs `OnUpdate` system: `World::simulate(dt)` — one `ecs_progress` — runs it against every
+matching archetype table. The bridge hands your function the entity ids plus one column
+pointer per query term, so a system reads `&[T]` slices instead of walking entity by entity.
+An `interval_secs > 0` throttles the system inside Flecs.
+
+Observers (`register_observer`) fire on `OnAdd` / `OnSet` / `OnRemove` event batches with
+`dt = 0`. The engine uses them for physics body lifetimes and inspector revisions; games use
+them to react to component writes without polling.
+
+Stages move systems out of the default pipeline. `set_system_stage(id, "renderer.prepare")`
+creates a named Flecs phase, re-points the system's `(DependsOn, phase)` pair, and disables it
+so `ecs_progress` skips it. `run_stage("renderer.prepare", dt)` then runs exactly those
+systems, in your own order. The host calls `run_stage("renderer.prepare")` once per frame
+after render extract, which is where client presentation systems hook in. Physics sync
+systems go further: they are `Manual` and run only when the physics backend calls
+`run_system`.
+
+With the SDK macros you write none of this by hand:
+
+```rust
+#[game_system(client, name = "client.chunk_scene", stage = "renderer.prepare")]
+fn chunk_scene(
+    api: &EngineApi,
+    chunks: &[ChunkRenderer],
+    xforms: &[WorldTransformComponent],
+    entities: &[EntityId],
+    dt: f32,
+) { /* ... */ }
+```
+
+`stage`, `interval` and `without(...)` map to the calls above; component parameters become
+the query and its column order.
+
+## Loading a scene: prefabs
+
+A prefab is one JSONC file at `{gamedir}/prefabs/<name>.prefab`: a `components` object keyed
+by component name, plus optional `children` (spawned with `spawn_child`, carrying the same
+prefab id). `spawn_prefab_entity` is the host-side entry; the gamelib path is
+`v1:world:spawn_prefab` with a `SpawnPrefabOpts` carrying optional `origin`, GoldSrc
+`angles` (pitch yaw roll, degrees) and keyvalues.
+
+Every component value goes through two layers. A registered applier wins — game components
+registered via `#[game_component(prefab)]` receive the value as CBOR, and components with DPK1
+layout meta are patched directly from the JSON. Anything unregistered falls through to the
+engine's built-in appliers:
+
+| Prefab key | Produces |
+|---|---|
+| `TransformComponent` | `position`, `scale` — see the aside below. |
+| `Mesh3D`, `DrawMaterial` | Mesh and material URIs, resolved client-side. |
+| `CameraComponent` | `fov_y` in degrees, `near`, `far`. |
+| `RigidBody`, `Collider` | Physics body and up to four shapes — [Physics](./physics.mdx). |
+| `CharacterController` | Kinematic capsule with `radius`, `half_height`, `step_height`, `max_slope_deg`, `noclip`, `manual_move`. |
+| `PointLight`, `SoundEmitter`, `UiDocumentComponent`, `lua` | The obvious components; `lua` names a Luau module. |
+| `NetworkEntity` | Hot/cold replication field paths, `dormant` flag. |
+| `Worldspawn`, `MapKv`, `StudioModel` | Map-level fields; `Worldspawn.map` names the map. |
+
+After the components, the spawner stamps bookkeeping on the entity: the Flecs name (the
+prefab name), a `PrefabId` — the FNV-1a hash of the classname, identical in both worlds
+without shared state — and `NetworkEntity.prefab` when the entity replicates. Finally the map
+tail applies: `origin` and `angles` overwrite the transform, keyvalues land in a `MapKv`
+component, and a `light` keyvalue can turn the entity into a point light.
+
+<Aside kind="caution">
+The built-in `TransformComponent` applier reads only `position` and `scale`. A `rotation`
+array in a prefab JSON is silently ignored — set the quaternion from code after spawning.
+</Aside>
+
+GoldSrc-style maps plug in through the same machinery: `engine-common` parses the BSP
+entities lump into keyvalue blocks, and `EntitySpawner` maps each block's `classname` to
+`prefabs/{classname}.prefab`, deriving `origin` from the keyvalue or from the `*N` brush
+submodel. The engine does not walk a map file for you — the game library decides what to load
+and calls `spawn_prefab` per entity. ohmyblock, for example, generates its voxel map itself
+and spawns players and item drops with `api.world.spawn_prefab("item_drop", &opts)`.
+
+## The client mirror
+
+Replicated entities exist on the client because the client spawns them itself: the
+replication layer receives a prefab name plus field overrides and calls
+`spawn_prefab_filtered_with_component_overrides_cached`, which prefers server-pushed prefab
+definitions from its `PrefabManager` cache, applies only an allow-list of components, and
+patches transform fields from the network values before applying. The full packet flow, AOI
+gating and interpolation live in [Replication](../networking/replication.mdx).
+
+## Transforms: from local pose to the renderer
+
+`TransformComponent` is the local pose — position, quaternion, scale, Z-up, yaw around Z.
+Parenting uses the native `(ChildOf, _)` pair, and a parent's scale compounds into its
+children's offsets and scales.
+
+Once per frame, before render extract, `sync_world_transforms` folds that hierarchy into
+`WorldTransformComponent`: root transforms (no parent) copy, parented entities compose their
+chain. The query DSL splits the two cases — `TransformComponent, !(ChildOf, *)` and
+`TransformComponent, (ChildOf, *)`. Writes are collected into a vector and applied after both
+queries finish, because a `set` that moves an entity between tables while its query is being
+walked can skip or repeat rows.
+
+Everything downstream reads only `WorldTransformComponent`: render extract, audio
+attenuation, replication anchors. The `renderer.prepare` stage runs after extract, so systems
+registered there already see the final world poses of the frame — the walk through the render
+graph is on [The frame on the GPU](../rendering/frame-pipeline.mdx).
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| `World`, systems, stages, queries | [crates/engine-world/src/world.rs](../../../crates/engine-world/src/world.rs) |
+| DPK1 layout metadata | [crates/engine-world/src/layout_meta.rs](../../../crates/engine-world/src/layout_meta.rs) |
+| Transform hierarchy sync | [crates/engine-common/transform_hierarchy.rs](../../../crates/engine-common/transform_hierarchy.rs) |
+| Prefab loading and appliers | [crates/engine-common/scene/](../../../crates/engine-common/scene/) |
+| Server world owner | [crates/engine-server/server_engine.rs](../../../crates/engine-server/server_engine.rs) |
+| `v1:world` implementations | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| `#[game_component]` / `#[game_system]` | [crates/sdk-macro/src/lib.rs](../../../crates/sdk-macro/src/lib.rs) |
+
+## Related pages
+
+- [Architecture](../../architecture.md) — the frame loop and crate map that drive both worlds.
+- [Components and systems](../gamelib/components-and-systems.mdx) — the gamelib-side API for the same machinery.
+- [Physics](./physics.mdx) — the step that runs after every `world.simulate`.
+- [Replication](../networking/replication.mdx) — how the client mirror gets filled.
+- [MethodDB API reference](../../api.md) — the `v1:world:*` signatures.

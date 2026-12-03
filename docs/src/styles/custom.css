@@ -1,17 +1,878 @@
 /*
- * Mermaid diagrams are rendered in the visitor's browser (src/scripts/mermaid.js), which
- * replaces the diagram source inside each container with an SVG. Until that happens the
- * source stays invisible so it never flashes on screen; a diagram Mermaid fails to parse
- * stays hidden, but its error is reported to the console by the renderer.
+ * deerpunk site chrome. Implements the design language of docs/DESIGN.md on top of
+ * Starlight: pixel typography, stepped corners, dashed pixel rules, grain, scanlines and
+ * a quiet cold-steel restyle of every Starlight surface. All colors come from the tokens
+ * in src/styles/tokens.css; nothing here hard-codes a color.
+ *
+ * This file is unlayered on purpose: Starlight wraps its own styles in
+ * `@layer starlight.*`, so anything written here wins the cascade without !important.
  */
-.sl-markdown-content pre.mermaid:not(:has(> svg)) {
-  visibility: hidden;
+
+/* Display type: Handjet variable (self-hosted via Fontsource, SIL OFL 1.1). */
+@import '@fontsource-variable/handjet';
+
+/* Label type: the engine's own host UI font (crates/engine-renderer, MIT), drawn on a
+   16px bitmap grid. It is only ever used at exactly 16px for short uppercase labels. */
+@font-face {
+	font-family: 'ProggyClean';
+	src: url('../assets/fonts/ProggyClean.ttf') format('truetype');
+	font-display: swap;
 }
 
-.sl-markdown-content pre.mermaid > svg {
-  /* Mermaid sizes SVGs with an inline `max-width` in pixels plus `width="100%"`; `height:
-     auto` keeps the aspect ratio while that width caps the diagram at the content width. */
-  display: block;
-  height: auto;
-  margin-inline: auto;
+/* ------------------------------------------------------------------ foundations */
+
+:root {
+	--sl-color-bg-nav: var(--dp-bg);
+	--sl-color-bg-sidebar: var(--dp-bg);
+	--sl-color-bg-inline-code: var(--dp-rust-dim);
+	--sl-color-hairline: var(--dp-border);
+	--sl-color-hairline-shade: var(--dp-border-strong);
+	--sl-color-hairline-light: var(--dp-border);
+	--sl-color-backdrop-overlay: rgb(4 8 12 / 0.6);
+	--sl-font-display: var(--dp-font-display);
+}
+
+/* Focus rings stay visible in both themes: ice reads on night, deep ice on snowfield. */
+:focus-visible {
+	outline: 2px solid var(--dp-ice);
+	outline-offset: 2px;
+}
+
+/* ------------------------------------------------------------------ typography */
+
+/* Display roles: wordmark, page titles, card titles. */
+.sl-markdown-content :is(h1, h2),
+.content-panel h1,
+.site-title span,
+.sl-link-card .title,
+.sl-card .title {
+	font-family: var(--dp-font-display);
+	font-weight: 640;
+	letter-spacing: 0.015em;
+}
+
+.content-panel h1 {
+	font-size: clamp(2.6rem, 1.4rem + 3vw, 4rem);
+	line-height: 1;
+	margin-top: 0.5rem;
+}
+
+.sl-markdown-content h1 {
+	font-size: clamp(2.6rem, 1.4rem + 3vw, 4rem);
+	line-height: 1;
+	margin-bottom: 1rem;
+}
+
+.sl-markdown-content h2 {
+	font-size: clamp(1.9rem, 1.5rem + 1vw, 2.4rem);
+	line-height: 1;
+	margin-block: 2rem 0.75rem;
+}
+
+/* Label roles: short uppercase text at exactly 16px in the engine's own font. */
+.sidebar-content .group-label,
+starlight-toc h2,
+.sl-markdown-content th,
+.sl-badge,
+.starlight-aside__title,
+.dp-label {
+	font-family: var(--dp-font-label);
+	font-size: var(--dp-size-label);
+	line-height: 1.25;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+}
+
+/* ------------------------------------------------------------------ header */
+
+header.header {
+	border-bottom: 0;
+}
+
+/* Dashed pixel rule under the bar plus a faint grain overlay. */
+header.header::after {
+	content: '';
+	position: absolute;
+	inset: auto 0 0 0;
+	height: 2px;
+	background: repeating-linear-gradient(
+		to right,
+		var(--dp-border-strong) 0 4px,
+		transparent 4px 8px
+	);
+	pointer-events: none;
+}
+
+header.header::before {
+	content: '';
+	position: absolute;
+	inset: 0;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23g)'/%3E%3C/svg%3E");
+	opacity: var(--dp-grain-opacity);
+	pointer-events: none;
+}
+
+.site-title span {
+	color: var(--dp-text);
+}
+
+/* Search button, theme select and the mobile menu button: cold steel plates. */
+header.header :is(button, select, .social-icons a) {
+	border-radius: 0;
+	color: var(--dp-text-muted);
+}
+
+header.header :is(button, select, .social-icons a):hover {
+	color: var(--dp-rust-bright);
+}
+
+:where(:root[data-theme='light']) header.header :is(button, select, .social-icons a):hover {
+	color: var(--dp-rust);
+}
+
+/* ------------------------------------------------------------------ sidebar */
+
+.sidebar-pane {
+	background-color: var(--dp-bg);
+	border-inline-end: 1px solid var(--dp-border);
+}
+
+.sidebar-content a {
+	color: var(--dp-text-muted);
+}
+
+.sidebar-content a:hover {
+	background-color: var(--dp-ice-dim);
+	color: var(--dp-ice-bright);
+}
+
+:where(:root[data-theme='light']) .sidebar-content a:hover {
+	color: var(--dp-ice-bright);
+}
+
+/* Active entry: rust text and a 3px rust bar, no Starlight fill pill. */
+.sidebar-content a[aria-current='page'],
+.sidebar-content a[aria-current='page']:hover,
+.sidebar-content a[aria-current='page']:focus {
+	background-color: transparent;
+	border-radius: 0;
+	box-shadow: inset 3px 0 0 var(--dp-rust);
+	color: var(--dp-rust-bright);
+	font-weight: 600;
+}
+
+:where(:root[data-theme='light']) .sidebar-content a[aria-current='page'] {
+	color: var(--dp-rust);
+}
+
+.sidebar-content .group-label {
+	color: var(--dp-text);
+	font-weight: 400;
+}
+
+.sidebar-content summary .caret {
+	color: var(--dp-steel);
+}
+
+.sidebar-content ul ul {
+	border-inline-start: 2px dashed var(--dp-border);
+}
+
+/* ------------------------------------------------------------------ table of contents */
+
+starlight-toc nav {
+	border-inline-start: 2px dashed var(--dp-border);
+}
+
+starlight-toc h2 {
+	color: var(--dp-text-muted);
+	margin-bottom: 0.5rem;
+}
+
+starlight-toc a {
+	color: var(--dp-text-muted);
+}
+
+starlight-toc a:hover {
+	color: var(--dp-ice-bright);
+}
+
+:where(:root[data-theme='light']) starlight-toc a:hover {
+	color: var(--dp-ice-bright);
+}
+
+starlight-toc a[aria-current='true'] {
+	box-shadow: inset 3px 0 0 var(--dp-rust);
+	color: var(--dp-rust-bright);
+	font-weight: 600;
+}
+
+:where(:root[data-theme='light']) starlight-toc a[aria-current='true'] {
+	color: var(--dp-rust);
+}
+
+/* ------------------------------------------------------------------ markdown */
+
+.sl-markdown-content a:not(:where(.not-content *)) {
+	color: var(--dp-rust-bright);
+	text-decoration-color: var(--dp-rust-dim);
+	text-decoration-thickness: 1px;
+	text-underline-offset: 3px;
+}
+
+.sl-markdown-content a:not(:where(.not-content *)):hover {
+	color: var(--dp-rust-bright);
+	text-decoration-color: var(--dp-rust);
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content a:not(:where(.not-content *)),
+:where(:root[data-theme='light']) .sl-markdown-content a:not(:where(.not-content *)):hover {
+	color: var(--dp-rust);
+}
+
+/* Inline code: a small rust-stamped plate. */
+.sl-markdown-content code:not(:where(.not-content *)),
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) code {
+	background-color: var(--dp-rust-dim);
+	color: var(--dp-text);
+	border-radius: 0;
+	border: 1px solid var(--dp-rust-deep);
+	padding-inline: 0.25rem;
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content code:not(:where(.not-content *)),
+:where(:root[data-theme='light']) .sl-markdown-content :is(h1, h2, h3, h4, h5, h6) code {
+	border-color: var(--dp-rust-dim);
+}
+
+/* Blockquotes: antler bone bar, no box. */
+.sl-markdown-content blockquote:not(:where(.not-content *)) {
+	border-inline-start: 3px solid var(--dp-bone);
+	color: var(--dp-text);
+	font-style: normal;
+}
+
+/* Dashed pixel separators. */
+.sl-markdown-content hr:not(:where(.not-content *)) {
+	height: 2px;
+	border: 0;
+	background: repeating-linear-gradient(to right, var(--dp-border-strong) 0 4px, transparent 4px 8px);
+}
+
+/* Tables: label-font headers and dashed pixel rules. */
+.sl-markdown-content table:not(:where(.not-content *)) {
+	border: 2px dashed var(--dp-border-strong);
+}
+
+.sl-markdown-content :is(th, td):not(:where(.not-content *)) {
+	border: 0;
+	border-bottom: 1px dashed var(--dp-border);
+	padding-block: 0.5rem;
+}
+
+.sl-markdown-content th:not(:where(.not-content *)) {
+	color: var(--dp-text);
+	border-bottom: 2px dashed var(--dp-border-strong);
+}
+
+/* ------------------------------------------------------------------ asides */
+
+.starlight-aside {
+	border-radius: 0;
+	padding: 1rem 1.25rem;
+	border-inline-start: 3px solid;
+}
+
+.starlight-aside--note {
+	--sl-color-asides-text-accent: var(--dp-ice-bright);
+	--sl-color-asides-border: var(--dp-ice);
+	background-color: var(--dp-ice-deep);
+}
+
+.starlight-aside--tip {
+	--sl-color-asides-text-accent: var(--dp-bone);
+	--sl-color-asides-border: var(--dp-bone);
+	background-color: var(--dp-bone-fill);
+}
+
+.starlight-aside--caution {
+	--sl-color-asides-text-accent: var(--dp-amber);
+	--sl-color-asides-border: var(--dp-amber);
+	background-color: color-mix(in srgb, var(--dp-amber) 12%, transparent);
+}
+
+.starlight-aside--danger {
+	--sl-color-asides-text-accent: var(--dp-danger);
+	--sl-color-asides-border: var(--dp-danger);
+	background-color: color-mix(in srgb, var(--dp-danger) 12%, transparent);
+}
+
+.starlight-aside__title {
+	color: var(--sl-color-asides-text-accent);
+	font-weight: 400;
+}
+
+.starlight-aside__content a {
+	color: var(--sl-color-asides-text-accent);
+}
+
+/* ------------------------------------------------------------------ tabs */
+
+starlight-tabs [role='tablist'] {
+	border-bottom: 0;
+	position: relative;
+}
+
+starlight-tabs [role='tablist']::after {
+	content: '';
+	position: absolute;
+	inset: auto 0 0 0;
+	height: 2px;
+	background: repeating-linear-gradient(to right, var(--dp-border-strong) 0 4px, transparent 4px 8px);
+}
+
+starlight-tabs .tab > [role='tab'] {
+	font-family: var(--dp-font-label);
+	font-size: var(--dp-size-label);
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	line-height: 1.25;
+	color: var(--dp-text-muted);
+	box-shadow: 0 2px 0 var(--dp-border-strong);
+	border-radius: 0;
+}
+
+starlight-tabs .tab > [role='tab']:hover {
+	color: var(--dp-ice-bright);
+	background-color: var(--dp-ice-dim);
+}
+
+starlight-tabs .tab [role='tab'][aria-selected='true'] {
+	color: var(--dp-rust-bright);
+	box-shadow: 0 2px 0 var(--dp-rust);
+	background-color: var(--dp-rust-dim);
+}
+
+:where(:root[data-theme='light']) starlight-tabs .tab > [role='tab']:hover {
+	color: var(--dp-ice-bright);
+}
+
+:where(:root[data-theme='light']) starlight-tabs .tab [role='tab'][aria-selected='true'] {
+	color: var(--dp-rust);
+}
+
+/* ------------------------------------------------------------------ steps */
+
+.sl-steps > li::before {
+	border-radius: 0;
+	background-color: var(--dp-surface-2);
+	box-shadow: inset 0 0 0 1px var(--dp-border-strong);
+	color: var(--dp-rust-bright);
+	font-family: var(--dp-font-label);
+	font-size: var(--dp-size-label);
+}
+
+:where(:root[data-theme='light']) .sl-steps > li::before {
+	color: var(--dp-rust);
+}
+
+.sl-steps > li::after {
+	background-color: var(--dp-border);
+}
+
+/* ------------------------------------------------------------------ cards, badges, buttons */
+
+.sl-link-card,
+.sl-card {
+	background-color: var(--dp-surface);
+	border: 0;
+	border-radius: 0;
+	box-shadow: none;
+	transition: background-color 150ms steps(3, end);
+}
+
+.sl-link-card:hover,
+.sl-card:hover {
+	background-color: var(--dp-surface-2);
+}
+
+.sl-link-card .title {
+	font-size: 1.35rem;
+}
+
+.sl-link-card .icon {
+	color: var(--dp-steel);
+}
+
+.sl-link-card:hover .title,
+.sl-link-card:hover .icon {
+	color: var(--dp-rust-bright);
+}
+
+:where(:root[data-theme='light']) :is(.sl-link-card, .sl-card):hover .title {
+	color: var(--dp-rust);
+}
+
+.sl-badge {
+	border-radius: 0;
+	padding: 0.125rem 0.4rem;
+	font-weight: 400;
+}
+
+/* ------------------------------------------------------------------ search modal */
+
+site-search dialog {
+	background-color: var(--dp-surface);
+	border: 1px solid var(--dp-border-strong);
+	border-radius: 0;
+}
+
+site-search .dialog-frame {
+	background-color: transparent;
+}
+
+/* ------------------------------------------------------------------ expressive code */
+
+/* A faint scanline overlay sweeps every code block; blocks stay dark in both themes. */
+.expressive-code .frame {
+	position: relative;
+}
+
+.expressive-code .frame::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: 2;
+	pointer-events: none;
+	background: repeating-linear-gradient(to bottom, var(--dp-scanline) 0 1px, transparent 1px 3px);
+}
+
+/* ------------------------------------------------------------------ utilities */
+
+/* Stepped pixel corners: the signature retro clip, sized by --dp-corner. */
+:root {
+	--dp-clip: polygon(
+		var(--dp-corner) 0,
+		calc(100% - var(--dp-corner)) 0,
+		calc(100% - var(--dp-corner)) var(--dp-corner),
+		100% var(--dp-corner),
+		100% calc(100% - var(--dp-corner)),
+		calc(100% - var(--dp-corner)) calc(100% - var(--dp-corner)),
+		calc(100% - var(--dp-corner)) 100%,
+		var(--dp-corner) 100%,
+		var(--dp-corner) calc(100% - var(--dp-corner)),
+		0 calc(100% - var(--dp-corner)),
+		0 var(--dp-corner),
+		var(--dp-corner) var(--dp-corner)
+	);
+}
+
+.dp-frame {
+	--dp-corner: 4px;
+	clip-path: var(--dp-clip);
+}
+
+/* Small square rivets in the four corners of a panel. */
+.dp-rivets {
+	position: relative;
+}
+
+.dp-rivets::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	background-image: linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
+		linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
+		linear-gradient(var(--dp-border-strong), var(--dp-border-strong)),
+		linear-gradient(var(--dp-border-strong), var(--dp-border-strong));
+	background-size: 3px 3px;
+	background-repeat: no-repeat;
+	background-position:
+		top 0.5rem left 0.5rem,
+		top 0.5rem right 0.5rem,
+		bottom 0.5rem left 0.5rem,
+		bottom 0.5rem right 0.5rem;
+}
+
+/* Faint noise overlay. Never behind running body text. */
+.dp-grain {
+	position: relative;
+}
+
+.dp-grain::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23g)'/%3E%3C/svg%3E");
+	opacity: var(--dp-grain-opacity);
+}
+
+/* Thin horizontal scanlines. */
+.dp-scanlines {
+	position: relative;
+}
+
+.dp-scanlines::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+	pointer-events: none;
+	background: repeating-linear-gradient(to bottom, var(--dp-scanline) 0 1px, transparent 1px 3px);
+}
+
+/* Dashed pixel rule. */
+.dp-rule {
+	display: block;
+	height: 2px;
+	border: 0;
+	margin-block: 2rem;
+	background: repeating-linear-gradient(to right, var(--dp-border-strong) 0 4px, transparent 4px 8px);
+}
+
+/* Pixel snow: two layers of square flakes falling in discrete steps. The box-shadow
+   fields repeat vertically, so the fall loops seamlessly at the layer's period. */
+.dp-snow {
+	position: relative;
+	overflow: hidden;
+	pointer-events: none;
+}
+
+.dp-snow::before,
+.dp-snow::after {
+	content: '';
+	position: absolute;
+	inset: 0;
+	width: 2px;
+	height: 2px;
+	animation: dp-snow-far 8s steps(40, end) infinite;
+}
+
+.dp-snow::before {
+	background: color-mix(in srgb, var(--dp-ice-bright) 45%, transparent);
+	box-shadow:
+		664px 222px, 664px 542px, 664px 862px, 312px 214px, 312px 534px, 312px 854px, 816px 35px,
+		816px 355px, 816px 675px, 816px 995px, 104px 123px, 104px 443px, 104px 763px, 104px 1083px,
+		152px 46px, 152px 366px, 152px 686px, 152px 1006px, 1104px 282px, 1104px 602px, 1104px 922px,
+		200px 217px, 200px 537px, 200px 857px, 752px 30px, 752px 350px, 752px 670px, 752px 990px,
+		1200px 289px, 1200px 609px, 1200px 929px, 120px 63px, 120px 383px, 120px 703px, 120px 1023px,
+		1040px 114px, 1040px 434px, 1040px 754px, 1040px 1074px, 440px 298px, 440px 618px,
+		440px 938px, 80px 31px, 80px 351px, 80px 671px, 80px 991px, 184px 295px, 184px 615px,
+		184px 935px;
+}
+
+.dp-snow::after {
+	background: var(--dp-ice-bright);
+	animation: dp-snow-near 6.5s steps(40, end) infinite;
+	box-shadow:
+		1200px 60px, 1200px 460px, 1200px 860px, 816px 292px, 816px 692px, 816px 1092px, 104px 157px,
+		104px 557px, 104px 957px, 456px 286px, 456px 686px, 456px 1086px, 96px 349px, 96px 749px,
+		96px 1149px, 1144px 92px, 1144px 492px, 1144px 892px, 280px 52px, 280px 452px, 280px 852px,
+		600px 297px, 600px 697px, 600px 1097px, 864px 292px, 864px 692px, 864px 1092px, 296px 327px,
+		296px 727px, 296px 1127px, 1112px 96px, 1112px 496px, 1112px 896px;
+}
+
+@keyframes dp-snow-far {
+	to {
+		transform: translateY(320px);
+	}
+}
+
+@keyframes dp-snow-near {
+	to {
+		transform: translateY(400px);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.dp-snow::before,
+	.dp-snow::after {
+		animation: none;
+	}
+}
+
+/* ------------------------------------------------------------------ landing page */
+
+/* The slot content renders inside `.sl-markdown-content`, so page rules carry that scope to
+   outrank the markdown link styles. On the landing page and the 404 page the Starlight title
+   panel would repeat the heading, so it is replaced by the page's own h1. */
+body:has(.dp-landing, .dp-404) .content-panel:first-of-type:has(h1) {
+	display: none;
+}
+
+body:has(.dp-landing) .content-panel + .content-panel {
+	border-top: 0;
+}
+
+.sl-markdown-content .dp-landing {
+	display: block;
+	padding-block: 0.5rem;
+}
+
+.sl-markdown-content .dp-hero {
+	position: relative;
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+	gap: 3rem;
+	align-items: center;
+	padding-block: 2rem 1rem;
+	overflow: hidden;
+}
+
+/* Frost glow: one cold wash behind the wordmark, one warm one behind the artwork. */
+.sl-markdown-content .dp-hero::before {
+	content: '';
+	position: absolute;
+	inset: 0;
+	z-index: -1;
+	pointer-events: none;
+	background:
+		radial-gradient(60% 55% at 18% 30%, var(--dp-ice-dim), transparent 70%),
+		radial-gradient(45% 45% at 85% 70%, var(--dp-rust-dim), transparent 70%);
+}
+
+.sl-markdown-content .dp-hero-text {
+	position: relative;
+	z-index: 2;
+}
+
+.sl-markdown-content .dp-kicker {
+	color: var(--dp-rust-bright);
+	margin: 0 0 0.75rem;
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-kicker {
+	color: var(--dp-rust);
+}
+
+.sl-markdown-content .dp-wordmark {
+	font-family: var(--dp-font-display);
+	font-weight: 640;
+	font-size: clamp(2.5rem, 1rem + 5vw, 4.75rem);
+	line-height: 0.9;
+	margin: 0;
+	white-space: nowrap;
+	color: var(--dp-text);
+	text-shadow: 0 0 32px var(--dp-ice-dim);
+}
+
+.sl-markdown-content .dp-tagline {
+	font-size: 1.125rem;
+	line-height: 1.5;
+	color: var(--dp-text-muted);
+	max-width: 32rem;
+	margin-block: 1.25rem 1.75rem;
+}
+
+.sl-markdown-content .dp-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 1rem;
+}
+
+.sl-markdown-content .dp-btn {
+	display: inline-block;
+	padding: 0.7rem 1.4rem;
+	background-color: var(--dp-rust);
+	color: var(--dp-bg);
+	font-family: var(--dp-font-label);
+	font-size: var(--dp-size-label);
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	text-decoration: none;
+	clip-path: var(--dp-clip);
+	transition: background-color 150ms steps(3, end);
+}
+
+.sl-markdown-content .dp-btn:hover {
+	background-color: var(--dp-rust-bright);
+}
+
+.sl-markdown-content .dp-btn--ghost {
+	background-color: var(--dp-surface-2);
+	color: var(--dp-text);
+}
+
+.sl-markdown-content .dp-btn--ghost:hover {
+	background-color: var(--dp-ice-dim);
+	color: var(--dp-ice-bright);
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-btn--ghost:hover {
+	color: var(--dp-ice-bright);
+}
+
+.sl-markdown-content .dp-hero-art {
+	position: relative;
+	z-index: 1;
+}
+
+.sl-markdown-content .dp-hero-image {
+	display: block;
+	width: 100%;
+	height: auto;
+}
+
+/* Snow falls over the artwork and behind the text; the hero box clips it. */
+.sl-markdown-content .dp-hero .dp-snow {
+	position: absolute;
+	inset: 0;
+	z-index: 1;
+}
+
+.sl-markdown-content .dp-cards {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+	gap: 1rem;
+	margin-block: 1.5rem;
+}
+
+.sl-markdown-content .dp-card {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	min-height: 8.5rem;
+	padding: 1.25rem;
+	background-color: var(--dp-surface);
+	color: var(--dp-text);
+	text-decoration: none;
+	transition: background-color 150ms steps(3, end);
+}
+
+.sl-markdown-content .dp-card:hover {
+	background-color: var(--dp-surface-2);
+}
+
+.sl-markdown-content .dp-card-title {
+	font-family: var(--dp-font-display);
+	font-weight: 640;
+	font-size: 1.5rem;
+	line-height: 1;
+	color: var(--dp-text);
+}
+
+.sl-markdown-content .dp-card:hover .dp-card-title {
+	color: var(--dp-rust-bright);
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-card:hover .dp-card-title {
+	color: var(--dp-rust);
+}
+
+.sl-markdown-content .dp-card-text {
+	font-size: 0.875rem;
+	line-height: 1.45;
+	color: var(--dp-text-muted);
+}
+
+.sl-markdown-content .dp-rule {
+	margin-block: 2.5rem 1rem;
+}
+
+.sl-markdown-content .dp-strip {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: space-between;
+	align-items: center;
+	gap: 1rem;
+	padding: 1rem 1.25rem;
+	background-color: var(--dp-surface);
+	clip-path: var(--dp-clip);
+	margin-block: 2.5rem;
+}
+
+.sl-markdown-content .dp-strip .dp-label {
+	color: var(--dp-text-muted);
+}
+
+.sl-markdown-content .dp-strip-link {
+	color: var(--dp-rust-bright);
+	text-decoration: none;
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-strip-link {
+	color: var(--dp-rust);
+}
+
+.sl-markdown-content .dp-strip-link:hover {
+	text-decoration: underline;
+	text-decoration-color: var(--dp-rust-dim);
+}
+
+@media (max-width: 50rem) {
+	.sl-markdown-content .dp-hero {
+		grid-template-columns: 1fr;
+		padding-block: 1rem;
+	}
+
+	.sl-markdown-content .dp-hero-art {
+		max-width: 22rem;
+		margin-inline: auto;
+	}
+}
+
+/* ------------------------------------------------------------------ 404 page */
+
+.sl-markdown-content .dp-404 {
+	padding-block: 4rem;
+	text-align: center;
+}
+
+.sl-markdown-content .dp-404 .dp-kicker {
+	color: var(--dp-rust-bright);
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-404 .dp-kicker {
+	color: var(--dp-rust);
+}
+
+.sl-markdown-content .dp-404-mark {
+	font-family: var(--dp-font-display);
+	font-weight: 640;
+	font-size: clamp(6rem, 24vw, 12rem);
+	line-height: 0.8;
+	margin: 0;
+	color: var(--dp-rust-bright);
+	text-shadow: 0 0 32px var(--dp-ice-dim);
+}
+
+:where(:root[data-theme='light']) .sl-markdown-content .dp-404-mark {
+	color: var(--dp-rust);
+}
+
+.sl-markdown-content .dp-404-title {
+	font-family: var(--dp-font-display);
+	font-weight: 640;
+	font-size: clamp(2rem, 1.4rem + 2vw, 3rem);
+	line-height: 1;
+	margin-block: 1rem 0.75rem;
+	color: var(--dp-text);
+}
+
+.sl-markdown-content .dp-404-text {
+	color: var(--dp-text-muted);
+}
+
+/*
+ * Pages without a right-hand table of contents (`tableOfContents: false`) let the content use
+ * the whole column, so wide diagrams render at their natural size. Running text there keeps a
+ * readable measure; diagrams, code, tables and the two standalone pages are exempt.
+ */
+.sl-markdown-content > * {
+	max-width: 44rem;
+}
+
+.sl-markdown-content > :where(.dp-fig, .dp-pipeline, .dp-seq, .dp-walkthrough, .dp-landing, .dp-404, pre, .expressive-code, table) {
+	max-width: none;
+}
+
+/*
+ * Starlight caps the content column at 45rem. A page without a table of contents has room for
+ * more, and its wide diagrams need it: 60rem puts a 960-unit drawing close to its natural size.
+ * Pages with a table of contents are narrower than either value and do not change.
+ */
+:root {
+	--sl-content-width: 60rem;
 }

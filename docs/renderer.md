@@ -70,7 +70,7 @@ Prepare time is split in the profile: `prep_ui_ms`, `prep_snapshot_ms`, `prep_cu
 
 ### 3. Encode / frame graph (GPU)
 
-**Pipelined present (`cl_render_thread 1`):** full GPU encode on **main**; `queue.submit` + swapchain **present** on **`deerpunk-submit`**. At frame start, **`pipelined_submit_wait`** drains the previous job before the next acquire. **`0`** = sync submit/present on main after encode.
+**Pipelined submit (`cl_render_thread 1`):** full GPU encode and swapchain **present** on **main**; only `queue.submit` runs on **`deerpunk-submit`**. At the start of the next frame **`pipelined_submit_wait`** drains the previous job, then presents. **`0`** = sync submit/present on main after encode.
 
 **Where:** `Renderer::encode_frame` → `frame/executor::run_frame_graph`.
 
@@ -333,9 +333,9 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | `r_speeds` | Render HUD: 1=GPU+draw stats (adapter, VRAM bar, DIPs, vis), 2=+render-graph ASCII chain + CPU encode, 3=+extract/cull detail, 4=+shader diag |
 | `r_vram_budget_mb` | Total video memory assumed for the `r_speeds` VRAM bar (MB, default 1024) |
 | `r_showfps` | FPS overlay |
-| `r_fullbright` / `r_lightmap` | Lighting debug modes |
+| `r_fullbright` | Lighting debug: skip mesh lighting, albedo only |
 | `r_exposure`, `r_tonemap`, `r_bloom`, `r_grain` | Post FX |
-| `r_drawtransparent` | Skip the alpha-blended mesh stream (default on) |
+| `r_drawtransparent` | Draw the alpha-blended mesh stream (default on; `0` = skip) |
 | `r_transparent_sort` | Transparent stream order: `cpu` = CPU depth sort of the scene mirror (default), `gpu` = compute bitonic sort (see [Culling](#culling)) |
 | `r_showalloc` | Mesh allocator visualization |
 | `r_drawentities` | Entity draw debug |

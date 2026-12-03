@@ -1,0 +1,104 @@
+/*
+ * deerpunk design tokens: the single source of truth for the site and for every infographic.
+ * Components and figures read these variables and never hard-code colors. The design language
+ * they belong to is described in docs/DESIGN.md.
+ *
+ * The values flip with the Starlight theme: "frozen night" (dark) and "snowfield" (light).
+ * Starlight derives most of its own colors from the --sl-color-* variables set here.
+ * Text-level tokens keep a contrast of at least 4.5:1 against page and panel surfaces.
+ */
+
+:root {
+  /* Step size of the pixel-corner frames (see .dp-frame). */
+  --dp-corner: 4px;
+
+  --dp-font-display: 'Handjet Variable', system-ui, sans-serif;
+  /* ProggyClean is drawn on a 16px bitmap grid; keep labels at that size. */
+  --dp-font-label: 'ProggyClean', ui-monospace, monospace;
+  --dp-font-body: system-ui, sans-serif;
+  --dp-font-mono: ui-monospace, monospace;
+  --dp-size-label: 16px;
+}
+
+:root,
+:root[data-theme='dark'] {
+  --sl-color-white: #e3eaf0;
+  --sl-color-gray-1: #b8c4ce;
+  --sl-color-gray-2: #8c9ba8;
+  --sl-color-gray-3: #4a5a67;
+  --sl-color-gray-4: #2a3641;
+  --sl-color-gray-5: #17212b;
+  --sl-color-gray-6: #111922;
+  --sl-color-black: #0b1016;
+  --sl-color-accent: #e0753c;
+  --sl-color-accent-high: #ff9463;
+  --sl-color-accent-low: #3d2012;
+
+  --dp-bg: var(--sl-color-black);
+  --dp-surface: var(--sl-color-gray-6);
+  --dp-surface-2: var(--sl-color-gray-5);
+  --dp-border: var(--sl-color-gray-4);
+  --dp-border-strong: var(--sl-color-gray-3);
+  --dp-text: var(--sl-color-white);
+  --dp-text-muted: var(--sl-color-gray-2);
+
+  /* Rust: the warm accent. Links, active state, hot path, GPU zone. */
+  --dp-rust: #e0753c;
+  --dp-rust-bright: #ff9463;
+  --dp-rust-deep: #4a2312;
+  --dp-rust-dim: rgb(224 117 60 / 0.14);
+
+  /* Ice: the cold accent. Data flow, frost highlights, client zone. */
+  --dp-ice: #7fdcef;
+  --dp-ice-bright: #c9f4fb;
+  --dp-ice-deep: #0f2a33;
+  --dp-ice-dim: rgb(127 220 239 / 0.12);
+
+  /* Antler bone: the third tone. Server zone, quotes, organic lines. */
+  --dp-bone: #e2d6bf;
+  --dp-bone-fill: #2a251c;
+
+  --dp-steel: #8496a4;
+  --dp-amber: #f0b24a;
+  --dp-ok: #7bd08f;
+  --dp-danger: #e5605a;
+
+  --dp-grain-opacity: 0.08;
+  --dp-scanline: rgb(0 0 0 / 0.14);
+}
+
+:root[data-theme='light'] {
+  --sl-color-white: #131a20;
+  --sl-color-gray-1: #27343d;
+  --sl-color-gray-2: #4f606d;
+  --sl-color-gray-3: #7d8e9b;
+  --sl-color-gray-4: #a7b7c2;
+  --sl-color-gray-5: #dce5eb;
+  --sl-color-gray-6: #f7fafb;
+  --sl-color-black: #edf2f5;
+  --sl-color-accent: #a8471a;
+  --sl-color-accent-high: #7e300f;
+  --sl-color-accent-low: #f6e4da;
+
+  --dp-rust: #a8471a;
+  --dp-rust-bright: #7e300f;
+  --dp-rust-deep: #f3d9cb;
+  --dp-rust-dim: rgb(168 71 26 / 0.1);
+
+  /* In the snowfield theme the accents turn darker, not lighter, to stay readable. */
+  --dp-ice: #07627a;
+  --dp-ice-bright: #044c60;
+  --dp-ice-deep: #d9f1f6;
+  --dp-ice-dim: rgb(12 125 146 / 0.1);
+
+  --dp-bone: #6f6047;
+  --dp-bone-fill: #efe6d4;
+
+  --dp-steel: #4f626f;
+  --dp-amber: #8a5200;
+  --dp-ok: #176a38;
+  --dp-danger: #b3261e;
+
+  --dp-grain-opacity: 0.05;
+  --dp-scanline: rgb(255 255 255 / 0.04);
+}

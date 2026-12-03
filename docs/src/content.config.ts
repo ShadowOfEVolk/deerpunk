@@ -17,7 +17,7 @@ interface LoadedDocsData {
  * schema validation. Inline code marks are dropped so page titles read as plain text.
  */
 function projectDocsLoader() {
-  const loader = glob({ pattern: ['*.md', 'shaders/**/*.md', '!README.md'], base: './' });
+  const loader = glob({ pattern: ['*.md', 'shaders/**/*.md', 'guide/**/*.mdx', '!README.md'], base: './' });
   return {
     name: 'deerpunk-docs-loader',
     load: (context) =>

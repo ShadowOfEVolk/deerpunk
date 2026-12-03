@@ -1,0 +1,327 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Arrows, Fig, Sequence } from '@/components/fig';
+
+<Arrows />
+
+# Audio
+
+The client plays sound through a pluggable `AudioBackend`: kira by default, FMOD Studio as an
+opt-in. Game code never touches either — it names a *sound event* and calls `v1:audio:*`, and
+the call travels to clients as `SVC::SoundPlay`. This page explains the two backends, the
+datapack JSON that defines events, the playback methods, and what the wire actually carries.
+
+## How it works
+
+Everything starts with a name. A sound event id such as `footstep_grass` resolves against
+definitions the backend loaded at startup: JSON banks from the datapack for kira, compiled
+Studio banks from `{gamedir}/sound` for FMOD. Both backends implement the same
+[`AudioBackend`](../../../crates/engine-client/audio.rs) trait, so the rest of the client
+does not know which one is installed.
+
+<Fig label="TWO BACKENDS, ONE EVENT NAME" caption="Kira builds its event registry from datapack JSON; FMOD loads Studio banks from the gamedir.">
+  <svg class="dp-svg" viewBox="0 0 960 400" role="img" aria-label="Datapack JSON banks and FMOD bank files feeding the kira and FMOD backends">
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="40" y="60" width="250" height="56" />
+      <text class="dp-mono" x="60" y="84">{'sound_banks/*.json'}</text>
+      <text class="dp-dim" x="60" y="102">datapacks, many events per file</text>
+      <rect class="dp-box dp-box--zone" x="40" y="150" width="250" height="56" />
+      <text class="dp-mono" x="60" y="174">{'sound_events/*.json'}</text>
+      <text class="dp-dim" x="60" y="192">one event per file, id = file stem</text>
+      <rect class="dp-box dp-box--zone" x="700" y="60" width="220" height="56" />
+      <text class="dp-mono" x="720" y="84">{'sound/*.bank'}</text>
+      <text class="dp-dim" x="720" y="102">.strings.bank loads first</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="350" y="60" width="220" height="56" />
+      <text class="dp-mono" x="370" y="84">SoundEventRegistry</text>
+      <text class="dp-dim" x="370" y="102">name → SoundEventDef</text>
+      <rect class="dp-box dp-box--zone" x="350" y="150" width="220" height="56" />
+      <text class="dp-mono" x="370" y="174">clip cache + kira-sfx-warm</text>
+      <text class="dp-dim" x="370" y="192">background ogg/wav decode</text>
+      <rect class="dp-box dp-box--zone" x="350" y="240" width="220" height="56" />
+      <text class="dp-mono" x="370" y="264">kira mixer</text>
+      <text class="dp-dim" x="370" y="282">CPAL output, master track</text>
+      <rect class="dp-box dp-box--zone" x="700" y="150" width="220" height="56" />
+      <text class="dp-mono" x="720" y="174">FMOD Studio runtime</text>
+      <text class="dp-dim" x="720" y="192">stereo 44.1 kHz, live update</text>
+      <rect class="dp-box dp-box--zone" x="700" y="240" width="220" height="56" />
+      <text class="dp-mono" x="720" y="264">event instances</text>
+      <text class="dp-dim" x="720" y="282">Steam Audio spatializer DSPs</text>
+    </g>
+    <path class="dp-arrow dp-arrow--data" d="M 290 88 L 344 88" />
+    <path class="dp-arrow dp-arrow--data" d="M 290 178 L 344 178" />
+    <path class="dp-arrow dp-arrow--data" d="M 460 116 L 460 144" />
+    <path class="dp-arrow dp-arrow--data" d="M 460 206 L 460 234" />
+    <path class="dp-arrow dp-arrow--data" d="M 640 178 L 694 178" />
+    <path class="dp-arrow dp-arrow--data" d="M 810 116 L 810 144" />
+    <path class="dp-arrow dp-arrow--data" d="M 810 206 L 810 234" />
+    <path class="dp-arrow dp-arrow--control" d="M 200 314 C 250 356, 330 332, 412 302" />
+    <path class="dp-arrow dp-arrow--control" d="M 420 330 C 560 372, 690 356, 796 302" />
+    <text class="dp-label" x="60" y="330">v1:audio:play_2d / play_3d</text>
+    <text class="dp-dim" x="60" y="348">an event name is all a game ever passes</text>
+  </svg>
+</Fig>
+
+The backend is picked once at startup, when the host installs it into the client engine
+([`engine-host/lib.rs`](../../../crates/engine-host/lib.rs)). If `init` fails — no output
+device, missing DLLs — audio stays disabled and the game keeps running silently.
+
+## The backends
+
+<Tabs>
+  <TabItem label="kira (default)">
+    [`engine-client-kira`](../../../crates/engine-client-kira/lib.rs) wraps
+    [kira](https://crates.io/crates/kira) 0.9 with the `ogg` and `wav` features. At init it
+    walks `{gamedir}/datapacks/**`, parses every `sound_banks/*.json` and
+    `sound_events/*.json`, and queues all non-streaming clips onto a background decode thread
+    (`kira-sfx-warm`). The cache fills while you load the map; `update` drains finished decodes
+    each frame, so the first footstep does not decode on the tick thread.
+
+    There is no listener model in kira, so the backend does its own cheap spatialization for 3D
+    events: inverse-distance gain `6 / (6 + dist)` clamped to at least `0.05`, pan from the
+    camera's right axis with a small elevation term, mapped onto kira's `0..1` pan (0.5 is
+    center). Volume is clamped to `0..2` per instance, pitch to `0.1..4`. Events with
+    `stream: true` — and every looping 2D event started with a `sound_id` — play as
+    `StreamingSoundData` straight from disk instead of the cache.
+  </TabItem>
+  <TabItem label="FMOD (opt-in)">
+    [`engine-client-fmod`](../../../crates/engine-client-fmod/lib.rs) drives FMOD Studio
+    through the `libfmod` bindings. It targets Windows: `fmod.dll`, `fmodstudio.dll` and
+    `phonon_fmod.dll` are expected in `{gamedir}/cl_dlls` and loaded by hand before any FMOD
+    call, with the DLL search path pinned to that directory. Without `phonon_fmod`, banks that
+    reference the Steam Audio spatializer DSP refuse to load (FMOD error 54).
+
+    Events are addressed as `event:/path`. One-shots are fire-and-forget: create instance, set
+    3D attributes, start, release. Attached (looping) instances are kept in a map keyed by a
+    u64 slot — an entity id for emitters, a `sound_id` for server loops — and refreshed with
+    fresh positions every frame. The listener arrives in
+    Z-up world units; the backend scales them by 1/40 to meters and swaps to FMOD's Y-up
+    basis. Live update is enabled, so you can tweak banks in FMOD Studio while the game runs.
+  </TabItem>
+</Tabs>
+
+| Cargo feature | Backend | Notes |
+|---|---|---|
+| `full-kira` (default) | `KiraBackend` | Pure Rust, ogg + wav, datapack JSON events |
+| `full` | `FmodBackend` | FMOD SDK + Steam Audio, Studio banks |
+| *(neither)* | `NullAudio` | Every call is a no-op |
+
+Build the FMOD variant with `cargo build --features full` from the repository root; the
+default build is kira.
+
+<Aside kind="caution">
+  The FMOD backend's Steam Audio scene simulation is switched off in the current tree
+  (`ENABLE_STEAM_SCENE_SIM = false` in
+  [`engine-client-fmod/lib.rs`](../../../crates/engine-client-fmod/lib.rs)): occlusion and
+  reflections are not applied, events spatialize with HRTF only. The DIRECT per-source wiring
+  is live.
+</Aside>
+
+## Sound events and banks
+
+Kira's event definitions live in the datapack
+([`sound_event.rs`](../../../crates/engine-common/sound_event.rs)). A *bank* is one JSON
+file with many events; a *single-event* file under `sound_events/` takes its id from the file
+stem. Both merge into one registry — a later file with the same event name wins.
+
+Every event is either `single` (one clip) or `random` (pick a clip each play):
+
+```json
+{
+  "events": {
+    "footstep_grass": {
+      "type": "random",
+      "clips": [
+        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.1.ogg",
+        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.2.ogg",
+        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.3.ogg"
+      ],
+      "volume": 0.42,
+      "pitch": [0.9, 1.1]
+    }
+  }
+}
+```
+
+From `/Users/theevolk/dev/gamedev/ohmyblock/gamedir/datapacks/ohmyblock/sound_banks/game.json`.
+Clip paths are relative to the gamedir; a `file://` path is taken literally.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `clip` / `clips` | string / list | The audio file(s); `random` picks one per play |
+| `volume` | float | Base volume, default `1.0` |
+| `pitch` | float, `[min,max]` or object | Playback-rate multiplier range, default `1.0` |
+| `params` | map | Gameplay parameter → volume/pitch lerp, see below |
+| `loop` | bool | Repeat the clip (kira sets a loop region) |
+| `stream` | bool | Decode from disk at play time instead of caching — for music |
+
+`params` scales volume and pitch from a gameplay value the caller sends with the play call.
+Each named parameter maps to a `volume` and/or `pitch` lerp; a param of `0.4` with
+`"volume": {"min": 0.5, "max": 1.0}` multiplies the event volume by `lerp(0.5, 1.0, 0.4)`.
+
+Music events use `stream` plus `loop` — from
+`/Users/theevolk/dev/gamedev/ohmyblock/gamedir/datapacks/ohmyblock/sound_banks/music.json`:
+
+```json
+"music_forest": {
+  "type": "random",
+  "clips": [
+    "datapacks/ohmyblock/sounds/music/voxelibre/Jester-Gift.ogg",
+    "datapacks/ohmyblock/sounds/music/voxelibre/Jester-Hailing_Forest.ogg"
+  ],
+  "volume": 0.58,
+  "loop": true,
+  "pitch": [0.98, 1.02],
+  "stream": true
+}
+```
+
+Event ids may arrive with an FMOD-style prefix: `normalize_event_id` strips `event:/` (or
+bare `event:`), so one call site works against both backends.
+
+## Playing sound: `v1:audio`
+
+Game code resolves the namespace through the SDK's
+[`AudioApi`](../../../crates/engine-api/src/audio.rs) wrapper; the host implementations sit in
+[`engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) and
+[`server_ctx.rs`](../../../crates/engine-host/server_ctx.rs).
+
+| Method | Signature | Returns |
+|---|---|---|
+| `play_2d` | `(event, volume)` | `sound_id` |
+| `play_3d` | `(event, x, y, z, volume, param_name, param_value)` | `sound_id` |
+| `start_attached` | `(entity, event, x, y, z, volume)` | `sound_id` |
+| `stop_sound` | `(sound_id)` | `0`, or `-1` for id 0 |
+| `set_world_mesh` | `(entity)` — client scope only | `0` on success |
+
+`volume` goes over the wire as one byte; the wrapper takes `0.0..1.0` and scales it by 255.
+`play_3d` carries a single named parameter per call. `start_attached` starts a looping sound
+that follows an entity: on the sim thread the host resolves the entity to its replicated
+`net_id`, so clients can keep the sound glued to the entity as it moves.
+
+From the ohmyblock server gamelib
+(`/Users/theevolk/dev/gamedev/ohmyblock/crates/server/src/sounds.rs`):
+
+```rust
+/// Authoritative world SFX via engine `SoundPlay` (`api.audio.play_3d` on server).
+pub fn on_block_changed(api: &EngineApi, …, wx: i32, wy: i32, wz: i32, old: BlockId, new: BlockId) {
+    if !old.is_air() && new.is_air() {
+        play_at(api, break_event(old_mat), wx, wy, wz, 0.85);
+    }
+    …
+}
+
+fn play_at(api: &EngineApi, event: &str, wx: i32, wy: i32, wz: i32, volume: f32) {
+    let _ = api.audio.play_3d(event, block_center(wx, wy, wz), volume, &[]);
+}
+```
+
+`sound_id` values come from a monotonic counter on the authoritative side (starting at 1; 0
+is never used). Whoever issued a play call can stop the instance later with `stop_sound` —
+for a looping 2D event, that is also how music stops.
+
+## Server-driven sound
+
+`docs/network.md` says it in one line: gameplay sounds are server-driven. The sim never
+outputs audio itself; it assigns a `sound_id` and puts a packet on the wire, and the client's
+backend resolves the event name locally against its own registry.
+
+<Sequence
+  label="SERVER SOUND LIFECYCLE"
+  caption="The server names the event; the client's backend picks the clip and stops it on request."
+  actors={[
+    { id: 'sv', label: 'Server sim', zone: 'server' },
+    { id: 'cl', label: 'Client engine', zone: 'client' },
+    { id: 'be', label: 'Audio backend', zone: 'client' },
+  ]}
+  messages={[
+    { from: 'sv', to: 'cl', label: 'SVC::SoundPlay (sound_id 17, event, origin)', kind: 'data' },
+    { from: 'cl', to: 'be', label: 'play_event_3d footstep_grass', kind: 'control' },
+    { from: 'sv', to: 'cl', label: 'SVC::SoundStop 17', kind: 'control' },
+    { from: 'cl', to: 'be', label: 'stop_instance / stop_attached', kind: 'control' },
+  ]}
+/>
+
+The packet ([`engine-network/src/sound_event.rs`](../../../crates/engine-network/src/sound_event.rs))
+encodes `SVC::SoundPlay` (cmd 2) as: `sound_id` u32, flags u8, `net_id` u16, origin 3×f32,
+channel u8, volume u8, event name up to 255 bytes, then up to 8 `(name, value)` parameters.
+The flags decide how the client plays it:
+
+| Flag | Meaning | Client handling |
+|---|---|---|
+| `SND_FLAG_2D` | Non-positional | `play_event_2d`, `sound_id` becomes the instance id |
+| `SND_FLAG_LOOP` | Loop until stopped | `start_attached` keyed by `sound_id`, tracked as a server loop |
+| `SND_FLAG_NET_ENTITY` | `net_id` is set | Each frame the loop's origin follows that replicated entity |
+
+`SVC::SoundStop` (cmd 9) is just the `sound_id`. On the client,
+[`audio_apply_stop`](../../../crates/engine-client/client_engine.rs) ends both the kira
+stream instance and the attached slot and drops the tracking entry.
+
+<Aside kind="note">
+  Both `v1:audio` host implementations queue the packet onto the loopback, which feeds the
+  in-process client. The UDP path already parses `SVC::SoundPlay` (and demos record it), but
+  the current binds do not broadcast sound packets to remote slots yet — sounds are
+  single-player-local in this tree.
+</Aside>
+
+Client gamelib code uses the same namespace; the call still routes through the host and comes
+back as an SVC packet. That is deliberate: one code path, and UI sounds behave like world
+sounds.
+
+## Emitters on entities
+
+For sounds that belong to a world object — a humming machine, a campfire — replicate a
+[`SoundEmitter`](../../../crates/engine-common/components/sound_emitter.rs) component
+instead of calling `start_attached` yourself. It carries a 128-byte event path, a volume
+multiplier and an `autoplay` flag. The client tick queries all `TransformComponent +
+SoundEmitter` entities: autoplaying emitters start attached the first time the client sees
+the entity, and started ones contribute their current position to the backend update, so the
+sound pans and attenuates as the listener moves.
+
+The listener itself is the camera of the lowest-order render surface for the frame; there is
+one audio listener per client, in world units.
+
+## Cvars
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `s_volume` | `1` | Master volume `0..1`, archived, applied to the backend every frame (kira main track / FMOD `bus:/`) |
+| `s_debug` | `0` | Audio debug output — declared, but nothing reads it yet |
+
+## FMOD banks under the gamedir
+
+The FMOD backend expects built Studio banks in a fixed place:
+
+```
+gamedir/
+├── sound/                  ← every *.bank; *.strings.bank loads first, the rest sorted
+└── cl_dlls/                ← Windows runtimes: fmod.dll, fmodstudio.dll, phonon_fmod.dll
+```
+
+All banks load at init — there is no per-map bank loading. `list_events` enumerates the
+loaded banks (skipping `.strings` banks, which hold no playable events) with each event's
+path, 3D/oneshot flags and parameter names; that list feeds the inspector and tools. With
+kira the same call returns the datapack event ids, so tooling sees one list either way.
+
+## Where it lives in the source
+
+- [`crates/engine-client/audio.rs`](../../../crates/engine-client/audio.rs) — `AudioBackend` trait, `AudioListener`, `NullAudio`
+- [`crates/engine-client-kira/lib.rs`](../../../crates/engine-client-kira/lib.rs) — kira backend: datapack discovery, warm decode, spatialization
+- [`crates/engine-client-fmod/lib.rs`](../../../crates/engine-client-fmod/lib.rs) — FMOD Studio backend, Steam Audio wiring
+- [`crates/engine-common/sound_event.rs`](../../../crates/engine-common/sound_event.rs) — bank/event JSON types
+- [`crates/engine-network/src/sound_event.rs`](../../../crates/engine-network/src/sound_event.rs) — `SoundPlayRpc` / `SoundStopRpc` wire format
+- [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs), [`crates/engine-host/server_ctx.rs`](../../../crates/engine-host/server_ctx.rs) — `v1:audio:*` binds
+- [`crates/engine-api/src/audio.rs`](../../../crates/engine-api/src/audio.rs) — the SDK wrapper game code calls
+
+## Related
+
+- [MethodDB](../gamelib/methoddb.mdx) — how `v1:*` resolution works
+- [Replication](../networking/replication.mdx) — the SVC stream these packets ride on
+- [Gamedir](../assets/gamedir.mdx) — datapack layout and `cl_dlls`
+- [Console reference](../tooling/console-reference.mdx) — `s_volume` and friends
+- [network.md](../../network.md) — the root document's sound section
+- [assets.md](../../assets.md) — datapack sound events summary

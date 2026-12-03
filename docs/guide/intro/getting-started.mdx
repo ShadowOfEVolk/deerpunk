@@ -1,0 +1,195 @@
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+# Getting started
+
+This page takes you from a fresh clone to a running game: what to install, what to build, and
+what to expect on the first launch. deerpunk builds with plain Cargo, but it compiles
+third-party C and C++ code (SDL2, RmlUi, freetype, Lua) and loads game logic from dynamic
+libraries, so a few prerequisites and flags matter. Once it runs, read
+[creating-a-project](./creating-a-project.mdx) to start your own game.
+
+## What you need
+
+| Requirement | Why |
+| --- | --- |
+| Rust (stable, edition 2021) | The whole workspace is Rust; any current stable toolchain works. |
+| CMake on `PATH` | `engine-ui` builds RmlUi from `3rdparty/RmlUi` as part of the build. |
+| C/C++ compiler | SDL2 and the third-party libraries compile from source. |
+| Python 3 + Pillow | Only to fetch the showcase's Bistro scene (`prepare_bistro.py`). |
+| FMOD Engine SDK 2.03.x | Only for the `full` audio feature; Kira audio needs nothing. |
+
+Three git submodules carry the third-party sources: `3rdparty/RmlUi`,
+`3rdparty/freetype` and `3rdparty/lua-src` (Lua 5.4). They are not optional —
+`engine-ui` and the script host compile them.
+
+<Aside>
+On macOS, Homebrew's `sdl2` formula is the SDL3-compat shim, and the engine's SDL2 bindings
+panic on the event types it emits. That is why the workspace builds SDL2 itself: `sdl2` is
+pinned with the `bundled` feature in `crates/engine-client`, which compiles real SDL2 from
+source. You do not need a system SDL2 on macOS or Linux — just let the bundled build run.
+The same pinned dependency is why the root manifest carries a `[patch.crates-io]` entry:
+`sdl2-sys` points at a vendored copy in `third_party/` whose only change is
+`CMAKE_POLICY_VERSION_MINIMUM`, so the bundled SDL2 still configures under CMake 4.x.
+</Aside>
+
+## Clone and build
+
+<Steps>
+1. Clone the repository and fetch the submodules:
+   ```sh
+   git clone <your-fork-url> deerpunk
+   cd deerpunk
+   git submodule update --init --recursive
+   ```
+2. Build the engine binary. The default feature set is `full-kira` — client, renderer, UI
+   and Kira audio:
+   ```sh
+   cargo build
+   ```
+   The first build compiles SDL2, RmlUi, freetype and Lua from source; expect several
+   minutes.
+3. Run the showcase example:
+   ```sh
+   ./examples/showcase/run.sh
+   ```
+   The script builds both showcase libraries, copies them into
+   `examples/showcase/gamedir/dlls/`, builds the engine, and launches it with explicit
+   `--gamedir`, `--cllib` and `--svlib` flags. You should see the showcase menu; pick
+   `occlusion` for a scene that needs no download. To fetch the Bistro street scene first:
+   ```sh
+   cd examples/showcase
+   python3 prepare_bistro.py
+   cd ../..
+   PROFILE=release ./examples/showcase/run.sh
+   ```
+</Steps>
+
+Release is the honest way to play: the showcase README measures about 7 seconds of texture
+work to load Bistro in an unoptimized build, and 23 seconds when every texture is decoded on
+the fly instead of pre-packed.
+
+## Audio features
+
+| Feature | Audio backend | Needs |
+| --- | --- | --- |
+| `full-kira` (default) | Kira, pure Rust | nothing extra |
+| `full` | FMOD Studio API | the FMOD Engine SDK on disk |
+
+`full` links the engine against FMOD through the `libfmod` crate, whose build script reads
+the `FMOD_SDK_DIR` environment variable. The repo's
+[`.cargo/config.toml`](../../../.cargo/config.toml) presets it to a Windows SDK path with
+`force = false`, so on any other platform you export your own before building:
+
+```sh
+FMOD_SDK_DIR=/path/to/FMOD\ Studio\ API\ Linux \
+  cargo build --no-default-features --features full
+```
+
+<Aside>
+`--no-default-features` alone does not produce a usable binary: the executable's run loop is
+compiled only under the `client` and `full` feature sets, and the `--script` flags are
+rejected without them. Build `full-kira` or `full`. There is no dedicated-server executable
+today either — the `dedicated-server` feature exists on `engine-host`, but nothing wires it
+into the binary.
+</Aside>
+
+## Running the binary
+
+`cargo run` puts `target/<profile>` on the dynamic library path, and the bundled SDL2 lands
+next to the binary there, so `cargo run` always works. Launching the binary directly also
+works on macOS: [build.rs](../../../build.rs) adds an `@executable_path` rpath so the loader
+finds the bundled SDL2 beside the executable.
+
+```sh
+./target/debug/deerpunk \
+  --gamedir examples/showcase/gamedir \
+  --cllib examples/showcase/gamedir/dlls/client/client_amd64.dylib \
+  --svlib examples/showcase/gamedir/dlls/server/showcase_amd64.dylib
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--gamedir <path>` | Game content directory; the process also `chdir`s into it. |
+| `--svlib <path>` | Server game library (cdylib). |
+| `--cllib <path>` | Client game library (cdylib). |
+| `--headless` | Hidden window, frame loop paused; frames run only on request. |
+| `--inspector-host` / `--inspector-port` | Override the `sv_inspector_host` / `sv_inspector_port` cvars for this launch. |
+| `--script "<statements>"` / `--script-file <path>` | Run a check in one process and exit; implies `--headless`. |
+| `+<command> args` | Quake-style startup command, replayed by `stuffcmds` after config exec. |
+
+Every path argument has an environment fallback, and every fallback ends in a heuristic —
+useful for quick launches, misleading once candidates go stale:
+
+| You want | Priority order |
+| --- | --- |
+| gamedir | `--gamedir` → `GAMEDIR` → cwd containing `configs/` or `dlls/` → `examples/deathmatch/gamedir` → cwd |
+| server library | `--svlib` → `SERVER_DLL` → candidate list |
+| client library | `--cllib` → `CLIENT_DLL` → candidate list |
+
+<Aside>
+The candidate lists in [src/main.rs](../../../src/main.rs) name files like
+`dlls/server/darkdemo_amd64.dll` — leftovers from a different project — plus a `dlls/`
+directory at the engine root, and the gamedir fallback points at
+`examples/deathmatch/gamedir`, which does not exist in the tree. None of these candidates
+are produced by a real deerpunk game. Always pass `--gamedir`, `--cllib` and `--svlib`
+explicitly; treat the automatic resolution as a debugging aid, not a feature.
+</Aside>
+
+## First look at the console
+
+Press <kbd>~</kbd> (the grave key, left of 1 on US layouts) in the window: a Quake-style
+console drops down, drawn by the
+host UI. Type a line, press Enter, and the command runs in the host's command system — the
+same system your game registers commands into, and the same one the inspector's
+`cmd.execute` drives.
+
+Worth knowing on day one:
+
+- Cvars are commands: `r_speeds 3` sets the variable, `r_speeds` alone prints it.
+  `cl_showfps`, `net_show` and the renderer's `r_*` family are good starting points.
+- `exec <file>` runs a config from the gamedir. The startup script `gamedir.rc` is executed
+  for you after the game libraries load (see [creating-a-project](./creating-a-project.mdx)).
+- Built-ins include `echo`, `alias`, `bind`, `unbind`, `toggle`, `toggle_smart`,
+  `stuffcmds`, `reload_shaders`, `s_play`, `listen`, `connect`, `lan_refresh` and `quit`.
+  Binds use USB HID scancode names, Quake-style, and fire on key press while the console is
+  closed.
+- The input line has Tab completion and Up/Down history; the log pane mirrors the engine log
+  that also lands in `logs/latest.log`.
+
+The full command and cvar catalogue lives in the
+[console reference](../tooling/console-reference.mdx).
+
+## Headless mode and logs
+
+`--headless` sets `DEERPUNK_HEADLESS=1`: the SDL window is created hidden and the frame loop
+starts paused. Frames advance only when a tool asks — the inspector's `frame.step` over
+WebSocket (default `127.0.0.1:9000`) renders offscreen and can return the frame as a PNG, so
+screenshot checks work with the window hidden, minimized or behind a locked screen. Script
+mode (`--script` / `--script-file`) implies headless and drives frames itself at a fixed dt
+of 1/60; statements like `wait_log`, `shot` and plain console lines make a self-contained
+check that exits non-zero on failure. [headless-and-scripts](../tooling/headless-and-scripts.mdx)
+documents both in full.
+
+Logs go to `logs/latest.log` inside the gamedir — the directory the process changes into at
+startup — at Info level, mirrored to stdout. The engine writes `configs/config.cfg`
+(archived cvars) and `configs/video.cfg` (renderer cvars) back into the gamedir as you play;
+delete them to reset your settings.
+
+## If the first run fails
+
+- **Build errors inside `engine-ui`, freetype or Lua sources** — a submodule was not
+  fetched. Run `git submodule update --init --recursive`.
+- **CMake configuration errors** — `cmake` is missing or too old. Install it (`brew install
+  cmake` is what the run scripts suggest) and make sure it is on `PATH`.
+- **Panic at startup about shader sources** — the gamedir you passed has no `shaders/`
+  directory or is missing required files. The showcase gamedir carries the full set;
+  [creating-a-project](./creating-a-project.mdx) lists what a gamedir must contain.
+- **A DLL load error in the log** — the paths in `--cllib` / `--svlib` are wrong, or the
+  libraries were built by a different profile than the engine binary you launched.
+
+## Related pages
+
+- [Creating a project](./creating-a-project.mdx) — assemble your own game workspace.
+- [Introduction](./introduction.mdx) — the three planes of the runtime and MethodDB.
+- [Headless and scripts](../tooling/headless-and-scripts.mdx) — script statements in detail.
+- [Console reference](../tooling/console-reference.mdx) — built-in commands and cvars.

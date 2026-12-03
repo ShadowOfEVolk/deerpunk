@@ -1,0 +1,20 @@
+---
+/**
+ * The three arrowhead markers of the figure vocabulary. The heads are filled through CSS
+ * custom properties in an inline style, so they follow the theme switch without a reload.
+ * Marker ids are document-global: including the definitions twice is harmless (the first
+ * instance wins) but pointless.
+ */
+---
+
+<defs>
+  <marker id="dp-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-steel)"></path>
+  </marker>
+  <marker id="dp-arrow-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-ice)"></path>
+  </marker>
+  <marker id="dp-arrow-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+    <path d="M1 1 L9 5 L1 9 L3.5 5 Z" style="fill: var(--dp-rust)"></path>
+  </marker>
+</defs>

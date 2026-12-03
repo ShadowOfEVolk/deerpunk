@@ -1,6 +1,6 @@
 # Assets and content
 
-All game content lives under **`gamedir`** — the directory passed to the host at startup. Paths in JSON and scripts are relative to this root unless prefixed with `file://`.
+All game content lives under **`gamedir`** — the directory passed to the host at startup (see the manual's [the gamedir](guide/assets/gamedir.mdx) page). Paths in JSON and scripts are relative to this root unless prefixed with `file://`.
 
 ### `internal://` (engine-embedded)
 
@@ -23,7 +23,7 @@ Game files under `gamedir/shaders/inc/` still override nothing automatically —
 
 ## CPU billboard particles (`deerpunk-engine-particles`)
 
-Generic sim + mesh build: `LiveParticle`, affectors, `integrate_live`, `push_billboard_quad`. ECS upload stays in gamelib (`BillboardParticleHost` in ohmyblock).
+Generic sim + mesh build: `LiveParticle`, affectors, `integrate_live`, `push_billboard_quad`. ECS upload stays in gamelib (`BillboardParticleHost` in ohmyblock). Manual: [particles](guide/world/particles.mdx).
 
 ---
 
@@ -45,6 +45,8 @@ Datapacks add blocks, items, sound banks, particles, and UI without recompiling 
 
 ## Resource pipeline
 
+Full walkthrough in the manual: [resources and loaders](guide/assets/resource-pipeline.mdx).
+
 ```mermaid
 flowchart LR
     GD[gamedir files]
@@ -62,34 +64,38 @@ flowchart LR
 | File | Raw bytes, text |
 | Shader | `.wgsl` via `file://` |
 | Internal | Embedded `internal://…` (WGSL text) |
-| Mesh | OBJ, internal mesh blobs |
+| Texgen | Generated fallback textures (`texgen://`) |
 | WAD | Legacy archive textures |
-| Audio clip | Ogg/wav for Kira backend |
 
-Register custom loaders with `v1:resources:register` when extending the engine.
+`AudioClip` loads through the File loader (`"audio"` type) for the Kira backend. Games register more loaders with `v1:resources:register` (glTF registers `gltf://` textures this way); mesh bytes arrive packed through the `v1:mesh` namespace, not a file loader.
 
 ---
 
 ## Materials
 
-Materials are JSON descriptors (`materials/*.mat.json`) loaded through **`v1:materials:load`**.
+Materials are JSON descriptors (`materials/*.mat.json`) loaded through **`v1:materials:load`**: shader path, optional shader defines, and property values.
 
 | Field (typical) | Role |
 |-----------------|------|
 | Shader path | WGSL entry |
-| Blend mode | Opaque, cutout, additive |
-| Depth / cull | Pipeline state |
-| Texture slots | Albedo, normal, lightmap |
+| Shader defines | `shader_defines` variant selection |
+| Texture slots | Albedo, normal, lightmap (texture URIs; `#lightmap:` URIs attach baked light) |
 | Params | Colors, factors exposed to shader |
+
+Pipeline state is **not** in the material file: blend mode, pass, sort queue, skinning and texture filtering are declared in the **`#@shader` header of the WGSL** (`pass=mesh_opaque|mesh_transparent`, `queue=N`, `blend=additive`, `filter=linear`, `skinned` — `crates/engine-common/material/shader_meta.rs`). Depth write follows the pass (`mesh_transparent` blends with depth write off).
 
 **Color space:** use **linear RGB** for albedo tints and CPU-side color uploads unless the material marks the texture as sRGB. The renderer works in **HDR linear**; final display goes through tonemapping.
 
 Methods:
 
 - `v1:materials:load` — load from gamedir path  
-- `v1:materials:create` — runtime material  
+- `v1:materials:load_with_defines` — load with extra shader defines  
+- `v1:materials:resolve` — asset id → client `MaterialHandle`  
+- `v1:materials:create` — runtime material from shader path + props  
 - `v1:materials:set_texture` — bind atlas or upload slot  
 - `v1:materials:reload` — hot reload after shader edits  
+
+Details in the manual: [materials](guide/materials/materials.mdx), [textures](guide/materials/textures.mdx).
 
 ---
 
@@ -97,9 +103,13 @@ Methods:
 
 | API | Use |
 |-----|-----|
-| `v1:mesh:create` | Upload vertex/index data from game code |
-| `v1:mesh:create_with` | Tagged allocator for streaming chunks |
+| `v1:mesh:create_packed` / `update_packed` | Upload packed vertex bytes + caller AABB (the only live upload path) |
+| `v1:mesh:get_buffer` / `mark_dirty` | Resize CPU storage in place / flag for re-upload |
+| `v1:mesh:register_allocator` / `allocator_id` | Tagged allocators for streaming chunks |
+| `v1:mesh:pin` / `unpin` | Keep GPU bytes alive while an owner holds them |
 | ResourceManager mesh URI | Static assets from file |
+
+The unpacked `v1:mesh:create` / `create_with` / `update` binds still exist but always report failure; `v1:mesh:release` is removed (panics) — mesh lifetime is owned by the `MeshRegistry` sweep, so drop the `Mesh3D` component instead.
 
 Assign meshes on entities with **`Mesh3D`** (server world or **`client_world`** for local-only geometry).
 
@@ -109,21 +119,22 @@ Streaming worlds call host helpers:
 - `v1:host:client_apply_mesh_uri`  
 - `v1:host:refresh_stream_meshes`  
 
+Mesh layout details: the manual's [meshes](guide/assets/meshes.mdx) and [vertex layouts](guide/materials/vertex-layouts.mdx) pages.
+
 ---
 
 ## Textures and atlases
 
 - **`v1:renderer:upload_texture_raw`** — direct RGBA upload.  
-- **`v1:renderer:upload_lightmap_uri`** — baked lighting atlases.  
-- **`v1:host:flush_pending_albedos`** — apply deferred atlas patches (client frame).
+- **`v1:host:flush_pending_albedos`** — kept legacy hook, near no-op; albedo and lightmap uploads go through material texture URIs today.  
 
-Block/voxel games often pack tiles into a single atlas; materials sample with atlas rect UVs in the vertex format.
+Block/voxel games often pack tiles into a single atlas; materials sample with atlas rect UVs in the vertex format. Lightmaps are texture URIs on the material (a `#lightmap:` URI property), not a separate upload.
 
 ---
 
 ## Shaders
 
-Shaders live in `gamedir/shaders/`. The renderer loads them by URI; include files use `#include "inc/..."` relative to the shader directory.
+Shaders live in `gamedir/shaders/`. The renderer loads them by URI; include files use `#include "inc/..."` relative to the shader directory (or `internal://shaders/inc/...` for the engine-embedded includes). Authoring details: the manual's [writing shaders](guide/materials/shader-authoring.mdx) page.
 
 After editing WGSL on disk:
 
@@ -141,15 +152,15 @@ Kira backend reads:
 - `datapacks/*/sound_banks/*.json` — event name → clip list, volume, pitch  
 - `datapacks/*/sound_events/*.json` — single-event files  
 
-Play by logical name from **`v1:audio:play_2d`** / **`play_3d`**. FMOD backend uses bank files under `gamedir/sound` when configured instead.
+Play by logical name from **`v1:audio:play_2d`** / **`play_3d`**. FMOD backend uses bank files under `gamedir/sound` when configured instead. See the manual's [audio](guide/audio/audio.mdx) page.
 
 ---
 
 ## Prefabs and maps
 
-Prefabs describe default components for spawned entities. The server spawns with **`v1:world:spawn_prefab`**. Clients receive **`SVC::SpawnPrefab`** with the same prefab id.
+Prefabs describe default components for spawned entities. The server spawns with **`v1:world:spawn_prefab`**. Clients receive the prefab schema (**`SVC::PrefabDef`**) once per classname at join, then **`SVC::StreamIn`** per entity — see [network.md](network.md).
 
-Maps reference prefab names and transforms; exact map format depends on your game layer.
+Maps reference prefab names and transforms; exact map format depends on your game layer. Details: the manual's [prefabs and maps](guide/assets/prefabs-and-maps.mdx) page.
 
 ---
 

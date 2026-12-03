@@ -1,0 +1,315 @@
+---
+tableOfContents: false
+---
+
+import { Arrows, Fig, Pipeline } from '@/components/fig';
+import { Aside } from '@astrojs/starlight/components';
+
+<Arrows />
+
+# MethodDB in depth
+
+MethodDB is the engine's call channel: every function the host offers to a game lives under a
+stable string name such as `v1:world:spawn`, and a game resolves names once at init into
+cached function pointers. This page covers how names are formed and resolved, the macros that
+generate the host-side tramps, what `ctx` is, the ABI rules of the boundary, and one worked
+example that adds a method on the host and calls it from a game.
+
+## How it works
+
+### The name
+
+```text
+v1:<namespace>:<method>
+```
+
+`v1` is the API generation (bumped only on breaking ABI changes). `namespace` selects a
+subsystem (`world`, `net`, `cmd`, `audio`, …) and `method` is one operation inside it. On the
+host, a method lands in the table through two proc macros from
+[crates/engine-macro](../../../crates/engine-macro/src/lib.rs): the enclosing
+`#[methoddb::namespace(…)]` supplies the namespace, and each `#[methoddb::bind(…)]` supplies
+the method. Without `name = "…"` the bind uses the Rust function's own name, so binds
+normally rename (`#[bind(name = "client_cmd")]` on a method called
+`api_net_client_cmd`).
+
+### Resolution
+
+The host passes each gamelib a resolver — `extern "C" fn(*const u8, usize) -> *const ()` —
+inside the init data. A null return means "no such name". The SDK's
+`EngineApi::new(ctx, resolver)` resolves **every** name its facades need at init time and
+panics on the first null, so a missing method fails loudly at startup instead of corrupting
+data at frame 500. After that, calls never touch the resolver again.
+
+### The call path
+
+<Fig
+  label="CALL PATH"
+  caption="The pointer was looked up once at init; every call after that is a direct extern fn through the tramp."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 260"
+    role="img"
+    aria-label="Call path from game code to host: api.world.spawn in the game binary calls a cached function pointer in the EngineApi facade, which enters the methoddb tramp, and the tramp dereferences ctx into either the main-thread Host or the sim-thread ServerThreadCtx."
+  >
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="48" width="150" height="56" />
+      <text class="dp-mono" x="99" y="70" text-anchor="middle">api.world.spawn()</text>
+      <text class="dp-dim" x="99" y="88" text-anchor="middle">game binary</text>
+      <text class="dp-dim dp-zonetag" x="99" y="120" text-anchor="middle">client dll</text>
+    </g>
+    <line class="dp-arrow dp-arrow--control" x1="176" y1="76" x2="224" y2="76" />
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="226" y="48" width="150" height="56" />
+      <text class="dp-mono" x="301" y="70" text-anchor="middle">EngineApi</text>
+      <text class="dp-dim" x="301" y="88" text-anchor="middle">cached fn ptr</text>
+      <text class="dp-dim dp-zonetag" x="301" y="120" text-anchor="middle">resolved once</text>
+    </g>
+    <line class="dp-arrow dp-arrow--control" x1="378" y1="76" x2="426" y2="76" />
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="428" y="48" width="150" height="56" />
+      <text class="dp-mono" x="503" y="64" text-anchor="middle">tramp</text>
+      <text class="dp-dim" x="503" y="82" text-anchor="middle">extern "C"</text>
+      <text class="dp-dim" x="503" y="96" text-anchor="middle">engine: *mut u8</text>
+      <text class="dp-dim dp-zonetag" x="503" y="120" text-anchor="middle">methoddb</text>
+    </g>
+    <path class="dp-arrow dp-arrow--control" d="M 580 76 H 612" />
+    <text class="dp-dim" x="614" y="64">ctx</text>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="612" y="24" width="96" height="48" />
+      <text class="dp-mono" x="660" y="46" text-anchor="middle">Host</text>
+      <text class="dp-dim" x="660" y="62" text-anchor="middle">main thread</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="612" y="96" width="96" height="48" />
+      <text class="dp-mono" x="660" y="118" text-anchor="middle">ServerThreadCtx</text>
+      <text class="dp-dim" x="660" y="134" text-anchor="middle">facade</text>
+      <text class="dp-dim dp-zonetag" x="660" y="162" text-anchor="middle">ctx = "server"</text>
+    </g>
+    <path class="dp-arrow dp-arrow--dashed" d="M 660 96 V 76" />
+    <text class="dp-dim" x="330" y="200">server-side names resolve to the facade tramps, which reinterpret ctx</text>
+    <text class="dp-dim" x="330" y="218">as ServerThreadCtx — the same names the client resolves onto Host</text>
+  </svg>
+</Fig>
+
+<Pipeline
+  label="RESOLVE THEN CALL"
+  caption="Name resolution happens once, at init; the call path afterwards is a cached pointer and one trampoline."
+  stages={[
+    { id: 'name', label: 'v1:world:spawn', hint: 'A string in the game binary — the only contract the two sides share.', zone: 'client' },
+    { id: 'resolver', label: 'resolver(name,len)', hint: 'install_engine hands the resolver from the init data to EngineApi::new.', zone: 'client' },
+    { id: 'table', label: 'MethodDB table', hint: 'A static HashMap of name → fn pointer, built from inventory at engine compile time.', zone: 'shared' },
+    { id: 'cache', label: 'cached pointer', hint: 'The pointer lands in the matching *Api struct field once; calls never re-resolve.', zone: 'client' },
+    { id: 'call', label: 'host call', hint: 'The tramp derefs ctx and calls the bound Rust method with the converted arguments.', zone: 'server' },
+  ]}
+/>
+
+## Host-side macros
+
+Three attribute macros generate the table entries. All of them exist only in the engine
+repo — a game never compiles them.
+
+| Macro | Goes on | Generates |
+|---|---|---|
+| `#[methoddb::namespace(name = "v1:cmd", host_field = "cmd", scope = ["server", "client"])]` | an `impl` block | Nothing itself; processes the binds inside. `host_field` names the subsystem the methods live on; `on_host` means `impl Host`. |
+| `#[methoddb::bind(name = "register")]` | a method | An `extern "C"` tramp `__methoddb_tramp_v1_cmd_register` plus an `inventory::submit!` of `EngineApiMethod { name, callback, flags }`. |
+| `#[methoddb::export(name = "v1:net:client_cmd", scope = ["server", "client"])]` | a bare `extern "C"` function | Only the `inventory::submit!` — for a tramp you wrote by hand. |
+
+The namespace arguments:
+
+| Argument | Meaning |
+|---|---|
+| `name` | The `v1:…` namespace prefix. Required. |
+| `host_field` | The field on `Host` the methods are called through (`self.cmd`, `self.cvar`). Required unless `on_host`. |
+| `on_host` | Methods bind on `Host` itself (`self.…`). |
+| `scope` | Which gamelibs use the method: any subset of `"server"`, `"client"`. Stored as flags on the inventory entry. |
+| `ctx = "server"` | The methods bind on `ServerThreadCtx`, not `Host` — see the facade below. |
+
+The `scope` flags are metadata: the resolver answers every name that is in the table, and the
+flags drive the inspector's `methoddb` collection and the API catalog — they are not a
+runtime permission check. Call only what your DLL's scope allows; the table trusts you.
+
+### The tramp
+
+For every bind the macro emits a hidden `extern "C"` function that takes `engine: *mut u8`
+first, converts the ABI arguments, and calls the Rust method:
+
+- `&str` arguments arrive as `*const u8` + `usize` pairs;
+- `bool` arguments arrive as `i32`;
+- `&mut f32`-style out-parameters arrive as pointers, and a null out-parameter returns `-1`;
+- callbacks arrive as `extern "C"` fn types with a `*mut c_void` user slot;
+- the return becomes an `i32` status (or the raw value for methods that return one).
+
+`inventory` collects the tramps at engine link time — there is no runtime registration step,
+and the table is immutable while the process runs.
+
+## `ctx` and the server facade
+
+`ctx` is the first argument of every tramp and the only thing the tramp knows about the
+caller's world. The host hands a different context to each DLL:
+
+| DLL | `ctx` points to | Resolver built from |
+|---|---|---|
+| client gamelib | `&Host` (main thread) | `MethodDB::new()` — plain host tramps |
+| server gamelib | `&ServerThreadCtx` (sim thread) | `MethodDB::new_facade()` — host tramps **overridden** by facade tramps |
+
+Most namespaces have a `ctx = "server"` variant in
+[crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) (`v1:world`,
+`v1:server`, `v1:players`, `v1:net`, `v1:cmd`, `v1:cvar`, `v1:audio`, `v1:particles`, …).
+Those facade tramps reinterpret `ctx` as `ServerThreadCtx`, so a server gamelib calling
+`api.world.spawn()` mutates the authoritative world on the sim thread instead of racing the
+main-thread host. The two collectors are deliberately separate (`EngineApiMethod` vs
+`EngineApiServerMethod`): the host's own table — and therefore the inspector's `methoddb`
+catalog — stays byte-identical no matter which facades exist.
+
+<Aside kind="caution" title="Client-scope names on the server, and vice versa">
+The facade override only covers namespaces that have a `ctx = "server"` variant. A server
+gamelib that resolves a client-scope name (`v1:scene:insert`, `v1:move:snapshot`) still gets
+the main-thread tramp, which would reinterpret its `ServerThreadCtx` as `Host` — undefined
+behavior. Nothing at resolve time stops you: the scopes are documentation, and the rule is
+"server DLL: only server-scope names; client DLL: only client-scope names".
+</Aside>
+
+## The SDK facade on the game side
+
+`crates/engine-api` resolves the same names into a typed struct graph:
+
+```rust
+pub struct EngineApi {
+    pub ctx: *mut u8,
+    pub world: WorldApiResolved,      // v1:world
+    pub client_world: ClientWorldApi, // v1:client_world
+    pub cmd: CmdApi,                  // v1:cmd
+    pub cvar: CvarApi,                // v1:cvar
+    pub net: NetApi,                  // v1:net
+    pub audio: AudioApi,              // v1:audio
+    // … one field per namespace
+    pub frame: extern "C" fn(*mut u8, f32) -> i32,
+    pub shutdown: extern "C" fn(*mut u8),
+}
+```
+
+Every field's function pointers are resolved in `EngineApi::new` from the resolver in the
+init data. `deerpunk_engine_sdk::install_engine(data.ctx, data.resolver)` boxes and leaks the
+API and installs it as the process-wide `engine()` handle, so any code in the gamelib —
+hooks, prefab appliers, console callbacks — reaches it without threading `user_data` around.
+`raw_ctx()` exposes the raw `ctx` for methods no facade covers yet.
+
+## `GAMELIB_API_VERSION`
+
+`crates/engine-ffi/init.rs` declares `pub const GAMELIB_API_VERSION: u32 = 1`. The host
+stamps it into the init block; the SDK re-exports the same constant, so a gamelib compiled
+against a different generation can compare and refuse to initialize. Bumping the constant is
+the signal that a `repr(C)` layout or a method signature changed incompatibly — nothing
+else in the ABI negotiates.
+
+## ABI rules
+
+Everything that crosses the boundary is C ABI by construction:
+
+| Rule | Detail |
+|---|---|
+| `repr(C)` | Every struct that crosses (`GamelibInitData`, `ComponentRegisterDesc`, `GamelibUiBuildArgs`, …) is a C layout. No generics, no destructors. |
+| Strings | `&str` ↔ UTF-8 `(*const u8, usize)` pairs. Borrowed for the duration of the call; the callee copies anything it keeps. |
+| Slices | `&[u8]` / `&[u64]` ↔ pointer + length; null or zero length means empty. |
+| Booleans | `i32`, zero is false. |
+| Out-parameters | `&mut T` becomes `*mut T`; a null out-pointer makes the method return `-1`. |
+| Callbacks | `extern "C"` fn types (`CmdCallback`, `UmHookFn`, …) plus a `*mut c_void` user slot the host passes through verbatim. |
+| Return values | `i32` status where `0` is success and `-1` is failure; methods that return a handle return it raw (`u64`, `0` = invalid). |
+| Ownership | Each side owns its own memory. A pointer handed out by `world.get` points into the host's component storage and is valid for the call only; `v1:world:free_value` exists as the documented no-op companion. |
+
+The [API catalog](../../api.md) documents each method's exact signature.
+
+## Add a method and call it: worked example
+
+Everything a new method needs is one bind on the host and one resolution in the game.
+
+**1. Host —** add the bind to the `v1:host` namespace in
+`crates/engine-host/engine_methoddb.rs`:
+
+```rust
+#[methoddb::namespace(name = "v1:host", on_host, scope = ["server", "client"])]
+impl crate::Host {
+    // … existing binds …
+
+    #[methoddb::bind(name = "ping")]
+    pub fn api_host_ping(&self, payload: &str) -> i32 {
+        log::info!("[host] ping: {payload}");
+        0
+    }
+}
+```
+
+That is the whole host change. Rebuilding the engine generates
+`__methoddb_tramp_v1_host_ping(engine: *mut u8, __arg0_ptr: *const u8, __arg0_len: usize) ->
+i32` and submits it under the name `v1:host:ping` with both scopes set.
+
+**2. Game —** resolve the name once and wrap it:
+
+```rust
+// crates/<your-game>/server/src/ping.rs
+use std::sync::OnceLock;
+
+type PingFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32;
+
+static PING: OnceLock<Option<PingFn>> = OnceLock::new();
+
+/// Call from `server_init` after `install_engine`.
+pub fn connect(data: &deerpunk_engine_ffi::ServerInitData) {
+    let name = b"v1:host:ping";
+    let ptr = (data.resolver)(name.as_ptr(), name.len());
+    let f = if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { std::mem::transmute::<*const (), PingFn>(ptr) })
+    };
+    let _ = PING.set(f);
+}
+
+pub fn ping(api: &deerpunk_engine_api::EngineApi, text: &str) {
+    let Some(Some(f)) = PING.get() else { return };
+    let bytes = text.as_bytes();
+    unsafe { f(api.ctx, bytes.as_ptr(), bytes.len()) };
+}
+```
+
+**3. Optional —** for a method in an existing namespace, also add a typed method to the
+matching facade in `crates/engine-api/src/<namespace>.rs` so games reach it as
+`engine().host.ping(…)` instead of holding raw pointers. That is what every in-tree
+namespace does; the pattern is one `extern "C"` fn type, one resolve in `<Ns>Api::new`, one
+safe method.
+
+## Provable gaps in the catalog
+
+The [API catalog](../../api.md) lists every namespace the host registers — except one:
+
+- **`v1:particles` is missing from the catalog.** The host binds `spawn_burst` and
+  `set_world_collider` on `Host`
+  ([engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs)) and `emit` on the
+  server facade ([server_ctx.rs](../../../crates/engine-host/server_ctx.rs)), but no
+  `## v1:particles` section exists in `docs/api.md`.
+- **`v1:particles` also has no facade module** in `crates/engine-api/src/` — every other
+  callable namespace has one. ohmyblock hand-resolves the names for the same reason; see
+  `ohmyblock/crates/shared-particles/src/lib.rs` (`try_resolve(resolver,
+  "v1:particles:spawn_burst")`).
+
+Both gaps are findings of the codebase scouts and verifiable today; they are documentation
+omissions, not broken machinery.
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| Resolver type, init layout, `GAMELIB_API_VERSION` | [crates/engine-ffi/init.rs](../../../crates/engine-ffi/init.rs) |
+| Table build, facade override, resolver closure | [crates/engine-host/engine_api/engine_api.rs](../../../crates/engine-host/engine_api/engine_api.rs) |
+| Namespace + bind macro implementation | [crates/engine-macro/src/methoddb.rs](../../../crates/engine-macro/src/methoddb.rs) |
+| Export macro implementation | [crates/engine-macro/src/export.rs](../../../crates/engine-macro/src/export.rs) |
+| Facade overrides on the sim thread | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| Game-side typed facades | [crates/engine-api/src/](../../../crates/engine-api/src/lib.rs) |
+| SDK runtime handle (`engine()`) | [crates/sdk-common/runtime.rs](../../../crates/sdk-common/runtime.rs) |
+
+## Related pages
+
+- [API catalog](../../api.md) — every `v1:…` name with scope and purpose.
+- [Game library lifecycle](./lifecycle.mdx) — when the resolver reaches your code.
+- [Console commands and cvars from game code](./console-and-cvars.mdx) — the two namespaces you will call most.

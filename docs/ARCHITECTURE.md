@@ -1,6 +1,6 @@
 # Architecture
 
-deerpunk splits **simulation** (server), **presentation** (client), and **GPU** (renderer) into separate crates. A single **host** process loads your game library and drives the frame loop.
+deerpunk splits **simulation** (server), **presentation** (client), and **GPU** (renderer) into separate crates. A single **host** process loads your game libraries (client and server) and drives the frame loop.
 
 ## Crate map
 
@@ -39,18 +39,23 @@ flowchart TB
 
 | Crate | Responsibility |
 |-------|----------------|
-| `engine-host` | Owns subsystems, loads game DLL, exposes MethodDB |
-| `engine-server` | Server tick, networking glue, no window |
+| `engine-host` | Owns subsystems, loads game DLLs, exposes MethodDB |
+| `engine-server` | Server sim thread: tick, networking glue, no window |
 | `engine-client` | Window, input, scene extract, audio backend hook |
 | `engine-renderer` | wgpu: snapshots → HDR frame → tonemap |
 | `engine-common` | ECS world, components, physics, materials types |
 | `engine-network` | Packets, user cmds, replication messages |
 | `engine-resource` | Files, meshes, shaders, WAD loaders |
+| `engine-particles` | Engine-side particle sim + catalog + net spawn |
+| `engine-ui` | RmlUi runtime (`deerpunk-ui`) |
+| `engine-gltf` | glTF scenes → client-world meshes |
 | `engine-api` | Safe Rust API for game libraries |
+
+The full workspace table lives in [crates/README.md](../crates/README.md).
 
 ### Dependency rules
 
-- **Game libraries** link only `engine-api` / SDK — never `engine-host` or `engine-common` directly.
+- **Game libraries** link the SDK (`deerpunk-sdk-common`, `engine-api`, `engine-ffi`) — never `engine-host` or `engine-server`. The rule says no direct `engine-common` either; in practice the showcase **client** library does link it for shared component and `SceneSubmit` types (`examples/showcase/client/Cargo.toml`), while the showcase **server** stays SDK-only.
 - **Renderer** consumes `RenderSnapshot` only; it does not query ECS.
 - **Client** reads the world through extractors; it does not run authoritative gameplay.
 
@@ -58,7 +63,7 @@ Three contracts:
 
 1. **MethodDB ABI** — string methods + opaque `ctx` ([api.md](api.md)).
 2. **Internal Rust API** — `World`, schedules, physics inside the host.
-3. **Render contract** — `RenderScene` / mesh draws / cameras ([assets.md](assets.md)).
+3. **Render contract** — `RenderScene` / mesh draws / cameras ([renderer.md](renderer.md)).
 
 ---
 
@@ -69,31 +74,21 @@ sequenceDiagram
     participant EXE as Executable
     participant Host
     participant FS as gamedir / FS
-    participant DLL as Game library
+    participant DLL as Game libraries
     participant Client as ClientEngine
 
     EXE->>Host: Host::new
     EXE->>Host: initialize(gamedir)
-    Host->>FS: mount gamedir, exec autoexec.cfg
-    Host->>Host: register built-in components
-    Host->>DLL: load_server_dll + server_init(resolver)
-    DLL->>Host: resolve v1:* methods
-    opt windowed client
-        Host->>Client: init window, renderer, audio
-        Host->>DLL: client_init(resolver)
-    end
+    Host->>FS: mount gamedir, init UI + audio
+    Host->>DLL: load_client_dll → client_init(resolver) on main
+    Host->>DLL: load_server_dll → server_init(resolver) on sim thread
+    Host->>Host: exec {gamename}.rc, start inspector
     loop Host::run
-        Host->>Host: frame(dt)
+        Host->>Host: frame(dt) + render_frame(dt)
     end
 ```
 
-Steps in plain language:
-
-1. **Create host** — allocate `ServerEngine`, optional `ClientEngine`, command/cvar systems, resource manager.
-2. **Initialize gamedir** — all content paths are relative to the game directory.
-3. **Load game library** — dynamic library with `server_init` / `client_init`.
-4. **Resolve API** — game code caches MethodDB function pointers.
-5. **Run loop** — simulation, replication, extract, render (see below).
+The client library loads first, on the main thread (`src/main.rs` calls `load_client_dll` before `load_server_dll`; `crates/engine-host/lib.rs` runs `client_init` immediately). The server library loads onto the **server sim thread**, which runs `server_init` and then every `server_frame`; the main thread only execs the game's `{gamename}.rc` and starts the inspector once the sim thread reports the library started. UI and audio backends initialize before either library so `v1:ui:*` works from `server_init`.
 
 ---
 
@@ -135,22 +130,31 @@ The client **must not** treat local-only actions as authoritative for other play
 
 ## Frame loop
 
+`Host::run` alternates a **game half** (`Host::frame`) and a **render half** (`Host::render_frame`); the server sim ticks on its own thread in parallel.
+
 ```mermaid
 flowchart TD
-    A[Poll input / network] --> B[Apply incoming packets]
-    B --> C[server_frame dt]
-    C --> D[World simulate / physics step]
-    D --> E[Replication + user messages]
-    E --> F[client_pre_render]
-    F --> G[sync_world_transforms + RenderScene extract]
-    G --> H[ClientEngine tick audio / UI]
-    H --> I[Renderer execute graph]
-    I --> J[Present / post FX]
-    J --> K[client_post_frame]
+    subgraph game [Game half — Host::frame]
+        A[Console / UI commands] --> B[Apply incoming packets]
+        B --> C[Replication sync client world]
+        C --> D[client_frame dt]
+        D --> E[client ecs_progress]
+        E --> K[client_post_frame]
+    end
+    subgraph render [Render half — Host::render_frame]
+        F[Pipelined submit wait] --> G[client_pre_render]
+        G --> H[Extract: sync_world_transforms + RenderScene]
+        H --> I[Snapshot / cull / encode frame graph]
+        I --> J[Submit + present]
+    end
+    K -.next half.-> F
 ```
 
-- **Extract** runs on the client: entities with `TransformComponent`, `Mesh3D`, `DrawMaterial`, cameras, lights → flat draw lists.
+- **Extract** runs on the client: `sync_world_transforms` resolves the `TransformComponent` parent chains first (inside `ClientEngine::extract_scene_view`), then prepared queries and `SceneSync` diff entities with `Mesh3D`, `SkinnedMesh3D`, terrain splats, cameras and lights into the persistent GPU scene.
+- **`client_post_frame` is part of the game half** — it runs right after the client ECS tick, not after render.
 - **HDR pipeline**: lighting accumulates in linear space; tonemapping is a dedicated pass (exposure controlled via renderer cvars on the host).
+
+The manual's [frame pipeline](guide/rendering/frame-pipeline.mdx) page walks the render half in detail.
 
 ---
 
@@ -164,6 +168,8 @@ Your game ships as a **`cdylib`**:
 The engine does not embed game rules. It only provides systems through MethodDB.
 
 Component types used in replication must match on server and client (same size, alignment, field order). Register components before spawn.
+
+Exports, install macro and lifecycle details: the manual's [game library lifecycle](guide/gamelib/lifecycle.mdx) page.
 
 ---
 
@@ -180,3 +186,4 @@ Do not expose `Host` struct pointers to game code — only `ctx: *mut u8` passed
 - [api.md](api.md) — MethodDB namespaces and methods  
 - [network.md](network.md) — packets, replication, user messages  
 - [assets.md](assets.md) — materials, meshes, gamedir layout  
+- Manual: [introduction](guide/intro/introduction.mdx) · [getting started](guide/intro/getting-started.mdx) — start here if you are new to the engine  

@@ -26,8 +26,8 @@ Defined in `crates/engine-network/src/protocol.rs`.
 |------:|------|------|
 | 0 | `Nop` | Padding |
 | 2 | `SoundPlay` | Start one-shot or looping sound (see below) |
-| 3 | `SpawnPrefab` | Spawn replicated or static entity |
-| 4 | `NetDelta` | Hot fields on a `NetworkEntity` |
+| 3 | `SpawnPrefab` | **Legacy** — decode-compatible, no longer sent; client ignores with a warning |
+| 4 | `NetDelta` | **Legacy** — decode-compatible, no longer sent (stream updates replace it) |
 | 5 | `NetDestroy` | Remove replicated entity |
 | 6 | `UserMessage` | Game-specific payload (see user messages) |
 | 7 | `PrefabDef` | JSON prefab schema during join |
@@ -72,8 +72,8 @@ MethodDB wrappers (`v1:net`):
 
 | Method | Side | Purpose |
 |--------|------|---------|
-| `msg_register` | Both | Name → id, max size |
-| `msg_send` / `msg_broadcast` | Server | Send to one or all clients |
+| `msg_register` | Both | Name → id; the `size` argument is advisory (logged, not enforced) |
+| `msg_send` | Server | Send to one client (slot) or all (`dest <= 0`) |
 | `msg_hook` | Client | Callback when message arrives |
 
 Typical uses: chunk data, inventory, HUD, custom events. Keep payloads fixed-size or length-prefixed; the engine does not parse game semantics.
@@ -93,14 +93,14 @@ sequenceDiagram
 
 ## Sound over the network
 
-Gameplay sounds should be **server-driven**:
+Gameplay sounds are **server-driven**:
 
 1. Server calls `v1:audio:play_3d` (or `play_2d` / `start_attached`).
-2. Host assigns a **`sound_id`** and enqueues **`SVC::SoundPlay`** to clients.
+2. Host assigns a **`sound_id`** and enqueues **`SVC::SoundPlay`**.
 3. Client audio backend plays the named **sound event** from the datapack.
 4. **`SVC::SoundStop`** ends looping instances.
 
-This keeps one-shot and looping sounds consistent for all listeners. Client-only feedback (UI clicks) may call audio directly without network.
+**Today the packet only reaches the loopback.** Both `queue_sound_packet` implementations hand the packet to the loopback channel alone (`crates/engine-host/lib.rs`, `crates/engine-host/server_ctx.rs`), so a listen server's local client hears the sound; remote UDP clients do not. The plumbing (`sound_id`, `SoundStop`, datapack events) is in place; broadcasting to all clients is not wired yet. Client-only feedback (UI clicks) calls audio directly without network.
 
 Sound RPC layout: `crates/engine-network/src/sound_event.rs`.
 
@@ -108,7 +108,9 @@ Sound RPC layout: `crates/engine-network/src/sound_event.rs`.
 
 ## Replication model
 
-Entities that must appear on clients carry **`NetworkEntity`**. The server spawns with **`SpawnPrefab`**; field changes use **`NetDelta`** or stream batch updates.
+Entities that must appear on clients carry **`NetworkEntity`**. The live path is **`PrefabDef`** once per classname at join, then **`StreamIn` / `StreamOut` / `StreamUpdate`** per entity.
+
+`SpawnPrefab` and `NetDelta` remain in the protocol as decode-compatible legacy: the engine no longer sends them, and the client ignores `SpawnPrefab` with a warning (`crates/engine-client/network/prefab_rep.rs`).
 
 | Concept | Meaning |
 |---------|---------|
@@ -143,8 +145,6 @@ flowchart TB
     end
 ```
 
-Default game port is configurable; LAN discovery optional via engine server modules.
-
 ---
 
 ## MethodDB cross-reference
@@ -156,6 +156,6 @@ Default game port is configurable; LAN discovery optional via engine server modu
 | Hook on client | `v1:net:msg_hook` |
 | Send input | `v1:net:send_usercmd` |
 | In game? | `v1:net:in_game` |
-| Play replicated sound | `v1:audio:play_3d` (server) |
+| Server-driven sound (loopback today) | `v1:audio:play_3d` (server) |
 
-Full list: [api.md](api.md).
+Full list: [api.md](api.md). The manual covers this in depth: [replication](guide/networking/replication.mdx), [prediction and interpolation](guide/networking/prediction-and-interpolation.mdx), [user messages](guide/networking/user-messages.mdx).

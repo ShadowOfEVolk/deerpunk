@@ -1,0 +1,623 @@
+/*
+ * Infographic kit: styles for the components in src/components/fig and for bespoke inline
+ * SVG figures (docs/DESIGN.md, section 6). Every color comes from the tokens in tokens.css
+ * or from the `--dp-zone` mapping below, so figures follow the Starlight theme switch
+ * without a reload. Motion follows DESIGN section 5: stepped easing, loops stop under
+ * prefers-reduced-motion, and the scripts in the components pause them off screen.
+ */
+
+/* --------------------------------- frame --------------------------------- */
+
+/* Pixel-corner clip: a notch of two --dp-corner steps on every corner. The small variant
+   trims buttons and step plates; the large one trims the figure frame. */
+.dp-fig {
+  --dp-notch: calc(var(--dp-corner) * 2);
+  --dp-clip-frame: polygon(
+    0 var(--dp-notch),
+    var(--dp-notch) var(--dp-notch),
+    var(--dp-notch) 0,
+    calc(100% - var(--dp-notch)) 0,
+    calc(100% - var(--dp-notch)) var(--dp-notch),
+    100% var(--dp-notch),
+    100% calc(100% - var(--dp-notch)),
+    calc(100% - var(--dp-notch)) calc(100% - var(--dp-notch)),
+    calc(100% - var(--dp-notch)) 100%,
+    var(--dp-notch) 100%,
+    var(--dp-notch) calc(100% - var(--dp-notch)),
+    0 calc(100% - var(--dp-notch))
+  );
+  --dp-clip-notch: polygon(
+    0 var(--dp-corner),
+    var(--dp-corner) var(--dp-corner),
+    var(--dp-corner) 0,
+    calc(100% - var(--dp-corner)) 0,
+    calc(100% - var(--dp-corner)) var(--dp-corner),
+    100% var(--dp-corner),
+    100% calc(100% - var(--dp-corner)),
+    calc(100% - var(--dp-corner)) calc(100% - var(--dp-corner)),
+    calc(100% - var(--dp-corner)) 100%,
+    var(--dp-corner) 100%,
+    var(--dp-corner) calc(100% - var(--dp-corner)),
+    0 calc(100% - var(--dp-corner))
+  );
+
+  position: relative;
+  margin: 0;
+  /* The 1 px steel border is painted by the background; ::before lays the surface over it,
+     both clipped by the same polygon, which leaves the pixel-corner ring visible. */
+  background: var(--dp-border-strong);
+  clip-path: var(--dp-clip-frame);
+}
+
+.dp-fig::before {
+  content: '';
+  position: absolute;
+  inset: 1px;
+  background: var(--dp-surface);
+  clip-path: var(--dp-clip-frame);
+}
+
+/* Paint the content above the ::before surface. */
+.dp-fig > * {
+  position: relative;
+}
+
+/* Corner brackets, two steel strips per corner. */
+.dp-fig::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel)),
+    linear-gradient(var(--dp-steel), var(--dp-steel));
+  background-size:
+    10px 2px,
+    2px 10px,
+    10px 2px,
+    2px 10px,
+    10px 2px,
+    2px 10px,
+    10px 2px,
+    2px 10px;
+  background-position:
+    5px 5px,
+    5px 5px,
+    calc(100% - 15px) 5px,
+    calc(100% - 7px) 5px,
+    5px calc(100% - 7px),
+    5px calc(100% - 15px),
+    calc(100% - 15px) calc(100% - 7px),
+    calc(100% - 7px) calc(100% - 15px);
+  background-repeat: no-repeat;
+}
+
+.dp-fig__bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px 6px;
+  background: var(--dp-surface-2);
+  border-bottom: 1px dashed var(--dp-border);
+  font-family: var(--dp-font-label);
+  font-size: var(--dp-size-label);
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dp-text-muted);
+}
+
+.dp-fig__label {
+  color: var(--dp-text);
+}
+
+/* Blinking block cursor after the label; stepped per DESIGN section 5. */
+.dp-fig__cursor {
+  display: inline-block;
+  width: 7px;
+  height: 12px;
+  background: var(--dp-ice);
+  animation: dp-cursor 1.2s steps(1, end) infinite;
+}
+
+@keyframes dp-cursor {
+  50% {
+    opacity: 0;
+  }
+}
+
+.dp-fig__controls {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.dp-fig__btn {
+  padding: 4px 10px 3px;
+  font-family: var(--dp-font-label);
+  font-size: var(--dp-size-label);
+  line-height: 1;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--dp-text-muted);
+  background: var(--dp-surface);
+  border: 1px solid var(--dp-border-strong);
+  clip-path: var(--dp-clip-notch);
+  cursor: pointer;
+  transition:
+    color 140ms steps(2, end),
+    border-color 140ms steps(2, end),
+    transform 100ms steps(2, end);
+}
+
+.dp-fig__btn:hover {
+  color: var(--dp-rust);
+  border-color: var(--dp-rust);
+}
+
+.dp-fig__btn:active {
+  transform: translateY(1px);
+}
+
+.dp-fig__canvas {
+  overflow-x: auto;
+  padding: 16px;
+}
+
+/* Scanlines across the figure canvas (DESIGN section 4). */
+.dp-fig__canvas::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: repeating-linear-gradient(to bottom, var(--dp-scanline) 0 1px, transparent 1px 3px);
+}
+
+.dp-fig__caption {
+  padding: 8px 14px 10px;
+  border-top: 1px dashed var(--dp-border);
+  font: 400 13px/1.5 var(--dp-font-body);
+  color: var(--dp-text-muted);
+}
+
+.dp-fig__btn:focus-visible,
+.dp-walkthrough__stepbtn:focus-visible {
+  outline: 2px solid var(--dp-ice);
+  outline-offset: 2px;
+}
+
+/* ----------------------------- bespoke SVG set ----------------------------- */
+
+.dp-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  font-family: var(--dp-font-body);
+  fill: var(--dp-text);
+}
+
+/* Keep SVG text near its natural size on narrow screens; the canvas scrolls instead. On
+   wide screens the figure fits the content column, which is wide enough at desktop sizes. */
+@media (max-width: 720px) {
+  .dp-fig__canvas .dp-svg {
+    min-width: 640px;
+  }
+}
+
+.dp-svg text {
+  font-family: var(--dp-font-body);
+}
+
+.dp-label {
+  font-size: 14px;
+  fill: var(--dp-text);
+}
+
+/* ProggyClean sits on a 16 px bitmap grid and is never resized (DESIGN section 3). */
+.dp-mono {
+  font-family: var(--dp-font-label);
+  font-size: var(--dp-size-label);
+  letter-spacing: 0.04em;
+  fill: var(--dp-text);
+}
+
+.dp-dim {
+  font-size: 13px;
+  fill: var(--dp-text-muted);
+}
+
+.dp-zonetag {
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  fill: var(--dp-zone, var(--dp-text-muted));
+}
+
+/* Zones: server is bone, client is ice, gpu is rust, shared is steel (DESIGN section 6). */
+.dp-zone--server {
+  --dp-zone: var(--dp-bone);
+  --dp-zone-dim: var(--dp-bone-fill);
+}
+
+.dp-zone--client {
+  --dp-zone: var(--dp-ice);
+  --dp-zone-dim: var(--dp-ice-deep);
+}
+
+.dp-zone--gpu {
+  --dp-zone: var(--dp-rust);
+  --dp-zone-dim: var(--dp-rust-deep);
+}
+
+.dp-zone--shared {
+  --dp-zone: var(--dp-steel);
+  --dp-zone-dim: var(--dp-surface-2);
+}
+
+.dp-box {
+  fill: var(--dp-surface-2);
+  stroke: var(--dp-border-strong);
+  stroke-width: 1;
+}
+
+.dp-box--zone {
+  fill: var(--dp-zone-dim, var(--dp-surface-2));
+  stroke: var(--dp-zone, var(--dp-border-strong));
+}
+
+/* --hot wins over --zone when both are set: the hot path is rust. */
+.dp-box--hot {
+  fill: var(--dp-rust-dim);
+  stroke: var(--dp-rust);
+  stroke-width: 2;
+}
+
+.dp-arrow,
+.dp-flow {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: square;
+}
+
+.dp-arrow {
+  stroke: var(--dp-steel);
+  marker-end: url(#dp-arrow);
+}
+
+.dp-arrow--data {
+  stroke: var(--dp-ice);
+  marker-end: url(#dp-arrow-data);
+}
+
+.dp-arrow--control {
+  stroke: var(--dp-rust);
+  marker-end: url(#dp-arrow-control);
+}
+
+.dp-arrow--dashed {
+  stroke-dasharray: 7 7;
+}
+
+/* Signal travelling along a path: dashes advance in visible pixel steps. */
+.dp-flow {
+  stroke: var(--dp-ice);
+  stroke-dasharray: 6 8;
+  animation: dp-flow 1.2s steps(7, end) infinite;
+}
+
+@keyframes dp-flow {
+  to {
+    stroke-dashoffset: -56px;
+  }
+}
+
+/* The square that travels. Serves SVG rects (fill) and HTML tokens (background). */
+.dp-token {
+  fill: var(--dp-zone, var(--dp-ice));
+  background: var(--dp-zone, var(--dp-ice));
+  stroke: var(--dp-border-strong);
+  stroke-width: 1;
+}
+
+/* Hidden carrier for the arrowhead markers (Arrows.astro and .md pages). */
+.dp-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* -------------------------------- pipeline -------------------------------- */
+
+.dp-pipeline__canvas {
+  padding: 18px 16px 12px;
+}
+
+.dp-pipeline__track {
+  position: relative;
+}
+
+.dp-pipeline__stages {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 30px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dp-pipeline__stage {
+  position: relative;
+}
+
+/* Trace into the gap towards the next stage. */
+.dp-pipeline__stage:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  top: 13px;
+  left: calc(100% + 4px);
+  right: -26px;
+  border-top: 2px solid var(--dp-steel);
+}
+
+.dp-pipeline__plate {
+  display: block;
+  padding: 6px 8px 5px;
+  text-align: center;
+  font-family: var(--dp-font-label);
+  font-size: var(--dp-size-label);
+  line-height: 1;
+  letter-spacing: 0.04em;
+  color: var(--dp-text-muted);
+  background: var(--dp-surface-2);
+  border: 1px solid var(--dp-border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition:
+    color 140ms steps(2, end),
+    border-color 140ms steps(2, end),
+    background-color 140ms steps(2, end);
+}
+
+/* The active stage lights up: its zone colors it and a frost glint rings it. */
+.dp-pipeline__stage.is-active .dp-pipeline__plate {
+  color: var(--dp-zone, var(--dp-text));
+  border-color: var(--dp-zone, var(--dp-border-strong));
+  background: var(--dp-zone-dim, var(--dp-surface-2));
+  box-shadow: 0 0 10px var(--dp-ice-dim);
+}
+
+/* Hints stack in one grid cell so swapping stages never reflows the figure. */
+.dp-pipeline__hints {
+  display: grid;
+  margin-top: 14px;
+  min-height: 40px;
+  font: 400 13px/1.5 var(--dp-font-body);
+  color: var(--dp-text-muted);
+}
+
+.dp-pipeline__hint {
+  grid-area: 1 / 1;
+  margin: 0;
+  visibility: hidden;
+}
+
+.dp-pipeline__hint.is-active {
+  visibility: visible;
+}
+
+.dp-pipeline__hint strong {
+  font-family: var(--dp-font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dp-text);
+}
+
+/* Static figures (reduced motion) show every hint at once instead of swapping. */
+.dp-pipeline.is-static .dp-pipeline__hint {
+  grid-area: auto;
+  visibility: visible;
+}
+
+.dp-pipeline__token {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 12px;
+  height: 12px;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform;
+  box-shadow:
+    0 0 0 1px var(--dp-surface),
+    0 0 8px var(--dp-ice-dim);
+}
+
+.dp-pipeline.is-live .dp-pipeline__token {
+  opacity: 1;
+}
+
+/* Vertical below 720 px: stages stack and the traces turn downwards. */
+@media (max-width: 719px) {
+  .dp-pipeline__stages {
+    grid-auto-flow: row;
+    grid-auto-columns: auto;
+    gap: 14px;
+  }
+
+  .dp-pipeline__stage:not(:last-child)::after {
+    top: calc(100% + 3px);
+    left: calc(50% - 1px);
+    right: auto;
+    bottom: -11px;
+    border-top: 0;
+    border-left: 2px solid var(--dp-steel);
+  }
+}
+
+/* -------------------------------- sequence -------------------------------- */
+
+.dp-seq__lane {
+  stroke: var(--dp-border);
+  stroke-width: 1;
+  stroke-dasharray: 2 6;
+}
+
+.dp-seq__msg {
+  transition: opacity 150ms steps(2, end);
+}
+
+/* While the sequence runs, messages appear as they are sent; without JavaScript (or under
+   reduced motion, which never arms the figure) every message is visible. */
+.dp-seq.is-armed .dp-seq__msg:not(.is-sent) {
+  opacity: 0;
+}
+
+.dp-seq__token {
+  opacity: 0;
+  will-change: transform;
+  filter: drop-shadow(0 0 3px var(--dp-ice-dim));
+  transition: opacity 100ms steps(1, end);
+}
+
+.dp-seq__token.is-live {
+  opacity: 1;
+}
+
+/* ------------------------------- walkthrough ------------------------------- */
+
+/* The walkthrough answers to its own width, not the viewport: a drawing needs roughly
+   640 px to stay at readable SVG text sizes, so the steps only move beside it when the
+   content column affords that; otherwise the drawing spans the figure and the steps scroll
+   past beneath the pinned drawing. */
+.dp-walkthrough {
+  container-type: inline-size;
+}
+
+.dp-walkthrough__layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  padding: 16px;
+}
+
+/* The drawing stays in view while the steps scroll past. */
+.dp-walkthrough__drawing {
+  position: sticky;
+  top: calc(var(--sl-nav-height, 0px) + 12px);
+  z-index: 1;
+  background: var(--dp-surface);
+}
+
+@container (min-width: 1100px) {
+  .dp-walkthrough__layout {
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  }
+}
+
+.dp-walkthrough__steps {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.dp-walkthrough__stepbtn {
+  display: flex;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  text-align: left;
+  font: 400 13px/1.5 var(--dp-font-body);
+  color: var(--dp-text-muted);
+  background: var(--dp-surface-2);
+  border: 1px solid var(--dp-border);
+  border-left: 3px solid var(--dp-border);
+  clip-path: var(--dp-clip-notch);
+  cursor: pointer;
+  transition:
+    border-color 140ms steps(2, end),
+    background-color 140ms steps(2, end),
+    color 140ms steps(2, end),
+    box-shadow 140ms steps(2, end);
+}
+
+.dp-walkthrough__stepbtn.is-active {
+  border-left-color: var(--dp-ice);
+  background: var(--dp-ice-dim);
+  color: var(--dp-text);
+  box-shadow: 0 0 10px var(--dp-ice-dim);
+}
+
+.dp-walkthrough__stepnum {
+  font-family: var(--dp-font-label);
+  font-size: var(--dp-size-label);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.dp-walkthrough__stepbtn.is-active .dp-walkthrough__stepnum {
+  color: var(--dp-ice);
+}
+
+.dp-walkthrough__steptitle {
+  display: block;
+  font-family: var(--dp-font-display);
+  font-size: 21px;
+  line-height: 1.1;
+  letter-spacing: 0.02em;
+  color: var(--dp-text);
+}
+
+.dp-walkthrough__stepbody {
+  display: block;
+  margin-top: 3px;
+}
+
+/* Step focus: the focused groups catch an ice glint, everything else dims. */
+.dp-svg g[id] {
+  transition: opacity 160ms steps(3, end);
+}
+
+.dp-svg.has-focus g[id]:not(.is-focus) {
+  opacity: 0.22;
+}
+
+.dp-svg g[id].is-focus {
+  filter: drop-shadow(0 0 4px var(--dp-ice)) drop-shadow(0 0 10px var(--dp-ice-dim));
+}
+
+.dp-svg g[id].is-focus .dp-box {
+  stroke-width: 2;
+}
+
+/* ---------------------- motion rules (DESIGN section 5) ---------------------- */
+
+/* Scripts have not run yet: keep the playback controls out rather than render dead buttons. */
+html:not([data-dp-live]) .dp-fig__controls {
+  visibility: hidden;
+}
+
+/* Static figures (reduced motion): no looping, the runtime shows the final state. */
+.dp-fig.is-static .dp-fig__controls {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dp-fig *,
+  .dp-fig *::before,
+  .dp-fig *::after {
+    animation: none !important;
+    transition-duration: 0s !important;
+  }
+}

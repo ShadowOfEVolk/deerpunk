@@ -1,0 +1,335 @@
+---
+tableOfContents: false
+---
+
+import { Arrows, Sequence, Walkthrough } from '@/components/fig';
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+<Arrows />
+
+# Replication
+
+The server world is the only authoritative one: the client rebuilds a shadow copy of the
+entities it needs to see and never invents state of its own. Entities that must exist on
+clients carry a `NetworkEntity` component; the server gives each one a stable `net_id`,
+sends a prefab definition once per join, and after that ships only the fields that changed.
+This page covers the component, the `StreamIn` / `StreamOut` / `StreamUpdate` packet
+families, interest management, the wire encoding, and how a game marks fields.
+
+## How it works
+
+A listen or dedicated server runs its simulation on the sim thread
+(`sv_tickrate`, default 60 Hz). Each tick it drains client packets, runs the gamelib frame,
+steps the ECS and physics, then calls `tick_aoi`: spawns, destroys and hot-field deltas
+leave as classified SVC packets. The client applies every incoming packet to its world
+immediately, and later in the frame runs its single ECS simulate.
+
+Join and play both funnel through the same packet families, so the whole model is one
+round trip:
+
+<Sequence
+  label="JOIN"
+  caption="Connect, definitions, baseline, then steady state. Deltas and acks repeat every tick."
+  actors={[
+    { id: 'cl', label: 'Client', zone: 'client' },
+    { id: 'sv', label: 'Server', zone: 'server' },
+  ]}
+  messages={[
+    { from: 'cl', to: 'sv', label: 'connect (token)', kind: 'control' },
+    { from: 'sv', to: 'cl', label: 'PrefabDef x N', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'StreamIn baseline', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'InitDone', kind: 'control' },
+    { from: 'cl', to: 'sv', label: 'UserCmd seq n', kind: 'data' },
+    { from: 'sv', to: 'cl', label: 'StreamUpdate + ack', kind: 'data' },
+  ]}
+/>
+
+The transport is UDP with [renet](https://crates.io/crates/renet): the connect phase is a
+connectionless challenge (`deerpunk_connect_ch`) answered with a signed `ConnectToken`
+(`deerpunk_connect_tok`), then both sides run the encrypted netcode handshake. A listen
+server uses the same game wire in memory instead: `NetLoopback` queues the same CLC/SVC
+byte packets between the two engines in one process.
+
+## NetworkEntity and `net_id`
+
+`NetworkEntity` (defined in
+[crates/engine-common/components/network_entity.rs](../../../crates/engine-common/components/network_entity.rs))
+is the only marker the server needs to replicate an entity. The server keeps its own
+`entity → net_id` map next to it; the component is what the game sees:
+
+| Field | Meaning |
+|---|---|
+| `net_id: u16` | Wire identity. `0` means *not yet assigned* — the server allocates ids from 1 and wraps past 0. |
+| `prefab` | Up to 64 bytes of the prefab classname the client spawns (`item_drop`, `player`, …). |
+| `hot`, `cold` | Up to 16 `NetFieldId`s each: which fields stream at spawn and which re-send on change. |
+| `flags` | `NET_FLAG_DORMANT` — streamed in once, never hot (map geometry, static func walls). |
+| `interp` | Client-only snapshot-interpolation arena handle. Never replicated. |
+
+The server binds the id the first time it sees the entity during `tick_aoi` and reuses it
+for the session. When the binding dies (entity destroyed, component removed, or the id
+map points at a recycled entity), the server drops the binding and broadcasts a
+`StreamOut` so every client removes its shadow.
+
+<Aside title="net_id is per session">
+Ids are assigned in bind order and start from 1 on every map load. A client must never
+cache a `net_id` across a map change: after `StreamOut` the same id is reused for a
+different entity, which is why every `StreamIn` carries a `generation` byte that bumps on
+reuse (see [the encoding](#the-encoding)).
+</Aside>
+
+## Prefab definitions and ids
+
+`StreamIn` carries no prefab JSON and no classname — only a `prefab_id`. The mapping is
+set up once per join:
+
+1. The server collects every prefab classname referenced by `NetworkEntity` entities in
+   the world, plus names registered with `catalog_prefab()`, plus every `prefabs/*.prefab`
+   on disk in the gamedir.
+2. The sorted, deduplicated catalog gets ids 1, 2, 3 … (`PrefabNetRegistry::assign_ids_sorted`
+   — deterministic, so every client agrees without negotiation).
+3. Each classname becomes one `PrefabDef` packet: `prefab_id: u16`, the name, and the full
+   prefab body as JSON. They are sent to the joining client only, before the baseline.
+
+The client stores the body in a `PrefabManager` cache and resolves `prefab_id → classname`
+locally. Later spawns therefore cost no repeated UTF-8: a `StreamIn` is roughly
+`net_id + generation + prefab_id + field list`.
+
+## Cold and hot fields
+
+Every replicated field is a `NetFieldId` — the same `PropertyId` the engine uses for
+prefabs, saves and inspection, so one id works on the wire and in the ECS
+([crates/engine-common/property/registry.rs](../../../crates/engine-common/property/registry.rs)).
+The `NetworkEntity` component splits them in two groups:
+
+| Group | Sent | Typical content |
+|---|---|---|
+| **cold** | once, at spawn | Whole-component markers, mesh and material URIs, `MapKv.model`, `Worldspawn.map`, `ItemDropComponent.item_id` |
+| **hot** | every change | `TransformComponent.position`, `TransformComponent.rotation`, health, ammo |
+
+The split is a property of the *field descriptor* (`FieldFlags::REPLICATE_COLD` /
+`REPLICATE_HOT` in the component layout), not of the packet. On spawn the server also
+forces a few extra fields into the cold list when they are not already listed: the
+transform baseline (position, rotation, scale — the map-placed pose), the `MapKv.model`
+for `StudioModel` entities, and the `Mesh3D` / `DrawMaterial` URIs. That way an entity
+appears in the correct pose without the game listing its transform as cold.
+
+`WholeComponent` descriptors (for example `CameraComponent`, `SoundEmitter`) encode as a
+zero-length `PrefabDefault` marker: the client keeps the prefab's own copy and skips the
+field on apply. `net_id == 0` on a `StreamIn` spawns a static scene entity — no
+`NetworkEntity`, no later updates.
+
+### How a game marks fields
+
+Two declarations must agree: what a field *is* (the component layout) and how it streams
+(the prefab). The layout flags come from the gamelib component:
+
+```rust
+// /Users/theevolk/dev/gamedev/ohmyblock, crates/shared-game/src/item_drop.rs
+#[game_component(both, prefab, layout = ItemDropComponent)]
+pub struct ItemDropComponent { pub item_id: u16, pub count: u8, pub _pad: u8 }
+
+impl LayoutDescribe for ItemDropComponent {
+    fn layout_meta() -> LayoutMeta {
+        LayoutMeta {
+            name: "ItemDropComponent".into(),
+            role: ComponentRole::Replicated,
+            fields: vec![
+                FieldMeta { name: "item_id".into(), wire: WireKind::U16,
+                            flags: FieldFlags::REPLICATE_COLD, .. },
+                FieldMeta { name: "count".into(), wire: WireKind::U8,
+                            flags: FieldFlags::REPLICATE_COLD, .. },
+            ],
+        }
+    }
+}
+```
+
+`ComponentRole::Replicated` means the component type is instantiated on the client at
+spawn. `ServerOnly` (the default for unregistered gamelib types) and `ClientOnly` types
+are filtered out of the spawn allow-list. The engine builtins are already marked:
+`TransformComponent.position` and `.rotation` are hot and interpolated, `.scale` is cold.
+
+The prefab then lists which registered fields go on the wire:
+
+```jsonc
+// /Users/theevolk/dev/gamedev/ohmyblock, gamedir/prefabs/item_drop.prefab
+"NetworkEntity": {
+    "hot":  ["TransformComponent.position", "TransformComponent.rotation"],
+    "cold": ["ItemDropComponent.item_id", "ItemDropComponent.count"]
+}
+```
+
+Entries are property paths (`Component.field`), resolved through
+`PropertyRegistry::resolve_path` at prefab load — an unknown path is a load error, so a
+typo fails loudly on both sides. `dormant: true` marks the entity as static.
+
+## Interest management
+
+Distance-gated replication is on by default: `sv_aoi_radius` (64 world units, `0`
+disables it). Every tick the server builds one interest set per player slot:
+
+- The anchor is the pawn's `TransformComponent.position`. A slot without a pawn or an
+  entity without a position cannot be gated and stays relevant.
+- An entity entering the radius is streamed in **per slot** with a fresh `StreamIn`.
+  Leaving the radius sends that slot a `StreamOut`; the client destroys its shadow.
+- Hot deltas go only to the slots currently holding the entity, batched as one
+  `StreamUpdate` per slot per tick.
+
+Dormant entities are the exception: they are broadcast once at bind to everyone and stay
+in every slot's set — they never stream out and never emit deltas. A fresh join starts
+with everything bound (`mark_slot_full`) and out-of-radius ticks trim it with
+`StreamOut`, so a join snapshot is never computed per radius.
+
+<Aside title="Join snapshot is whole-world">
+Because a join starts "holding everything", the first seconds after connect pay for the
+entire map regardless of `sv_aoi_radius`. Large maps trim over the following ticks, not
+instantly.
+</Aside>
+
+## The encoding
+
+One packet on the game wire is a command byte plus payload. The server picks the renet
+channel per command: `NetDelta` is unreliable, everything else reliable; the client sends
+`UserCmd` unreliable and `ClientCommand` reliable. On a listen server the loopback queues
+the same bytes.
+
+| SVC byte | Command | Payload |
+|---:|---|---|
+| 2 | `SoundPlay` | sound event (see [audio](../audio/audio.mdx)) |
+| 3 | `SpawnPrefab` | legacy spawn; ignored by the current client |
+| 4 | `NetDelta` | legacy single-entity hot delta |
+| 5 | `NetDestroy` | `net_id: u16` — same handling as `StreamOut` |
+| 6 | `UserMessage` | `u8 msg_id` + bytes ([user messages](user-messages.mdx)) |
+| 7 | `PrefabDef` | `prefab_id: u16`, name, prefab JSON |
+| 8 | `InitDone` | empty — end of join init |
+| 10 | `StreamIn` | spawn baseline |
+| 11 | `StreamOut` | `net_id: u16` |
+| 12 | `StreamUpdate` | batched hot deltas |
+| 13 | `UserCmdAck` | last applied cmd sequence + server tick |
+
+Client to server there are only three: `CLC::Nop` (0), `CLC::UserCmd` (2, a fixed 64-byte
+blob — see [prediction and interpolation](prediction-and-interpolation.mdx)) and
+`CLC::ClientCommand` (3, a length-prefixed console line).
+
+A field list is a count byte followed by `(PropertyId, value)` pairs — `PropertyId` as
+`u32` little-endian, then the value in its declared `WireKind`:
+
+| Value | Encoding |
+|---|---|
+| `Vec3` | 3 × `f32` LE, 12 bytes |
+| `Quat` | 4 × `f32` LE, 16 bytes |
+| `Str` | `u8` length + UTF-8 bytes, at most 255 |
+| `U32` | 4 bytes LE |
+| `PrefabDefault` | nothing — marker only |
+| tagged string (`Mesh3D.uri`, `DrawMaterial.uri`, `MapKv.model`) | `0` = prefab default, `1..255` = length + bytes |
+
+`StreamIn` = `net_id: u16`, `generation: u8`, `prefab_id: u16`, cold list, hot list.
+`StreamUpdate` = a count byte (up to 255) of `net_id` + field list entries. Decoding is
+registry-driven: the client looks each `PropertyId` up in its `PropertyRegistry` and
+rejects unknown ids, so a server with different layouts cannot corrupt the client world.
+
+## A field changing on the server
+
+The per-tick hot path is dirty-set driven. A Flecs `OnSet` observer on the server world
+marks every written entity; the next `tick_aoi` re-checks exactly those, compares each
+hot path against the last encoded snapshot, and ships only real changes:
+
+<Walkthrough
+  label="HOT FIELD"
+  caption="One server write becomes at most one batched update per interested client per tick."
+  steps={[
+    { title: 'Write', body: 'A server gamelib system writes TransformComponent.position through the ECS. The write goes through Flecs, so the OnSet observer fires for that entity.', focus: ['write'] },
+    { title: 'Mark dirty', body: 'The observer pushes the entity id into REPLICATION_DIRTY — a lock-guarded set. O(1), nothing is read or encoded yet.', focus: ['write', 'dirty'] },
+    { title: 'Emit', body: 'The next replication tick takes the dirty set, reads each hot path, and compares against last_hot with a 0.002-unit epsilon to swallow physics jitter. Survivors are batched per interested slot.', focus: ['dirty', 'emit'] },
+    { title: 'Apply', body: 'The client resolves net_id to its shadow entity. Fields marked INTERPOLATE and lerp-able become timestamped snapshots; everything else is written straight into the component.', focus: ['apply'] },
+    { title: 'Simulate', body: 'Later in the client frame, tick_world samples interpolation into TransformComponent and runs the one World::simulate of the frame. The client never re-runs server logic.', focus: ['apply', 'sim'] },
+  ]}
+>
+  <svg class="dp-svg" viewBox="0 0 960 380" role="img" aria-label="A server field write becomes a batched client update">
+    <g class="dp-zone--server">
+      <text class="dp-zonetag" x="40" y="70">SERVER — sim thread</text>
+      <g id="write">
+        <rect class="dp-box dp-box--zone" x="40" y="90" width="200" height="70" />
+        <text class="dp-mono" x="56" y="120">gamelib system</text>
+        <text class="dp-dim" x="56" y="140">writes position</text>
+      </g>
+      <g id="dirty">
+        <rect class="dp-box dp-box--zone" x="290" y="90" width="200" height="70" />
+        <text class="dp-mono" x="306" y="120">OnSet observer</text>
+        <text class="dp-dim" x="306" y="140">REPLICATION_DIRTY</text>
+      </g>
+      <g id="emit">
+        <rect class="dp-box dp-box--hot" x="150" y="250" width="240" height="70" />
+        <text class="dp-mono" x="166" y="280">tick_aoi vs last_hot</text>
+        <text class="dp-dim" x="166" y="300">StreamUpdate batch</text>
+      </g>
+      <path class="dp-arrow--control" d="M 240 125 L 284 125" />
+      <path class="dp-arrow--control" d="M 390 160 L 340 244" />
+    </g>
+    <g class="dp-zone--client">
+      <text class="dp-zonetag" x="660" y="70">CLIENT — main thread</text>
+      <g id="apply">
+        <rect class="dp-box dp-box--zone" x="660" y="90" width="200" height="70" />
+        <text class="dp-mono" x="676" y="120">net apply</text>
+        <text class="dp-dim" x="676" y="140">field or snapshot</text>
+      </g>
+      <g id="sim">
+        <rect class="dp-box dp-box--zone" x="660" y="250" width="200" height="70" />
+        <text class="dp-mono" x="676" y="280">tick_world</text>
+        <text class="dp-dim" x="676" y="300">one World::simulate</text>
+      </g>
+      <path class="dp-arrow--data" d="M 396 285 L 654 285" />
+      <path class="dp-arrow--data" d="M 760 160 L 760 244" />
+    </g>
+  </svg>
+</Walkthrough>
+
+<Aside title="Dormant entities keep their mark">
+`emit_entity_delta` returns early for dormant entities but re-marks them dirty, so the
+next check happens only once the flag clears — a woken-up entity is compared immediately,
+not after a full scan.
+</Aside>
+
+## Join and play, step by step
+
+<Steps>
+  1. The transport connects: challenge, connect token, netcode handshake. The client sets
+     `join_phase = Init`.
+  2. The server gamelib's `player_connected(slot)` export fires, then `send_join_init`
+     sends the `PrefabDef` catalog for the map.
+  3. The gamelib `server_join_init(slot, 0)` hook runs — in ohmyblock it sends
+     `UM_WORLD_READY` and the day-cycle settings so the client can reset its chunk cache.
+  4. The baseline snapshot streams in: one `StreamIn` per `NetworkEntity`, each spawning
+     the filtered prefab from the client's cache and applying cold then hot fields.
+  5. The gamelib `server_join_init(slot, 1)` hook runs (ohmyblock: `UM_SET_VIEW` with the
+     pawn's `net_id`), the server sends `InitDone`, and the slot enters the play gate.
+  6. `InitDone` flips the client to `Play`. From now on its `UserCmd`s are accepted, and
+     each tick delivers `StreamUpdate` batches plus a `UserCmdAck`.
+</Steps>
+
+During play the two loops stay independent:
+
+- **Server tick** — drain CLC packets, gamelib frame, ECS simulate, physics, `tick_aoi`,
+  deliver broadcast and per-slot packets, send `UserCmdAck`s for newly seen sequences.
+- **Client frame** — poll the transport and apply S2C packets, run the gamelib frame
+  (input sampling, prediction), then `tick_world`: sample interpolation and run the
+  single ECS simulate.
+
+## Where it lives in the source
+
+| File | What it holds |
+|---|---|
+| [engine-server/network/prefab_rep.rs](../../../crates/engine-server/network/prefab_rep.rs) | `ServerPrefabReplication`: id binding, AOI gating, dirty-set deltas |
+| [engine-common/network/stream_rep.rs](../../../crates/engine-common/network/stream_rep.rs) | `StreamInRpc`, `StreamOutRpc`, `StreamUpdateBatchRpc` wire format |
+| [engine-client/network/prefab_rep.rs](../../../crates/engine-client/network/prefab_rep.rs) | Client apply: prefab cache spawn, field apply, interp capture |
+| [engine-common/network/field_apply.rs](../../../crates/engine-common/network/field_apply.rs) | Field read/write against `PropertyRegistry` and layout metadata |
+| [engine-common/components/network_entity.rs](../../../crates/engine-common/components/network_entity.rs) | The `NetworkEntity` component |
+| [engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) | Tick order, join init, delivery to loopback or UDP |
+
+## Related pages
+
+- [Prediction and interpolation](prediction-and-interpolation.mdx) — what the client does
+  with its own pawn and how remote poses are smoothed.
+- [User messages](user-messages.mdx) — game-defined payloads that ride beside replication.
+- [Prefabs and maps](../assets/prefabs-and-maps.mdx) — how prefab files are authored.
+- [network.md](../../network.md) — the original wire-protocol document.

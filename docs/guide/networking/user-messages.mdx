@@ -1,0 +1,154 @@
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+# User messages
+
+Replication moves world state; user messages move everything a game decides on its own —
+chunk data, HUD sync, chat, match events. A user message is a registered name, an id, and
+a raw byte payload: the engine routes the packet and never parses what is inside.
+
+## How it works
+
+Both gamelibs register their message names at init with `v1:net:msg_register(name, size)`.
+Registration is per process and assigns ids in call order, starting at 1. On the wire a
+user message is only `u8 msg_id` + payload — the name travels once, at register time — so
+the server and the client must register in **the same order**. Sharing one registration
+function between both DLLs is the reliable way to guarantee that.
+
+```rust
+// /Users/theevolk/dev/gamedev/ohmyblock, crates/shared-net/src/lib.rs
+pub fn register_user_messages(api: &EngineApi) -> Result<(), String> {
+    api.net.um_register(UM_WORLD_READY, 8)?;
+    api.net.um_register(UM_CHUNK, -1)?;
+    api.net.um_register(UM_CHUNK_UNLOAD, 12)?;
+    api.net.um_register(UM_BLOCK_DELTA, 20)?;
+    api.net.um_register(UM_CHATMSG, -1)?;
+    // … 6 more, in this exact order on both sides
+    Ok(())
+}
+```
+
+| Rule | Detail |
+|---|---|
+| Id space | `u8` on the wire — at most 255 registered names per session. |
+| `size` argument | Max payload bytes, `-1` or `0` for variable. Advisory: the engine logs it but does **not** enforce it. |
+| Re-registering | Registering the same name again returns the existing id. |
+| Encoding | `SVC::UserMessage` command byte, then `msg_id: u8`, then payload bytes. |
+| Channel | Reliable ordered — a user message is never dropped or reordered. |
+
+<Aside title="The engine never checks payload bounds">
+`msg_register` does not store the declared size, and `msg_send` accepts any byte slice.
+A payload longer than the receiver expects is your bug to catch: keep payloads fixed-size
+or length-prefixed and validate on decode.
+</Aside>
+
+## Sending and hooking
+
+`v1:net:msg_send(dest, name, data)` resolves the name to its id and routes the packet.
+`dest` is GoldSrc-style: `0` broadcasts to every remote client (and, on a listen server,
+applies locally too); any positive value targets `dest - 1` as the player slot. The SDK
+wraps the two cases as `um_broadcast` and `um_send_slot`.
+
+On the client, `v1:net:msg_hook(name, callback)` installs the handler. The callback is an
+`extern "C" fn(name_ptr, name_len, data_ptr, data_len)` — the name is passed so one
+dispatcher can handle several messages. Hooking a name that was never registered registers
+it automatically; a message arriving with an unknown id is logged and dropped.
+
+<Steps>
+  1. Both DLLs call the shared `register_user_messages` during init.
+  2. The server gamelib sends with `um_send_slot` / `um_broadcast` (server scope).
+  3. The client gamelib hooks each name once, in `client_init`.
+  4. Arriving packets invoke the hook with the payload bytes.
+</Steps>
+
+## A real example: chat in ohmyblock
+
+Chat shows the whole loop, including how a client gets a line *to* the server in the
+first place — client-to-server traffic is a `CLC::ClientCommand` console line, not a user
+message. The chat submit box sends `say <text>`; the server drains those lines through
+`v1:net:pop_client_command` and turns them into a broadcast:
+
+```rust
+// ohmyblock, crates/server/src/features/chat.rs
+pub fn try_handle(api: &EngineApi, slot: u32, line: &str) -> bool {
+    let Some(text) = say_text(line) else { return false; };
+    if text.is_empty() { return true; }
+    let name = format!("{}", slot + 1);
+    let Some(payload) = encode_chat(&name, text) else { return true; };
+    if let Err(e) = api.net.um_broadcast(UM_CHATMSG, &payload) {
+        log::warn!("[ohmyblock-sv] chat: {e}");
+    }
+    true
+}
+```
+
+The payload encoding is the pattern to copy: two length-prefixed UTF-8 strings, each
+truncated to 200 bytes at a UTF-8 boundary, and a decoder that rejects truncated input
+instead of reading past the end:
+
+```rust
+// ohmyblock, crates/shared-net/src/chat.rs (shortened)
+pub fn encode_chat(name: &str, text: &str) -> Option<Vec<u8>> {
+    let name = truncate_utf8(name, MAX_PART);
+    let text = truncate_utf8(text, MAX_PART);
+    if text.is_empty() {
+        return None;
+    }
+    let nb = name.as_bytes();
+    let tb = text.as_bytes();
+    let mut out = Vec::with_capacity(4 + nb.len() + tb.len());
+    out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+    out.extend_from_slice(nb);
+    out.extend_from_slice(&(tb.len() as u16).to_le_bytes());
+    out.extend_from_slice(tb);
+    Some(out)
+}
+```
+
+The client registers its hooks once in `client_init`
+(`crates/client/src/features/net/usermsg.rs`):
+
+```rust
+api.net.um_hook(UM_WORLD_READY, hook_world_ready)?;
+api.net.um_hook(UM_CHUNK, hook_chunk)?;
+api.net.um_hook(UM_SET_VIEW, hook_set_view)?;
+// … one hook per registered message, including chat
+```
+
+ohmyblock uses user messages for everything replication does not cover: `UM_CHUNK` and
+`UM_CHUNK_LIGHT` stream voxel data, `UM_BLOCK_DELTA` carries single block edits,
+`UM_PLAYER_HUD` and `UM_PLAYER_INV` push HUD and inventory state, `UM_DAY_CYCLE_SETTINGS`
+syncs the day length, `UM_WORLD_READY` gates the client's chunk cache reset, and
+`UM_SET_VIEW` binds the local pawn's `net_id` after join.
+
+## Payload rules that keep you out of trouble
+
+- Fixed-size messages for state structs (`UM_SET_VIEW` is exactly 2 bytes; the HUD wire
+  length is a constant, `PLAYER_HUD_WIRE_LEN`).
+- `u16` length prefixes for anything variable (`UM_CHUNK`, chat).
+- Decode into a hard error on short input — never index past `data.len()`.
+- Payloads are `Vec<u8>`: the engine copies bytes, so alignment and struct layout are the
+  game's problem. Serialize field by field instead of casting.
+- Small constants ride as user messages even when they feel like engine state — the day
+  cycle is a good example: the gamelib owns the rule, so it owns the message.
+
+The engine ships a few payload helpers of its own in
+[crates/engine-network/src/user_message.rs](../../../crates/engine-network/src/user_message.rs):
+`encode_set_view` / `decode_set_view` (`u16` LE), `encode_light_style` (style + pattern),
+and `encode_map_name` (u16-prefixed UTF-8). A gamelib can reuse the same shapes.
+
+## Where it lives in the source
+
+| File | What it holds |
+|---|---|
+| [engine-host/user_messages.rs](../../../crates/engine-host/user_messages.rs) | Registry: name → id, hooks, dispatch |
+| [engine-network/src/user_message.rs](../../../crates/engine-network/src/user_message.rs) | Wire format and payload helpers |
+| [engine-api/src/net.rs](../../../crates/engine-api/src/net.rs) | SDK surface: `um_register`, `um_send`, `um_broadcast`, `um_send_slot`, `um_hook` |
+| [engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) | Server-side send and slot routing |
+| ohmyblock `crates/shared-net/src/lib.rs` | Shared registration both DLLs call |
+
+## Related pages
+
+- [Replication](replication.mdx) — where user messages sit in the packet stream, and the
+  join hooks that fire around them.
+- [network.md](../../network.md) — the original document listing the MethodDB wrappers.
+- [api.md](../../api.md) — the full `v1:net` method table.

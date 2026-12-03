@@ -1,0 +1,309 @@
+---
+tableOfContents: false
+---
+
+import { Arrows, Walkthrough } from '@/components/fig';
+import { Aside } from '@astrojs/starlight/components';
+
+<Arrows />
+
+# Game library lifecycle
+
+A game is two shared libraries: a *server gamelib* the sim thread drives and a *client
+gamelib* the main thread drives. The host loads each one with `libloading`, hands it an init
+block (API version, a context pointer, a resolver), and then calls its exports at fixed
+points of every tick, frame and render. This page lists every export a game can provide with
+its exact signature, the thread it runs on and the moment it is called, and shows where each
+hook sits inside one frame of the host loop.
+
+## How it works
+
+`src/main.rs` resolves the two DLL paths (CLI flags `--svlib` / `--cllib`, env
+`SERVER_DLL` / `CLIENT_DLL`, or candidates in the gamedir) and loads them before the frame
+loop starts. The client gamelib initializes on the main thread immediately. The server
+gamelib is queued to the sim thread, which builds a *facade* resolver for it — see
+[MethodDB in depth](./methoddb.mdx) for why that differs from the client's — and calls
+`server_init` there. Only after the server reports `ServerDllStarted` does the main thread
+exec `{gamename}.rc` (which execs `configs/video.cfg`, `configs/config.cfg` and
+`configs/autoexec.cfg`), so cvars and commands a gamelib registers during init are visible to
+the startup scripts.
+
+After that, the two sides run on their own clocks. The sim thread ticks at
+`sv_tickrate` (default 20, clamped 1–240) and calls the server hooks once per tick. The main
+thread runs its loop at the display rate with wall-clock `dt` and calls the client hooks
+twice per frame: once in the logic half, once around the render half.
+
+<Walkthrough
+  label="GAMELIB HOOKS"
+  caption="One frame of the host loop from the gamelib's point of view; hooks it may export are the zone-tinted boxes."
+  steps={[
+    {
+      title: 'Load',
+      body: 'client_init runs on the main thread with the Host as ctx; server_init runs on the sim thread with a ServerThreadCtx and a facade resolver. Startup scripts run only after both report ready.',
+      focus: ['boot'],
+    },
+    {
+      title: 'Server tick',
+      body: 'The sim thread ticks at 1/sv_tickrate: server_frame sits between the net step and the simulation, so its mutations reach the same ECS pass and replicate in the same tick.',
+      focus: ['sim'],
+    },
+    {
+      title: 'Main frame',
+      body: 'client_frame runs after the replicated state is synced and before the client ECS ticks; client_post_frame runs at the very end of the logic half.',
+      focus: ['frame'],
+    },
+    {
+      title: 'Render half',
+      body: 'client_pre_render runs before scene extract; systems registered for the renderer.prepare stage run after it, still before the encode.',
+      focus: ['render'],
+    },
+    {
+      title: 'Shutdown',
+      body: 'Configs are written first, then server_shutdown on the sim thread, then client_shutdown on the main thread, then the renderer and UI tear down.',
+      focus: ['shutdown'],
+    },
+  ]}
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 470"
+    role="img"
+    aria-label="One frame of the host loop with the game-library hooks marked: boot loads and initializes both gamelibs then execs the startup scripts; the server tick calls server_frame before the simulation and replication; the main frame calls client_frame before the client ECS and client_post_frame at the end; the render half calls client_pre_render before extract and runs the renderer.prepare stage after it; shutdown writes configs then calls server_shutdown and client_shutdown."
+  >
+    <g id="boot">
+      <text class="dp-label" x="24" y="28">BOOT</text>
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="24" y="40" width="150" height="48" />
+        <text class="dp-mono" x="99" y="61" text-anchor="middle">client_init</text>
+        <text class="dp-dim" x="99" y="77" text-anchor="middle">main thread</text>
+      </g>
+      <line class="dp-arrow" x1="176" y1="64" x2="204" y2="64" />
+      <g class="dp-zone--server">
+        <rect class="dp-box dp-box--zone" x="206" y="40" width="150" height="48" />
+        <text class="dp-mono" x="281" y="61" text-anchor="middle">server_init</text>
+        <text class="dp-dim" x="281" y="77" text-anchor="middle">sim thread</text>
+      </g>
+      <line class="dp-arrow" x1="358" y1="64" x2="386" y2="64" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="388" y="40" width="190" height="48" />
+        <text class="dp-mono" x="483" y="61" text-anchor="middle">{`{gamename}.rc`}</text>
+        <text class="dp-dim" x="483" y="77" text-anchor="middle">configs + stuffcmds</text>
+      </g>
+      <line class="dp-arrow dp-arrow--dashed" x1="580" y1="64" x2="608" y2="64" />
+      <text class="dp-dim" x="700" y="68">inspector starts</text>
+    </g>
+
+    <g id="sim">
+      <text class="dp-label" x="24" y="128">SIM THREAD · 1/sv_tickrate</text>
+      <g class="dp-zone--server">
+        <rect class="dp-box dp-box--zone" x="24" y="140" width="150" height="48" />
+        <text class="dp-mono" x="99" y="161" text-anchor="middle">server_frame</text>
+        <text class="dp-dim" x="99" y="177" text-anchor="middle">fixed dt</text>
+        <text class="dp-dim dp-zonetag" x="99" y="205" text-anchor="middle">hook · server</text>
+      </g>
+      <line class="dp-arrow" x1="176" y1="164" x2="204" y2="164" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="206" y="140" width="150" height="48" />
+        <text class="dp-mono" x="281" y="161" text-anchor="middle">gamelib.schedule</text>
+        <text class="dp-dim" x="281" y="177" text-anchor="middle">legacy path</text>
+      </g>
+      <line class="dp-arrow" x1="358" y1="164" x2="386" y2="164" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="388" y="140" width="150" height="48" />
+        <text class="dp-mono" x="463" y="161" text-anchor="middle">engine.frame</text>
+        <text class="dp-dim" x="463" y="177" text-anchor="middle">ECS + physics</text>
+      </g>
+      <line class="dp-arrow" x1="540" y1="164" x2="568" y2="164" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="570" y="140" width="150" height="48" />
+        <text class="dp-mono" x="645" y="161" text-anchor="middle">replicate</text>
+        <text class="dp-dim" x="645" y="177" text-anchor="middle">AOI + deltas</text>
+      </g>
+      <text class="dp-dim" x="760" y="168">join_init · players</text>
+      <text class="dp-dim" x="760" y="184">on the same thread</text>
+    </g>
+
+    <g id="frame">
+      <text class="dp-label" x="24" y="248">MAIN THREAD · LOGIC</text>
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="24" y="260" width="130" height="48" />
+        <text class="dp-mono" x="89" y="281" text-anchor="middle">console · net</text>
+        <text class="dp-dim" x="89" y="297" text-anchor="middle">cmds first</text>
+      </g>
+      <line class="dp-arrow" x1="156" y1="284" x2="184" y2="284" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="186" y="260" width="130" height="48" />
+        <text class="dp-mono" x="251" y="281" text-anchor="middle">sync world</text>
+        <text class="dp-dim" x="251" y="297" text-anchor="middle">applied packets</text>
+      </g>
+      <line class="dp-arrow" x1="318" y1="284" x2="346" y2="284" />
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="348" y="260" width="150" height="48" />
+        <text class="dp-mono" x="423" y="281" text-anchor="middle">client_frame</text>
+        <text class="dp-dim" x="423" y="297" text-anchor="middle">wall dt</text>
+        <text class="dp-dim dp-zonetag" x="423" y="325" text-anchor="middle">hook · client</text>
+      </g>
+      <line class="dp-arrow" x1="500" y1="284" x2="528" y2="284" />
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="530" y="260" width="150" height="48" />
+        <text class="dp-mono" x="605" y="281" text-anchor="middle">client ECS</text>
+        <text class="dp-dim" x="605" y="297" text-anchor="middle">ecs_progress</text>
+      </g>
+      <line class="dp-arrow" x1="682" y1="284" x2="710" y2="284" />
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="712" y="260" width="150" height="48" />
+        <text class="dp-mono" x="787" y="281" text-anchor="middle">client_post_frame</text>
+        <text class="dp-dim" x="787" y="297" text-anchor="middle">optional</text>
+      </g>
+    </g>
+
+    <g id="render">
+      <text class="dp-label" x="24" y="358">MAIN THREAD · RENDER</text>
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="24" y="370" width="170" height="48" />
+        <text class="dp-mono" x="109" y="391" text-anchor="middle">client_pre_render</text>
+        <text class="dp-dim" x="109" y="407" text-anchor="middle">before extract</text>
+        <text class="dp-dim dp-zonetag" x="109" y="435" text-anchor="middle">hook · client</text>
+      </g>
+      <line class="dp-arrow" x1="196" y1="394" x2="224" y2="394" />
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="226" y="370" width="130" height="48" />
+        <text class="dp-mono" x="291" y="391" text-anchor="middle">extract</text>
+        <text class="dp-dim" x="291" y="407" text-anchor="middle">RenderScene</text>
+      </g>
+      <line class="dp-arrow" x1="358" y1="394" x2="386" y2="394" />
+      <g class="dp-zone--client">
+        <rect class="dp-box dp-box--zone" x="388" y="370" width="170" height="48" />
+        <text class="dp-mono" x="473" y="391" text-anchor="middle">renderer.prepare</text>
+        <text class="dp-dim" x="473" y="407" text-anchor="middle">named stage</text>
+      </g>
+      <line class="dp-arrow" x1="560" y1="394" x2="588" y2="394" />
+      <g class="dp-zone--gpu">
+        <rect class="dp-box dp-box--zone" x="590" y="370" width="170" height="48" />
+        <text class="dp-mono" x="675" y="391" text-anchor="middle">encode + present</text>
+        <text class="dp-dim" x="675" y="407" text-anchor="middle">ui_build · ui_render · sky</text>
+      </g>
+      <text class="dp-dim" x="790" y="398">also here:</text>
+      <text class="dp-dim" x="790" y="414">scene_flushed,</text>
+      <text class="dp-dim" x="790" y="430">audio_world_scene</text>
+    </g>
+
+    <g id="shutdown">
+      <path class="dp-arrow dp-arrow--dashed" d="M 885 394 V 456 H 99" />
+      <g class="dp-zone--shared">
+        <rect class="dp-box dp-box--zone" x="24" y="452" width="630" height="16" />
+        <text class="dp-dim" x="40" y="464">shutdown: configs written → server_shutdown (sim thread) → client_shutdown (main thread) → renderer + UI teardown</text>
+      </g>
+    </g>
+  </svg>
+</Walkthrough>
+
+## Required exports
+
+The loaders abort the game when a required export is missing.
+
+### Server gamelib
+
+| Export | Signature | Thread | Called when |
+|---|---|---|---|
+| `server_init` | `extern "C" fn(ServerInitData)` | sim thread | Once, when `load_server_dll` reaches the thread. `ctx` is the `ServerThreadCtx`. |
+| `server_frame` | `extern "C" fn(dt: f32)` | sim thread | Every fixed tick, after the net step and before the schedule and the simulation. |
+| `server_shutdown` | `extern "C" fn()` | sim thread | When the server thread stops (host shutdown). |
+
+### Client gamelib
+
+| Export | Signature | Thread | Called when |
+|---|---|---|---|
+| `client_init` | `extern "C" fn(ClientInitData)` | main thread | Once, from `load_client_dll`, before the frame loop. `ctx` is the `Host`. |
+| `client_frame` | `extern "C" fn(dt: f32)` | main thread | Every frame after the world sync, before the client ECS ticks. |
+| `client_shutdown` | `extern "C" fn()` | main thread | During host shutdown, after the server thread stopped and configs were written. |
+
+`dt` is the fixed tick `1/sv_tickrate` on the server and the measured wall-clock frame time on
+the client (a fixed `1/60` while a script or inspector step drives the loop).
+
+## Optional exports
+
+Every optional export is probed by symbol name at load; a missing one is simply never called
+(the one exception: `server_player_connected` logs a warning when the engine wants to use it
+and finds nothing).
+
+| Export | Signature | Thread | Called when |
+|---|---|---|---|
+| `server_start_map` | `fn(world_ptr: *const u8, world_len: usize, seed: i64)` | sim thread | When a map loads (`map` command, `start_listen_map`). The world name is a UTF-8 pointer-and-length pair; `seed = -1` means default. Queued until `server_init` returns. |
+| `server_join_init` | `fn(slot: u32, phase: u32)` | sim thread | Twice per join: phase `0` after the prefab definitions, phase `1` after the baseline snapshot. |
+| `server_player_connected` | `fn(slot: u32)` | sim thread | After the join bundle for that slot is sent. |
+| `server_player_disconnected` | `fn(slot: u32)` | sim thread | When the slot leaves. |
+| `client_pre_render` | `fn(dt: f32)` | main thread | Inside the render half, before scene extract — the place for view-owned entities and lighting the gamelib owns. |
+| `client_post_frame` | `fn(dt: f32)` | main thread | End of the logic half, after the client ECS and the inspector poll. |
+| `client_scene_flushed` | `fn()` | main thread | After the host destroyed every client entity (disconnect, reconnect). Gamelib state only; engine calls resume next frame. |
+| `client_gamelib_ui_build` | `fn(args: *const GamelibUiBuildArgs) -> i32` | main thread | Every frame the host draws its Nuklear UI, with the GPU device/queue and surface format. |
+| `client_gamelib_ui_render` | `fn(args: *const GamelibUiRenderArgs) -> i32` | render path | During present; with the pipelined submit it runs on the submit thread. |
+| `client_audio_world_scene` | `fn(mesh_entity: u64)` | main thread | When a client-world entity carrying a valid `Mesh3D` appears — install the world mesh for spatial audio. |
+| `client_compose_sky` | `fn(ctx: *mut u8, io: *mut SkySceneCompose)` | main thread | Before encode, replacing the procedural default sky when `io.wrote != 0`. |
+
+## The init data
+
+Both init exports receive the same layout — `crates/engine-ffi/init.rs`:
+
+```rust
+pub const GAMELIB_API_VERSION: u32 = 1;
+
+pub type ResolverFn = extern "C" fn(*const u8, usize) -> *const ();
+
+#[repr(C)]
+pub struct GamelibInitData {
+    pub version: u32,        // GAMELIB_API_VERSION, stamped by the host
+    pub ctx: *mut u8,        // &Host (client) or &ServerThreadCtx (server)
+    pub resolver: ResolverFn // v1:… name -> function pointer
+}
+
+pub type ServerInitData = GamelibInitData;
+pub type ClientInitData = GamelibInitData;
+```
+
+`version` lets a gamelib compiled against one SDK refuse to run against an engine with a
+different ABI: compare `data.version` against the `GAMELIB_API_VERSION` your build linked and
+bail out of `*_init` if they differ. The shipped examples trust the host and do not check;
+a game built from the same checkout never sees a mismatch. `ctx` and `resolver` are what
+`install_engine(data.ctx, data.resolver)` consumes to build the `EngineApi` facade — see
+[MethodDB in depth](./methoddb.mdx).
+
+<Aside kind="caution" title="Init order and configs">
+`client_init` runs before the startup scripts exist, and `server_init` runs before
+`{gamename}.rc` too — the host execs the rc only after the server gamelib reports ready. A
+cvar you `set` during init therefore loses to a value in `configs/config.cfg` unless your rc
+does not mention it. Registering defaults is fine; tuning them belongs in the rc.
+</Aside>
+
+## Shutdown
+
+`Host::shutdown` runs once when the loop ends (`quit`, window close, or a finished script):
+
+1. `config_io::write_all` persists `configs/video.cfg` (RENDERINFO cvars) and
+   `configs/config.cfg` (ARCHIVE cvars and binds).
+2. The server thread stops: its `shutdown` calls `server_shutdown`, then disables the engine.
+3. `client_shutdown` runs on the main thread.
+4. The renderer and RmlUi teardown run, then the cmd, cvar and fs systems close.
+
+<Aside kind="note" title="Where to free what">
+The gamelib owns everything it leaked: drop thread-local state in `server_shutdown` /
+`client_shutdown`. The SDK keeps no global to clean — `install_engine` leaked a boxed
+`EngineApi` on purpose, so a static facade is valid for the whole process lifetime.
+</Aside>
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| Init data, `GAMELIB_API_VERSION`, resolver type | [crates/engine-ffi/init.rs](../../../crates/engine-ffi/init.rs) |
+| Server export probing and types | [crates/engine-server/server_dll.rs](../../../crates/engine-server/server_dll.rs) |
+| Client export probing and types | [crates/engine-client/client_dll.rs](../../../crates/engine-client/client_dll.rs) |
+| Sim-thread load, tick order, `start_map` | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| Main-thread frame and render halves | [crates/engine-host/lib.rs](../../../crates/engine-host/lib.rs) |
+| Reference gamelib (empty map) | [examples/showcase/server/src/lib.rs](../../../examples/showcase/server/src/lib.rs) |
+
+## Related pages
+
+- [MethodDB in depth](./methoddb.mdx) — the `ctx` / `resolver` pair and how calls cross the FFI boundary.
+- [Components and systems](./components-and-systems.mdx) — registering ECS types and systems from the gamelib.
+- [Architecture](../../ARCHITECTURE.md) — the host, sim thread and client loop in one picture.

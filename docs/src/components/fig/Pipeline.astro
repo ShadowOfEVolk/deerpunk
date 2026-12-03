@@ -1,0 +1,135 @@
+---
+/**
+ * Pipeline figure: stage plates joined by traces. A square token travels through the stages
+ * in stepped motion while the runtime lights the active stage and shows its hint beneath it;
+ * the run loops while the figure is on screen. Under prefers-reduced-motion the figure is
+ * static: the last stage is lit and every hint is visible.
+ */
+interface Stage {
+  id: string;
+  label: string;
+  hint: string;
+  zone: 'server' | 'client' | 'gpu' | 'shared';
+}
+interface Props {
+  label: string;
+  caption?: string;
+  stages: Stage[];
+  /** Milliseconds per stage. */
+  speed?: number;
+}
+
+import Controls from './Controls.astro';
+
+const { label, caption, stages = [], speed = 2200 } = Astro.props;
+const ariaLabel =
+  stages.length > 0 ? `${label}: ${stages.map((stage) => stage.label).join(' → ')}` : label;
+---
+
+<figure class="dp-fig dp-pipeline" data-speed={speed}>
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">{label}</span>
+    <Controls label={label} />
+  </div>
+  <div class="dp-fig__canvas dp-pipeline__canvas">
+    <div class="dp-pipeline__track" role="img" aria-label={ariaLabel}>
+      <ol class="dp-pipeline__stages">
+        {stages.map((stage, index) => (
+          <li
+            class:list={['dp-pipeline__stage', `dp-zone--${stage.zone}`, { 'is-active': index === 0 }]}
+          >
+            <span class="dp-pipeline__plate">{stage.label}</span>
+          </li>
+        ))}
+      </ol>
+      <div class="dp-pipeline__token dp-token" aria-hidden="true"></div>
+    </div>
+    <div class="dp-pipeline__hints">
+      {stages.map((stage, index) => (
+        <p class:list={['dp-pipeline__hint', { 'is-active': index === 0 }]}>
+          <strong>{stage.label}</strong> — {stage.hint}
+        </p>
+      ))}
+    </div>
+  </div>
+  {caption && <figcaption class="dp-fig__caption">{caption}</figcaption>}
+</figure>
+
+<script>
+  import { figureLoop } from './runtime.js';
+
+  for (const fig of document.querySelectorAll('.dp-pipeline')) {
+    const track = fig.querySelector('.dp-pipeline__track');
+    const stages = [...fig.querySelectorAll('.dp-pipeline__stage')];
+    const hints = [...fig.querySelectorAll('.dp-pipeline__hint')];
+    const token = fig.querySelector('.dp-pipeline__token');
+    if (!track || stages.length === 0 || !token) continue;
+
+    const speed = Number(fig.dataset.speed) || 2200;
+    // The token spends the first part of a stage hopping to it, then rests.
+    const hop = Math.round(Math.min(speed * 0.45, 900));
+    let boxes = [];
+
+    // Token positions are measured against the track, so the same code serves the
+    // horizontal row above 720 px and the vertical stack below it.
+    const measure = () => {
+      const origin = track.getBoundingClientRect();
+      boxes = stages.map((stage) => {
+        const plate = stage.querySelector('.dp-pipeline__plate').getBoundingClientRect();
+        return {
+          x: plate.left - origin.left + plate.width / 2 - token.offsetWidth / 2,
+          y: plate.top - origin.top + plate.height / 2 - token.offsetHeight / 2,
+        };
+      });
+    };
+    measure();
+    // Plate widths settle when ProggyClean loads; re-measure then and on resize.
+    document.fonts?.ready.then(measure).catch(() => {});
+    window.addEventListener('resize', measure);
+
+    const zoneOf = (stage) =>
+      [...stage.classList].find((name) => name.startsWith('dp-zone--')) ?? 'dp-zone--shared';
+    const at = (i) => `translate(${boxes[i].x}px, ${boxes[i].y}px)`;
+    let last = null;
+
+    const activate = (i) => {
+      stages.forEach((stage, k) => stage.classList.toggle('is-active', k === i));
+      hints.forEach((hint, k) => hint.classList.toggle('is-active', k === i));
+      token.className = `dp-pipeline__token dp-token ${zoneOf(stages[i])}`;
+    };
+
+    figureLoop(fig, {
+      speed,
+      length: stages.length,
+      tick: (i, trackAnim) => {
+        activate(i);
+        if (!fig.classList.contains('is-live')) {
+          // First appearance: the token starts on the first stage, it does not fly in.
+          token.style.transform = at(i);
+          fig.classList.add('is-live');
+          return;
+        }
+        const prev = boxes[(i - 1 + boxes.length) % boxes.length];
+        last?.cancel();
+        const anim = token.animate(
+          [{ transform: `translate(${prev.x}px, ${prev.y}px)` }, { transform: at(i) }],
+          { duration: hop, easing: 'steps(4, end)', fill: 'forwards' },
+        );
+        anim.finished
+          .then(() => {
+            // Keep the last resting position as the fallback transform, so a cancelled
+            // animation (restart) never drops the token back to the top-left corner.
+            token.style.transform = at(i);
+          })
+          .catch(() => {});
+        last = anim;
+        trackAnim(anim);
+      },
+      onStatic: () => {
+        activate(stages.length - 1);
+        token.style.transform = at(stages.length - 1);
+        fig.classList.add('is-live');
+      },
+    });
+  }
+</script>

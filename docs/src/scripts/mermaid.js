@@ -18,32 +18,51 @@ function readCssVariable(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 }
 
-// Neutral outline style: near-page fills with mid-gray outlines instead of Mermaid's colored
-// defaults. Starlight's gray scale flips direction between themes, so the same variables
-// give a subtle fill and a readable outline in both.
+// Design-language theme: steel outlines on cold surfaces, rust lines for control flow, and
+// ice accents for notes and secondary fills. Starlight's gray scale flips direction between
+// themes, so the same variables give a subtle fill and a readable outline in both.
 function themeVariables() {
   const background = readCssVariable('--sl-color-bg');
-  const text = readCssVariable('--sl-color-text');
-  const outline = readCssVariable('--sl-color-gray-4');
+  const surface = readCssVariable('--dp-surface');
+  const surface2 = readCssVariable('--dp-surface-2');
+  const text = readCssVariable('--dp-text');
+  const outline = readCssVariable('--dp-steel');
+  const rust = readCssVariable('--dp-rust');
+  const ice = readCssVariable('--dp-ice');
+  const iceDeep = readCssVariable('--dp-ice-deep');
   return {
     background,
-    primaryColor: readCssVariable('--sl-color-gray-6'),
+    primaryColor: surface,
     primaryTextColor: text,
     primaryBorderColor: outline,
-    secondaryColor: readCssVariable('--sl-color-gray-5'),
+    secondaryColor: surface2,
     secondaryTextColor: text,
     secondaryBorderColor: outline,
     // Cluster and label backgrounds sit at page level so nodes keep their subtle fill.
     tertiaryColor: background,
     tertiaryTextColor: text,
     tertiaryBorderColor: outline,
-    lineColor: outline,
+    // Control and data flow: rust lines, page-level label plates.
+    lineColor: rust,
     textColor: text,
     edgeLabelBackground: background,
     labelBackgroundColor: background,
-    noteBkgColor: readCssVariable('--sl-color-gray-5'),
+    // Frost notes: the ice accent, filled with its deep tone.
+    noteBkgColor: iceDeep,
     noteTextColor: text,
-    noteBorderColor: outline,
+    noteBorderColor: ice,
+    // Sequence diagrams: steel actors, rust signals.
+    actorBkg: surface2,
+    actorBorder: outline,
+    actorTextColor: text,
+    signalColor: rust,
+    signalTextColor: text,
+    labelBoxBkgColor: surface2,
+    labelBoxBorderColor: outline,
+    labelTextColor: text,
+    loopTextColor: rust,
+    activationBkgColor: surface2,
+    activationBorderColor: outline,
   };
 }
 

@@ -1,0 +1,197 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig, Pipeline, Arrows } from '@/components/fig';
+
+# Resources and loaders
+
+Every read of game content — a material, a mesh file, a WAD texture, a datapack sound — goes through one `ResourceManager`. It is a URI-keyed cache with a loader registry: you hand it a URI, it picks a loader by scheme, extension or query, and returns a typed handle you can poll or unwrap.
+
+Games rarely call it directly; engine methods like `v1:materials:load` and the mesh URI resolution in `Mesh3D` use it for you. You reach for this page when you add a new file format (a custom loader through `v1:resources:register`) or need to understand why a URI fails to load.
+
+<Pipeline
+  label="LOAD PATH"
+  caption="A URI becomes a typed handle in one synchronous call; the cache is checked first."
+  stages={[
+    { id: 'uri', label: 'Parse URI', hint: 'Split scheme, path, query; a `#` fragment folds into the query.', zone: 'shared' },
+    { id: 'cache', label: 'Cache lookup', hint: 'URI or alias hit with Loaded state returns the existing handle.', zone: 'shared' },
+    { id: 'resolve', label: 'Pick loader', hint: 'Explicit id, then scheme, then special extensions, then query kind, then extension map.', zone: 'shared' },
+    { id: 'load', label: 'Loader runs', hint: 'Reads and decodes synchronously; may call load() again (re-entrant).', zone: 'shared' },
+    { id: 'handle', label: 'Typed handle', hint: 'State goes Pending → Loaded/Failed; the caller downcasts to T.', zone: 'shared' },
+  ]}
+/>
+
+## The registry
+
+`ResourceManager` (`crates/engine-resource/src/lib.rs`) owns four maps and two extras. All mutation is behind an interior `RefCell`, so every load takes `&self`.
+
+<Arrows />
+
+<Fig label="REGISTRY" caption="One record per AssetId; several URI keys and aliases can point at it. Failed records are dropped on the next load of the same URI.">
+  <svg class="dp-svg" viewBox="0 0 960 430" role="img" aria-label="The ResourceManager: URI keys and aliases resolve to asset ids, each asset record holds the uri, type tag, size and load state; a loader map and the gamedir base directory serve loads">
+    {/* keys column */}
+    <g class="dp-zone--shared">
+      <rect x="20" y="40" width="250" height="330" class="dp-box dp-box--zone" />
+      <text x="34" y="64" class="dp-zonetag">keys: uri → id</text>
+      <text x="34" y="92" class="dp-mono">file://shaders/voxel.wgsl</text>
+      <text x="34" y="116" class="dp-mono">ohmyblock://blocks_atlas</text>
+      <text x="34" y="140" class="dp-mono">wad://game.wad/concrete</text>
+      <text x="34" y="164" class="dp-mono">item://ohmyblock:dirt</text>
+      <text x="34" y="188" class="dp-mono">gltf://bistro/img3</text>
+      <text x="34" y="220" class="dp-dim">aliases bind extra keys</text>
+      <text x="34" y="240" class="dp-dim">to an existing id</text>
+      <text x="34" y="272" class="dp-mono">next_id: 42</text>
+      <text x="34" y="300" class="dp-dim">base_dir: the gamedir;</text>
+      <text x="34" y="320" class="dp-dim">relative paths join it</text>
+      <text x="34" y="348" class="dp-dim">fallback_mesh: the cube</text>
+    </g>
+
+    {/* assets column */}
+    <g class="dp-zone--shared">
+      <rect x="355" y="40" width="270" height="330" class="dp-box dp-box--zone" />
+      <text x="369" y="64" class="dp-zonetag">assets: id → record</text>
+      <text x="369" y="92" class="dp-mono">AssetId(41)</text>
+      <text x="369" y="116" class="dp-dim">uri, aliases[]</text>
+      <text x="369" y="138" class="dp-dim">type_name "shader"</text>
+      <text x="369" y="160" class="dp-dim">size, state</text>
+      <text x="369" y="192" class="dp-mono">state</text>
+      <text x="369" y="216" class="dp-dim">Pending</text>
+      <text x="369" y="238" class="dp-dim">Loaded(Box&lt;dyn Any + Send&gt;)</text>
+      <text x="369" y="260" class="dp-dim">Failed(String)</text>
+      <text x="369" y="292" class="dp-dim">a Failed record is evicted</text>
+      <text x="369" y="312" class="dp-dim">by the next load of its URI,</text>
+      <text x="369" y="332" class="dp-dim">so failed loads retry</text>
+    </g>
+
+    {/* loaders column */}
+    <g class="dp-zone--client">
+      <rect x="710" y="40" width="230" height="330" class="dp-box dp-box--zone" />
+      <text x="724" y="64" class="dp-zonetag">loaders</text>
+      <text x="724" y="92" class="dp-mono">file</text>
+      <text x="820" y="92" class="dp-dim">obj fbx png ogg</text>
+      <text x="724" y="116" class="dp-mono">shader</text>
+      <text x="820" y="116" class="dp-dim">wgsl</text>
+      <text x="724" y="140" class="dp-mono">internal</text>
+      <text x="724" y="164" class="dp-mono">wad</text>
+      <text x="724" y="188" class="dp-mono">texgen</text>
+      <text x="724" y="212" class="dp-mono">gltf, item, …</text>
+      <text x="724" y="236" class="dp-dim">game loaders via</text>
+      <text x="724" y="256" class="dp-dim">v1:resources:register</text>
+      <text x="724" y="288" class="dp-dim">extensions register an</text>
+      <text x="724" y="308" class="dp-dim">ext → loader map used</text>
+      <text x="724" y="328" class="dp-dim">after scheme matching</text>
+    </g>
+
+    {/* arrows: keys -> assets -> loaders */}
+    <path class="dp-arrow--data" d="M 278 200 H 347" />
+    <path class="dp-arrow--control" d="M 633 200 H 702" />
+    <text x="284" y="192" class="dp-dim">lookup</text>
+    <text x="634" y="192" class="dp-dim">pick</text>
+  </svg>
+</Fig>
+
+A few properties fall out of this shape:
+
+- **Identities are stable.** `AssetId` values are handed out once and survive aliasing; `evict(uri)` is the only way a URI forgets its record.
+- **Types are checked at unwrap, not at load.** The record stores a type tag string for the inspector; the actual payload is `Box<dyn Any>`. `handle.try_get::<T>()` returns `None` on a type mismatch, `unwrap()` panics.
+- **Loads are synchronous.** There is no background queue inside `ResourceManager`; long decodes block the calling thread. The glTF loader builds its own staged scheduler on top instead (see [Meshes](./meshes.mdx)).
+- **Failed loads retry.** A `Failed` state removes itself from the key map, so the next `load` of the same URI runs the loader again. A `Loaded` one is returned as-is.
+
+## Loader selection
+
+`parse_uri` splits `scheme://path?query#fragment` (a bare path counts as `file://`; the fragment merges into the query). With that, `resolve_loader_id` walks a fixed order:
+
+1. An explicit loader id from `LoadOpts` (`"bsp"`, `"file"`, …).
+2. A non-`file` scheme that matches a registered loader id — `wad://`, `texgen://`, `internal://`, `gltf://`, game schemes. This wins over extension rules, so `internal://…wgsl` never falls into the gamedir shader loader.
+3. Extension special cases: `.bsp` → a game-registered `bsp` loader, `.wgsl` → `shader`, `.mdl` → a game-registered `studio` loader (all only when registered).
+4. A query of the shape `kind:…` selects the loader named `kind` — this is how BSP sub-model URIs like `#mesh:world` reach the right loader.
+5. The extension map filled at registration time (`"obj" → file`, `"ktx2"` if a game registers one, …).
+6. The scheme itself as loader id — `file://` paths end at the `file` loader.
+
+Extension matching is case-insensitive. A URI with no scheme, no known extension and no query kind resolves to a loader named after the scheme (`file` for bare paths), which usually fails with `no loader for resolved id` unless a game registered one under that name.
+
+## Built-in loaders
+
+`register_default_loaders` installs these on every `ResourceManager` (the host does it for the main thread and the sim thread):
+
+| Loader | Triggered by | Produces |
+|--------|--------------|----------|
+| `file` | `file://…` with extension `obj`, `fbx`, `png`, `jpg`, `jpeg`, `ogg`, `wav` | `Mesh` (OBJ/FBX, with the query transform applied), `RgbaImage` (images), `AudioClip` (raw encoded bytes) |
+| `shader` | `.wgsl` extension or the `shader` scheme | `ShaderSource` (raw WGSL text; compile happens later in the renderer) |
+| `internal` | `internal://…` | `ShaderSource` from files embedded in the engine binary |
+| `wad` | `wad://file.wad/texname` | `RgbaImage` — GoldSrc WAD3 (and embedded BSP miptex) texture |
+| `texgen` | `texgen://white`, `black`, `normal`, `orm` | `RgbaImage` solid procedural presets |
+
+Details worth knowing per loader:
+
+- **OBJ** (`loaders/obj.rs`): parses `v`/`vn`/`vt`/`f` only. Faces are fan-triangulated, negative indices work, missing normals become `[0,0,1]` and missing UVs `[0,0]`. Materials, groups and smoothing are ignored; helper functions extract the first `map_Kd` from the MTL for prefab albedo lookup. See [Meshes](./meshes.mdx) for the vertex format and the query transform.
+- **FBX** (`loaders/fbx.rs`): a minimal binary FBX reader for static geometry.
+- **WAD**: the URI needs the texture name — `wad://game.wad/concrete`; loading "the whole archive" is an explicit error.
+- **Shader vs file**: `file://shaders/x.wgsl` resolves to the `shader` loader through the `.wgsl` special case, not the `file` loader. Both return `ShaderSource`; only the file root differs.
+- **Audio**: `.ogg`/`.wav` come back as raw bytes in an `AudioClip`; decoding happens in the audio backend. See [Audio](../audio/audio.mdx).
+
+<Aside type="caution">
+A `fallback_mesh` hook exists (`set_fallback_mesh`): when it is set and a mesh load fails, the caller gets the fallback instead of an error. Nothing in the engine sets it today, so mesh load failures surface as failed handles — check `try_get()` instead of assuming geometry arrived.
+</Aside>
+
+## Custom loaders through `v1:resources:register`
+
+A game library registers a loader with an id, a comma-separated extension list, a type tag and a C callback pair (`load`, `drop_fn`). The host wraps them in a `CallbackLoader`; the load callback receives the URI path and query as `(ptr, len)` pairs and returns an owned pointer. What happens to that pointer afterwards depends on the type tag — the host drops it through your `drop_fn` for opaque payloads, or takes it apart natively for the known tags.
+
+```rust
+// ohmyblock, crates/client/src/features/items/mesh_loader.rs
+extern "C" fn item_mesh_load(
+    _user: *mut c_void, path_ptr: *const u8, path_len: usize,
+    query_ptr: *const u8, query_len: usize,
+) -> *mut c_void {
+    let mesh = build_item_uri_mesh(&path, &query);
+    pack_dynamic_load("mesh", Box::into_raw(Box::new(mesh)) as *mut c_void, drop_mesh_box)
+}
+
+api.resources.register_loader(
+    "item",             // loader id = URI scheme
+    "",                 // extensions: none — protocol-only
+    "dynamic",          // payload carries its own type tag
+    std::ptr::null_mut(),
+    item_mesh_load,
+    drop_dynamic,
+);
+```
+
+The type tag decides how the host unpacks the returned pointer:
+
+| Type tag | Unpacking |
+|----------|-----------|
+| `dynamic` | The payload is a `DynamicLoad` header with its own tag; the host re-unpacks it as `mesh`, `rgba-image` or `texture-image`. |
+| `mesh` | The pointer is a boxed `Mesh`; becomes the asset payload. |
+| `rgba-image` | The pointer is a boxed `RgbaImage`. |
+| anything else | The pointer is kept as an opaque `ExternAsset`, freed via `drop_fn`; the tag is the inspector's type name. |
+
+The engine itself uses the same mechanism: the glTF loader registers a `gltf` scheme whose payloads carry `texture-image` — decoded RGBA8 or already-compressed KTX2 blocks. Real game examples in ohmyblock's client: `item://ohmyblock:dirt` (procedural item meshes with atlas UVs baked into vertices) and `ohmyblock://blocks_atlas` (a texture atlas baked in memory and published under a virtual URI).
+
+<Aside type="note">
+Loaders registered through `v1:resources:register` land on the main-thread host. The simulation thread keeps its own `ResourceManager` with only the built-in loaders, so a game format readable on the client needs an explicit copy path if the server also wants it.
+</Aside>
+
+## Caching, aliases and reload
+
+- **Cache key is the URI string.** Two spellings of the same file are two entries; normalize before loading if that matters to you. `LoadOpts::alias` (or `bind_alias`) attaches extra keys to an existing id — the host uses it when a component references an asset by a logical name.
+- **`register_loaded(uri, value, type_name)`** inserts an already-built object under a URI without running a loader — how parsed materials and published glTF textures enter the same cache.
+- **`evict(uri)`** drops the record and its aliases; the next load re-reads from disk. There is no file watcher anywhere in the pipeline: shader and material hot reload is explicit (`v1:renderer:reload_shaders`, console `reload_shaders`), and it re-reads through this cache — see [Materials](../materials/materials.mdx).
+- **`list_assets()`** returns every record (uri, aliases, type name, size, state) for the inspector's asset view.
+
+## Where it lives in the source
+
+- `../../../crates/engine-resource/src/lib.rs` — `ResourceManager`, URI parsing, loader resolution.
+- `../../../crates/engine-resource/src/loaders/` — the built-in loaders.
+- `../../../crates/engine-host/engine_api/resources.rs` and `../../../crates/engine-host/engine_api/callback_loader.rs` — the FFI glue for game loaders.
+- `../../../crates/engine-gltf/src/textures.rs` — the `gltf://` loader as a worked example.
+
+## Related
+
+- [The gamedir](./gamedir.mdx) — where relative paths resolve to.
+- [Meshes](./meshes.mdx) — the mesh loaders and the packed upload path.
+- [Materials](../materials/materials.mdx) — what happens to a material asset after `load`.
+- [MethodDB](../gamelib/methoddb.mdx) — how `v1:*` names resolve from a game library.

@@ -1,0 +1,216 @@
+---
+tableOfContents: false
+---
+
+import { Aside, LinkCard } from '@astrojs/starlight/components';
+import { Pipeline, Walkthrough } from '@/components/fig';
+
+# The frame on the GPU
+
+This page walks one rendered frame from the last simulation tick to the pixels on screen:
+extract, snapshot preparation, the forward render graph, and the optional submit thread.
+Read it before profiling a frame or adding a pass — it tells you which stage a cost
+belongs to and which pass list you are extending.
+
+<Pipeline
+  label="RENDER FRAME"
+  caption="Every frame walks these stages in order; encode covers one command encoder."
+  stages={[
+    { id: 'extract', label: 'Extract', hint: 'Client ECS becomes a flat RenderScene; scene slots are diffed in place.', zone: 'client' },
+    { id: 'prepare', label: 'Prepare', hint: 'RmlUi layout and per-camera RenderSnapshots (view, frustum, layers).', zone: 'client' },
+    { id: 'encode', label: 'Encode', hint: 'One command encoder records the forward pass list per camera, then the post phase.', zone: 'gpu' },
+    { id: 'submit', label: 'Submit', hint: 'queue.submit — on the main thread, or on deerpunk-submit with cl_render_thread 1.', zone: 'gpu' },
+    { id: 'present', label: 'Present', hint: 'Swapchain present, always on the main thread.', zone: 'gpu' },
+  ]}
+/>
+
+## The host loop
+
+The host frame has a sim half and a render half. The game frame callback (gamelib UI
+build, `v1:scene:*` calls your game made during its tick) lands first; the render half
+then runs, in `Host::render_frame`:
+
+1. With `cl_render_thread 1`, `pipelined_submit_wait` drains the previous frame's
+   deferred submit. With `cl_render_thread 0` the previous frame was already submitted
+   synchronously, so this is a no-op.
+2. `ClientEngine::extract_scene_view` runs extract (below).
+3. `ClientEngine::tick_inner` runs prepare, then encode, then hands the finished
+   command buffer to submit and present.
+
+The wait happens *after* the game frame and before extract: console, networking and the
+sim keep running while the submit thread works, so encode never starts on a GPU that is
+still consuming the previous frame.
+
+## Extract: the world becomes a RenderScene
+
+Extract is client work in `crates/engine-client/render_extractor.rs`. It runs prepared
+Flecs queries — never ad-hoc ones — and produces `RenderScene`: cameras, the bone
+palettes of the frame's skinned slots, point lights, and the procedural sky.
+
+- `sync_world_transforms` folds the `TransformComponent` + `(ChildOf)` hierarchy into
+  `WorldTransformComponent` first. This is not render-specific; extract only reads the
+  resulting world poses.
+- `SceneSync` (crates/engine-client/scene_sync.rs) diffs `Mesh3D`, `SkinnedMesh3D` and
+  terrain-splat entities against the persistent scene and rewrites only the rows whose
+  transform, mesh, material, or hidden flag changed. A frame where nothing moved writes
+  no scene bytes.
+- After the diff, the client fills the bone palettes of the live skinned slots
+  (`fill_bone_palettes`) and the procedural sky — the genuinely per-frame part of
+  animation.
+- Voxel chunk streams skip extract entirely. The gamelib keeps its slots alive through
+  the `v1:scene:*` namespace and touches them only on remesh or visibility change.
+
+Uploading new mesh bytes (`mesh_retain`), resolving materials and staging textures also
+happen here; they are accounted in `SceneExtractGpuStats`, not in the frame graph.
+
+<Aside type="note">
+`MeshDrawHidden` is a visibility marker, not a removal: the entity keeps its scene slot
+and the slot row only gains the hidden flag, which the GPU cull drops. Toggling
+visibility never reallocates a slot.
+</Aside>
+
+## Prepare: snapshots per camera
+
+Prepare is the CPU tail of the client frame (`ClientEngine::tick_inner`):
+
+| Step | Work | Profile counter |
+|------|------|-----------------|
+| UI | RmlUi layout produces an optional `UiFrame` for the renderer | `prep_ui_ms` |
+| Snapshots | `RenderScene::build_snapshots_into` packs one `CameraRenderSnapshot` per camera: view/proj, layer mask, depth load semantics, pass mask | `prep_snapshot_ms` |
+| Audio | Listener pose from the lowest-order surface camera | `prep_audio_ms` |
+
+The old CPU frustum cull is gone — `prep_cull_ms` measures snapshot assembly, not
+triangle rejection. Visibility is the GPU cull's job (see [Culling](/guide/rendering/culling/)).
+
+Each camera carries a `pass_mask` (`cam_pass::SKY`, `SPRITES_3D`, `MESH`, `DEBUG`), so
+an overlay camera can draw meshes without sky or debug lines. The first camera in the
+list is the *primary*: it owns the depth pyramid that occlusion culling uses.
+
+## Encode: the forward pass list
+
+`Renderer::encode_compose` creates **one command encoder** for the whole frame and runs
+the typed pass list `render_graph::FORWARD_PASSES` in declaration order. This is a fixed
+list, not a DAG scheduler: there is no resource plumbing, and every pass reads frame
+state through `FrameCtx`. The list runs twice — once per camera (`Phase::Camera`, gated
+by that camera's `pass_mask`), then once per render target (`Phase::Post`) for HUD and
+tonemap.
+
+<Walkthrough
+  label="FORWARD GRAPH"
+  caption="Top row runs per camera; the post phase runs once per render target."
+  steps={[
+    { title: 'Upload prep', body: 'upload_prep resolves new slots\' meshes, uploads dirty scene rows, rebuilds bind groups after a buffer grew, flushes the material SSBO, and builds the frame\'s draw plan.', focus: ['g-upload'] },
+    { title: 'HDR setup', body: 'sky writes procedural sky and clouds into the HDR target; clear_hdr covers cameras without a sky; sprites_3d draws billboard, map and font quads.', focus: ['g-hdr'] },
+    { title: 'Order and cull', body: 'transparent_sort assigns back-to-front command positions to the transparent stream; cull_compute fills the camera\'s indirect command arena, frustum-only.', focus: ['g-cull'] },
+    { title: 'Occlusion, same frame', body: 'depth_prepass renders the opaque stream depth-only; hiz_build downsamples that depth into a max pyramid; cull_occlusion rewrites the primary camera\'s opaque commands with the verdict — all before the mesh pass opens.', focus: ['g-occ'] },
+    { title: 'Scene draws', body: 'mesh issues one multi_draw_indexed_indirect per batch group over the arena; particles draws GPU billboards; debug draws line primitives.', focus: ['g-draw'] },
+    { title: 'Tone and present', body: 'hud draws 2D HUD instances in HDR; tonemap_ui applies exposure, god rays and FXAA; post_fx runs the gamedir LDR chain, records the screenshot capture, then composites RmlUi on top.', focus: ['g-post'] },
+  ]}
+>
+  <svg class="dp-svg" viewBox="0 0 960 400" role="img" aria-label="The forward render graph: five per-camera passes and a three-pass post phase">
+    <g class="dp-zone--gpu">
+      <text class="dp-label" x="20" y="24">PHASE::CAMERA — PER CAMERA, GATED BY pass_mask</text>
+
+      <rect id="g-upload" class="dp-box dp-box--zone" x="20" y="40" width="150" height="86" />
+      <text class="dp-mono" x="95" y="62" text-anchor="middle">upload_prep</text>
+      <text class="dp-dim" x="95" y="82" text-anchor="middle">resolve slots,</text>
+      <text class="dp-dim" x="95" y="96" text-anchor="middle">dirty rows, plan</text>
+
+      <rect id="g-hdr" class="dp-box dp-box--zone" x="200" y="40" width="170" height="86" />
+      <text class="dp-mono" x="285" y="62" text-anchor="middle">sky · clear_hdr</text>
+      <text class="dp-mono" x="285" y="78" text-anchor="middle">sprites_3d</text>
+      <text class="dp-dim" x="285" y="98" text-anchor="middle">HDR Rgba16Float</text>
+
+      <rect id="g-cull" class="dp-box dp-box--zone" x="400" y="40" width="170" height="86" />
+      <text class="dp-mono" x="485" y="62" text-anchor="middle">transparent_sort</text>
+      <text class="dp-mono" x="485" y="78" text-anchor="middle">cull_compute</text>
+      <text class="dp-dim" x="485" y="98" text-anchor="middle">fill command arena</text>
+
+      <rect id="g-occ" class="dp-box dp-box--zone" x="600" y="40" width="170" height="86" />
+      <text class="dp-mono" x="685" y="58" text-anchor="middle">depth_prepass</text>
+      <text class="dp-mono" x="685" y="74" text-anchor="middle">hiz_build</text>
+      <text class="dp-mono" x="685" y="90" text-anchor="middle">cull_occlusion</text>
+      <text class="dp-dim" x="685" y="112" text-anchor="middle">primary camera only</text>
+
+      <rect id="g-draw" class="dp-box dp-box--zone dp-box--hot" x="800" y="40" width="140" height="86" />
+      <text class="dp-mono" x="870" y="62" text-anchor="middle">mesh</text>
+      <text class="dp-mono" x="870" y="78" text-anchor="middle">particles · debug</text>
+      <text class="dp-dim" x="870" y="98" text-anchor="middle">hot path</text>
+
+      <path class="dp-arrow dp-arrow--data" d="M170 83 H 196" />
+      <path class="dp-arrow dp-arrow--data" d="M370 83 H 396" />
+      <path class="dp-arrow dp-arrow--data" d="M570 83 H 596" />
+      <path class="dp-arrow dp-arrow--data" d="M770 83 H 796" />
+
+      <text class="dp-label" x="20" y="196">PHASE::POST — ONCE PER RENDER TARGET</text>
+
+      <rect id="g-post" class="dp-box dp-box--zone" x="20" y="212" width="560" height="86" />
+      <text class="dp-mono" x="150" y="240" text-anchor="middle">hud (HDR)</text>
+      <text class="dp-mono" x="330" y="240" text-anchor="middle">tonemap_ui</text>
+      <text class="dp-mono" x="490" y="240" text-anchor="middle">post_fx</text>
+      <text class="dp-dim" x="150" y="262" text-anchor="middle">2D instances</text>
+      <text class="dp-dim" x="330" y="262" text-anchor="middle">exposure · godrays · FXAA</text>
+      <text class="dp-dim" x="490" y="262" text-anchor="middle">chain → capture → UI</text>
+
+      <path class="dp-arrow dp-arrow--data" d="M870 126 V 176 H 300 V 208" />
+      <text class="dp-dim" x="640" y="168">HDR color</text>
+      <path class="dp-arrow dp-arrow--control" d="M240 255 H 274" />
+      <path class="dp-arrow dp-arrow--control" d="M420 255 H 454" />
+
+      <text class="dp-dim" x="20" y="340">After the graph, the same encoder records the gamelib UI, the host UI (console),</text>
+      <text class="dp-dim" x="20" y="358">the luminance readback, the deferred screenshot copy and the swapchain present.</text>
+    </g>
+  </svg>
+</Walkthrough>
+
+Details worth knowing that the figure does not show:
+
+- **Skips are cheap.** A pass whose inputs are missing (no sky, empty opaque run, no
+  transparent geos, overlay camera without the DEBUG bit) logs `skip` in the
+  `r_speeds 2` graph block instead of a time.
+- **Particles render once.** `pass_particles` returns on non-primary cameras; the frame
+  packed at extract time is drawn by the primary camera only.
+- **Targets live outside the graph.** HDR color and the surface come from `FrameCtx`;
+  depth comes from a ring of two textures per depth target, so the HiZ build samples
+  the slot the prepass just wrote while the next frame's prepass writes the other.
+
+## HDR in, LDR out
+
+Mesh, sky, sprite and HUD passes all render into one linear **HDR** target
+(`Rgba16Float`). `tonemap_ui` applies exposure (`r_exposure`, `-1` = auto), the tonemap
+curve (`r_tonemap`: passthrough, ACES, Reinhard, Hable), god rays and FXAA, and writes
+either the swapchain or — when a `post_fx` chain is loaded — the linear LDR intermediate
+the chain ping-pongs through. The swapchain format encodes the gamma; scene math stays
+linear end to end. The lighting page covers this chain in detail:
+[Light, tonemap and post FX](/guide/rendering/lighting-and-post/).
+
+## The optional render thread
+
+`cl_render_thread 1` moves `queue.submit` off the main thread onto a worker named
+`deerpunk-submit` (`crates/engine-client/render_thread.rs`). Encode still happens on
+main; at the end of the frame the finished command buffer plus the acquired surface
+texture are parked, and `pipelined_submit_kick` hands them to the thread. At the top of
+the next frame `pipelined_submit_wait` collects the result and runs `present` — on the
+main thread, because presenting takes the window-server lock that `SDL_PollEvent` also
+needs. Minimized or occluded windows drop the drawable instead of presenting.
+
+<Aside type="note">
+The help text of `cl_render_thread` says "async submit/present". In the code only `queue.submit`
+moves to the worker: `PipelinedSubmit::wait_and_complete` calls `renderer.present_surface` on the
+main thread after the wait.
+</Aside>
+
+## Where it lives in the source
+
+- Pass list and dispatch: [render_graph.rs](../../../crates/engine-renderer/src/render_graph.rs), [frame/executor.rs](../../../crates/engine-renderer/src/renderer/frame/executor.rs), [frame/scope.rs](../../../crates/engine-renderer/src/renderer/frame/scope.rs)
+- Encode and submit tail: [renderer/mod.rs](../../../crates/engine-renderer/src/renderer/mod.rs) (`encode_compose`, `finish_surface_encoder`)
+- Extract and prepare: [render_extractor.rs](../../../crates/engine-client/render_extractor.rs), [client_engine.rs](../../../crates/engine-client/client_engine.rs), [snapshot.rs](../../../crates/engine-renderer/src/snapshot.rs)
+- Submit thread: [render_thread.rs](../../../crates/engine-client/render_thread.rs)
+
+## Related pages
+
+- [The GPU scene](/guide/rendering/gpu-scene/) — what `upload_prep` resolves and uploads.
+- [Culling](/guide/rendering/culling/) — the cull, prepass and HiZ passes in the middle of the graph.
+- [Draw submission](/guide/rendering/draw-submission/) — what the mesh pass issues per group.
+- [Light, tonemap and post FX](/guide/rendering/lighting-and-post/) — the tail of the graph.
+- Full counter and cvar reference: <LinkCard title="Renderer" description="The engine author's dense reference for every pass, counter and cvar." href="/renderer/" />

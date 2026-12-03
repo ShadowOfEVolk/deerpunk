@@ -1,0 +1,217 @@
+---
+tableOfContents: false
+---
+
+import { Aside, LinkCard } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# The GPU scene
+
+Everything the mesh pass draws — statics, skinned meshes, terrain splats — lives in one
+persistent `GpuScene` of slots, not in per-frame draw lists. This page explains the slot
+model, the two storage buffers behind it, and what a game must do to keep its geometry
+drawn: keep the slot alive and remesh it when its content changes.
+
+<Fig label="GPU SCENE" caption="Writers touch the CPU mirror; only dirty rows reach the GPU; the cull turns geos into indirect commands.">
+  <svg class="dp-svg" viewBox="0 0 960 430" role="img" aria-label="Scene slots flow from ECS and the gamelib through the GpuScene mirror into scene_meta, scene_geo, the cull arena and batch groups">
+    <g class="dp-zone--client">
+      <rect class="dp-box" x="20" y="46" width="220" height="110" />
+      <text class="dp-label" x="30" y="34">CLIENT ECS</text>
+      <text class="dp-mono" x="30" y="70">Mesh3D</text>
+      <text class="dp-mono" x="30" y="88">SkinnedMesh3D</text>
+      <text class="dp-mono" x="30" y="106">TerrainSplatMaterial</text>
+      <text class="dp-dim" x="30" y="132">SceneSync diffs per entity,</text>
+      <text class="dp-dim" x="30" y="148">hidden keeps its slot</text>
+
+      <rect class="dp-box" x="20" y="270" width="220" height="96" />
+      <text class="dp-label" x="30" y="258">GAMELIB</text>
+      <text class="dp-mono" x="30" y="294">v1:scene:insert</text>
+      <text class="dp-mono" x="30" y="312">update_aux · update_material</text>
+      <text class="dp-mono" x="30" y="330">set_hidden · remove · epoch</text>
+      <text class="dp-dim" x="30" y="352">voxel chunks, bulk geometry</text>
+    </g>
+
+    <g class="dp-zone--shared">
+      <rect class="dp-box" x="300" y="120" width="210" height="190" />
+      <text class="dp-label" x="310" y="108">CPU MIRROR — GPU SCENE</text>
+      <text class="dp-mono" x="310" y="150">slots: SceneMetaGpu rows</text>
+      <text class="dp-mono" x="310" y="168">geos: SceneGeoGpu ranges</text>
+      <text class="dp-dim" x="310" y="196">stable slot ids, free list</text>
+      <text class="dp-dim" x="310" y="214">epoch bumps on any change</text>
+      <text class="dp-dim" x="310" y="240">DirtyRanges: touching rows</text>
+      <text class="dp-dim" x="310" y="256">coalesce into one upload</text>
+    </g>
+
+    <path class="dp-arrow dp-arrow--data" d="M240 120 V 190 H 296" />
+    <text class="dp-dim" x="246" y="160">upsert / rewrite row</text>
+    <path class="dp-arrow dp-arrow--data" d="M240 318 H 262 V 250 H 296" />
+    <text class="dp-dim" x="246" y="330">SceneSubmit, no copies</text>
+
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="570" y="60" width="180" height="88" />
+      <text class="dp-label" x="580" y="48">scene_meta SSBO</text>
+      <text class="dp-dim" x="580" y="86">128 B / slot: model, bounds,</text>
+      <text class="dp-dim" x="580" y="102">material, layer, flags</text>
+      <text class="dp-dim" x="580" y="126">mesh_uniform_slots[slot]</text>
+
+      <rect class="dp-box dp-box--zone" x="570" y="180" width="180" height="88" />
+      <text class="dp-label" x="580" y="168">scene_geo SSBO</text>
+      <text class="dp-dim" x="580" y="206">32 B / face bin: index range,</text>
+      <text class="dp-dim" x="580" y="222">buffer, batch_key, face, slot</text>
+      <text class="dp-dim" x="580" y="246">first_instance = slot</text>
+
+      <rect class="dp-box dp-box--zone" x="810" y="60" width="130" height="88" />
+      <text class="dp-label" x="820" y="48">cull dispatch</text>
+      <text class="dp-dim" x="820" y="86">reads both arrays,</text>
+      <text class="dp-dim" x="820" y="102">writes the arena</text>
+
+      <rect class="dp-box dp-box--zone dp-box--hot" x="810" y="180" width="130" height="88" />
+      <text class="dp-label" x="820" y="168">batch groups</text>
+      <text class="dp-dim" x="820" y="206">one multi_draw</text>
+      <text class="dp-dim" x="820" y="222">per (stream, shader,</text>
+      <text class="dp-dim" x="820" y="238">buffer, family)</text>
+
+      <path class="dp-arrow dp-arrow--data" d="M510 170 V 104 H 566" />
+      <path class="dp-arrow dp-arrow--data" d="M510 260 V 224 H 566" />
+      <text class="dp-dim" x="516" y="150">sync_gpu: dirty rows only</text>
+      <path class="dp-arrow dp-arrow--data" d="M750 104 H 806" />
+      <path class="dp-arrow dp-arrow--data" d="M750 224 H 806" />
+    </g>
+
+    <text class="dp-dim" x="300" y="392">Slots live as long as their object. A frame where nothing moved uploads nothing,</text>
+    <text class="dp-dim" x="300" y="410">and map change bumps the epoch so stale cached slot ids die.</text>
+  </svg>
+</Fig>
+
+## Slots: the unit of scene data
+
+One slot is one scene object. Its identity is a `u32` (`SceneSlot`) that is simultaneously:
+
+- the row index of its `SceneMetaGpu` in the `scene_meta` storage buffer, which mesh
+  shaders read as `mesh_uniform_slots[slot]`, and
+- the `first_instance` of every indirect command that draws it — a draw knows its slot
+  without an extra indirection.
+
+Ids are stable with a free list: a removed id is handed out again, other ids never move.
+`insert` returns the id and the submitter keeps it; `v1:scene:epoch` reports an epoch
+counter that bumps on every structural change, so a game that caches slot ids drops the
+cache when the epoch moves (map change).
+
+The meta row (128 bytes, mirrored by `internal://shaders/inc/mesh_uniform_slot.wgsl`)
+carries the world matrix, the world AABB the cull tests, the material row plus submitter
+data (`material_data.x` / `.y`), the render-layer mask, and the flag bits:
+
+| Flag | Meaning |
+|------|---------|
+| `SCENE_FLAG_HIDDEN` | Not drawn; the row stays, the GPU cull drops it |
+| `SCENE_FLAG_TRANSPARENT` | Draws in the transparent stream (depth write off) |
+| `SCENE_FLAG_SKINNED` | Skinned layout; `aux` holds the bone palette handle |
+
+## Geos: what a slot actually draws
+
+A slot draws through one or more **geos** — entries in the `scene_geo` buffer, one per
+index range (face bin) of its mesh. A geo is 32 bytes: pool-absolute index range, the
+GPU slab (`buffer_id`), the shader it batches under (`batch_key`), a cardinal face
+`0..6`, the owning slot, and the command index the plan assigned most recently. A
+gamelib submit carries up to 64 bins (`SCENE_SUBMIT_MAX_BINS`); a voxel chunk typically
+partitions into six, one per cardinal face, which is what lets the cull drop whole
+chunk faces (see [Culling](/guide/rendering/culling/)).
+
+Geos start **unresolved**: the slot references a registry mesh by `MeshHandle`, and the
+renderer fills the GPU ranges on the first `upload_prep` where that mesh is resident.
+If the mesh is re-uploaded into a different slab region (`gpu_revision` moved), the
+geos re-resolve automatically.
+
+## Who writes slots, and when
+
+| Source | Path | Cadence |
+|--------|------|---------|
+| ECS entities | `SceneSync` diff → upsert or in-place row rewrite | only when a watched value changed |
+| Gamelib bulk geometry | `v1:scene:insert` with a `SceneSubmit` record | once per remesh |
+| Gamelib tweaks | `v1:scene:update_aux` / `update_material` / `set_hidden` / `remove` | on change |
+| Map change | `v1:scene:epoch` observes the bumped epoch | on load |
+
+`v1:scene:*` passes `repr(C)` records (`crates/engine-common/scene_submit.rs`) through
+the MethodDB host by pointer — no serialization. The engine keeps a slot until `remove`
+or until the entity it was submitted with is destroyed (a per-frame sweep).
+
+Changing a slot's material to a different shader re-keys its geos into the new shader's
+batch group and bumps the epoch; changing only the material row does not.
+
+## Upload: dirty ranges only
+
+`GpuScene` keeps a CPU mirror of both arrays and records every edit in `DirtyRanges` —
+sorted, disjoint, touching ranges coalesced. Once per frame, `sync_gpu` writes exactly
+those spans; a frame where nothing moved writes nothing. When a buffer must grow, both
+arrays are recreated at the next power of two, the whole mirror re-uploads, and the
+scene's generation bumps so bind groups rebuild.
+
+Per-frame data that is genuinely per-frame stays out of the slots: bone palettes upload
+every frame through the bone pool, particles through the particle arena.
+
+## Bone buffers (skinned slots)
+
+A skinned slot stores its **bone palette handle** in `meta.aux`; one bind family exists
+per palette. The matrices themselves are per-frame data:
+
+- The gamelib allocates a palette with `v1:bone_buffer:alloc` (up to 128 bones),
+  writes matrices with `v1:bone_buffer:write`, and frees with `v1:bone_buffer:free`.
+- Each frame, the client's `fill_bone_palettes` collects the live palettes into the
+  extract scene, and `prepare_mesh_frame` uploads them; the mesh pass binds a palette's
+  block as group 0 binding 1 (`array<mat4x4<f32>, 128>`).
+
+The slot rows are persistent; only the matrices are per-frame. That split is why an
+animated character costs one small upload plus its palette bind, not a scene rebuild.
+
+## Mesh upload paths and allocator tags
+
+Slots reference meshes; meshes reach the GPU through the pool and allocators
+(`crates/engine-renderer/src/mesh_allocator.rs`, `mesh_gpu_pool.rs`):
+
+- **Slab allocator (id 0, default).** Append-only sub-allocator over large shared
+  vertex/index buffers, one slab per vertex stride. `free` is a no-op — for long-lived
+  geometry.
+- **Game allocators.** `v1:mesh:register_allocator` installs a `MeshAllocatorVTable`
+  (`alloc`, `free`, `add_buffer`) and returns an id; meshes created with
+  `v1:mesh:create_packed(..., allocator_id)` are tagged with it, so streaming voxel
+  chunks get real `free` and slab reuse (`update_packed` keeps the mesh's tag).
+- **Upload happens on first draw**, not at create: `upload_prep` resolves each
+  unresolved slot via `mesh_for_draw`, which uploads the mesh into the tagged
+  allocator's slab. `v1:mesh:mark_dirty` / `update_packed` bump `gpu_revision`, and the
+  next extract re-uploads and re-resolves.
+
+<Aside type="note">
+`v1:mesh:create` and `create_with` (unpacked float arrays) are retired: they report
+failure. The packed path is the only mesh upload.
+</Aside>
+
+## What a game must do
+
+1. **Create meshes packed** — `v1:mesh:create_packed` with vertex bytes matching the
+   shader's `#@vertex` layout, plus a caller-supplied AABB.
+2. **Insert slots once** — `v1:scene:insert` with entity, mesh, material, world bounds
+   and face bins; keep the returned slot id.
+3. **Keep the slot alive** — the engine drops it when the entity dies; a self-managed
+   submitter calls `v1:scene:remove`.
+4. **Update in place** — `update_aux`, `update_material`, `set_hidden` never reallocate
+   the slot. There is no `v1:scene:update_transform`: a gamelib slot's transform is
+   fixed at insert (chunk geometry is world-anchored), so moving one means remove plus
+   a fresh `insert`; remeshing replaces the mesh the slot points at and lets the
+   renderer re-resolve the geos.
+5. **Watch the epoch** — if you cache slot ids across map loads, invalidate the cache
+   when `v1:scene:epoch` changes.
+
+## Where it lives in the source
+
+- Storage and dirty tracking: [gpu_scene.rs](../../../crates/engine-renderer/src/gpu_scene.rs)
+- ECS diff: [scene_sync.rs](../../../crates/engine-client/scene_sync.rs)
+- `v1:scene:*` and `v1:mesh:*` FFI: [engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs), [scene_submit.rs](../../../crates/engine-common/scene_submit.rs)
+- Upload prep: [prep.rs](../../../crates/engine-renderer/src/renderer/features/prep.rs)
+- Bone pool: [bone_buffer_pool.rs](../../../crates/engine-client/bone_buffer_pool.rs), [bone_gpu.rs](../../../crates/engine-renderer/src/bone_gpu.rs)
+
+## Related pages
+
+- [Draw submission](/guide/rendering/draw-submission/) — how geos become batch groups and indirect commands.
+- [Culling](/guide/rendering/culling/) — how slots and face bins are tested per frame.
+- [Light, tonemap and post FX](/guide/rendering/lighting-and-post/) — what the per-slot material row feeds.
+- MethodDB namespaces: <LinkCard title="API" description="The v1:scene, v1:mesh and v1:bone_buffer signatures." href="/api/" />

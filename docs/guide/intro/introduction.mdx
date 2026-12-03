@@ -1,0 +1,227 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Card, CardGrid } from '@astrojs/starlight/components';
+import { Arrows, Fig } from '@/components/fig';
+
+# Introduction
+
+deerpunk is a game engine in the GoldSrc lineage: you ship one engine binary, a directory of
+game content, and your game logic compiled as two dynamic libraries that the engine loads at
+startup. The server owns the truth, the client presents it, and both halves of your game talk
+to the engine through a string-named API called MethodDB. This page explains how the runtime
+fits together, what the design buys you, and where the project honestly stands today.
+
+## Three planes, two libraries
+
+A running game is one process with three planes. The **main thread** runs the host — the
+single owner of console, cvars, the file system, resources and the inspector — together with
+the client: window, input, scene extract and the renderer. The **simulation thread** runs the
+authoritative server on a fixed tick, isolated behind channels. The **GPU** executes what the
+renderer records. None of these planes contain game rules: those live in two cdylibs that the
+host loads from the gamedir before the first frame.
+
+<Arrows />
+<Fig label="ENGINE RUNTIME" caption="One process: the host and client on the main thread, the server simulation on its own thread, the GPU — and your two game libraries attached.">
+  <svg class="dp-svg" viewBox="0 0 960 400" role="img" aria-label="The deerpunk runtime: the host and client on the main thread, the server on the simulation thread, the GPU, and the two game libraries calling the host through MethodDB.">
+    <g>
+      <text class="dp-mono" x="40" y="40">MAIN THREAD</text>
+      <text class="dp-mono" x="330" y="224">SIM THREAD</text>
+      <text class="dp-mono" x="690" y="296">GPU</text>
+    </g>
+
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="40" y="52" width="190" height="124" />
+      <text class="dp-label" x="56" y="78">Host</text>
+      <text class="dp-dim" x="56" y="100">cvars · cmd · files</text>
+      <text class="dp-dim" x="56" y="122">resources · inspector</text>
+      <text class="dp-dim" x="56" y="144">frame loop</text>
+      <text class="dp-mono" x="56" y="166">engine-host</text>
+    </g>
+
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="330" y="52" width="220" height="56" />
+      <text class="dp-label" x="344" y="76">engine-client</text>
+      <text class="dp-dim" x="344" y="96">window · input · extract</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="330" y="124" width="220" height="52" />
+      <text class="dp-label" x="344" y="148">client gamelib</text>
+      <text class="dp-dim" x="344" y="168">cdylib · frame hooks</text>
+      <text class="dp-zonetag" x="536" y="144" text-anchor="end">GAME</text>
+    </g>
+
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="680" y="52" width="220" height="56" />
+      <text class="dp-label" x="694" y="76">engine-renderer</text>
+      <text class="dp-dim" x="694" y="96">wgpu render graph</text>
+    </g>
+
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="330" y="232" width="220" height="56" />
+      <text class="dp-label" x="344" y="256">engine-server</text>
+      <text class="dp-dim" x="344" y="276">authoritative sim · fixed tick</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="330" y="304" width="220" height="52" />
+      <text class="dp-label" x="344" y="328">server gamelib</text>
+      <text class="dp-dim" x="344" y="348">cdylib · frame hooks</text>
+      <text class="dp-zonetag" x="536" y="324" text-anchor="end">GAME</text>
+    </g>
+
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="680" y="304" width="220" height="52" />
+      <text class="dp-label" x="694" y="328">GPU</text>
+      <text class="dp-dim" x="694" y="348">device queues</text>
+    </g>
+
+    <path class="dp-arrow dp-arrow--control" d="M 440 108 L 440 124" />
+    <path class="dp-arrow dp-arrow--control" d="M 440 288 L 440 304" />
+    <path class="dp-arrow dp-arrow--data" d="M 550 80 L 680 80" />
+    <text class="dp-mono" x="615" y="72" text-anchor="middle">extract</text>
+    <path class="dp-arrow dp-arrow--data" d="M 550 96 L 615 96 L 615 260 L 550 260" />
+    <text class="dp-mono" x="623" y="182" text-anchor="start">loopback</text>
+    <path class="dp-arrow dp-arrow--control" d="M 790 108 L 790 304" />
+    <text class="dp-mono" x="780" y="210" text-anchor="end">submit</text>
+    <path class="dp-arrow dp-arrow--control dp-arrow--dashed" d="M 330 150 L 230 150" />
+    <text class="dp-mono" x="280" y="142" text-anchor="middle">MethodDB</text>
+    <path class="dp-arrow dp-arrow--control dp-arrow--dashed" d="M 330 330 L 215 330 L 215 176" />
+    <text class="dp-mono" x="272" y="322" text-anchor="middle">MethodDB</text>
+  </svg>
+</Fig>
+
+The host is the only [`Host`](../../../crates/engine-host/lib.rs) instance in the process. It
+mounts the gamedir, owns the cvar and command systems, the resource manager, the mesh
+registry and the inspector, spawns the simulation thread, and runs the frame loop. The server
+engine lives on the sim thread behind a facade of `Arc`s and channels — there is no second
+host. The client owns the SDL2 window, samples input, extracts the world into flat draw lists
+each frame, and feeds the renderer; `cl_render_thread` can move submit and present off the
+main thread.
+
+Your code arrives as two cdylibs. The client library is loaded first, on the main thread; the
+server library is handed to the sim thread and initialized there. The engines call your
+exported hooks — `client_frame`, `server_frame` and friends — and your libraries call back
+into the engine only through MethodDB.
+
+## MethodDB, the contract
+
+The engine and your game never link to each other. At init the host hands each library an
+opaque context pointer and a **resolver**: a C function that turns names like
+`v1:world:spawn` into function pointers. You resolve the names once during `server_init` or
+`client_init`, cache them, and call them for the rest of the session. The client library gets
+the host's own resolver; the server library is initialized on the simulation thread and gets
+a resolver backed by that thread's facade. Names are versioned (`v1`) and scoped — a method
+declares whether the server library, the client library, or both may resolve it.
+
+In Rust you never touch the resolver by hand. Call
+[`install_engine`](../../../crates/sdk-common/runtime.rs) from the SDK crate in your init
+export and you receive an [`EngineApi`](../../../crates/engine-api/src/lib.rs): a struct of
+roughly twenty resolved namespaces (`world`, `net`, `renderer`, `ui`, `audio`, …) plus
+helpers such as `install_gamelib_logger`, which routes your `log` output into the host log
+over `v1:log:write`. The full method list lives in [api.md](../../api.md); how to organize
+game code around it in [lifecycle](../gamelib/lifecycle.mdx).
+
+## Design principles
+
+<CardGrid>
+  <Card title="Game logic lives outside the engine">
+    Your game is two cdylibs the engine loads at runtime. You rebuild your game without
+    touching the engine, and the engine without touching your game — but anything crossing
+    that boundary is a C ABI: components exchanged with the engine are `repr(C)` plain data,
+    and their layouts must match on the server and the client.
+  </Card>
+  <Card title="The server is the only authority">
+    The server decides gameplay outcomes; the client predicts, presents and accepts
+    corrections. A listen server runs both in one process, but the client half still only
+    sends user commands and renders what replication tells it — the same shape a real
+    dedicated server would have.
+  </Card>
+  <Card title="Everything is string-addressed">
+    Cvars, console commands, MethodDB methods, systems and user messages all have names.
+    You can drive, script and inspect much of the engine — and of your game — from the
+    console or a script file without recompiling anything.
+  </Card>
+  <Card title="Content is a gamedir">
+    Every content path is relative to the game directory: configs, shaders, UI, maps and the
+    libraries themselves. Shaders live with the game, not the engine, and a startup script
+    (`gamedir.rc`) replays your default cvars and binds on every launch — GoldSrc habits,
+    modern renderer.
+  </Card>
+  <Card title="Tools are first-class">
+    `--headless` hides the window and pauses the loop; the inspector speaks JSON-RPC over
+    WebSocket; `--script` runs a whole check in one process and exits. Studio and its MCP
+    server build on the same protocol, so agents and CI drive the engine the same way a
+    human does.
+  </Card>
+</CardGrid>
+
+## What exists today
+
+The workspace holds twenty-one crates: the runtime split across `engine-host`, `engine-server`,
+`engine-client` and `engine-renderer`, foundations in `engine-common` and `engine-network`,
+content plumbing in `engine-resource` and `engine-gltf`, plus the SDK crates your game links.
+Working today: the host console with cvars, binds and rc scripts; authoritative replication
+with area-of-interest filtering over UDP; the wgpu renderer with HDR lighting, HiZ occlusion
+and post processing; a staged glTF loader; JSON particle effects; Rapier-backed physics; a
+RmlUi UI with Lua data models; Kira audio by default with FMOD as an option; and the
+inspector/Studio toolchain.
+
+The rough edges, stated plainly:
+
+- There is **no project template**. `cargo deerpunk new` does not exist; you assemble a game
+  workspace by hand. [creating-a-project](./creating-a-project.mdx) walks through the pieces,
+  and [examples/showcase](../../../examples/showcase/README.md) is the smallest complete
+  reference.
+- The DLL fallback search in [`src/main.rs`](../../../src/main.rs) still probes candidate
+  paths named after `darkdemo` — an unrelated xash3d project — and a `dlls/` folder at the
+  engine root. Without explicit `--svlib` / `--cllib` flags you can end up loading a stale
+  library or a confusing "not found" path.
+- The gamedir fallback when no `--gamedir` is given points at
+  `examples/deathmatch/gamedir`, which does not exist in the tree; only `examples/showcase`
+  does.
+- [`sdk-client`](../../../crates/sdk-client) is an empty stub — a manifest and a zero-byte
+  `lib.rs`. Depend on `sdk-common` instead.
+- [`crates/README.md`](../../../crates/README.md) is out of date: its crate table misses
+  `engine-client-kira`, `engine-particles`, `engine-gltf`, `deerpunk-physics` and
+  `engine-world`, and calls `engine-world` "planned" although it is built and used.
+- There is no dedicated-server binary yet: the `dedicated-server` feature exists on
+  `engine-host`, but the executable's run loop is client-gated.
+
+<Aside>
+Treat the API as prototyping-stage. `v1` names are stable within a generation, and the
+engine bumps the generation when the ABI breaks — but between generations, methods appear
+and move as the engine grows. Pin the engine by path dependency and expect to adjust call
+sites when you pull a newer revision.
+</Aside>
+
+## Who it is for
+
+deerpunk is for Rust developers who want the GoldSrc shape — a gamedir, a console, cvars,
+server/client separation, game logic in DLLs — with a modern wgpu renderer underneath, and
+who are comfortable in Cargo workspaces. Games live in their own repositories and depend on
+the engine by path; the engine ships no game assets and makes no assumptions about your
+genre. If you need a polished editor pipeline or a guarantee-stable plugin ABI today, this is
+early for you; if you want to own your game's simulation and rendering and are happy reading
+engine source alongside the manual, it is built for exactly that.
+
+## Where it lives in the source
+
+| Piece | Where |
+| --- | --- |
+| Host: cvars, cmd, fs, inspector, DLL loading, frame loop | [crates/engine-host/lib.rs](../../../crates/engine-host/lib.rs) |
+| Sim thread and its facade | [crates/engine-host/server_thread.rs](../../../crates/engine-host/server_thread.rs) |
+| Server gamelib exports and loading | [crates/engine-server/server_dll.rs](../../../crates/engine-server/server_dll.rs) |
+| Client gamelib exports and loading | [crates/engine-client/client_dll.rs](../../../crates/engine-client/client_dll.rs) |
+| FFI init data and API version | [crates/engine-ffi/init.rs](../../../crates/engine-ffi/init.rs) |
+| MethodDB table | [crates/engine-host/engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs) |
+| Game-side facade | [crates/sdk-common](../../../crates/sdk-common/lib.rs) |
+| Binary entry: flags, gamedir/DLL resolution | [src/main.rs](../../../src/main.rs) |
+
+## Related pages
+
+- [Getting started](./getting-started.mdx) — toolchain, submodules, first build and first run.
+- [Creating a project](./creating-a-project.mdx) — the anatomy of a game workspace, the
+  gamelib exports, and the load order.
+- [Architecture](../../ARCHITECTURE.md) — crate map, startup sequence, frame loop,
+  server vs client (root document).

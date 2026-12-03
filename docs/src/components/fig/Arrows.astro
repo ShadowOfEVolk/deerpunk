@@ -1,0 +1,13 @@
+---
+/**
+ * Marker definitions for bespoke SVG arrows. `dp-arrow`, `dp-arrow--data` and
+ * `dp-arrow--control` paths reference these markers by id from any SVG on the page.
+ * Include once per page; Markdown pages that cannot import components paste the equivalent
+ * `<defs>` block instead (see docs/guide/figures.mdx).
+ */
+import Markers from './Markers.astro';
+---
+
+<svg class="dp-defs" width="0" height="0" aria-hidden="true" focusable="false">
+  <Markers />
+</svg>

@@ -1,0 +1,308 @@
+---
+tableOfContents: false
+---
+
+import { Arrows, Fig, Pipeline } from '@/components/fig';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+<Arrows />
+
+# Components and systems
+
+The gamelib puts its own data and logic into the two engine worlds: `#[game_component]`
+registers a component type, `#[game_system]` registers a Flecs system next to its handler
+function, and the SDK collects both through an inventory so a shared crate can register
+different subsets into the server and the client. This page covers every option of both
+macros, the three component roles, the layout and alignment contract for replicated types,
+and what each registration hands to the inspector.
+
+## How it works
+
+Both macros generate a plain `register(api: &EngineApi) -> ComponentId` function — the
+macro does no work at load time. Registration happens when your init code calls it, either
+directly per type or through the inventory batch helpers:
+
+<Pipeline
+  label="COMPONENT REGISTRATION"
+  caption="Everything happens once at init; the DPK1 blob is what later turns a name into a replication decision."
+  stages={[
+    { id: 'macro', label: '#[game_component]', hint: 'The macro submits a GameComponentRegistrar into the inventory and generates register().', zone: 'shared' },
+    { id: 'batch', label: 'inventory batch', hint: 'register_server_inventory_components / register_client_inventory_components pick the right subset per DLL.', zone: 'shared' },
+    { id: 'desc', label: 'component_register', hint: 'The generated register() fills a ComponentRegisterDesc: name, size, align, apply and inspect callbacks, DPK1 blob.', zone: 'shared' },
+    { id: 'world', label: 'world ECS', hint: 'Flecs registers the type by name; the layout registry stores the decoded blob next to the component id.', zone: 'server' },
+    { id: 'role', label: 'role decided', hint: 'The role on the blob lets the client allow-list the type for replicated prefab spawns.', zone: 'client' },
+  ]}
+/>
+
+A component registered on the server world and one registered on the client world connect
+only through the DPK1 metadata — two separate Flecs registries, one name-and-layout
+contract.
+
+## `#[game_component]`
+
+```rust
+use deerpunk_engine_sdk::game_component;
+
+#[game_component]                       // server world, no callbacks
+#[repr(C)]
+struct Countdown { ticks_left: u32, _tag: u8 }
+
+#[game_component(client, name = "BspWorldDebug")]
+struct BspWorldDebug { _m: u8 }
+```
+
+| Option | Effect |
+|---|---|
+| *(none)* | Register on the **server world** (`api.world`). |
+| `client` | Register on the client world (`api.client_world`). |
+| `both` | Register on both worlds; also sets the DPK1 role to `Replicated`. |
+| `name = "…"` | Override the ECS type name. Default: the struct identifier. |
+| `prefab` | Generate a CBOR prefab applier from `PrefabFromValue` and pass it as `apply_fn`. |
+| `inspect` | Generate an inspect dump from `InspectDump` plus a JSON Schema from `#[derive(JsonSchema)]`. |
+| `schema = "…"` | Inline JSON Schema string instead of the derive (used together with `inspect`). |
+| `layout = T` | Take the DPK1 layout from `T: LayoutDescribe` instead of sending none. |
+
+The generated `register` computes `size_of` / `align_of` (of the struct, or of the `layout`
+type when given) and fills a [`ComponentRegisterDesc`](../../../crates/engine-ffi/component.rs):
+
+- `prefab` fills `apply_fn` — the host calls it with the CBOR object from a `.prefab` file;
+  without it, prefab fields for the component are ignored.
+- `inspect` fills `inspect_schema_*` (schema CBOR) and `inspect_dump_fn` — the Studio
+  inspector reads them to show and edit the component's fields.
+- the DPK1 blob from `layout` fills `layout_meta_ptr/len` — see the roles below.
+
+`both` also generates a separate `register_client`, because the two worlds register
+independently.
+
+<Aside kind="caution" title="Zero-sized components are rejected">
+The host refuses `size == 0` ("Flecs cannot store zero-sized components; add a `_tag: u8`
+field") and treats a null pointer with nonzero length as invalid. Tag-like components must
+carry one dummy byte.
+</Aside>
+
+## Component roles
+
+The DPK1 layout blob carries a `ComponentRole`, stamped from the macro's world arguments:
+default or `client` → `ServerOnly` / `ClientOnly`; `both` → `Replicated`. The role decides
+which worlds instantiate the type and what replication does with it:
+
+<Fig
+  label="ROLE MATRIX"
+  caption="A role is a promise about where the type may exist; the client allow-list reads it on every replicated prefab spawn."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 210"
+    role="img"
+    aria-label="Role matrix: ServerOnly exists on the server world only and is never applied on the client; ClientOnly exists on the client world only and never replicates; Replicated exists on both worlds, spawns on the client from replicated prefabs and carries net fields."
+  >
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="24" y="32" width="200" height="48" />
+      <text class="dp-mono" x="124" y="53" text-anchor="middle">ServerOnly</text>
+      <text class="dp-dim" x="124" y="70" text-anchor="middle">default · no attr</text>
+    </g>
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="24" y="92" width="200" height="48" />
+      <text class="dp-mono" x="124" y="113" text-anchor="middle">ClientOnly</text>
+      <text class="dp-dim" x="124" y="130" text-anchor="middle">client attr</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="24" y="152" width="200" height="48" />
+      <text class="dp-mono" x="124" y="173" text-anchor="middle">Replicated</text>
+      <text class="dp-dim" x="124" y="190" text-anchor="middle">both attr</text>
+    </g>
+
+    <g class="dp-zone--shared">
+      <text class="dp-dim" x="264" y="28">server world</text>
+      <text class="dp-dim" x="392" y="28">client world</text>
+      <text class="dp-dim" x="520" y="28">client prefab spawn</text>
+      <text class="dp-dim" x="718" y="28">net fields</text>
+      <rect class="dp-box" x="264" y="40" width="112" height="32" />
+      <text class="dp-mono" x="320" y="60" text-anchor="middle">yes</text>
+      <rect class="dp-box" x="392" y="40" width="112" height="32" />
+      <text class="dp-mono" x="448" y="60" text-anchor="middle">no</text>
+      <rect class="dp-box" x="520" y="40" width="170" height="32" />
+      <text class="dp-mono" x="605" y="60" text-anchor="middle">never</text>
+      <rect class="dp-box" x="718" y="40" width="150" height="32" />
+      <text class="dp-mono" x="793" y="60" text-anchor="middle">n/a</text>
+      <rect class="dp-box" x="264" y="92" width="112" height="32" />
+      <text class="dp-mono" x="320" y="112" text-anchor="middle">no</text>
+      <rect class="dp-box" x="392" y="92" width="112" height="32" />
+      <text class="dp-mono" x="448" y="112" text-anchor="middle">yes</text>
+      <rect class="dp-box" x="520" y="92" width="170" height="32" />
+      <text class="dp-mono" x="605" y="112" text-anchor="middle">yes</text>
+      <rect class="dp-box" x="718" y="92" width="150" height="32" />
+      <text class="dp-mono" x="793" y="112" text-anchor="middle">n/a</text>
+      <rect class="dp-box" x="264" y="152" width="112" height="32" />
+      <text class="dp-mono" x="320" y="172" text-anchor="middle">yes</text>
+      <rect class="dp-box" x="392" y="152" width="112" height="32" />
+      <text class="dp-mono" x="448" y="172" text-anchor="middle">yes</text>
+      <rect class="dp-box" x="520" y="152" width="170" height="32" />
+      <text class="dp-mono" x="605" y="172" text-anchor="middle">when in prefab</text>
+      <rect class="dp-box" x="718" y="152" width="150" height="32" />
+      <text class="dp-mono" x="793" y="172" text-anchor="middle">flags decide</text>
+    </g>
+    <text class="dp-dim" x="264" y="200">net fields: REPLICATE_HOT / REPLICATE_COLD flags on the layout's fields</text>
+  </svg>
+</Fig>
+
+In the server world the role changes nothing — the server keeps every type it registered. In
+the client world the role is a filter: when a replicated prefab spawn streams in
+(`StreamIn`), the client instantiates the component only if
+`client_receives_prefab_component(name)` says so, which is `Replicated` and `ClientOnly`
+types. A type the client has never registered — no layout blob — falls back to
+`ServerOnly`, which is why "the component silently does not exist on the client" is always a
+registration problem, not a netcode one. `ClientOnly` types still arrive with the prefab
+definition but are never written by the network; the gamelib spawns their state locally.
+
+## Layout and alignment
+
+The whole contract between the two worlds is `name`, `size`, `align` and the DPK1 blob:
+
+- The struct must be `#[repr(C)]` plain data — no `String`, `Vec`, or references — because
+  both sides read the same bytes through FFI and replication.
+- `register` sends `size_of::<T>()` and `align_of::<T>()` as written; the host clamps
+  `align` to at least 1. Both worlds must see the same pair, or prefab field offsets disagree.
+- The `layout = T` argument takes field metadata from an
+  `impl LayoutDescribe for T` you write: field names, `offset_of!` offsets, sizes, a
+  `WireKind` (`F32`, `Vec3`, `Quat`, …) and flags (`PREFAB`, `REPLICATE_HOT`,
+  `REPLICATE_COLD`, `SAVE`, `INTERPOLATE`, `INSPECT`).
+
+A real example is ohmyblock's inventory component
+(`ohmyblock/crates/shared-game/src/inventory.rs`): `#[game_component(layout =
+InventoryComponent)]` with an `impl LayoutDescribe` that lists every slot field with
+`offset_of!` and `REPLICATE_COLD | SAVE` flags — the same blob drives inspector editing, save
+files and replication field paths.
+
+Without `layout`, the component still registers, but nothing downstream can name its fields:
+prefab field application, inspector editing and net-field replication need the blob.
+
+## Inventory registration
+
+`#[game_component]` submits a
+[`GameComponentRegistrar`](../../../crates/sdk-common/registry.rs) — name, register function,
+worlds — into `inventory`. Three helpers iterate it:
+
+```rust
+register_inventory_components(api);        // every component
+register_server_inventory_components(api); // server + both
+register_client_inventory_components(api); // client + both
+```
+
+This is how a shared crate works: `ohmyblock-shared-game` submits `InventoryComponent`
+(server) and `ItemDropComponent` (`both`), the server gamelib calls
+`register_server_inventory_components` in `server_init`, the client gamelib calls
+`register_client_inventory_components` in `client_init`, and each side gets exactly its
+subset without either listing types twice. You can also call `Component::register(api)`
+directly — the generated function is what both paths use.
+
+The batch macro `register_game_components!(api, Countdown, BspWorldDebug)` expands to a
+tuple of `::register(api)` calls — a shorthand for direct registration, not an inventory
+path.
+
+## `#[game_system]`
+
+```rust
+#[game_system(client, name = "client.chunk_scene", stage = "renderer.prepare")]
+fn chunk_scene(
+    api: &EngineApi,
+    chunks: &[ChunkRenderer],
+    xforms: &[WorldTransformComponent],
+    entities: &[EntityId],
+) { … }
+```
+
+The annotated function keeps its signature and body; the macro appends an `extern "C"` glue
+and an idempotent `pub fn register(api: &EngineApi)` that registers the query components and
+the system. Parameters are matched by name:
+
+| Parameter | Type | Meaning |
+|---|---|---|
+| `api` | `&EngineApi` | The SDK handle, resolved from the installed engine at call time. Optional. |
+| `dt` | `f32` | Forwarded from the engine tick. Optional. |
+| `entities` | `&[EntityId]` | The id column parallel to the components. Optional. |
+| *(other)* | `&[Component]` | SLICES mode: one column per query term, in declaration order. At least one. |
+| `rows` | `impl Iterator<Item = (EntityId, &C, …)>` or `Rows<'_, (EntityId, &C, …)>` | ROWS mode: zips the columns into per-entity tuples instead of parallel slices. Optional — never mixed with slices. |
+
+<Tabs>
+<TabItem label="Slices mode" >
+```rust
+#[game_system(server, name = "items.merge")]
+fn merge_progress(
+    entities: &[EntityId],
+    drops: &[ItemDropComponent],
+    xforms: &[TransformComponent],
+) { … }
+```
+Query: `ItemDropComponent, TransformComponent` — the entity column comes with `entities`.
+</TabItem>
+<TabItem label="Rows mode" >
+```rust
+#[game_system(server, name = "sim.gravity")]
+fn gravity(dt: f32, rows: impl Iterator<Item = (EntityId, &Velocity, &TransformComponent)>) { … }
+```
+The tuple is documentation for humans: the macro derives the query from it, and the glue
+zips the columns lazily — no allocation.
+</TabItem>
+</Tabs>
+
+### Options
+
+| Option | Effect |
+|---|---|
+| `server` / `client` *(first argument, required)* | Which world's API the system registers on. |
+| `name = "…"` *(required)* | System name, e.g. `items.merge`. |
+| `stage = "…"` | Move the system onto a named phase instead of the default `OnUpdate` tick. |
+| `interval = <expr>` | Flecs interval in seconds; `0` runs every progress step. The expression is evaluated **once** when `register` runs — it may read cvars through the `api` parameter: `interval = api.cvar.get_f32_or("sv_item_merge_interval", 1.0)` (ohmyblock `items.merge`). |
+| `without(A, B)` | `!A, !B` query filters; the excluded components are registered by name only. |
+
+The query is the component names in declaration order (last path segment), columns are
+**read-only**, and the glue rejects a column whose element size disagrees with the Rust type
+— a layout drift aborts the system call instead of reading garbage.
+
+### Stages
+
+Without `stage`, the system runs on the world's Flecs pipeline every `ecs_progress`: on the
+server inside `engine.frame` (every sim tick), on the client inside `tick_world`. With
+`stage = "renderer.prepare"`, the system is moved onto that named phase and runs when the
+host calls `world.run_stage("renderer.prepare", dt)` — on the client that happens after
+scene extract, before the encode, which is exactly where chunk restyling wants to be
+(ohmyblock `client.chunk_scene`). Stage names are free-form, but only `renderer.prepare` is
+ever *driven*: an unknown name is a no-op, so a typo parks the system forever.
+
+<Aside kind="note" title="Stages are a client-world tool in practice">
+`run_stage` is called only for the client world. A `#[game_system(server, …, stage = …)]`
+compiles and registers, but nothing runs that named phase on the sim thread — keep server
+systems on the default pipeline unless the engine grows a server-side stage runner.
+</Aside>
+
+## Inspect support
+
+`inspect` gives the Studio inspector everything it needs to show and edit the component:
+
+- the JSON Schema (`#[derive(JsonSchema)]` on the struct, or `schema = "…"` inline JSON),
+- the dump callback (`InspectDump::to_inspect_json`, serialized to CBOR and returned through
+  the host's out-buffer),
+- and — with `layout` — the field list that turns edited values back into field paths.
+
+`prefab` and `inspect` are independent: a component can apply from prefabs without being
+inspectable, and be inspectable without participating in prefabs.
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| `#[game_component]` expansion | [crates/sdk-macro/src/game_component.rs](../../../crates/sdk-macro/src/game_component.rs) |
+| `#[game_system]` expansion | [crates/sdk-macro/src/game_system.rs](../../../crates/sdk-macro/src/game_system.rs) |
+| `register_game_components!` | [crates/sdk-macro/src/register_all.rs](../../../crates/sdk-macro/src/register_all.rs) |
+| Inventory collection and world filters | [crates/sdk-common/registry.rs](../../../crates/sdk-common/registry.rs) |
+| `ComponentRegisterDesc` FFI layout | [crates/engine-ffi/component.rs](../../../crates/engine-ffi/component.rs) |
+| Host-side validation and DPK1 storage | [crates/engine-host/engine_api/components.rs](../../../crates/engine-host/engine_api/components.rs) |
+| DPK1 format, roles, wire kinds | [crates/engine-world/src/layout_meta.rs](../../../crates/engine-world/src/layout_meta.rs) |
+| Real `layout = …` example | `ohmyblock/crates/shared-game/src/inventory.rs` (separate repo) |
+
+## Related pages
+
+- [MethodDB in depth](./methoddb.mdx) — the ABI the registration descriptors travel over.
+- [Replication](../networking/replication.mdx) — how the role and the net-field flags reach the wire.
+- [Networking](../../network.md) — the authoritative model the roles serve.

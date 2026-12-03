@@ -1,0 +1,189 @@
+import { Aside } from '@astrojs/starlight/components';
+
+# Console commands and cvars from game code
+
+The console is the fastest way into a gamelib: commands registered at init are typed by
+players, bound to keys, and driven by scripts and the rc file. This page shows how a game
+registers commands with `api.cmd.register` and how the arguments reach the callback, how
+cvars are read, created and documented, and where values persist. For the engine's own
+commands and cvars, see the [console reference](../tooling/console-reference.mdx).
+
+## Registering a command
+
+```rust
+use std::ffi::c_void;
+
+/// Console `test <name>` — run one showcase scene.
+extern "C" fn cmd_test(
+    argc: i32,
+    argv_ptrs: *const *const u8,
+    argv_lens: *const usize,
+    _user: *mut c_void,
+) {
+    let name = cmd_arg_at(argc, argv_ptrs, argv_lens, 0).unwrap_or_default();
+    …
+}
+
+// in client_init:
+let _ = api.cmd.register("test", cmd_test, std::ptr::null_mut());
+```
+
+(`examples/showcase/client/src/lib.rs` — the showcase registers `test`, `test_restart`,
+`togglemenu` and `cam` this way.)
+
+The signature is fixed by the engine:
+
+```rust
+pub type CmdCallback = extern "C" fn(
+    argc: i32,
+    argv_ptrs: *const *const u8, // one pointer per token
+    argv_lens: *const usize,     // one length per pointer
+    user: *mut c_void,           // the value you passed to register
+);
+```
+
+| Detail | Rule |
+|---|---|
+| Arguments | `argv[0]` is the first token **after** the command name; the engine strips the name itself. |
+| Encoding | Tokens are UTF-8, passed as pointer-and-length pairs — never NUL-terminated. |
+| Lifetime | The engine owns the token buffer; the pointers are valid only for the duration of the callback. Copy anything you keep. |
+| Quoting | The engine tokenizer splits the line and honors `"quoted strings"`, so one argument can contain spaces. |
+| `user` | Passed through verbatim from `register`; the showcase and ohmyblock always pass `null_mut()` and reach their state through thread-locals. |
+| Return | `register` returns `Err` when the host rejects the name (empty after trim). |
+
+The SDK signature wraps the raw call:
+`api.cmd.register(name: &str, callback: CmdCallback, user: *mut c_void) -> Result<(), String>`.
+A game can also run console lines itself: `api.cmd.execute("togglemenu")` behaves exactly
+like a typed line.
+
+### Where the callback runs
+
+- **Client gamelib:** the callback runs on the main thread, in the console's command
+  execution.
+- **Server gamelib:** `v1:cmd` has a facade variant, so the handler runs on the **sim
+  thread**, and the host automatically registers a main-console *proxy* under the same name
+  that forwards the typed line to the sim thread — the player experience is identical. This
+  is why ohmyblock's `map`, `save` and `noclip` work from the client console although their
+  handlers touch the server world.
+
+<Aside kind="caution" title="A game command replaces an engine command">
+The host stores commands in a hash map; `api.cmd.register` inserts, and a same-named engine
+command (or another gamelib's) is silently replaced. Pick names that do not collide — the
+showcase prefixes nothing but uses unique verbs (`test`, `cam`), ohmyblock likewise
+(`map`, `locate`, `locatetp`).
+</Aside>
+
+## Reading and writing cvars
+
+```rust
+let speed = api.cvar.get_f32_or("cl_day_speed", 1.0);
+let cheats = api.cvar.get_i32_or("sv_cheats", 0) != 0;
+let _ = api.cvar.set("sv_cheats", "1"); // set or create
+```
+
+| Method | Signature | Notes |
+|---|---|---|
+| `get_f32` | `fn(&self, name: &str) -> Option<f32>` | `None` when the cvar does not exist or the stored string does not parse. |
+| `get_f32_or` | `fn(name: &str, default: f32) -> f32` | The everyday read. |
+| `get_i32_or` | `fn(name: &str, default: i32) -> i32` | Reads as f32, casts; the usual form for `bool`/int cvars. |
+| `set` | `fn(name: &str, value: &str) -> bool` | Console `name value` semantics: **creates** the cvar when missing. |
+
+The host stores cvar values as strings; the getters parse to `f32`. A cvar that was never
+created does not exist — which is why every read in real code goes through the `_or`
+variants, and why games create their defaults at init (next section).
+
+`set` from the server gamelib touches the shared cvar table the main thread also sees, so
+ohmyblock's `noclip` command can enable `sv_cheats` from the sim thread and the client reads
+the new value on its next frame.
+
+## Creating defaults at init
+
+A cvar that only ever reads `get_f32_or` is invisible to the console: `r_foo` with no
+arguments prints "Unknown command", and tab completion does not offer it. Games create their
+cvars once at init:
+
+```rust
+// from a catalog
+if api.cvar.get_f32(&entry.name).is_some() {
+    continue; // exists — keep the user's or config's value
+}
+let _ = api.cvar.set(&entry.name, default); // create with the documented default
+```
+
+(`ohmyblock/crates/client/src/cvars.rs` — `register_catalog_cvars`, called from
+`client_init`.)
+
+The distinction matters because of startup order: `client_init` and `server_init` run
+**before** the rc file execs `configs/config.cfg`, so a default created at init is still
+overridden by the user's saved value — the desired order.
+
+## The cvar catalog file
+
+ohmyblock keeps its console surface in `gamedir/config/cvars_catalog.json` (schema `1`):
+one JSON entry per cvar with `name`, `type` (`bool`, `int`, `float`), `default`, `label`,
+`description`, `scope` (`client`, `server`, `render`, `both`), `category`, `menu` (show in
+the settings UI) and optional `min`/`max`. The file is the contract between the gamelib, the
+main-menu settings UI and external tooling; the loader code is a plain `serde_json`
+deserialize, not an engine feature.
+
+<Aside kind="note" title="The catalog documents, the engine archives">
+The catalog file does not create console entries by itself — only the init code above does.
+Keep it in sync with what the gamelib registers: the label text is what the settings UI
+shows, and the `default` is what the loader creates.
+</Aside>
+
+## Where values persist
+
+The engine persists cvars into two files under `{gamedir}/configs/`, chosen by a per-cvar
+*save profile* flag:
+
+| File | Flag | Written by | When |
+|---|---|---|---|
+| `configs/config.cfg` | `ARCHIVE` | engine binds + ARCHIVE cvars | At shutdown, atomically. |
+| `configs/video.cfg` | `RENDERINFO` | renderer cvars | At shutdown, atomically. |
+| `configs/autoexec.cfg` | — | the user | Never overwritten by the engine. |
+
+Built-in cvars declare their profile with the host-side `cvar_def!` inventory macro
+(`deerpunk_engine_common::cvar_def!("cl_cmdrate", "30", "…", ARCHIVE)`); a game cannot flag
+its own cvars this way — values a game creates are session state unless the game persists
+them itself. The rc file (`{gamename}.rc`, exec'd after both gamelibs initialize) execs
+`configs/video.cfg`, `configs/config.cfg` and `configs/autoexec.cfg` in that order, so saved
+values beat init-time defaults.
+
+## Naming conventions
+
+The engine's prefixes are a stability contract — the catalog and the console reference sort
+by them:
+
+| Prefix | Area | Examples |
+|---|---|---|
+| `sv_` | server simulation | `sv_tickrate`, `sv_cheats`, `sv_day_cycle` |
+| `cl_` | client | `cl_cmdrate`, `cl_showfps`, `cl_console_show` |
+| `r_` | renderer | `r_speeds`, `r_bloom`, `r_fullbright` |
+| `s_` | audio | `s_volume`, `s_debug` |
+| `net_` | networking | `net_show` |
+| `ph_` | physics | `ph_capsule_skin` |
+
+Games extend a subsystem with the same prefix (ohmyblock adds `sv_day_length`,
+`r_smooth_lighting`, `cl_music`) and snake_case the rest. Console commands are short
+lowercase verbs with no prefix (`map`, `save`, `noclip`, `test`), and their names live in
+one global namespace with the engine's — see the replacement pitfall above.
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| `CmdApi`, `CmdCallback`, `execute` | [crates/engine-api/src/cmd.rs](../../../crates/engine-api/src/cmd.rs) |
+| `CvarApi` | [crates/engine-api/src/cvar.rs](../../../crates/engine-api/src/cvar.rs) |
+| Host `v1:cmd` bindings, tokenizer, unknown-command fallback | [crates/engine-host/cmd.rs](../../../crates/engine-host/cmd.rs) |
+| Host `v1:cvar` bindings | [crates/engine-host/cvar.rs](../../../crates/engine-host/cvar.rs) |
+| Server facade: sim-thread handlers + main-console proxy | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| `cvar_def!`, `ARCHIVE` / `RENDERINFO` flags | [crates/engine-common/cvar_def.rs](../../../crates/engine-common/cvar_def.rs) |
+| Config persistence | [crates/engine-host/config_io.rs](../../../crates/engine-host/config_io.rs) |
+| Catalog example (separate repo) | `ohmyblock/gamedir/config/cvars_catalog.json` |
+
+## Related pages
+
+- [Console reference](../tooling/console-reference.mdx) — the engine's built-in commands and cvars.
+- [Game library lifecycle](./lifecycle.mdx) — when `client_init` runs relative to the config files.
+- [Networking](../../network.md) — the user-message and server-command machinery behind the proxies.

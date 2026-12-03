@@ -1,0 +1,224 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem, Steps, Card, CardGrid, LinkCard, Badge } from '@astrojs/starlight/components';
+import { Fig, Pipeline } from '@/components/fig';
+
+# Materials
+
+A material pairs one WGSL shader with the property values that fill its uniforms. This page covers the `.mat.json` format, how the engine resolves property values into texture slots and a GPU row, and how games create and reload materials at runtime. If you want to write the shader a material points at, read [Writing shaders](./shader-authoring.mdx) first.
+
+## How a material reaches a draw
+
+<Pipeline
+  label="MATERIAL LOAD"
+  caption="From a JSON file on disk to the row a mesh draw reads."
+  stages={[
+    { id: 'asset', label: 'v1:materials:load', hint: 'The host parses the file into a MaterialAsset and registers it in the ResourceManager.', zone: 'shared' },
+    { id: 'shader', label: 'ShaderRegistry', hint: 'The shader is preprocessed, compiled with naga, and its #@ metadata becomes ShaderMeta.', zone: 'client' },
+    { id: 'store', label: 'MaterialStore', hint: 'Property values are validated against ShaderMeta; textures resolve to slots; dedup by path and content.', zone: 'client' },
+    { id: 'row', label: 'MaterialAllocator', hint: 'The first draw uploads a row into the materials SSBO; material_data.x points at it.', zone: 'gpu' },
+    { id: 'draw', label: 'Draw', hint: 'The mesh pass binds one texture set; the fragment stage reads materials[row].', zone: 'gpu' },
+  ]}
+/>
+
+Nothing touches the GPU until the first draw: `v1:materials:load` only parses and registers. The client resolves the asset into a `MaterialStore` handle (see [in practice](#v1materials-in-practice)), and the renderer uploads the GPU row lazily during scene extract.
+
+## The `.mat.json` format
+
+This is a real material from ohmyblock (`/Users/theevolk/dev/gamedev/ohmyblock/gamedir/materials/voxel_settled.mat.json`):
+
+```json
+{
+  "shader": "file://shaders/voxel.wgsl",
+  "shader_defines": ["OHMYBLOCK_NO_CHUNK_REVEAL"],
+  "properties": {
+    "_BaseColor": [1.0, 1.0, 1.0, 1.0],
+    "_BaseMap": "ohmyblock://blocks_atlas",
+    "_Metallic": 0.0,
+    "_Roughness": 0.95
+  }
+}
+```
+
+Every field is optional except `shader`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `shader` | string | WGSL URI, for example `file://shaders/mesh.wgsl`. Loaded through the ResourceManager, so `internal://shaders/...` works too. |
+| `shader_defines` | string array | Preprocessor keys for ubershader variants, for example `["ALPHA_MASK"]`. Order does not matter; the registry canonicalizes it. |
+| `properties` | object | Values keyed by shader property name. Deserialization also accepts an array of `[name, value]` pairs for the compact CBOR form. |
+
+The same struct serializes to JSON for authoring and to CBOR for packs and network replication — `MaterialAsset::from_json` / `from_cbor` (`crates/engine-common/material/asset.rs`).
+
+### Property values
+
+Values are untagged: the JSON shape alone decides the type, and the loader then checks it against the kind the shader declared in its `#@prop` line.
+
+| JSON shape | Parsed as | Valid for shader kinds |
+|---|---|---|
+| `0.5` | `Float` | `float` |
+| `[r, g, b, a]` | `Color` | `color` |
+| `[x, y, z]` | `Vec3` | `vec3` |
+| `[x, y, z, w]` | `Color` (see below) | `color` |
+| `"file://textures/wood.png"` | `Texture` | `texture2d`, `texture_cube` |
+
+<Aside type="caution">
+  A four-float array always parses as `color`, because `Color` is declared before `Vec4` in the untagged enum. A `vec4` property set explicitly therefore fails to load with a `property value kind mismatch` error, while the same property left unset picks up its `#@prop` default without trouble. Avoid `vec4` properties in shaders meant to be driven from `.mat.json`; use `color` or four `float` properties.
+</Aside>
+
+Two more rules fall out of the resolver (`resolve_properties` in `material_store.rs`):
+
+- Properties the shader does not declare are ignored. Resolution walks the shader's property list and looks each name up in the material, never the other way around — extra keys are dead weight, though they still count toward the content hash that dedups materials.
+- Properties the shader declares but the material omits take their `#@prop` default. A texture default like `white` maps to a procedural `texgen://` texture (below).
+
+## Texture properties
+
+A texture value is a URI the host ResourceManager can load. The property *name* decides where it lands:
+
+| Property name | Role | GPU array |
+|---|---|---|
+| `_BaseMap` (and any other name) | Albedo | sRGB array, decoded by the sampler |
+| `_NormalMap` | Normal | linear array |
+| `_ORMMap` | ORM | linear array |
+
+Accepted values:
+
+- **Asset URIs**: `file://textures/wood.png`, `wad://maps/x.wad#brick`, a gamelib loader URI such as ohmyblock's `ohmyblock://blocks_atlas`.
+- **Pre-uploaded slots**: `slot:N` refers to a slot returned by `v1:renderer:upload_texture_raw` — the voxel atlas path (see [Textures](./textures.mdx)).
+- **Fallback names** in `#@prop` defaults: `white`, `black`, `normal`, `orm` map to `texgen://` procedural textures.
+
+A shader with `#@shader filter=linear` marks every texture slot of its materials with bit 15, so they sample with the trilinear sampler instead of the nearest one; the flag lives in the slot itself and survives `set_texture` replacements.
+
+### The lightmap guard
+
+BSP-derived assets sometimes put a lightmap URI (`file://maps/oldlifehome.bsp#lightmap:world`) on `_BaseMap`. Two pieces of code handle that: `MaterialAsset::normalize_lightmap_texture_props` moves every URI containing `#lightmap:` into a `_Lightmap` property (creating it if absent), and the resolver substitutes the white slot for any texture URI containing `#lightmap:` — the GPU lightmap upload path is not wired yet, so `_Lightmap` currently samples white. Do not rely on it rendering anything.
+
+## The material store
+
+`MaterialStore` (`crates/engine-renderer/src/material_store.rs`) is the client-side table between a material file and the GPU. Handle 0 is the white default; loaded materials are handles from 1 up.
+
+**Deduplication.** A file loaded twice by path is one material. Runtime materials (`v1:materials:create`) have no path, so they dedup by content alone: the hash covers the shader URI, defines, and every property (floats by bit pattern, textures by URI). Two materials that differ in any property are distinct even with the same shader.
+
+**Property to slot.** At creation, each declared property resolves in shader-meta order: scalars stay inline, textures resolve through a `TextureResolver` that uploads to the role array and caches by `(role, URI)` on the store. The names `_BaseColor`, `_Metallic`, `_Roughness`, `_Emission`, `_BaseMap`, `_NormalMap`, `_ORMMap` also fill the entry's convenience fields, which mirror the standard PBR convention.
+
+**GPU row.** The first `resolve_gpu` for a handle writes one 96-byte row into the `MaterialAllocator` SSBO — the same `materials` storage buffer the texture set binds as group 1 binding 0. `material_data.x` of a draw's [mesh uniform slot](../../shaders/mesh_draw_slot.md) points at that row.
+
+<Fig label="MATERIAL ROW" caption="One row of the materials SSBO; texture slots pack class, layer and the filter flag.">
+  <svg class="dp-svg" viewBox="0 0 960 300" role="img" aria-label="A 96-byte material row: colors and scalars inline, three texture slot words, emission and lighting vectors">
+    <g class="dp-zone--gpu">
+      <text class="dp-label" x="24" y="28">materials[] — one row per material, 96 B</text>
+      {/* row of words */}
+      <g>
+        <rect class="dp-box dp-box--hot" x="24"  y="44" width="88" height="40"></rect>
+        <text class="dp-mono" x="68"  y="60" text-anchor="middle">color</text>
+        <text class="dp-dim"  x="68"  y="76" text-anchor="middle">rgba</text>
+
+        <rect class="dp-box" x="114" y="44" width="88" height="40"></rect>
+        <text class="dp-mono" x="158" y="60" text-anchor="middle">params</text>
+        <text class="dp-dim"  x="158" y="76" text-anchor="middle">met, rough</text>
+
+        <rect class="dp-box" x="204" y="44" width="202" height="40"></rect>
+        <text class="dp-mono" x="236" y="60" text-anchor="middle">albedo</text>
+        <text class="dp-mono" x="303" y="60" text-anchor="middle">normal</text>
+        <text class="dp-mono" x="368" y="60" text-anchor="middle">orm</text>
+        <text class="dp-dim"  x="305" y="76" text-anchor="middle">three packed slots</text>
+
+        <rect class="dp-box" x="408" y="44" width="128" height="40"></rect>
+        <text class="dp-mono" x="472" y="60" text-anchor="middle">emission</text>
+        <text class="dp-dim"  x="472" y="76" text-anchor="middle">rgba</text>
+
+        <rect class="dp-box" x="538" y="44" width="176" height="40"></rect>
+        <text class="dp-mono" x="626" y="60" text-anchor="middle">{'sun_dir, ambient'}</text>
+        <text class="dp-dim"  x="626" y="76" text-anchor="middle">scene lighting copies</text>
+      </g>
+      <text class="dp-dim" x="24" y="108">{'words of 4 B · WGSL MaterialData, read as materials[mu.material_data.x]'}</text>
+
+      {/* slot bit boxes */}
+      <g>
+        <text class="dp-label" x="24" y="152">one texture slot (u32)</text>
+        <rect class="dp-box dp-box--hot" x="24" y="164" width="480" height="36"></rect>
+        <line class="dp-arrow" x1="184" y1="164" x2="184" y2="200"></line>
+        <line class="dp-arrow" x1="344" y1="164" x2="344" y2="200"></line>
+        <text class="dp-mono" x="100" y="187" text-anchor="middle">class = slot &gt;&gt; 16</text>
+        <text class="dp-mono" x="264" y="187" text-anchor="middle">filter</text>
+        <text class="dp-mono" x="410" y="187" text-anchor="middle">layer = slot &amp; 0x7FFF</text>
+        <text class="dp-dim" x="24" y="226">bits 31..16 size class (index into the binding array) · bit 15 linear sampler · bits 14..0 array layer</text>
+        <text class="dp-dim" x="24" y="246">slot 0 is the role default: white albedo, flat normal, white ORM</text>
+      </g>
+    </g>
+  </svg>
+</Fig>
+
+**Generation bump.** Every entry carries a `generation` counter and a cached `gpu_index`. After a shader reload, `bump_shader_generations` zeroes the indices; the next extract re-uploads every row. All entities sharing a material handle pick up the change at once.
+
+## `v1:materials` in practice
+
+All methods live in `crates/engine-host/engine_api/materials.rs`, wrapped for gamelib use in `crates/engine-api/src/materials.rs`.
+
+| Method | Signature | Notes |
+|---|---|---|
+| `load` | `(path) -> asset_id` | Registers a `.mat.json` in the ResourceManager. Relative gamedir paths (`materials/voxel.mat.json`) and URIs both work. |
+| `load_with_defines` | `(path, defines) -> asset_id` | Merges extra comma-separated defines; the cache key becomes `path#defines`. |
+| `resolve` | `(asset_id) -> handle` | Host-side: uploads GPU state. Called by the engine during scene sync; gamelib code does not call it. |
+| `create` | `(shader_path, defines, props_json) -> handle` | Runtime material from a JSON property list; keyed by content, so repeat calls return the same handle. |
+| `reload` | `(path) -> 0` | **Stub**: logs and returns success without reloading anything (see [legacy](#what-is-legacy)). |
+| `set_texture` | `(handle, prop_name, slot) -> 0 or -1` | Replaces `_BaseMap`, `_NormalMap` or `_ORMMap`; keeps the filter flag and invalidates the GPU row. |
+
+The usual game flow does not call `resolve` at all: assign a `DrawMaterial` component (URI or asset id) next to `Mesh3D`, and the client resolves it into a handle during sync. The flow in ohmyblock (`crates/client/src/features/voxel/material_load.rs`):
+
+```rust
+// 1. preload: register assets (no GPU yet)
+api.materials.load("materials/voxel_settled.mat.json");
+// 2. variant per cvar state
+api.materials.load_with_defines("materials/voxel_cutout.mat.json", "OHMYBLOCK_DITHER_BLUE");
+```
+
+Dynamic textures combine `upload_texture_raw` and `set_texture` — the destroy-stage overlay (`crates/client/src/features/voxel/material.rs`):
+
+```rust
+let slot = api.renderer.upload_texture_raw(&pixels, w, h);
+api.materials.set_texture(material_handle, "_BaseMap", slot);
+```
+
+Because `set_texture` invalidates the GPU row, every entity sharing the handle shows the new texture on the next frame. The draw itself reads `material_data.y` for per-draw aux (crack stage, reveal spawn time) — that value comes from the scene slot, not from the material.
+
+## Hot reload
+
+There is no file watcher. Two triggers re-read WGSL from disk:
+
+- console command or method `reload_shaders` (`v1:renderer:reload_shaders`),
+- gamelib call `api.renderer.reload_shaders()` — ohmyblock does this after map changes.
+
+`ClientEngine::reload_shaders` (`crates/engine-client/client_engine.rs`) evicts the built-in passes and every cached `(path, defines)` variant from the ResourceManager, re-preprocesses and recompiles each variant in place (same `ShaderId`), then bumps the material generations so GPU rows re-upload. A variant that no longer compiles falls back to the magenta error shader instead of failing the reload.
+
+<Aside type="note">
+  Material files are not re-read on shader reload: their handles and texture slots stay as they are, only the compiled shader behind them changes. To pick up edits to a `.mat.json`, recreate the material (or restart), since `v1:materials:reload` is a stub.
+</Aside>
+
+## What is legacy
+
+The root documents predate the current design and still describe paths the code dropped. Where they disagree, the code wins:
+
+- `docs/api.md` lists `v1:renderer:upload_lightmap_uri` / `upload_lightmap_raw` — neither exists in the code. Lightmaps would be material URIs (`_Lightmap`), and that GPU path is not implemented yet (see [Textures](./textures.mdx)).
+- `docs/assets.md` and the `engine-api` docs present `v1:host:flush_pending_albedos` as the deferred-atlas flush. In the code it is a kept-for-ABI no-op (`crates/engine-host/lib.rs`): it returns the last gamelib-uploaded slot, which is always 0 in the current path.
+- `docs/assets.md` describes materials as carrying "blend mode" and "depth / cull" fields. Those live in the shader's `#@shader` line, not in the material (see [Writing shaders](./shader-authoring.mdx)).
+- `docs/api.md` omits `v1:materials:load_with_defines` and `resolve`, both registered in the code.
+
+## Where it lives in the source
+
+- [`crates/engine-common/material/asset.rs`](../../../crates/engine-common/material/asset.rs) — `MaterialAsset`, value kinds, CBOR/JSON, lightmap normalization
+- [`crates/engine-common/material/shader_meta.rs`](../../../crates/engine-common/material/shader_meta.rs) — `ShaderMeta`, property kinds, defaults
+- [`crates/engine-renderer/src/material_store.rs`](../../../crates/engine-renderer/src/material_store.rs) — dedup, property resolution, GPU rows
+- [`crates/engine-renderer/src/material_allocator.rs`](../../../crates/engine-renderer/src/material_allocator.rs) — the `materials` SSBO
+- [`crates/engine-host/engine_api/materials.rs`](../../../crates/engine-host/engine_api/materials.rs) — `v1:materials` methods
+- [`crates/engine-api/src/materials.rs`](../../../crates/engine-api/src/materials.rs) — gamelib wrapper
+- [`crates/engine-host/cmd.rs`](../../../crates/engine-host/cmd.rs) — the `reload_shaders` console command
+
+## Related pages
+
+- [Writing shaders](./shader-authoring.mdx) — the `#@` annotations a material's shader must carry
+- [Textures](./textures.mdx) — texture arrays, slots and upload paths
+- [Draw submission](../rendering/draw-submission.mdx) — how scene slots turn into draws
+- [MethodDB API reference](../../api.md) — the full method tables

@@ -1,0 +1,17 @@
+---
+/**
+ * Playback controls for the looping figures. The figure runtime flips the toggle button
+ * between Pause and Play; the stylesheet reveals the buttons only once scripts have run
+ * (`data-dp-live` on <html>) and hides them entirely for static figures.
+ */
+interface Props {
+  label: string;
+}
+
+const { label } = Astro.props;
+---
+
+<div class="dp-fig__controls" role="group" aria-label={`Animation controls for the ${label} figure`}>
+  <button type="button" class="dp-fig__btn" data-dp-action="toggle" aria-label="Pause animation">Pause</button>
+  <button type="button" class="dp-fig__btn" data-dp-action="restart" aria-label="Restart animation">Restart</button>
+</div>

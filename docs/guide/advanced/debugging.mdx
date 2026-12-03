@@ -1,0 +1,190 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# Debugging and profiling
+
+The engine ships its own diagnostics: a fixed-capacity log ring, a panic hook that dumps the world, a GoldSrc-style `r_speeds` HUD, an inspector collection of live performance facts, and a headless script mode that turns a bug into a one-command reproduction. This page explains each tool, what question it answers, and where its output lands on disk.
+
+## Pick the tool by symptom
+
+Broken behavior starts at the log; wrong runtime values live in the inspector; slow frames start at `r_speeds` and end in a profiler. Each lane below names where to look first.
+
+<Fig label="WHERE TO LOOK" caption="Triage by symptom: every lane is readable without a debugger attached.">
+  <svg class="dp-svg" viewBox="0 0 960 400" role="img" aria-label="Decision map: crash or log spam goes to the log and headless scripts, wrong values go to the inspector, slow frames go to r_speeds and profilers">
+    <g class="dp-zone--shared">
+      <rect class="dp-box" x="350" y="20" width="260" height="44" />
+      <text class="dp-label" x="480" y="47" text-anchor="middle">Something is wrong</text>
+    </g>
+
+    <g class="dp-zone--server">
+      <path class="dp-arrow" d="M 470 64 V 88 H 170 V 108" />
+      <text class="dp-mono" x="170" y="102" text-anchor="middle">CRASH OR ERROR SPAM</text>
+      <rect class="dp-box dp-box--zone" x="40" y="112" width="260" height="64" />
+      <text class="dp-label" x="170" y="138" text-anchor="middle">Log ring + latest.log</text>
+      <text class="dp-dim" x="170" y="160" text-anchor="middle">panic writes crash_world_dump.txt</text>
+      <path class="dp-arrow--control" d="M 170 176 V 226" />
+      <rect class="dp-box dp-box--zone" x="40" y="230" width="260" height="64" />
+      <text class="dp-label" x="170" y="256" text-anchor="middle">Reproduce with <tspan>-</tspan><tspan>-script</tspan></text>
+      <text class="dp-dim" x="170" y="278" text-anchor="middle">wait_log, shot, exit code 1 on fail</text>
+    </g>
+
+    <g class="dp-zone--client">
+      <path class="dp-arrow" d="M 480 64 V 108" />
+      <text class="dp-mono" x="480" y="102" text-anchor="middle">WRONG VALUES</text>
+      <rect class="dp-box dp-box--zone" x="350" y="112" width="260" height="64" />
+      <text class="dp-label" x="480" y="138" text-anchor="middle">Studio inspector</text>
+      <text class="dp-dim" x="480" y="160" text-anchor="middle">facts, entities, systems on :9000</text>
+      <path class="dp-arrow--control" d="M 480 176 V 226" />
+      <rect class="dp-box dp-box--zone" x="350" y="230" width="260" height="64" />
+      <text class="dp-label" x="480" y="256" text-anchor="middle">MCP reads the same</text>
+      <text class="dp-dim" x="480" y="278" text-anchor="middle">agents query facts.list</text>
+    </g>
+
+    <g class="dp-zone--gpu">
+      <path class="dp-arrow" d="M 490 64 V 88 H 790 V 108" />
+      <text class="dp-mono" x="790" y="102" text-anchor="middle">SLOW FRAME</text>
+      <rect class="dp-box dp-box--zone" x="660" y="112" width="260" height="64" />
+      <text class="dp-label" x="790" y="138" text-anchor="middle">r_speeds 1-4 HUD</text>
+      <text class="dp-dim" x="790" y="160" text-anchor="middle">graph nodes, draws, cull, VRAM</text>
+      <path class="dp-arrow--control" d="M 790 176 V 226" />
+      <rect class="dp-box dp-box--zone" x="660" y="230" width="260" height="64" />
+      <text class="dp-label" x="790" y="256" text-anchor="middle">tracy / puffin + scene_bench</text>
+      <text class="dp-dim" x="790" y="278" text-anchor="middle">CPU zones, sampled facts, CSV</text>
+    </g>
+  </svg>
+</Fig>
+
+## Logging and the log ring
+
+Every `log` crate call in the engine and in gamelibs goes through one logger in [`crates/engine-common/logger.rs`](../../../crates/engine-common/logger.rs). Lines are formatted `[HH:MM:SS.mmm LEVEL] scope: message`, where `scope` is the Rust target shortened by stripping the `deerpunk_` prefix (`deerpunk_ui::runtime` becomes `ui::runtime`). Gamelib messages arrive through `v1:log:write` and carry the scope `gamelib`.
+
+The logger feeds three sinks with the same lines:
+
+- **The console** — Warn and Error go to stderr, the rest to stdout, with ANSI colors when the stream is a TTY (`DEERPUNK_LOG_COLOR=auto|always|never`).
+- **The file** — `{gamedir}/logs/latest.log`, plain format. On startup an existing `latest.log` is rotated to `YYYY-MM-DD_HH-MM-SS.log` named after the old file's creation time, so a crash leaves the previous run's log intact.
+- **The ring** — 512 lines of up to 256 bytes each (~128 KiB, fixed capacity, no heap allocation per line). The ring is what the in-game console reads and what `wait_log` scans.
+
+The console and file level is set once at startup (`Info` in `src/main.rs`); `log::set_max_level(Trace)` stays open above it. Symphonia (the OGG decoder behind Kira) is chatty at Info and suppressed unless `DEERPUNK_LOG_SYMPHONIA=1`.
+
+<Aside kind="tip">
+A line pushed into the ring stays until 512 newer lines overwrite it. For in-game console work this is fine; for a crash, read `latest.log` instead — it has the full history including the panic line the hook writes.
+</Aside>
+
+## Crash dumps
+
+`install_panic_hook` in [`crates/engine-world/src/world.rs`](../../../crates/engine-world/src/world.rs) replaces the standard panic hook once per process. `Host::run` installs it with the client world right after the client engine boots. On any panic the hook:
+
+1. Writes `crash_world_dump.txt` into the process working directory (the gamedir): the entity slot count, the alive count, and one line per alive entity with its id, name, and Flecs component-type list.
+2. Logs `Panic occurred — world dumped to crash_world_dump.txt`, the panic payload, and the source location.
+
+The dump happens before unwinding, so it reflects the state at the panic point even if the process would otherwise tear down cleanly. Because the hook is process-global, a panic on the sim thread dumps the client world too — there is no server-side dump.
+
+## `r_speeds` and the performance facts
+
+`r_speeds` is the on-screen render HUD, defined in [`crates/engine-renderer/src/cvars.rs`](../../../crates/engine-renderer/src/cvars.rs) with the other `r_*` cvars:
+
+| Level | Adds |
+|---|---|
+| 0 | Off |
+| 1 | GoldSrc-style block: draw calls, shader binds, bind groups, render passes, triangles, visible lights, cull counters, a VRAM bar (`r_vram_budget_mb` sets its scale) |
+| 2 | Render-graph listing — each pass with CPU ms, `skip` for passes that did not run, `xN` for per-camera sums — plus CPU encode and extract timings |
+| 3 | Extract/cull detail: material resolves, scene-slot inserts/updates/removes, indirect batch counts and candidates |
+| 4 | Shader diagnostics: per-shader draw bins with the shader file path |
+
+Next to it, `r_showalloc` draws the mesh GPU pool allocator bars, and the client infobox cvars `cl_showfps`, `cl_showpos` (0–3), and `net_show` (0–2) cover frame rate, view state, and network numbers. When you need uncapped frame rate numbers instead of a visual, `r_benchmark 1` renders every frame offscreen and presents at most every 250 ms — on macOS, vsync paces `nextDrawable` at the display refresh even with `r_vsync 0`.
+
+The same numbers are available programmatically through the inspector `facts` collection ([`crates/engine-host/inspector/facts.rs`](../../../crates/engine-host/inspector/facts.rs)): flat `{name, group, value}` rows computed on demand on the main thread, so listing them costs nothing per frame and keeps no history.
+
+| Group | Rows |
+|---|---|
+| `frame` | ~1 s profiler window summary, same numbers as the `systems` collection |
+| `surface` | Swapchain geometry and format, present/vsync/benchmark state |
+| `scene` | Persistent scene slots, geometries, capacities, last upload byte counts |
+| `render` | Flat scalars off the last `RenderFrameProfile`, including per-graph-node timings |
+| `memory` | Engine-known VRAM bytes per bucket |
+| `gpu` | Adapter identity and indirect-draw feature support |
+| `cvars` | `r_*` and `cl_render*` values verbatim |
+
+Row names are the flattened field paths of their source structs (`mesh_stats_indirect_batches`, `node_cull_compute_ms`). Studio's facts panel and the MCP server read exactly these rows — see [Inspector and MCP](../tooling/inspector-and-mcp.mdx).
+
+## Screenshots
+
+Three paths produce PNGs, all through the same renderer readback:
+
+- Console `screenshot [name]` ([`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs)) queues a capture; the host frame loop writes `screenshots/<name>.png` under the gamedir when the readback lands one or two frames later. A capture that has not landed within 2 s is dropped with a warning.
+- Headless scripts use `shot` and `shot_ui` — the same readback, taken before or after the UI passes.
+- The inspector method `frame.step { frames, capture }` runs manual frames offscreen and returns the frame as an image; this is the path MCP and Studio use, and the only one that works with no visible window.
+
+<Aside kind="caution">
+Script `shot` paths resolve against the directory the process was **launched from**, not the gamedir — the engine `chdir`s into the gamedir first so the capture cannot land in it. Pass absolute paths in scripts.
+</Aside>
+
+## Headless scripts for reproductions
+
+`--script "<statements>"` or `--script-file <path>` runs a whole check in one process: the script implies `--headless`, renders offscreen at a fixed dt of 1/60, and exits with a machine-readable status. Statements are `;`-separated; `//` comments to end of line; double quotes group one token.
+
+| Statement | Behavior |
+|---|---|
+| `wait_frames N` | Hold N frame boundaries |
+| `wait_log "<substring>" [budget]` | Succeed when a log line containing the substring appears; budget in frames, default 6000 |
+| `shot <file.png>` | Capture the next frame without UI |
+| `shot_ui <file.png>` | Capture the next frame with HUD/menu |
+| anything else | A console command, executed verbatim (`+map start`, `+cvar value`, …) |
+
+The runner arms after `gamedir.rc` has executed (the server gamelib is up) and gives startup a 6000-frame budget. The frame budget bounds a *stuck* wait, not wall time — script frames run as fast as the GPU allows. `wait_log` consumes the ring from a mark, so a later `wait_log` never rescans old lines but still sees anything logged while earlier statements ran.
+
+Exit codes: `0` when the last statement finishes, `1` when a statement fails (the `script: FAILED at …` line names the statement and reason), `2` for boot failures before the loop. That makes a reproduction a one-liner in CI:
+
+```sh
+deerpunk --gamedir mygame --script "+map start; wait_frames 120; \
+  wait_log \"world in play\"; shot_ui /tmp/start.png"
+```
+
+The full statement reference and more examples live in [Headless and scripts](../tooling/headless-and-scripts.mdx).
+
+## Tracy and puffin
+
+Two optional profilers compile in as cargo features (`tracy`, `puffin` on the workspace root; both propagate to `engine-host` and `engine-renderer`). Zone instrumentation is always compiled where it matters — render passes carry a `render_scope!("render/mesh")`-style label, host phases are wrapped the same way — but the zone macros collapse to nothing unless a profiler is active.
+
+- **Tracy** ([`tracy_lifecycle.rs`](../../../crates/engine-renderer/src/tracy_lifecycle.rs)) starts its client explicitly at host boot and shuts it down after render teardown, so captures flush cleanly on exit.
+- **Puffin** ([`puffin_lifecycle.rs`](../../../crates/engine-renderer/src/puffin_lifecycle.rs)) serves scopes over TCP with `puffin_http` on `PUFFIN_LISTEN` (default `0.0.0.0:8585`) and logs `Puffin: serving on … — run: puffin_viewer --url 127.0.0.1:8585` at startup. `PUFFIN_VIEWER_URL` overrides the advertised address.
+
+Gamelib code profiles itself through the host's collector, not its own: the `v1:profile` methods (`zone_begin`, `zone_end`, `frame_mark`) open zones with the file tag `gamelib` inside the host process, so DLL scopes land in the same timeline as engine zones. Studio has a built-in puffin viewer — a center-tab flame graph that auto-connects to the game's puffin server at `127.0.0.1:8585`, with frame history, a scope stats table, and substring filtering — so `--features puffin` plus Studio shows every zone without an external `puffin_viewer`.
+
+## The performance harness under `scripts/perf`
+
+[`scripts/perf/scene_bench.mjs`](../../../scripts/perf/scene_bench.mjs) answers "is this map getting slower over time?" with numbers instead of a feeling. It launches the engine on a fixed map, waits for the world to settle, then samples the inspector `facts` collection once per second and prints the mean of every column per window:
+
+```sh
+node scripts/perf/scene_bench.mjs --gamedir mygame --world start \
+  --seconds 120 --settle 20 --window 10 --out bench.csv
+```
+
+Useful options: `--benchmark` starts with `r_benchmark 1` for the uncapped rate, `--seed N` pins map generation, `--` passes extra `+cvar value` pairs to the engine verbatim. The script snapshots `configs/config.cfg` and `configs/video.cfg` first and restores them on exit, because the engine writes cvars back on quit. On macOS it also polls `pmset -g therm` for the CPU speed limit, since a machine slowing down under sustained load looks exactly like a leak in per-window numbers. Keep the game window open and visible for the whole run — the engine skips GPU frames while its window is hidden, which would fake a stall.
+
+Three patterns the column table separates: work that grows with the loaded world (`scene.*` slots and uploads), work that grows on its own (`memory.*`, the VRAM column), and a machine that slows down (`cpu_limit` dropping).
+
+## Where it lives in the source
+
+- [`crates/engine-common/logger.rs`](../../../crates/engine-common/logger.rs) — log facade, ring, file rotation, console colors
+- [`crates/engine-world/src/world.rs`](../../../crates/engine-world/src/world.rs) — `install_panic_hook` and the world dump
+- [`crates/engine-renderer/src/render_profile.rs`](../../../crates/engine-renderer/src/render_profile.rs) — every `r_speeds` counter and timing struct
+- [`crates/engine-renderer/src/renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) — graph execution and the `r_speeds` graph listing
+- [`crates/engine-host/inspector/facts.rs`](../../../crates/engine-host/inspector/facts.rs) — the `facts` rows
+- [`crates/engine-host/system_profiler.rs`](../../../crates/engine-host/system_profiler.rs) — per-phase ~1 s profiler windows (`systems` collection)
+- [`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs) — the `screenshot` command
+- [`crates/engine-host/script.rs`](../../../crates/engine-host/script.rs) — script parsing and the frame-boundary runner
+- [`crates/engine-renderer/src/gamelib_profile.rs`](../../../crates/engine-renderer/src/gamelib_profile.rs) — gamelib zone collection
+- [`src/main.rs`](../../../src/main.rs) — `--headless`/`--script` flags and exit codes
+
+## Related pages
+
+- [Inspector and MCP](../tooling/inspector-and-mcp.mdx) — connecting Studio or an agent to the collections above
+- [Headless and scripts](../tooling/headless-and-scripts.mdx) — the script statement reference
+- [Console reference](../tooling/console-reference.mdx) — every cvar and command mentioned here
+- [Frame pipeline](../rendering/frame-pipeline.mdx) — what the graph-node timings measure
+- [Extending the engine](./extending.mdx) — adding your own zones and cvars

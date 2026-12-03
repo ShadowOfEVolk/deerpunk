@@ -1,0 +1,198 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+import { Fig, Arrows } from '@/components/fig';
+
+# Prefabs and maps
+
+A prefab is a JSON file in `prefabs/` that lists components and their field values; spawning it creates an entity and applies each entry through a chain of appliers. Maps are the level format — and here the engine stops at the plumbing: it defines the prefab format, the spawn API and the appliers for its own components, while the map format itself and everything game-specific belong to the game library.
+
+Examples on this page come from ohmyblock's real prefabs (`player`, `item_drop`) and the engine's BSP map-entity path.
+
+## The prefab file
+
+`{gamedir}/prefabs/{classname}.prefab`, JSON with comments allowed:
+
+```jsonc
+// prefabs/item_drop.prefab (ohmyblock)
+{
+  "icon": "textures/icons/item_drop.png",
+  "components": {
+    "TransformComponent": {
+      "position": [0, 0, 0],
+      "rotation": [0, 0, 0, 1],
+      "scale": [0.336, 0.336, 0.336]
+    },
+    "RigidBody": { "type": "dynamic", "ccd": true },
+    "Collider": {
+      "shapes": [{ "box": [0.168, 0.168, 0.168] }],
+      "categories": ["projectile"],
+      "masks": ["terrain"],
+      "friction": 0.55,
+      "restitution": 0.12,
+      "density": 0.65
+    },
+    "ItemDropComponent": { "item_id": 0, "count": 1 },
+    "NetworkEntity": {
+      "hot": ["TransformComponent.position", "TransformComponent.rotation"],
+      "cold": ["ItemDropComponent.item_id", "ItemDropComponent.count"]
+    }
+  }
+}
+```
+
+The loader accepts `id`, `icon`, `icon_color` and `meta` as optional tooling fields (the Studio inspector shows the icon); everything else happens in `components`. A `children` array spawns nested entities parented to the spawn root (`(ChildOf, …)` in Flecs terms), each stamped with the same `PrefabId`. Classnames are normalized: `item_drop`, `item_drop.prefab` and `item_drop.jsonc` all resolve to `prefabs/item_drop.prefab`.
+
+`PrefabId` is the FNV-1a hash of the classname, stamped on every spawned entity in both worlds — server, client and local-only alike — so tooling can resolve an entity's classname without network state.
+
+<Arrows />
+
+<Fig label="PREFAB → ENTITY" caption="Server spawn resolves the def, applies each component through the applier chain, then the map tail. The client replays prefabs pushed as PrefabDef and spawned by StreamIn.">
+  <svg class="dp-svg" viewBox="0 0 960 560" role="img" aria-label="A prefab file on disk is resolved through a cache, spawned as an entity whose components are applied by the gamelib applier, engine appliers or layout reflection, then stamped with map origin, keyvalues and the prefab name; the client receives PrefabDef and StreamIn packets and runs the same apply chain">
+    {/* prefab file (server zone) */}
+    <g class="dp-zone--server">
+      <rect x="20" y="40" width="250" height="250" class="dp-box dp-box--zone" />
+      <text x="34" y="64" class="dp-zonetag">prefabs/item_drop.prefab</text>
+      <text x="34" y="92" class="dp-mono">TransformComponent</text>
+      <text x="34" y="116" class="dp-mono">RigidBody</text>
+      <text x="34" y="140" class="dp-mono">Collider</text>
+      <text x="34" y="164" class="dp-mono">ItemDropComponent</text>
+      <text x="34" y="188" class="dp-dim">game-defined</text>
+      <text x="34" y="212" class="dp-mono">NetworkEntity</text>
+      <text x="34" y="236" class="dp-dim">hot/cold field paths</text>
+      <text x="34" y="266" class="dp-dim">JSONC, children allowed</text>
+    </g>
+
+    {/* spawn path (shared zone) */}
+    <g class="dp-zone--shared">
+      <rect x="330" y="40" width="280" height="250" class="dp-box dp-box--zone" />
+      <text x="344" y="64" class="dp-zonetag">Server spawn</text>
+      <text x="344" y="92" class="dp-mono">v1:world:spawn_prefab</text>
+      <text x="344" y="116" class="dp-dim">name + origin/angles/kv opts</text>
+      <text x="344" y="146" class="dp-mono">resolve def</text>
+      <text x="344" y="166" class="dp-dim">cache first, disk fallback</text>
+      <text x="344" y="196" class="dp-mono">apply components</text>
+      <text x="344" y="216" class="dp-dim">applier chain, children, PrefabId</text>
+      <text x="344" y="246" class="dp-mono">map tail</text>
+      <text x="344" y="266" class="dp-dim">transform, MapKv, light</text>
+    </g>
+
+    {/* entity (server zone) */}
+    <g class="dp-zone--server">
+      <rect x="670" y="40" width="270" height="250" class="dp-box dp-box--zone" />
+      <text x="684" y="64" class="dp-zonetag">Entity</text>
+      <text x="684" y="92" class="dp-mono">TransformComponent</text>
+      <text x="684" y="116" class="dp-mono">RigidBody  Collider</text>
+      <text x="684" y="140" class="dp-mono">ItemDropComponent</text>
+      <text x="684" y="164" class="dp-mono">NetworkEntity + PrefabId</text>
+      <text x="684" y="192" class="dp-dim">MapKv holds spawn keyvalues</text>
+      <text x="684" y="212" class="dp-dim">NetworkEntity.prefab = classname</text>
+      <text x="684" y="240" class="dp-dim">world name = classname</text>
+    </g>
+
+    {/* arrows */}
+    <path class="dp-arrow--data" d="M 278 160 H 322" />
+    <path class="dp-arrow--data" d="M 618 160 H 662" />
+
+    {/* client lane */}
+    <g class="dp-zone--client">
+      <rect x="20" y="330" width="920" height="200" class="dp-box dp-box--zone" />
+      <text x="34" y="354" class="dp-zonetag">Client replay</text>
+      <text x="34" y="382" class="dp-mono">PrefabDef</text>
+      <text x="160" y="382" class="dp-dim">server pushes def body + stable wire id</text>
+      <text x="34" y="412" class="dp-mono">StreamIn</text>
+      <text x="160" y="412" class="dp-dim">prefab_id, net_id, cold + hot field values</text>
+      <text x="34" y="442" class="dp-mono">spawn filtered</text>
+      <text x="160" y="442" class="dp-dim">only client-registered components, from cached defs</text>
+      <text x="34" y="472" class="dp-mono">apply net fields</text>
+      <text x="160" y="472" class="dp-dim">cold first, then hot; mesh and material URIs resolve</text>
+      <text x="34" y="502" class="dp-dim">legacy SVC::SpawnPrefab packets decode but are ignored</text>
+    </g>
+  </svg>
+</Fig>
+
+## Spawn paths
+
+### Server
+
+`v1:world:spawn_prefab(name, opts)` is the entry point (SDK: `api.world.spawn_prefab`). `opts` carries an optional origin, optional angles and a keyvalue list. The spawn runs on the sim thread:
+
+1. Load the def — from the `PrefabManager` cache if a server-pushed or preloaded def exists, otherwise from disk.
+2. Spawn the entity and apply each `components` entry in file order (see the applier chain below). Children recurse, each stamped with `PrefabId`.
+3. Stamp `NetworkEntity.prefab` when the entity carries a `NetworkEntity`.
+4. Apply the map tail: origin/angles onto `TransformComponent`, keyvalues into `MapKv`, then post-`MapKv` hooks (point-light setup from keyvalues, Studio model presentation sync).
+
+Filtered variants exist for replication and tooling: `spawn_prefab_filtered` applies only the allowed component names, the `_with_overrides` variants patch specific net fields before apply (a server moving the spawn point), and the `_with_component_overrides` variants merge a JSON object into the def — this is what the client's `StreamIn` handler uses.
+
+### Client
+
+The client never reads `prefabs/` for replicated entities by itself. The server pushes each used prefab body once as a `PrefabDef` packet (name + def + a stable wire id), and spawns arrive as `StreamIn` packets carrying the wire id, a net id and cold/hot field values. The handler resolves the def from its cache, computes the allowed component list from the client's layout registry (`client_receives_prefab_component`), spawns through the same apply chain, then writes cold and hot fields and adopts the mesh. `net_id == 0` marks a local-only entity tracked as static.
+
+<Aside type="caution">
+The legacy `SVC::SpawnPrefab` packet still decodes on the client but is ignored — `StreamIn` replaced it. The root document `assets.md` still describes the old path.
+</Aside>
+
+## The applier chain
+
+For each component name in the JSON, the spawn tries three things in order:
+
+1. **Gamelib applier.** Components registered with `#[game_component(prefab, name = "ItemDropComponent")]` get an FFI applier: the engine serializes the JSON value to CBOR, the gamelib parses it into the component via `PrefabFromValue` and sets it on the entity. This is how game components land in prefabs.
+2. **Engine appliers.** Built-in components have hand-written appliers that understand their full JSON shape — the table below.
+3. **Layout reflection.** Any other component with a registered `LayoutMeta` gets its POD fields written by name (`try_apply_prefab_json`). No meta means the component is skipped with a warning in the log.
+
+### Engine appliers
+
+| Component key | Fields understood |
+|---------------|-------------------|
+| `TransformComponent` | `position` (defaults 0), `scale` (defaults 1); rotation comes from the map tail, not the file |
+| `CameraComponent` | `fov_y` (degrees → radians), `near`, `far` |
+| `CharacterController` | `radius`, `half_height`, `step_height`, `max_slope_deg`, `flags`, `manual_move`, `noclip` |
+| `RigidBody` | `type` (`static`/`dynamic`/`kinematic`), `gravity_scale`, `linear_damping`, `angular_damping`, `ccd`, `can_sleep` |
+| `Collider` | `shapes` (1–4 entries: `box [x,y,z]` half extents, `ball r`, `capsule {half_height, radius}`, each with optional `pos`), `categories`/`masks` (name arrays), `friction`, `restitution`, `density`, `sensor` |
+| `Mesh3D` | `mesh` or `uri`: `cube`, a `file://` URI, or a gamedir path ending in `.obj`/`.fbx`; an OBJ with an MTL diffuse also gets a `PendingAlbedoAtlas` |
+| `PointLight` | `color` (RGB array), `intensity`, `range` (min 1) |
+| `SoundEmitter` | `event`, `volume`, `autoplay` |
+| `UiDocumentComponent` | `path`, `visible` |
+| `lua` | `module` — a Luau module the server attaches after map load |
+| `NetworkEntity` | `hot`, `cold` (arrays of field paths like `TransformComponent.position`), `dormant` |
+| `StudioModel` | `body`, `skin` |
+| `MapKv` | any JSON object, values stringified |
+| `Worldspawn` | `map` |
+
+Unknown category names in `Collider.categories`/`masks` are hard errors (`terrain`, `tank`, `projectile`, `sensor`, `player` are the engine's names); the same is true for unknown `RigidBody.type` values. A failing applier logs a warning and continues — the entity keeps the components that applied.
+
+## Maps
+
+The engine's own map machinery is the GoldSrc/BSP path: map entities are descriptors — classname, `origin`, `angles`, keyvalues — and the `EntitySpawner` resolves each classname against `prefabs/`, then spawns it. BSP specifics it understands: `model "*N"` keys pick the origin from submodel N (or its AABB center), and `angles` follows the GoldSrc pitch-yaw-roll convention converted into the engine's Z-up quaternion. Everything else in the keyvalues lands in `MapKv` untouched, where game systems and the inspector can read it.
+
+What a "map" actually is depends on the game:
+
+<Tabs>
+<TabItem label="ohmyblock (voxel world)">
+A map is a save directory under `maps/<name>/`: `level.json` (seed, world type, spawn point, playtime, tick counters), `players.json` (per-slot player state), `preview.png` and `regions/r.X.Y.ohr` voxel region files. The gamelib loads it in its `server_start_map` export — the engine hands over the map name and seed, the game does the loading, generation and its own registry setup. Prefabs enter play as *game behavior*: joining spawns the `player` prefab and positions it, breaking a block spawns an `item_drop` prefab with the dropped item's fields.
+</TabItem>
+<TabItem label="BSP maps (engine path)">
+A compiled BSP file provides geometry, submodels and the entity block; the engine parses the entity block and hands the descriptors to `EntitySpawner`, which applies the prefab per classname. The showcase example instead loads glTF scenes on the client (`scenes/bistro`) — see [Meshes](./meshes.mdx) — because its "maps" are empty worlds that only host camera tests.
+</TabItem>
+</Tabs>
+
+The split to keep in mind: the engine guarantees that a classname plus transform plus keyvalues becomes a fully-applied entity — with replication, prefab identity and inspector metadata. It does not parse your map format; that lives in the gamelib and is why `server_start_map` exists.
+
+## Where it lives in the source
+
+- `../../../crates/engine-common/scene/prefab_manager.rs` — def cache, disk resolution, classname normalization.
+- `../../../crates/engine-common/scene/load.rs` — `spawn_prefab_entity` and the filtered/override variants.
+- `../../../crates/engine-common/scene/prefab_appliers.rs` — the engine applier table.
+- `../../../crates/engine-world/src/prefab_layout_apply.rs` — layout-driven field reflection.
+- `../../../crates/engine-host/spawn_prefab.rs` — FFI opts parsing for `v1:world:spawn_prefab`.
+- `../../../crates/engine-client/network/prefab_rep.rs` — `PrefabDef` / `StreamIn` client handling.
+- `../../../crates/sdk-macro/src/game_component.rs` — the `prefab` applier generation.
+
+## Related
+
+- [Components and systems](../gamelib/components-and-systems.mdx) — registering your own components and prefab appliers.
+- [Replication](../networking/replication.mdx) — `NetworkEntity` field paths on the wire.
+- [Physics](../world/physics.mdx) — what `RigidBody` and `Collider` fields mean at runtime.
+- [The gamedir](./gamedir.mdx) — where `prefabs/` sits in the layout.

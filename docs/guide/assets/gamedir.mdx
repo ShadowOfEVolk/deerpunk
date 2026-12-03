@@ -1,0 +1,217 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
+
+# The gamedir
+
+The gamedir is the folder the engine serves every file from: shaders, materials, maps, prefabs, UI, datapacks, DLLs and the startup scripts. The host resolves it before anything else runs, changes its working directory into it, and every relative path in your JSON and console commands is read against it from then on.
+
+This page describes the layout the engine itself reads and what your game adds on top. The examples are taken from the real gamedir of the ohmyblock game (its `gamedir/` folder) and the engine's `examples/showcase/gamedir`.
+
+## Finding and entering the gamedir
+
+The host picks the gamedir once at startup, in this order:
+
+1. `--gamedir <path>` on the command line.
+2. The `GAMEDIR` environment variable.
+3. The current directory, when it looks like a gamedir (it contains `configs/` or `dlls/`).
+4. `examples/deathmatch/gamedir` under the engine root — a leftover candidate; today the engine repo only ships `examples/showcase`, so this step falls through.
+5. The current directory as a last resort.
+
+The host then `chdir`s into the folder, writes its log to `logs/latest.log` inside it, and exports `SHADER_DIR` pointing at `{gamedir}/shaders` when that directory exists. Shader lookups go through `SHADER_DIR`, which is why shaders live with the game and not in the engine repo. Games launch through a run script that passes `--gamedir` explicitly — see `run.sh` in ohmyblock or `examples/showcase` for the pattern (`GAMEDIR`/`CLIENT_DLL`/`SERVER_DLL` env vars or flags both work).
+
+<Aside type="note">
+The gamedir is also the working directory of the process. Screenshots, crash dumps and anything else the engine writes with a relative path land inside it.
+</Aside>
+
+## Anatomy of a gamedir
+
+<Fig label="GAMEDIR ANATOMY" caption="Real layout of the ohmyblock gamedir, grouped by who reads each part. The engine auto-scans only the files in the steel and ice panels; everything under datapacks/ beyond sound banks is game code's job.">
+  <svg class="dp-svg" viewBox="0 0 960 640" role="img" aria-label="The gamedir tree grouped into six panels: identity, runtime state, game code, shared content, render content and datapacks">
+    {/* root */}
+    <rect x="20" y="18" width="200" height="34" rx="0" class="dp-box dp-box--hot" />
+    <text x="120" y="40" text-anchor="middle" class="dp-mono">gamedir/</text>
+
+    {/* row 1: identity (steel) + runtime state (steel) */}
+    <g class="dp-zone--shared">
+      <rect x="20" y="90" width="285" height="130" class="dp-box dp-box--zone" />
+      <text x="34" y="112" class="dp-zonetag">Identity — host reads</text>
+      <text x="34" y="138" class="dp-mono">gameinfo.txt</text>
+      <text x="252" y="138" class="dp-dim">title, icon</text>
+      <text x="34" y="162" class="dp-mono">gamedir.rc</text>
+      <text x="252" y="162" class="dp-dim">startup cmds</text>
+      <text x="34" y="186" class="dp-mono">game.ico</text>
+      <text x="252" y="186" class="dp-dim">window icon</text>
+      <text x="34" y="210" class="dp-dim">name of this folder names the rc file</text>
+
+      <rect x="338" y="90" width="285" height="130" class="dp-box dp-box--zone" />
+      <text x="352" y="112" class="dp-zonetag">Runtime state — engine writes</text>
+      <text x="352" y="138" class="dp-mono">{'configs/*.cfg'}</text>
+      <text x="570" y="138" class="dp-dim">cvars, binds</text>
+      <text x="352" y="162" class="dp-mono">logs/  screenshots/</text>
+      <text x="352" y="186" class="dp-mono">netcode.key</text>
+      <text x="570" y="186" class="dp-dim">server auth</text>
+      <text x="352" y="210" class="dp-dim">crash dumps land in the gamedir root</text>
+    </g>
+
+    {/* row 1 right: game code */}
+    <g class="dp-zone--server">
+      <rect x="656" y="90" width="284" height="130" class="dp-box dp-box--zone" />
+      <text x="670" y="112" class="dp-zonetag">Game code — gamelibs</text>
+      <text x="670" y="138" class="dp-mono">{'dlls/server/*.dll'}</text>
+      <text x="670" y="162" class="dp-mono">{'dlls/client/*.dll'}</text>
+      <text x="670" y="186" class="dp-dim">two cdylibs per game</text>
+      <text x="670" y="210" class="dp-dim">loaded by CLI/env or name search</text>
+    </g>
+
+    {/* row 2: shared content (bone) + render content (ice) */}
+    <g class="dp-zone--server">
+      <rect x="20" y="254" width="285" height="212" class="dp-box dp-box--zone" />
+      <text x="34" y="276" class="dp-zonetag">Simulation — server reads</text>
+      <text x="34" y="302" class="dp-mono">maps/</text>
+      <text x="150" y="302" class="dp-dim">level.json, regions/</text>
+      <text x="34" y="326" class="dp-mono">prefabs/</text>
+      <text x="150" y="326" class="dp-dim">{'*.prefab JSON'}</text>
+      <text x="34" y="350" class="dp-mono">entities/</text>
+      <text x="150" y="350" class="dp-dim">game skins</text>
+      <text x="34" y="374" class="dp-dim">map saves and prefabs are game formats</text>
+      <text x="34" y="394" class="dp-dim">the engine only supplies the spawn path</text>
+      <text x="34" y="414" class="dp-dim">and the prefab JSON appliers</text>
+      <text x="34" y="442" class="dp-mono">datapacks/&lt;pack&gt;/</text>
+      <text x="34" y="462" class="dp-dim">blocks, biomes, items, generation</text>
+    </g>
+
+    <g class="dp-zone--client">
+      <rect x="338" y="254" width="285" height="212" class="dp-box dp-box--zone" />
+      <text x="352" y="276" class="dp-zonetag">Render — client reads</text>
+      <text x="352" y="302" class="dp-mono">{'shaders/*.wgsl'}</text>
+      <text x="352" y="326" class="dp-mono">shaders/inc/</text>
+      <text x="352" y="350" class="dp-mono">{'materials/*.mat.json'}</text>
+      <text x="352" y="374" class="dp-mono">textures/</text>
+      <text x="352" y="398" class="dp-mono">shaders/post_fx/</text>
+      <text x="352" y="422" class="dp-dim">chain.toml, fullscreen passes</text>
+      <text x="352" y="446" class="dp-dim">hot reload: reload_shaders</text>
+    </g>
+
+    {/* row 2 right: ui + particles */}
+    <g class="dp-zone--client">
+      <rect x="656" y="254" width="284" height="130" class="dp-box dp-box--zone" />
+      <text x="670" y="276" class="dp-zonetag">UI — RmlUi</text>
+      <text x="670" y="302" class="dp-mono">{'ui/widgets/*.rml'}</text>
+      <text x="670" y="326" class="dp-mono">{'ui/styles/*.rcss'}</text>
+      <text x="670" y="350" class="dp-mono">{'ui/scripts/*.lua'}</text>
+      <text x="670" y="374" class="dp-mono">{'ui/fonts/*.ttf'}</text>
+    </g>
+
+    {/* row 3: datapacks (wide) */}
+    <g class="dp-zone--shared">
+      <rect x="20" y="500" width="920" height="118" class="dp-box dp-box--zone" />
+      <text x="34" y="522" class="dp-zonetag">Datapacks — game defines, one engine hook</text>
+      <text x="34" y="548" class="dp-mono">datapacks/&lt;pack&gt;/pack.toml</text>
+      <text x="400" y="548" class="dp-dim">name, version, priority (game-side ordering)</text>
+      <text x="34" y="572" class="dp-mono">sound_banks/  sound_events/</text>
+      <text x="400" y="572" class="dp-dim">the only datapack dirs the engine scans (Kira audio)</text>
+      <text x="34" y="596" class="dp-mono">blocks/ biomes/ items/ generation/ structures/ models/ textures/</text>
+      <text x="760" y="596" class="dp-dim">game-defined</text>
+    </g>
+  </svg>
+</Fig>
+
+The panels above are a map of responsibility, not of obligation: nothing stops a game from reading `materials/` on the server or putting prefabs anywhere else — the paths below are the ones the engine itself opens.
+
+## `gameinfo.txt`
+
+Xash-style key/value lines (`key "value"`, `//` comments). The host parses it into a descriptor before any gamelib runs; missing file means defaults plus a warning in the log, not an error.
+
+| Key | What the engine does with it |
+|-----|------------------------------|
+| `title` | Window title (falls back to the gamedir folder name). |
+| `icon` | Window icon, resolved relative to the gamedir (default `game.ico`). |
+| `basedir`, `gamedir` | Parsed but ignored — the folder on disk wins. |
+| `startmap`, `trainmap`, `gamedll`, `version` | Parsed into the struct, unused today. `gamedll`/`dllpath` do **not** select the server DLL — use `--svlib`/`SERVER_DLL` or the name search under `dlls/`. |
+| anything else | Kept in an extras map, available to the game. |
+
+The folder name of the gamedir itself becomes the `gamename` cvar and names the startup script, which is why ohmyblock's `gamedir/gameinfo.txt` still ends up executing `gamedir.rc`.
+
+## The `.rc` startup script
+
+After the server gamelib is loaded and its `server_init` has registered cvars, commands and user messages, the host executes `{folder-name}.rc` from the gamedir — `gamedir.rc` when the folder is named `gamedir`, as both ohmyblock and the showcase do. If the file is missing, the engine falls back to its built-in order: `configs/video.cfg`, `configs/config.cfg`, `configs/autoexec.cfg`, then `stuffcmds`.
+
+Real file, `gamedir.rc` of ohmyblock:
+
+```
+// ohmyblock startup (after gamelibs load)
+exec configs/video.cfg
+exec configs/config.cfg
+exec configs/autoexec.cfg
+
+stuffcmds
+```
+
+`stuffcmds` replays the `+command args ...` sequences captured from the process command line. Anything your launcher passes as `+map ...` runs here, after the gamelib's registrations — that ordering is the reason the rc file is executed by the host and not by the gamelib.
+
+## Config files
+
+`configs/` holds the three Xash-style cfg files, split by what the engine may overwrite:
+
+| File | Contents | Written by engine |
+|------|----------|-------------------|
+| `configs/video.cfg` | cvars flagged render-info (renderer, window, GPU) | yes, atomically at shutdown |
+| `configs/config.cfg` | cvars flagged archive + key binds | yes, atomically at shutdown |
+| `configs/autoexec.cfg` | user script | never |
+
+The engine owns the exec order at startup (through the rc file or its fallback) and the write-back at shutdown. Files in `configs/` are plain console scripts — the same commands you can type in the console.
+
+`config/` (without the s) in ohmyblock is a *game* directory: `cvars_catalog.json` drives the settings UI, `world_types.json` feeds world creation. The engine never reads it.
+
+## Datapacks
+
+`datapacks/<pack>/` is a content-pack convention the engine deliberately does not own. What each kind contains, from ohmyblock:
+
+| Kind | Contents |
+|------|----------|
+| `pack.toml` | `name`, `version`, `priority`; ohmyblock's loader discovers packs in priority order and skips folders without a manifest. |
+| `blocks/` | One JSON per block: id (`ohmyblock:grass`), solidity, tool/hardness, face textures, atlas tile indices, biome tint, random-tick rules. |
+| `biomes/` | Climate fields, sea level, height parameters, surface/filler block ids, feature placements. |
+| `generation/` | World generation inputs: `world.json`, terrain splines, density fields, biome selection. |
+| `items/` | Item definitions (tool tier, block to place, …). |
+| `structures/`, `models/`, `textures/` | Structure placements, block element models, pack-local textures. |
+| `sounds/`, `music/` | Ogg files referenced by the sound events. |
+| `sound_banks/`, `sound_events/` | **Engine-read**: event name → clip list, volume, pitch range, parameter ramps, `loop`, `stream`. |
+
+The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. Blocks, biomes, items and generation are loaded by the game's own datapack code (`ohmyblock_shared_datapack::load_all`) during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
+
+<Aside type="caution">
+If a datapack folder contains no `pack.toml`, ohmyblock skips it with a warning; the engine's audio walk, in contrast, reads every JSON under `sound_banks/` and `sound_events/` regardless of manifests. A JSON file placed in the wrong subfolder is silently ignored by one and hard-parsed by the other.
+</Aside>
+
+## Path rules
+
+Every content path you write — in `.mat.json`, prefab JSON, sound banks, console commands — resolves the same way:
+
+- A relative path joins the gamedir (`textures/blocks/grass.png`). An absolute path is used as-is.
+- `file://` is the explicit scheme for the same thing (`file://shaders/voxel.wgsl`). It is the form the material `shader` field and mesh URIs expect; helpers produce it via `path_to_file_uri`, which normalizes backslashes.
+- `#` and `?` split a URI into fragment and query before any loader sees it, so no real file may contain them. The fragment merges into the query string (`file://m.obj#scale=2` behaves like `?scale=2`).
+- Query strings carry loader parameters for meshes: `file://models/pipe.obj?scale=0.01&translate=1,2,3&rotate=90,0,0`.
+- `internal://` names files compiled into the engine binary — shader includes such as `internal://shaders/inc/dither.wgsl`. Gamedir files cannot shadow them; pick one or the other explicitly.
+- URIs whose scheme matches a registered loader route to that loader before extension rules apply — that is how `wad://game.wad/concrete`, `gltf://…` and game schemes like `ohmyblock://blocks_atlas` work.
+
+The full set of schemes and the loader behind each one is the subject of [Resources and loaders](./resource-pipeline.mdx).
+
+## Where it lives in the source
+
+- `../../../src/main.rs` — gamedir resolution, chdir, `SHADER_DIR`, DLL name search.
+- `../../../crates/engine-host/gameinfo.rs` — gameinfo parsing and defaults.
+- `../../../crates/engine-host/lib.rs` — `exec_game_rc` and the startup fallback order.
+- `../../../crates/engine-host/config_io.rs` — the three cfg files, exec and write-back.
+- `../../../crates/engine-client-kira/lib.rs` — the datapack sound-event walk.
+
+## Related
+
+- [Resources and loaders](./resource-pipeline.mdx) — what happens after a path is resolved.
+- [Prefabs and maps](./prefabs-and-maps.mdx) — the `prefabs/` JSON format.
+- [Audio](../audio/audio.mdx) — sound banks and events in detail.
+- [Getting started](../intro/getting-started.mdx) — first launch of a gamedir.

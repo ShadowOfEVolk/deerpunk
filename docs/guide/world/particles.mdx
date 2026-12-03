@@ -1,0 +1,167 @@
+import { Aside } from '@astrojs/starlight/components';
+import { Pipeline } from '@/components/fig';
+
+# Particles
+
+Particles are JSON effect files, one dense CPU pool, and a single instanced billboard pass —
+no ECS mesh entities, no per-effect materials. The engine simulates and draws; the game only
+decides when and where something bursts, and what tint it carries. This page explains the
+effect model, the tick that drives it, the renderer limits, and the split of work between
+engine and game.
+
+<Pipeline
+  label="PARTICLE FRAME"
+  caption="The client particle tick runs inside render extract, so a burst spawned this frame is drawn this frame."
+  stages={[
+    { id: 'trigger', label: 'trigger', hint: 'Bursts queue from v1:particles:spawn_burst or the server emit; stream emitters accumulate on ParticleEmitter components.', zone: 'client' },
+    { id: 'spawn', label: 'spawn', hint: 'The next tick drains queues into the shared pool: cone sampling, payload overrides, per-effect quota.', zone: 'client' },
+    { id: 'simulate', label: 'simulate', hint: 'integrate(dt) advances every live particle once — affectors, then the collide_world segment test.', zone: 'client' },
+    { id: 'pack', label: 'pack', hint: 'pack_into writes 40-byte instances grouped into contiguous per-texture ranges.', zone: 'client' },
+    { id: 'draw', label: 'draw', hint: 'The renderer uploads dirty instance spans and draws one instanced billboard pass per texture.', zone: 'gpu' },
+  ]}
+/>
+
+## The model
+
+Everything lives in `engine-particles` as plain data:
+
+- **`Particle`** — one billboard: position, velocity, age against `ttl`, size, spin, resolved
+  UV rect, spawn tint or lifetime gradient, and the `Arc<[Affector]>` list of its effect. A
+  particle is in state `Air` or `Rest` — a resting particle sits on a surface and only ages.
+- **`ParticlePool`** — one dense pool shared by every live effect instance. It integrates
+  once per frame and packs the draw payload. `spawn` refuses when the pool is full: capacity
+  is a hard clamp, never a reallocation.
+- **`ParticleSim`** — per-effect spawn state: the resolved template, an xorshift RNG, cone
+  sampling, payload overrides and the stream accumulator. It owns no particles.
+- **`Affector`** — the motion vocabulary applied every step: `gravity`, `drag`,
+  `terminal_velocity`, `sway`, `flutter`, `spin_wobble`, `linear_force`, and `collide_world`.
+  A game can register custom affectors by name in the registry; effect files reference them
+  as `"type": "ns:name"` with verbatim JSON params.
+- **`WorldCollider`** — a one-method raycast hook the game registers on the pool. The engine
+  never knows about voxels; `collide_world` just asks the hook and reflects against the hit.
+
+Draw data is resolved at spawn time, so packing is a straight copy: each particle becomes a
+40-byte `GpuParticle` (center, half-size, rotation, UV rect, 8-bit tint), grouped into
+contiguous ranges by texture.
+
+## The tick and who owns what
+
+`ClientEngine` owns a `ParticleFx` state: the catalog, emission instances, the pool, and a
+double-buffered `ParticleFrame`. The tick runs inside render extract:
+
+1. **Bursts** — queued by `spawn_burst` (also `v1:particles:spawn_burst`), drained at the
+   next tick into spawn calls. Queueing is cheap; the pool work is batched.
+2. **Stream emitters** — entities with a `ParticleEmitter` component (effect name, rate
+   override, velocity inheritance, enabled flag) accumulate fractional particles per tick and
+   spawn what they owe at their `TransformComponent` position. The accumulator is client
+   state, never replicated.
+3. **Integrate and pack** — `pool.integrate(dt)`, then `pack_into` writes the frame slot and
+   flips the buffer. Each surface-camera snapshot shares the freshly packed `Arc`, so
+   multiple cameras draw one instance buffer.
+
+| Work | Owner |
+|---|---|
+| Effect format, catalog load, strict parsing | engine (`engine-particles`) |
+| Pool, integration, affectors, packing | engine (`engine-particles`) |
+| `ParticleEmitter` component and its per-tick drain | engine (`engine-common`, `engine-client`) |
+| Instanced billboard pass | engine (`engine-renderer`) |
+| When and where bursts happen | game |
+| Spawn tint (biome, voxel light), atlas UV rect | game, via `SpawnPayload` |
+| Custom affectors and the `WorldCollider` raycast | game |
+
+ohmyblock's client is a thin trigger layer over `v1:particles:spawn_burst`: a mining impact
+queues a `block_dust` burst with the struck block's atlas tile and a tint that bakes voxel
+light and biome color into the spawn color — the engine stays light-agnostic, the game
+pre-shades. Its server calls `v1:particles:emit` to broadcast the same burst to every
+client as an `emit_particles` packet; the client dispatches it into the ordinary burst queue
+after net apply.
+
+## Effect files
+
+Effects load once from `{gamedir}/particles/*.json`, keyed by file stem. Parsing is strict:
+unknown affector names, malformed hex colors, missing emitter direction and stream effects
+without a rate are hard load errors for that file — the rest of the catalog still loads.
+
+```json
+{
+  "sprite": { "texture": "ohmyblock://blocks_atlas" },
+  "emitter": {
+    "kind": "burst", "count": 12, "cone_deg": 45,
+    "dir": [0.0, 0.0, 1.0], "speed": [0.8, 1.6], "spread": 0.4
+  },
+  "particle": {
+    "ttl": [0.4, 0.85], "size": [0.025, 0.045], "spin": 3.0,
+    "opacity": 0.88, "fade_out": 0.4, "color": "#FFFFFF"
+  },
+  "affectors": [
+    { "type": "gravity", "g": 2.4 },
+    { "type": "drag", "k": 1.2 },
+    { "type": "terminal_velocity", "v": 1.8 }
+  ],
+  "quota": 512
+}
+```
+
+This is `ohmyblock/gamedir/particles/block_dust.json`. Scalars accept a single number or a
+`[min, max]` range sampled per particle; colors are `#RRGGBB` or `#RRGGBBAA`, either flat or
+as a `start`/`end` gradient over the lifetime. The sprite is one full texture, one atlas tile
+(`tile` = tiles per row), or `procedural`.
+
+<Aside kind="caution">
+The `procedural` sprite kind parses but currently refuses to load: the only declared name,
+`soft_disc`, is deferred and the loader errors on it. Use `texture` or `atlas` sprites.
+</Aside>
+
+Per-effect `quota` (default 512) caps how many of the pool's slots one effect instance may
+hold; extra spawns are dropped. It is the fair-share mechanism in a pool every effect shares.
+
+## Limits
+
+`r_particles_max` (default 1048576, a client `RENDERINFO` cvar) sets the pool capacity.
+Changing it recreates the pool — live particles drop, the collider hook and affector registry
+carry over. The renderer side has no per-effect cost: one static corner quad, one persistent
+instance arena with dirty-span uploads, one instanced draw per texture range. The billboard
+basis is built in the vertex shader, so every camera draws the same buffer; blending is
+additive and alpha feeds a Bayer-dither coverage cut in the shader
+(`billboard_instanced.wgsl`).
+
+Textures upload on first use through the ordinary material texture path (albedo role) and
+register with the particle pass; payload sprite overrides can reference URIs no effect
+carries, and those upload the same way.
+
+## The MethodDB namespace
+
+The code registers `v1:particles`, but the [MethodDB reference](../../api.md) does not list it
+yet:
+
+| Method | Context | Purpose |
+|---|---|---|
+| `spawn_burst` | client | Spawn one burst locally: effect name, position, base velocity, `SpawnPayload` JSON. |
+| `emit` | server | Broadcast a burst to play-phase clients as an `emit_particles` SVC packet. |
+| `set_world_collider` | client | Register the raycast hook `collide_world` affectors call. |
+
+`SpawnPayload` is plain serializable data — count, scale, speed, tint, direction, sprite
+override (UV rect or atlas frame), texture URI — and the wire format carries exactly those
+fields behind presence bits, so a server-emitted burst survives the trip verbatim.
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| Effect format and strict parsing | [crates/engine-particles/src/format.rs](../../../crates/engine-particles/src/format.rs) |
+| Pool, integrate, pack | [crates/engine-particles/src/pool.rs](../../../crates/engine-particles/src/pool.rs) |
+| Affector vocabulary and registry | [crates/engine-particles/src/affector.rs](../../../crates/engine-particles/src/affector.rs) |
+| World collider hook | [crates/engine-particles/src/collider.rs](../../../crates/engine-particles/src/collider.rs) |
+| Client tick, bursts, stream drain | [crates/engine-client/particles.rs](../../../crates/engine-client/particles.rs) |
+| `ParticleEmitter` component | [crates/engine-common/components/particles.rs](../../../crates/engine-common/components/particles.rs) |
+| GPU instance payload | [crates/engine-common/particle_gpu.rs](../../../crates/engine-common/particle_gpu.rs) |
+| Instanced billboard pass | [crates/engine-renderer/src/renderer/features/particles.rs](../../../crates/engine-renderer/src/renderer/features/particles.rs) |
+| `r_particles_max` | [crates/engine-client/cvars.rs](../../../crates/engine-client/cvars.rs) |
+| Game-side trigger layer | ohmyblock `crates/client/src/features/particles/particles.rs` |
+
+## Related pages
+
+- [Textures](../materials/textures.mdx) — how sprite textures upload and pool.
+- [The frame on the GPU](../rendering/frame-pipeline.mdx) — where the particle tick sits inside extract.
+- [Replication](../networking/replication.mdx) — the `emit_particles` packet on the wire.
+- [MethodDB API reference](../../api.md) — everything *except* `v1:particles` (see above).

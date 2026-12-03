@@ -1,0 +1,23 @@
+---
+/**
+ * Frame for a bespoke figure: pixel-corner plate, ProggyClean label strip and an optional
+ * caption. The default slot holds the drawing, usually an inline `svg.dp-svg`.
+ */
+interface Props {
+  label: string;
+  caption?: string;
+}
+
+const { label, caption } = Astro.props;
+---
+
+<figure class="dp-fig">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">{label}</span>
+    <span class="dp-fig__cursor" aria-hidden="true"></span>
+  </div>
+  <div class="dp-fig__canvas">
+    <slot />
+  </div>
+  {caption && <figcaption class="dp-fig__caption">{caption}</figcaption>}
+</figure>

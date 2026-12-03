@@ -1,0 +1,129 @@
+import { Aside, Steps } from '@astrojs/starlight/components';
+import { Pipeline } from '@/components/fig';
+
+# Extending the engine
+
+Gamelibs talk to the engine through one contract: name-based MethodDB methods, resolved once at startup. This page walks the changes a new capability needs on the engine side — a bound method, a resource loader registered from a game, a render pass gated by a cvar, UI driven by gamelib code — and points at the house rules in `AGENTS.md` before you start.
+
+## The MethodDB round trip
+
+A MethodDB method exists in two halves. The host side declares a Rust method and lets a proc macro generate the FFI trampoline; the gamelib side resolves the method by its `v1:*` name and calls it through a typed facade. Nothing else is shared: no shared structs beyond the FFI contract, no shared build.
+
+<Pipeline
+  label="ADD A METHOD"
+  caption="From a Rust method on a host system to a call inside a gamelib."
+  stages={[
+    { id: 'declare', label: 'Declare', hint: '#[methoddb::bind] on a method inside a #[methoddb::namespace] impl block.', zone: 'server' },
+    { id: 'tramp', label: 'Tramp + submit', hint: 'The macro emits an extern "C" wrapper and an inventory entry with the full name.', zone: 'shared' },
+    { id: 'resolve', label: 'Resolve by name', hint: 'At gamelib init, install_engine resolves v1:ns:name once into EngineApi.', zone: 'client' },
+    { id: 'call', label: 'Call', hint: 'The gamelib calls a typed facade method; the tramp derefs the ctx and runs the Rust body.', zone: 'client' },
+  ]}
+/>
+
+### Declaring the method
+
+Namespaces group methods and carry the pieces every tramp needs. On the main-thread `Host` (or a subsystem reachable from a `host_field`):
+
+```rust
+#[methoddb::namespace(name = "v1:profile", on_host, scope = ["server", "client"])]
+impl crate::Host {
+    #[methoddb::bind(name = "zone_begin")]
+    pub fn api_profile_zone_begin(&self, name: &str) -> i32 {
+        deerpunk_engine_renderer::gamelib_profile::zone_begin(name);
+        0
+    }
+}
+```
+
+This is the real `v1:profile` block from [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs). The namespace attribute takes:
+
+- `name = "v1:<ns>"` — the prefix of every generated method name.
+- `on_host` for `impl Host`, or `host_field = "cmd"` when the impl block belongs to a subsystem stored on `Host` (as `CmdSystem` does in [`crates/engine-host/cmd.rs`](../../../crates/engine-host/cmd.rs)).
+- `scope = ["server", "client"]` — which gamelib side may call it. The flags travel with the inventory entry and are surfaced in the inspector `methoddb` collection and the [API catalog](../../api.md); resolution itself is purely name-based, so the scope documents intent rather than enforcing it.
+- `ctx = "server"` — rare variant for methods that must run on the simulation thread: the tramp derefs the gamelib's `ServerThreadCtx` instead of `Host`, registers into the facade override table (`MethodDB::new_facade`), and is what `v1:world`/`v1:server` blocks in [`crates/engine-host/server_ctx.rs`](../../../crates/engine-host/server_ctx.rs) use.
+
+The macro maps a fixed set of ABI shapes between Rust and `extern "C"`: `&str` and `&[u8]` (pointer + length), integers and floats, `&mut f32` and other typed out-pointers, callback function pointers, and a handful of engine-specific `repr(C)` descriptors. Returns map to `i32`/`u64`/`f32`/`bool`, with plain `()` returning a `0` status. If a signature does not classify, the macro errors at compile time instead of generating a broken tramp.
+
+Name host-side methods `api_<ns>_<name>` — the tramp keeps the Rust method in place, and the prefix keeps call sites greppable.
+
+### Exposing it to games
+
+A resolved name is not yet an API. Games call facades from [`crates/engine-api`](../../../crates/engine-api/src/lib.rs), where every subsystem resolves its names once in `new()`:
+
+```rust
+register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:resources:register")) },
+```
+
+Add a field resolved from your name, a wrapper method with a Rust-friendly signature, and the method is consumable from any gamelib. Keep the FFI descriptor types (`repr(C)` structs a gamelib fills in) next to the facade that consumes them, as `ResourceLoaderDesc` does.
+
+### The export attribute and the scripts under `scripts/`
+
+`#[methoddb::export(name = "v1:ns:meth", scope = ["server"])]` does one part of the pipeline by hand: it registers an **already-written** `extern "C"` function into MethodDB via `inventory::submit!`, without a namespace impl block. The two paths coexist: `#[bind]` generates the tramp, `#[export]` adopts one.
+
+The scripts in [`scripts/`](../../../scripts) are hygiene tooling left over from migrating the old `inventory::submit!` blocks to attributes: `check_methoddb_export.py` lists `pub extern "C" fn`s missing an `#[export]` attribute, `sync_methoddb_exports.py` re-adds missing attributes by comparing against git HEAD, and `migrate_methoddb_export.py` was the one-shot rewriter for the original migration.
+
+<Aside kind="caution">
+All three scripts still point at `crates/host/engine_api`, a path that no longer exists — the API moved to `crates/engine-host/engine_api`, and no in-tree tramp currently uses `#[export]`. They are inert as shipped; fix the paths before relying on them, and prefer `#[bind]` for new host methods.
+</Aside>
+
+## Adding a resource loader from a game
+
+The host [`ResourceManager`](../../../crates/engine-resource/src/lib.rs) dispatches by file extension to registered loaders. A gamelib adds its own format at runtime through `v1:resources:register`, which takes a `repr(C)` descriptor:
+
+```rust
+api.resources().register_loader(
+    "myformat",            // id (unique, shown in logs)
+    ".myf,.myfx",          // extensions: , ; space separated, case-insensitive
+    "my_asset_type",       // type tag the host stores with the asset
+    user_data,             // opaque *mut c_void passed back to every call
+    load,                  // extern "C" fn(*mut c_void, bytes, len) -> *mut c_void
+    drop_fn,               // extern "C" fn(*mut c_void) — called on unload
+)?;
+```
+
+The `load` callback returns a pointer the **gamelib owns**; the host never looks inside it, and calls `drop_fn` on unload. Registration happens in [`crates/engine-host/engine_api/resources.rs`](../../../crates/engine-host/engine_api/resources.rs), which wraps the callbacks in a `CallbackLoader` and hands it to the resource manager. Use this when your game ships asset formats the engine does not know; for materials the engine already loads, use `v1:resources:load_material` instead.
+
+## Adding a render pass
+
+The forward frame is a fixed, typed list — no dynamic graph construction. Adding a pass touches four places, all in `engine-renderer` plus one cvar readback:
+
+<Steps>
+1. Add a variant to `ForwardPass` and its `name()` in [`crates/engine-renderer/src/render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs). The `FORWARD_PASSES` array lists the execution order; insert the pass where its data dependencies are satisfied (see the current 15-pass order in the file).
+2. Add a match arm in `run_forward_pass` in [`crates/engine-renderer/src/renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) calling your `pass_mything(ctx, encoder)` renderer method, wrapped in `render_scope!("render/mything")` so the zone shows up in tracy/puffin.
+3. Decide when it runs in `node_enabled` in [`crates/engine-renderer/src/renderer/frame/scope.rs`](../../../crates/engine-renderer/src/renderer/frame/scope.rs): camera-phase passes run once per camera, gated by the camera's `pass_mask` bit; `Post`-phase passes run once per target after all cameras.
+4. Gate it with a cvar: define `r_mything` with `cvar_def!("r_mything", "0", "…", RENDERINFO)` in [`crates/engine-renderer/src/cvars.rs`](../../../crates/engine-renderer/src/cvars.rs), read it every frame in `apply_renderer_cvars` in [`crates/engine-client/render_sync.rs`](../../../crates/engine-client/render_sync.rs), and store it on the renderer through a setter your pass checks. Cvars applied here take effect the next frame, no restart.
+</Steps>
+
+Nothing else needs wiring: the executor pushes a `GraphNodeTiming` per pass, so the new pass appears in the `r_speeds 2` graph listing and in the `facts` render rows on its own. Model the renderer method on an existing feature module under [`crates/engine-renderer/src/renderer/features/`](../../../crates/engine-renderer/src/renderer/features) — `post.rs` (tonemap/postfx) shows the pass-with-cvar pattern end to end.
+
+## Adding UI
+
+Games own their in-game UI; the engine renders it. Two mechanisms, both callable from the client gamelib:
+
+- **RmlUi documents** through the `v1:ui` namespace: `load`/`unload`/`show`/`hide` by document id, `lua_eval` for document scripts, and the data-model setters (`data_model_set_bool/number/string`, batched `data_model_apply`) that push game state into `data-model` bound documents without rebuilding anything.
+- **Gamelib UI callbacks**: the optional client DLL exports `client_gamelib_ui_build` and `client_gamelib_ui_render`, called with `GamelibUiBuildArgs`/`GamelibUiRenderArgs` ([`crates/engine-ffi/lib.rs`](../../../crates/engine-ffi/lib.rs)) when the client needs the game to build and draw its own interface.
+
+The UI side of the contract — documents, data models, styling, scripting — is documented in [UI overview](../ui/ui-overview.mdx) and [UI data and scripting](../ui/ui-data-and-scripting.mdx); those pages also cover how `v1:ui` maps to RmlUi calls.
+
+## Before you merge
+
+The [contributing rules](../../../AGENTS.md) bind every engine change. The ones that bite most often here: understand the crate boundary before moving one (`engine-macro` generates, `engine-api` resolves, `engine-host` implements); make the smallest change that preserves behavior; keep everything that ships in the repository English-only; and never claim a build or test result you have not run.
+
+## Where it lives in the source
+
+- [`crates/engine-macro/src/lib.rs`](../../../crates/engine-macro/src/lib.rs) — the three proc macros; `methoddb.rs` holds the ABI classifier and tramp generator
+- [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) — the host's namespace impl blocks
+- [`crates/engine-host/engine_api/engine_api.rs`](../../../crates/engine-host/engine_api/engine_api.rs) — `MethodDB`, the inventory collection, and the facade resolver
+- [`crates/engine-api/src/lib.rs`](../../../crates/engine-api/src/lib.rs) — gamelib-facing facades; subsystem APIs in [`engine-api/src/`](../../../crates/engine-api/src)
+- [`crates/engine-host/engine_api/resources.rs`](../../../crates/engine-host/engine_api/resources.rs) — loader registration; [`callback_loader.rs`](../../../crates/engine-host/engine_api/callback_loader.rs) — the callback adapter
+- [`crates/engine-renderer/src/render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs) — pass list; [`renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) — dispatch
+- [`crates/engine-client/render_sync.rs`](../../../crates/engine-client/render_sync.rs) — cvar-to-renderer application
+- [`scripts/`](../../../scripts) — MethodDB hygiene scripts (stale paths, see the aside above)
+
+## Related pages
+
+- [MethodDB](../gamelib/methoddb.mdx) — the gamelib side of the contract and the full method catalog
+- [Components and systems](../gamelib/components-and-systems.mdx) — adding game code rather than engine capability
+- [Frame pipeline](../rendering/frame-pipeline.mdx) — where a new pass executes in the frame
+- [Shader authoring](../materials/shader-authoring.mdx) — the content a new pass usually needs
+- [Resource pipeline](../assets/resource-pipeline.mdx) — how registered loaders fit asset loading

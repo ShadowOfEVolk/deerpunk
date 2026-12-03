@@ -1,0 +1,197 @@
+---
+tableOfContents: false
+---
+
+import { Aside, Tabs, TabItem, Steps, Card, CardGrid, LinkCard, Badge } from '@astrojs/starlight/components';
+import { Fig, Pipeline } from '@/components/fig';
+
+# Writing shaders
+
+deerpunk shaders are WGSL files with a handful of `#@` annotation lines that declare the pipeline, the vertex layout and the material properties. This page covers the annotations, the preprocessor that strips them, and the registry that compiles and reflects the result. Every mesh shader must also follow the [draw-slot rules](#the-draw-slot-rules) at the bottom of this page.
+
+## From source to pipeline
+
+<Pipeline
+  label="SHADER LOAD"
+  caption="What happens to a .wgsl file between the material load and the first draw."
+  stages={[
+    { id: 'src', label: 'Source', hint: 'The raw .wgsl with #@ annotations, includes and defines.', zone: 'shared' },
+    { id: 'pre', label: 'Preprocess', hint: 'Expand #include, evaluate #ifdef, strip every #@ and # line.', zone: 'client' },
+    { id: 'compile', label: 'Compile', hint: 'naga parses and validates the clean WGSL.', zone: 'client' },
+    { id: 'reflect', label: 'Reflect', hint: 'Bind group entries, binding_array kinds and discard detection come out of the module.', zone: 'client' },
+    { id: 'pipe', label: 'Pipeline', hint: 'The mesh feature builds the wgpu pipeline from meta and layout.', zone: 'gpu' },
+  ]}
+/>
+
+The registry caches the result by `(path, sorted defines)`, so a shader used with two define sets compiles twice and keeps two ids. All of this runs once per variant; the frame only picks pipelines and bind groups.
+
+## The annotations
+
+The ohmyblock voxel shader (`/Users/theevolk/dev/gamedev/ohmyblock/gamedir/shaders/voxel.wgsl`) shows all three at work:
+
+```wgsl
+enable wgpu_binding_array;
+
+#@shader pass=mesh_opaque queue=1000
+
+#@vertex position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile
+
+#@prop _BaseColor color [1,1,1,1]
+#include "internal://shaders/inc/mesh_uniform_slot.wgsl"
+
+#@prop _Metallic float 0.0
+#include "internal://shaders/inc/material_data.wgsl"
+
+#@prop _BaseMap texture2d white
+#@prop _NormalMap texture2d white
+#@prop _ORMMap texture2d white
+#@prop _Roughness float 0.5
+#include "internal://shaders/inc/texture_set.wgsl"
+```
+
+### `#@shader`
+
+Sets the pipeline the shader runs in:
+
+| Key | Values | Effect |
+|---|---|---|
+| `pass` | `mesh_opaque`, `mesh_transparent`, `skybox`, `fullscreen`, `terrain` | Pipeline category; `mesh_transparent` blends and disables depth write. |
+| `queue` | integer | Sort key within the pass; lower draws first. |
+| `skinned` | flag or `true` | Group 0 gains a bone palette (`mesh_skinned` layout). |
+| `blend` | `alpha` (default), `additive` | Output blend mode; additive for particles and glows. |
+| `filter` | `nearest` (default), `linear` | How the material textures sample: linear marks every slot with the filter bit. |
+
+Unknown keys or values are hard errors at load, not warnings.
+
+### `#@prop`
+
+Declares a material property: `#@prop name kind default`. Kinds are `float`, `color`, `vec3`, `vec4`, `texture2d` and `texture_cube`. The default is a literal for scalars and a fallback texture name (`white`, `black`, `normal`, `orm`) for textures.
+
+The binding index is **not** part of the line. `#@prop` lines queue up and attach, in order, to the next `@binding(N)` declarations — which may live inside an `#include`. That is why the voxel shader interleaves props and includes: `_BaseColor` pairs with the uniform binding inside `mesh_uniform_slot.wgsl`, and the `_BaseMap`/`_NormalMap`/`_ORMMap`/`_Roughness` group pairs with the texture-set bindings. A prop that never reaches a binding line fails the load with a `DanglingProp` error.
+
+<Aside type="caution">
+  A `vec4` property cannot be filled from `.mat.json` (the four-float array parses as `color` and the resolver rejects the mismatch). Declare such values as `color`, or leave them to their defaults. See [Materials](./materials.mdx#property-values).
+</Aside>
+
+### `#@vertex`
+
+Declares the vertex buffer layout the pipeline will use; the engine derives locations (in order, starting at 0) and the byte stride from it. Channels, packed types and the presets are covered in [Vertex layouts](./vertex-layouts.mdx).
+
+<Fig label="ANNOTATION ANATOMY" caption="What each #@ line contributes, and where the binding numbers really come from.">
+  <svg class="dp-svg" viewBox="0 0 960 420" role="img" aria-label="A WGSL source listing with callouts explaining the shader, vertex and prop annotations">
+    <g>
+      {/* code panel */}
+      <rect class="dp-box" x="24" y="40" width="500" height="330"></rect>
+      <text class="dp-mono" x="40"  y="70">{'#@shader pass=mesh_opaque queue=1000 filter=linear'}</text>
+      <text class="dp-mono" x="40"  y="110">{'#@vertex position packed_u20x3, uv packed_u16x2'}</text>
+      <text class="dp-mono" x="40"  y="150">{'#@prop _BaseColor color [1,1,1,1]'}</text>
+      <text class="dp-mono" x="40"  y="170">{'@group(0) @binding(0) var u_material: Uniform;'}</text>
+      <text class="dp-mono" x="40"  y="210">{'#@prop _BaseMap texture2d white'}</text>
+      <text class="dp-mono" x="40"  y="230">{'@group(1) @binding(1) var u_albedo: binding_array<...>;'}</text>
+      <text class="dp-mono" x="40"  y="270">{'@vertex fn vs_main(@location(0) p: vec2<u32>)'}</text>
+      <text class="dp-mono" x="40"  y="310">{'@fragment fn fs_main(...)'}</text>
+      <text class="dp-dim" x="40"  y="350">all #@ and # lines are stripped before compile</text>
+
+      {/* callouts */}
+      <g class="dp-zone--gpu">
+        <path class="dp-arrow--dashed" d="M 524 62 L 580 62"></path>
+        <rect class="dp-box" x="580" y="40" width="356" height="60"></rect>
+        <text class="dp-label" x="592" y="62">ShaderMeta</text>
+        <text class="dp-dim" x="592" y="82">pass picks the pipeline, queue sorts,</text>
+        <text class="dp-dim" x="592" y="98">filter marks every texture slot</text>
+      </g>
+      <g class="dp-zone--client">
+        <path class="dp-arrow--dashed" d="M 524 104 L 580 118"></path>
+        <rect class="dp-box" x="580" y="106" width="356" height="60"></rect>
+        <text class="dp-label" x="592" y="128">VertexLayoutSpec</text>
+        <text class="dp-dim" x="592" y="148">locations 0,1,2… in list order;</text>
+        <text class="dp-dim" x="592" y="164">stride is the sum, aligned to 4 B</text>
+      </g>
+      <g class="dp-zone--client">
+        <path class="dp-arrow--dashed" d="M 524 148 L 580 176"></path>
+        <path class="dp-arrow--dashed" d="M 524 224 L 580 186"></path>
+        <rect class="dp-box" x="580" y="172" width="356" height="68"></rect>
+        <text class="dp-label" x="592" y="194">props queue FIFO onto bindings</text>
+        <text class="dp-dim" x="592" y="214">{'_BaseColor pairs with @binding(0),'}</text>
+        <text class="dp-dim" x="592" y="230">{'_BaseMap with @binding(1) — the index'}</text>
+      </g>
+      <g class="dp-zone--gpu">
+        <path class="dp-arrow--dashed" d="M 524 288 L 580 288"></path>
+        <rect class="dp-box" x="580" y="246" width="356" height="60"></rect>
+        <text class="dp-label" x="592" y="268">naga module</text>
+        <text class="dp-dim" x="592" y="288">compile + validate; reflection walks</text>
+        <text class="dp-dim" x="592" y="304">the @group/@binding globals</text>
+      </g>
+      <text class="dp-dim" x="580" y="330">comes from the @binding line, never from #@prop</text>
+    </g>
+  </svg>
+</Fig>
+
+## The preprocessor
+
+`ShaderPreprocessor` (`crates/engine-common/material/preprocessor.rs`) is a line-based, single pass over the expanded source. It:
+
+1. **Expands `#include`** — relative paths resolve against the including file's directory (the gamedir `shaders/` folder for `file://shaders/...` sources), so `#include "inc/lights_uniform.wgsl"` and `#include "../common.wgsl"` both work. `internal://shaders/inc/...` pulls the engine's embedded copies. Each file expands **once** per shader (WGSL has no linker, so a second `#include` of the same file would duplicate symbols); include chains are cycle-checked, `..` paths cannot escape the tree, and `#@` lines inside an included file are an error.
+2. **Evaluates `#ifdef` / `#ifndef` / `#else` / `#endif`** — nested blocks work. The define set comes only from the caller: a material's `shader_defines` plus what the engine adds. A bare `#define FOO` line in the file is stripped and has **no effect** on later `#ifdef FOO`.
+3. **Strips every `#` line** — what reaches naga is plain WGSL.
+4. **Parses the `#@` annotations** into `ShaderMeta` and reports errors as typed values: unknown `#@shader` keys, malformed props, dangling props, unclosed `#ifdef`, include problems — each with the offending text, so the log names the line to fix.
+
+### Where defines come from
+
+- `shader_defines` in the `.mat.json` — the ubershader mechanism.
+- `v1:materials:load_with_defines(path, "A,B")` merges extra keys into the asset.
+- The engine maps the `r_dither` cvar to the dither defines: 1 adds `DEERPUNK_DITHER_BLUE`, 2 adds `DEERPUNK_DITHER_WHITE`, 0 (default) leaves the Bayer path. Games mirror this for their own variants — ohmyblock's `dither` module passes `OHMYBLOCK_DITHER_*` names, which the shipped dither include also accepts.
+
+## The shader registry
+
+`ShaderRegistry` (`crates/engine-renderer/src/shader_registry.rs`) owns every compiled variant:
+
+- **Cache** keyed `(path, defines)` with defines sorted and comma-joined, so `["A","B"]` and `["B","A"]` share an id.
+- **Compile** runs naga's WGSL parser and the validator with all capabilities; a failure is a string error carrying the naga diagnostics.
+- **Reflect** walks the module's global variables into `BindingEntry { group, binding, kind, array, visibility }`. For a `binding_array<...>` the entry reports the element kind with `array = true` — that is how the mesh pass knows a shader wants the texture set. Kinds: `Uniform`, `Storage`, `Texture2d`, `Texture2dArray`, `TextureCube`, `Sampler`.
+- **`fragment_discards`** is an over-approximation: true when any function body contains a `discard` (`naga::Statement::Kill`), nested blocks included. The depth prepass keeps the fragment stage only for these shaders — cutout texels must not write depth — and drops the fragment stage of everything else.
+- **Skinned detection**: `#@shader skinned`, or (for `mesh_opaque`) a group 0 binding 1 uniform, which is what `mesh_uniform_slot.wgsl` reserves for the bone palette.
+
+When anything above fails, `load` does not fail: it compiles the built-in `ERROR_MESH_WGSL` instead (a magenta `0.92, 0.08, 0.78` shader matching the mesh bind groups), stores it under the requested id, and records the original error in `ShaderDef::compile_error`. A broken shader shows as magenta geometry and logs the reason; `v1:renderer:load_shader` additionally warns that the variant is active as a fallback.
+
+## The shipped includes
+
+Four files are embedded in the engine binary and included by URI (`crates/engine-resource/src/internal_assets.rs`):
+
+| URI | Provides |
+|---|---|
+| `internal://shaders/inc/mesh_uniform_slot.wgsl` | `mesh_uniform_slots` (group 0 binding 0, one 128 B row per scene slot), `mesh_view`, and `mesh_mu_slot(slot)` |
+| `internal://shaders/inc/material_data.wgsl` | `materials` storage rows (`MaterialData`) at group 1 binding 0 |
+| `internal://shaders/inc/texture_set.wgsl` | The albedo/normal/ORM `binding_array`s, both samplers, and the `sample_albedo*` / `sample_normal` / `sample_orm` helpers |
+| `internal://shaders/inc/dither.wgsl` | `dither_threshold` / `dither_keep` with the Bayer / blue / white variants behind defines |
+
+Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the engine binds it for mesh passes, and ohmyblock declares the matching struct itself (`inc/lights_uniform.wgsl` in the game's gamedir).
+
+<Aside type="note">
+  Files under `gamedir/shaders/inc/` and the `internal://` set are unrelated: an include path picks one explicitly, and nothing overrides the other. Add a new engine-embedded file under `crates/engine-resource/assets/internal/` and register it in `internal_assets.rs`.
+</Aside>
+
+## The draw-slot rules
+
+The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull writes one command per visible scene geo with `first_instance` = scene slot. The full contract lives in the root document [Mesh draw slot](../../shaders/mesh_draw_slot.md); the rules a new mesh shader must follow:
+
+1. Take `@builtin(instance_index) draw_slot: u32` in the vertex entry point.
+2. Read per-draw data from `mesh_mu_slot(draw_slot)` — never from a fixed slot 0.
+3. Pass `draw_slot` to the fragment stage (`@interpolate(flat)`) when it reads `material_data` or other per-draw fields.
+4. Do not assume an identity model matrix: vertices stay chunk-local and `mu.model` carries the chunk transform.
+
+## Where it lives in the source
+
+- [`crates/engine-common/material/preprocessor.rs`](../../../crates/engine-common/material/preprocessor.rs) — includes, defines, annotation parsing, error set
+- [`crates/engine-common/material/shader_meta.rs`](../../../crates/engine-common/material/shader_meta.rs) — `#@shader` / `#@prop` grammar
+- [`crates/engine-common/material/vertex_layout.rs`](../../../crates/engine-common/material/vertex_layout.rs) — `#@vertex` parsing
+- [`crates/engine-renderer/src/shader_registry.rs`](../../../crates/engine-renderer/src/shader_registry.rs) — cache, naga compile, reflection, discard detection
+- [`crates/engine-renderer/src/shader_fallback.rs`](../../../crates/engine-renderer/src/shader_fallback.rs) — the magenta error shader
+- [`crates/engine-resource/src/internal_assets.rs`](../../../crates/engine-resource/src/internal_assets.rs) — the embedded include registry
+
+## Related pages
+
+- [Materials](./materials.mdx) — the files that reference these shaders
+- [Vertex layouts](./vertex-layouts.mdx) — the `#@vertex` types in detail
+- [Mesh draw slot](../../shaders/mesh_draw_slot.md) — the per-draw data contract
+- [Frame pipeline](../rendering/frame-pipeline.mdx) — where shader compilation sits in the frame

@@ -1,8 +1,8 @@
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { slug } from 'github-slugger';
 
-const REPO_BLOB_BASE = 'https://github.com/ShadowOfEVolk/deerpunk/blob/main/';
+const REPO_GITHUB_BASE = 'https://github.com/ShadowOfEVolk/deerpunk/';
 
 /**
  * Depth-first walk over a node tree, calling `visitor` on every node.
@@ -33,8 +33,9 @@ function pathInside(root, target) {
  * Rewrite the site-only link forms the engine docs use so they resolve on the built site.
  * The Markdown sources keep their relative form and stay usable outside the site.
  *
- * - Docs cross-links (`api.md`, `ARCHITECTURE.md`) become links to the built pages under
- *   `options.base`, slugged the same way Astro slugs content file names.
+ * - Docs cross-links (`api.md`, `ARCHITECTURE.md`, `../networking/replication.mdx`) become
+ *   links to the built pages under `options.base`, slugged the same way Astro slugs content
+ *   file names.
  * - Source links that leave the docs folder (`../../crates/...`) become GitHub blob links to
  *   the referenced file, when it exists in the repository.
  */
@@ -57,8 +58,8 @@ export default function remarkRepoLinks({ base = '' } = {}) {
       const target = resolve(sourceDir, hashIndex === -1 ? url : url.slice(0, hashIndex));
       const projectPath = pathInside(projectRoot, target);
 
-      // Docs cross-link: a Markdown file inside the docs project.
-      if (projectPath?.endsWith('.md') && existsSync(target)) {
+      // Docs cross-link: a Markdown or MDX page inside the docs project.
+      if (/\.(md|mdx)$/.test(projectPath ?? '') && existsSync(target)) {
         const pagePath = projectPath
           .slice(0, -extname(projectPath).length)
           .split(sep)
@@ -68,10 +69,11 @@ export default function remarkRepoLinks({ base = '' } = {}) {
         return;
       }
 
-      // Source link to a file elsewhere in the repository.
+      // Source link to a file or a folder elsewhere in the repository.
       const repoPath = pathInside(repoRoot, target);
       if (repoPath && existsSync(target)) {
-        node.url = REPO_BLOB_BASE + repoPath.split(sep).join('/');
+        const kind = statSync(target).isDirectory() ? 'tree' : 'blob';
+        node.url = `${REPO_GITHUB_BASE}${kind}/main/${repoPath.split(sep).join('/')}`;
       }
     });
   };

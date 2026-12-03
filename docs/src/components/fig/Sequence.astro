@@ -1,0 +1,237 @@
+---
+/**
+ * Sequence figure: one lane per actor, messages appear in order with a travelling arrowhead
+ * token and loop while the figure is on screen. The diagram is generated as one
+ * self-contained SVG at build time, so it reads statically without JavaScript and follows
+ * the theme through CSS variables. Under prefers-reduced-motion the figure is never armed:
+ * every message is visible and nothing animates.
+ */
+interface Actor {
+  id: string;
+  label: string;
+  zone: 'server' | 'client' | 'gpu' | 'shared';
+}
+interface Message {
+  from: string;
+  to: string;
+  label: string;
+  kind: 'data' | 'control' | 'return';
+}
+interface Props {
+  label: string;
+  caption?: string;
+  actors: Actor[];
+  messages: Message[];
+  /** Milliseconds per message. */
+  speed?: number;
+}
+
+import Controls from './Controls.astro';
+import Markers from './Markers.astro';
+
+const { label, caption, actors = [], messages = [], speed = 2200 } = Astro.props;
+
+const WIDTH = 720;
+const MARGIN = 28;
+const HEAD_Y = 12;
+const HEAD_H = 44;
+const ROW_H = 58;
+const TOP = HEAD_Y + HEAD_H + 34;
+const HEIGHT = TOP + messages.length * ROW_H + 14;
+
+const colW = (WIDTH - MARGIN * 2) / (actors.length || 1);
+const laneX = new Map(actors.map((actor, i) => [actor.id, MARGIN + colW * i + colW / 2]));
+const actorOf = (id: string) => actors.find((actor) => actor.id === id);
+const headW = Math.min(colW - 20, 168);
+
+const ARROW_CLASS = {
+  data: 'dp-arrow--data',
+  control: 'dp-arrow--control',
+  return: 'dp-arrow--dashed',
+} as const;
+
+const rows = messages.map((message, i) => {
+  const from = actorOf(message.from);
+  const to = actorOf(message.to);
+  const x1 = laneX.get(message.from) ?? MARGIN;
+  const x2 = laneX.get(message.to) ?? MARGIN + colW / 2;
+  const self = message.from === message.to;
+  const right = x2 >= x1;
+  const dir = right ? 1 : -1;
+  // Self messages loop on the spot, bending away from the right edge when the lane is close
+  // to it so the loop and its label stay inside the viewBox.
+  const flip = x1 > WIDTH - 110 ? -1 : 1;
+  return {
+    ...message,
+    i,
+    y: TOP + i * ROW_H,
+    fromLabel: from?.label ?? message.from,
+    toLabel: to?.label ?? message.to,
+    x1,
+    x2,
+    self,
+    right,
+    dir,
+    flip,
+    lineX1: x1 + dir * 4,
+    lineX2: x2 - dir * 12,
+  };
+});
+
+const ariaLabel =
+  `${label}: ${actors.map((actor) => actor.label).join(', ')}. ` +
+  rows
+    .map((row) => `${row.fromLabel} to ${row.toLabel}: ${row.label} (${row.kind})`)
+    .join('; ');
+---
+
+<figure class="dp-fig dp-seq" data-speed={speed}>
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">{label}</span>
+    <Controls label={label} />
+  </div>
+  <div class="dp-fig__canvas">
+    <svg class="dp-svg" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={ariaLabel}>
+      <Markers />
+      {actors.map((actor) => (
+        <g class:list={[`dp-zone--${actor.zone}`]}>
+          <rect
+            class="dp-box dp-box--zone"
+            x={laneX.get(actor.id) - headW / 2}
+            y={HEAD_Y}
+            width={headW}
+            height={HEAD_H}
+          />
+          <text class="dp-mono" x={laneX.get(actor.id)} y={HEAD_Y + 20} text-anchor="middle">
+            {actor.label}
+          </text>
+          <text class="dp-dim dp-zonetag" x={laneX.get(actor.id)} y={HEAD_Y + 36} text-anchor="middle">
+            {actor.zone}
+          </text>
+          <line
+            class="dp-seq__lane"
+            x1={laneX.get(actor.id)}
+            y1={HEAD_Y + HEAD_H}
+            x2={laneX.get(actor.id)}
+            y2={HEIGHT - 8}
+          />
+        </g>
+      ))}
+      {rows.map((row) => (
+        <g
+          class="dp-seq__msg"
+          data-i={row.i}
+          data-kind={row.kind}
+          data-x1={row.self ? '' : row.x1}
+          data-x2={row.self ? '' : row.x2}
+          data-y={row.y}
+        >
+          {row.self ? (
+            <path
+              class:list={['dp-arrow', ARROW_CLASS[row.kind]]}
+              d={`M ${row.x1} ${row.y - 6} C ${row.x1 + 26 * row.flip} ${row.y - 30}, ${
+                row.x1 + 52 * row.flip
+              } ${row.y + 8}, ${row.x1 + 10 * row.flip} ${row.y + 10}`}
+            />
+          ) : (
+            <line
+              class:list={['dp-arrow', ARROW_CLASS[row.kind]]}
+              x1={row.lineX1}
+              y1={row.y}
+              x2={row.lineX2}
+              y2={row.y}
+            />
+          )}
+          <text
+            class="dp-mono"
+            x={row.self ? row.x1 + 18 * row.flip : (row.x1 + row.x2) / 2}
+            y={row.self ? row.y - 12 : row.y - 8}
+            text-anchor={row.self ? (row.flip > 0 ? 'start' : 'end') : 'middle'}
+          >
+            {row.label}
+          </text>
+        </g>
+      ))}
+      <rect class="dp-token dp-seq__token" width="10" height="10" aria-hidden="true" />
+    </svg>
+  </div>
+  {caption && <figcaption class="dp-fig__caption">{caption}</figcaption>}
+</figure>
+
+<script>
+  import { figureLoop } from './runtime.js';
+
+  for (const fig of document.querySelectorAll('.dp-seq')) {
+    const msgs = [...fig.querySelectorAll('.dp-seq__msg')];
+    const token = fig.querySelector('.dp-seq__token');
+    if (msgs.length === 0 || !token) continue;
+
+    const speed = Number(fig.dataset.speed) || 2200;
+    // The token spends the first part of a message row travelling, the message then appears
+    // and the row rests until the next one departs.
+    const travel = Math.round(speed * 0.45);
+    // The travelling arrowhead takes the color of its message kind: data is ice (client),
+    // control is rust (the hot path), return is steel.
+    const TOKEN_ZONE = {
+      data: 'dp-zone--client',
+      control: 'dp-zone--gpu',
+      return: 'dp-zone--shared',
+    };
+    let last = null;
+
+    const send = (row, trackAnim) => {
+      const kind = row.dataset.kind ?? 'return';
+      token.setAttribute(
+        'class',
+        `dp-token dp-seq__token is-live ${TOKEN_ZONE[kind] ?? TOKEN_ZONE.return}`,
+      );
+      const y = Number(row.dataset.y ?? 0);
+      let anim;
+      if (row.dataset.x1) {
+        const x1 = Number(row.dataset.x1);
+        const x2 = Number(row.dataset.x2);
+        const dir = x2 >= x1 ? 1 : -1;
+        const endX = x2 - dir * 15 - 5;
+        last?.cancel();
+        anim = token.animate(
+          [
+            { transform: `translate(${x1 - 5}px, ${y - 5}px)` },
+            { transform: `translate(${endX}px, ${y - 5}px)` },
+          ],
+          { duration: travel, easing: 'steps(6, end)', fill: 'forwards' },
+        );
+        anim.finished
+          .then(() => {
+            // Park the token where it stopped so a cancelled animation (restart) never
+            // drops it back to the top-left corner; it is repositioned on the next send.
+            token.style.transform = `translate(${endX}px, ${y - 5}px)`;
+            token.classList.remove('is-live');
+            row.classList.add('is-sent');
+          })
+          .catch(() => {});
+      } else {
+        // A self message has no lane to cross: it blinks onto the wire in place.
+        anim = row.animate(
+          [{ opacity: 0.25 }, { opacity: 1 }],
+          { duration: Math.max(200, travel / 2), easing: 'steps(2, end)' },
+        );
+        anim.finished
+          .then(() => row.classList.add('is-sent'))
+          .catch(() => {});
+      }
+      last = anim;
+      trackAnim(anim);
+    };
+
+    figureLoop(fig, {
+      speed,
+      length: msgs.length,
+      tick: (i, trackAnim) => {
+        if (i === 0) for (const row of msgs) row.classList.remove('is-sent');
+        fig.classList.add('is-armed');
+        send(msgs[i], trackAnim);
+      },
+      onStatic: () => {},
+    });
+  }
+</script>

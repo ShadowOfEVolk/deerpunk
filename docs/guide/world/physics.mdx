@@ -1,0 +1,165 @@
+import { Aside } from '@astrojs/starlight/components';
+import { Pipeline } from '@/components/fig';
+
+# Physics
+
+Physics runs on the server, on the sim thread, right after the ECS tick: Rapier3d drives
+rigid bodies and kinematic characters, and a voxel DDA layer answers traces against voxel
+terrain. This page explains how a step is scheduled, which components the bridge reads, what
+the voxel queries add, and what a game library calls to use it.
+
+<Pipeline
+  label="PHYSICS STEP"
+  caption="Every server tick ends with physics.advance — fixed-rate Rapier slices plus the ECS bridge around them."
+  stages={[
+    { id: 'tick', label: 'server tick', hint: 'gamelib frame, Schedule and world.simulate run first; physics.advance(dt) closes the tick.', zone: 'server' },
+    { id: 'accum', label: 'accumulate', hint: 'dt joins a fixed-step accumulator clamped to 5 slices; a long frame drops time instead of spiraling.', zone: 'server' },
+    { id: 'prepare', label: 'prepare', hint: 'Manual systems create missing bodies, teleport statics, copy Velocity, integrate characters.', zone: 'server' },
+    { id: 'step', label: 'rapier step', hint: 'One 1/60 s world step per accumulator slice — sv_tickrate 20 runs three per tick.', zone: 'server' },
+    { id: 'writeback', label: 'writeback', hint: 'Once per tick: poses back into TransformComponent, velocities into Velocity, grounded set.', zone: 'server' },
+    { id: 'query', label: 'trace / cast', hint: 'Not a phase — v1:physics:trace_line and cast_capsule answer gameplay queries on demand.', zone: 'shared' },
+  ]}
+/>
+
+`ServerEngine::frame` runs `world.simulate(delta_time)` first, then
+`physics.advance(&world, delta_time)` — the ECS systems of the tick see last step's poses,
+and the new poses land before the next tick's replication. The accumulator decouples the
+solver from the tick rate: the server ticks at `sv_tickrate` (20 by default) while Rapier
+always steps in `1/60 s` slices, so a 50 ms tick integrates as three clean substeps instead
+of one 50 ms chunk. Leftover time beyond five slices is dropped; a hitch costs simulation
+time, never a death spiral.
+
+## Backends
+
+`PhysicsBackend` (`crates/deerpunk-physics/src/backend.rs`) is the whole contract: shape and
+parts arenas, ray and capsule casts, body upsert/remove, and the `prepare` / `step` /
+`writeback` trio that `advance` composes. Two implementations ship:
+
+| Backend | Where it runs | Behavior |
+|---|---|---|
+| `RapierPhysicsBackend` | Server world, sim thread | Full Rapier3d 0.35 simulation, installed by `ServerEngine::initialize`. A failed `init` aborts startup. |
+| `NullPhysics` | Everywhere else | Every method is a no-op. |
+
+There is no cargo feature behind this. `deerpunk-physics` is an unconditional dependency of
+`engine-common`, and Rapier compiles in always. `NullPhysics` still earns its place: the
+client has no physics backend at all — physics is server-authoritative and reaches the client
+as replicated transforms — and the client's physics debug draw takes a `&dyn PhysicsBackend`
+that is simply the null one. The trait's default `advance` runs prepare, step and writeback
+once per call; only the Rapier backend overrides it with the fixed-timestep accumulator.
+
+Two knobs tune the world: gravity is fixed at `(0, 0, -9.81)` and `integration_parameters`
+sets `length_unit = 64` — HL-ish scale, where the player hull is 72 units — so the solver's
+GJK/EPA epsilons match the world instead of meters. Solver iterations drop to 2, and soft-CCD
+runs up to 4 substeps for bodies that opt in with `ccd`.
+
+## The ECS bridge
+
+The bridge lives in the backend, not the ECS: `attach_ecs` registers Flecs observers and five
+manual systems that move data between components and Rapier. Three POD components on an
+entity are the whole gameplay contract:
+
+| Component | Fields | Bridge behavior |
+|---|---|---|
+| `RigidBody` | `body_type` (static / dynamic / kinematic), `gravity_scale`, damping, `ccd`, `can_sleep` | Prepared pass creates the body idempotently; statics and kinematics teleport to `TransformComponent` every prepare; dynamics receive `Velocity`. `OnRemove` destroys the body. |
+| `Collider` | Up to 4 shapes (box / ball / capsule) with local offsets, `category_bits`, `mask_bits`, friction, restitution, density, `sensor` | An `OnSet` observer upserts the Rapier collider from the world pose. |
+| `Velocity` | `linear`, `angular` | Copied into dynamic bodies on prepare, but only when it differs from the last value pushed — the solver's own velocity changes every substep and must never be compared against. Writeback copies body velocity back into the component. |
+
+Bodies are created in the prepare pass rather than in observers on purpose: prefab appliers
+set components in arbitrary order, so a body built on `Collider` `OnSet` could race a
+`TransformComponent` that has not arrived yet. Removal, in contrast, is safe to observe —
+an `OnRemove` observer destroys the body and clears `PhysBodyHandle`, the u64 that packs the
+Rapier id and generation.
+
+### Characters
+
+`CharacterController` is the second entry path: a kinematic capsule driven by authored
+velocity. The entity origin is the feet (Z-up); the capsule center sits
+`half_height + radius` above it. HL standing defaults — radius 16, half-height 20, total 72
+units, step height 28, eye height 64. Gameplay writes `velocity`; the engine's Rapier KCC
+integrates it in prepare (`PhysicsSyncIn`) and writes back the pose plus a `grounded` flag.
+Two flags hand control to the game: `noclip` skips collision entirely, and `manual_move`
+means the gamelib owns move-and-slide — typically via `cast_capsule` — while the engine skips
+its integration.
+
+<Aside kind="note">
+ohmyblock does exactly that, but one level further out: its player moves with a game-side
+voxel AABB sweep (`shared-voxel-move`) and never touches the engine KCC. Use
+`manual_move` when your game wants its own movement code against engine physics, or skip
+engine physics entirely if voxel grids answer your traces.
+</Aside>
+
+## Shapes and voxel queries
+
+Prefab-facing colliders support box, ball and capsule (up to four per `Collider`). The
+lower-level shape ABI — used by `create_shape` over FFI and by the debug draw — adds convex
+hulls, half-spaces, triangle meshes and one more kind: the voxel volume, a 16³ grid of unit
+cells with a solid bitset (512 bytes). Categories are fixed bits: `terrain`, `tank`,
+`projectile`, `sensor`, `player`; player capsules do not collide with each other, which
+avoids solver panics on overlapping spawns.
+
+A voxel-volume collider exists in two places at once. As a Rapier `Voxels` shape it takes
+part in normal contact solving; the same volume also stays registered host-side, where
+`cast_ray` and `cast_capsule` sweep it with an Amanatides–Woo DDA and merge the closest hit
+with the Rapier query result. That merge is why traces against voxel terrain are exact even
+where the voxel shape is coarse: DDA walks cell boundaries analytically instead of relying on
+mesh contact.
+
+Tracing also has a skin: `ph_capsule_skin` (default 0.5) is the contact distance swept
+capsules stop at. Small values hug voxel scale; larger values give the HL air-cushion feel.
+
+## What a game library calls
+
+Most games need no calls at all — a prefab `RigidBody`/`Collider` is enough:
+
+```json
+{
+  "RigidBody": { "type": "dynamic", "ccd": true },
+  "Collider": {
+    "shapes": [ { "box": [0.168, 0.168, 0.168] } ],
+    "categories": ["projectile"],
+    "masks": ["terrain"],
+    "friction": 0.55,
+    "restitution": 0.12,
+    "density": 0.65
+  }
+}
+```
+
+This is `ohmyblock/gamedir/prefabs/item_drop.prefab`: a falling, CCD-enabled cube that
+bounces off terrain. The engine bridge creates the body on the next prepare, steps it, and
+writes the pose back into `TransformComponent` — which replication then sends. Unknown
+category names, wrong shape params and missing `RigidBody.type` are hard prefab errors.
+
+For queries and imperative control, `EngineApi::physics` resolves `v1:physics:*`:
+
+| Method | Purpose |
+|---|---|
+| `trace_line` | Segment cast; `PhysicsTraceResult` carries fraction, normal, and the owning ECS entity. |
+| `cast_capsule` | Swept capsule with the configured skin; used for manual character movement and +use traces. |
+| `create_shape` / `destroy_shape` | Register ABI-encoded geometry (all six kinds) in the backend arena. |
+| `create_parts` / `destroy_parts` | Compound colliders: N parts, one handle. |
+| `set_body_linvel` | Impulse-free velocity set on a dynamic body. |
+
+`v1:physics` is registered for both scopes, but the methods answer from the server world —
+the client has no backend. Docs coverage note: the reference in [api.md](../../api.md) predates
+`set_body_linvel` and describes `trace_line` as BSP-only; in the current code it merges Rapier
+colliders with voxel volumes.
+
+## Where it lives in the source
+
+| What | File |
+|---|---|
+| Components, handles, exports | [crates/deerpunk-physics/src/lib.rs](../../../crates/deerpunk-physics/src/lib.rs) |
+| Backend trait and `NullPhysics` | [crates/deerpunk-physics/src/backend.rs](../../../crates/deerpunk-physics/src/backend.rs) |
+| Rapier backend, observers, sync systems | [crates/deerpunk-physics/src/rapier_backend.rs](../../../crates/deerpunk-physics/src/rapier_backend.rs) |
+| Fixed-timestep `advance` | [crates/deerpunk-physics/src/rapier_backend.rs](../../../crates/deerpunk-physics/src/rapier_backend.rs) (`impl PhysicsBackend`) |
+| Voxel DDA | [crates/deerpunk-physics/src/voxel_query.rs](../../../crates/deerpunk-physics/src/voxel_query.rs) |
+| Character controller | [crates/deerpunk-physics/src/character.rs](../../../crates/deerpunk-physics/src/character.rs) |
+| Prefab `RigidBody`/`Collider` JSON parsing | [crates/engine-common/scene/prefab_appliers.rs](../../../crates/engine-common/scene/prefab_appliers.rs) |
+| Where the step is scheduled | [crates/engine-server/server_engine.rs](../../../crates/engine-server/server_engine.rs) (`frame`) |
+
+## Related pages
+
+- [Worlds and scenes](./world-and-scenes.mdx) — the ECS the bridge reads and writes.
+- [Replication](../networking/replication.mdx) — how physics poses reach the client.
+- [MethodDB API reference](../../api.md) — `v1:physics` signatures.

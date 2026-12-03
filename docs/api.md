@@ -1,6 +1,6 @@
 # MethodDB API reference
 
-Game libraries call the engine through **MethodDB**: each function is registered under a stable string `namespace:method` (for example `v1:world:spawn`). At init the host passes a **resolver**; the game library looks up names once and caches function pointers.
+Game libraries call the engine through **MethodDB**: each function is registered under a stable string `namespace:method` (for example `v1:world:spawn`). At init the host passes a **resolver**; the game library looks up names once and caches function pointers. The manual's [MethodDB in depth](guide/gamelib/methoddb.mdx) page walks through usage; this page is the reference list.
 
 ## How names are formed
 
@@ -21,7 +21,8 @@ Bindings are declared in the host with `#[methoddb::namespace]` and `#[methoddb:
 | Location | Role |
 |----------|------|
 | `crates/engine-host/engine_methoddb.rs` | Most namespaces (net, world, audio, mesh, …) |
-| `crates/engine-host/engine_api/*.rs` | Renderer, materials, client world (colocated with subsystem) |
+| `crates/engine-host/engine_api/*.rs` | Renderer, materials, resources (colocated with subsystem) |
+| `crates/engine-host/server_ctx.rs` | Same namespaces, bound to the server-thread world |
 | `crates/engine-host/cmd.rs` | `v1:cmd` |
 | `crates/engine-host/cvar.rs` | `v1:cvar` |
 | `crates/engine-api` | Safe Rust facades that resolve the same names |
@@ -30,7 +31,7 @@ The host builds a **MethodDB** table at startup; the game library never links ag
 
 ## Bootstrap (game library exports)
 
-The host loads the server game library and client game library (when present) and calls their init exports with:
+The client game library loads first, on the main thread (`Host::load_client_dll` calls `client_init` immediately); the server library loads second, on the server sim thread (`src/main.rs` calls `load_client_dll` before `load_server_dll`). Both init exports receive:
 
 - `version` — must match the engine API version
 - `ctx` — opaque `*mut u8` pointing at the host (only passed into MethodDB callbacks)
@@ -73,10 +74,13 @@ Use `deerpunk_engine_api::EngineApi` (or `deerpunk_engine_sdk`) to wrap the reso
 | Method | Purpose |
 |--------|---------|
 | `spawn` | Create empty entity |
+| `spawn_child` | Create entity under a parent |
+| `set_parent` | Reparent an entity |
 | `destroy` | Destroy entity (server scope) |
 | `destroy_deferred` | Queue destroy until after `ecs_progress` (use from Flecs OnUpdate systems) |
 | `has` / `get` / `set` / `remove` | Component access on authoritative world |
 | `clear` | Clear world (stub / limited) |
+| `set_entity_name` | Set Flecs entity name |
 | `free_value` | Companion for `get` lifetime |
 | `spawn_prefab` | Instantiate prefab by name |
 | `spawn_bundle` | Spawn from bundled description |
@@ -84,9 +88,10 @@ Use `deerpunk_engine_api::EngineApi` (or `deerpunk_engine_sdk`) to wrap the reso
 | `query` / `query_count` / `query_matches` | Entity queries |
 | `query_prepare` / `query_execute` | Prepared queries |
 | `system_register` | Gamelib Flecs OnUpdate system (`query`, callback, `user_data`, **`interval_secs`**) |
+| `system_set_stage` | Move a registered system to another Flecs stage |
 | `system_set_interval` | Update Flecs `interval` on an existing system id |
 
-Authoritative simulation and physics run on the **server world**. Clients receive replicated state; see [network.md](network.md).
+The authoritative world lives on the **server sim thread**; these methods marshal to it. Clients receive replicated state; see [network.md](network.md) and the manual's [worlds and scenes](guide/world/world-and-scenes.mdx) page.
 
 ---
 
@@ -99,8 +104,15 @@ Client-side ECS for presentation: extra meshes, particles, local-only entities. 
 
 | Method | Purpose |
 |--------|---------|
+| `spawn` / `destroy` / `remove` | Entity lifecycle on the client world |
+| `has` / `get` / `set` | Component access |
+| `is_alive` | Entity liveness |
+| `get_parent` / `set_parent` | Hierarchy |
+| `component_register` | Register component type |
+| `query` | Entity queries |
 | `system_register` | Flecs OnUpdate on client world (runs in host `client.tick_world` / `ecs_progress`) |
-| `system_set_interval` | Throttle interval for a registered client system |
+| `system_set_stage` / `system_set_interval` | Stage / throttle interval for a registered client system |
+| `register_observer` | Flecs observer on the client world |
 
 **Safe wrapper:** `crates/engine-api/src/client_world.rs`
 
@@ -114,11 +126,16 @@ Client-side ECS for presentation: extra meshes, particles, local-only entities. 
 | Method | Purpose |
 |--------|---------|
 | `create` / `create_with` / `update` | **Retired unpacked upload** — kept for ABI stability, always reports failure (log + `0`). Meshes must arrive packed |
-| `create_packed` / `update_packed` / `write_packed_dirty` | Packed upload paths: vertices + caller AABB, optional allocator tag, dirty rewrite in place |
+| `create_packed` | Insert a mesh from packed vertex bytes + caller AABB (`allocator_id` 0 = default slab) |
+| `update_packed` | Replace a mesh's vertex/index storage from packed bytes, same handle |
+| `get_buffer` | Resize a mesh's vertex/index storage; returns pointers for in-place writes |
+| `mark_dirty` | CPU bytes changed — renderer re-uploads on the next extract |
 | `register_allocator` / `allocator_id` | Custom mesh heap tags |
+| `pin` / `unpin` | Keep a mesh's GPU upload alive while an owner holds it |
 | `content_id` | Stable content id for GPU deduplication |
+| `release` | Removed — **panics**. Mesh lifetime is owned by the MeshRegistry and reclaimed by its per-frame sweep; drop the `Mesh3D` component or destroy the entity instead |
 
-Mesh lifetime is owned by the host **MeshRegistry**; there is no `release` — drop handles on the engine side when entities despawn. The safe wrapper routes packed [`Mesh`]es through the packed binds (`MeshApi::create_from_mesh`, `update_from_mesh`); an unpacked mesh returns `INVALID` / `false`.
+Mesh lifetime is owned by the host **MeshRegistry**. The safe wrapper routes packed [`Mesh`]es through the packed binds (`MeshApi::create_from_mesh`, `update_from_mesh`); an unpacked mesh returns `INVALID` / `false`.
 
 ---
 
@@ -142,8 +159,10 @@ Mesh lifetime is owned by the host **MeshRegistry**; there is no `release` — d
 |--------|---------|
 | `client_cmd` | Run client console command string |
 | `in_game` | Whether client finished join (`InitDone`) |
-| `msg_register` / `msg_send` / `msg_hook` | **User messages** — named binary channels (see network doc) |
+| `msg_register` / `msg_send` / `msg_hook` | **User messages** — named binary channels (see [network.md](network.md)) |
 | `send_usercmd` | Client → server movement/input cmd |
+| `send_client_command` | Client → server console command line (CLC) |
+| `pop_client_command` | Server pops one queued client command (slot + line) |
 | `player_net_id` | Local player network id |
 
 User messages are the usual way to send game-specific payloads (inventory, chunks, HUD) without extending the core `SVC` enum.
@@ -237,7 +256,7 @@ Record layout: `crates/engine-common/scene_submit.rs` (`SceneSubmit`, `SceneSubm
 | `stop_sound` | Stop by `sound_id` |
 | `set_world_mesh` | Optional spatial audio scene mesh (client) |
 
-Server-authoritative sounds are queued as `SVC::SoundPlay` packets; see [network.md](network.md). Event definitions load from the game datapack (`sound_banks`, `sound_events`).
+Server-driven sounds are queued as `SVC::SoundPlay` packets; see [network.md](network.md) for today's delivery scope. Event definitions load from the game datapack (`sound_banks`, `sound_events`).
 
 **Safe wrapper:** `crates/engine-api/src/audio.rs`
 
@@ -252,12 +271,14 @@ Server-authoritative sounds are queued as `SVC::SoundPlay` packets; see [network
 |--------|---------|
 | `load_texture` | Legacy texture slot upload |
 | `upload_texture_raw` | Raw RGBA upload |
-| `upload_lightmap_uri` / `upload_lightmap_raw` | Lightmap atlas |
 | `set_scene_lighting` | Sun, ambient, point lights uniform |
+| `set_scene_fog` | Scene fog parameters |
 | `set_sky_palette` / `set_procedural_sky` / `set_gamelib_sky` | Sky pass data |
 | `load_shader` / `reload_shaders` | Shader hot reload |
+| `shader_vertex_size` | Stride of the `#@vertex` layout a loaded shader parsed (`0` if unknown) |
+| `capture_request` / `capture_take` | One-shot clean-frame capture: request, then poll RGBA8 out |
 
-Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Albedo uploads should be **linear** unless the material marks sRGB sampling.
+Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Albedo uploads should be **linear** unless the material marks sRGB sampling. Lightmaps are texture URIs on a material — there is no separate lightmap upload method.
 
 ---
 
@@ -268,10 +289,12 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 
 | Method | Purpose |
 |--------|---------|
-| `load` | Load `.mat.json` from gamedir |
-| `create` | Create material from descriptor |
-| `reload` | Reload shader / params |
-| `set_texture` | Bind atlas slot on material |
+| `load` | Load `.mat.json` by path → asset id (0 = failed) |
+| `load_with_defines` | Load `.mat.json` with extra comma-separated shader defines (dedup key `path#defines`) |
+| `resolve` | Resolve a material asset id into a client `MaterialHandle` (GPU row) |
+| `create` | Create material at runtime: shader path + defines + props JSON |
+| `reload` | Hot-reload material file |
+| `set_texture` | Update a texture property on an existing material |
 
 ---
 
@@ -282,10 +305,13 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 
 | Method | Purpose |
 |--------|---------|
-| `trace_line` | Static mesh / BSP line trace |
+| `trace_line` | Line trace against the server physics world: Rapier query pipeline merged with registered voxel volumes (DDA) |
 | `create_shape` / `destroy_shape` | Collider shapes |
 | `create_parts` / `destroy_parts` | Compound bodies |
+| `set_body_linvel` | Set a body's linear velocity by entity |
 | `cast_capsule` | Swept capsule (dynamic) |
+
+Implemented against the server world's physics engine (`ServerThreadCtx`); the registered binds without a server thread are no-op fallbacks.
 
 ---
 
@@ -306,7 +332,7 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 ## `v1:ui`
 
 **Source:** `crates/engine-host/engine_methoddb.rs`  
-**Scope:** server, client
+**Scope:** registered for both DLLs, but every method runs on the **client engine** — without one it logs and returns `-1`
 
 | Method | Purpose |
 |--------|---------|
@@ -315,6 +341,7 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 | `lua_eval` | Run Lua in document context |
 | `data_model_set_bool` / `_number` / `_string` | Bind UI model fields |
 | `data_model_apply` | Batch path writes (`rows.2.icon`) + array resize; negative return = `-(failed op index + 1)` |
+| `screen_sprite` | Queue a screen-space sprite (texture + rect) drawn over the gamelib UI this frame |
 
 **UI Surfaces** (engine-ui core, `UiRuntime` methods): offscreen RmlUi
 contexts rendered into their own `UiFrame` stream for gamelib (first use —
@@ -362,8 +389,10 @@ Console and config files (`autoexec.cfg`, `config.cfg`) run through the command 
 | Method | Purpose |
 |--------|---------|
 | `register` | Register resource loader type |
+| `load_material` | Load a material asset by path → asset id |
+| `is_loaded` | Poll whether an asset id finished loading |
 
-**ResourceManager** details: [assets.md](assets.md).
+**ResourceManager** details: [assets.md](assets.md) and the manual's [resources and loaders](guide/assets/resource-pipeline.mdx) page.
 
 ---
 
@@ -378,6 +407,33 @@ Console and config files (`autoexec.cfg`, `config.cfg`) run through the command 
 
 ---
 
+## `v1:particles`
+
+**Source:** `crates/engine-host/engine_methoddb.rs`, `crates/engine-host/server_ctx.rs`  
+**Scope:** server, client
+
+| Method | Purpose |
+|--------|---------|
+| `spawn_burst` | Spawn a burst of an engine catalog effect on the client (position, velocity, serialized `SpawnPayload` JSON, `{}` = template defaults) |
+| `set_world_collider` | Register the world raycast hook used by `collide_world` affectors (client particle tick) |
+| `emit` | Server: emit a particle burst to all play-phase clients (`SVC` particles packet) |
+
+Effects load from `<gamedir>/particles/*.json`; see the manual's [particles](guide/world/particles.mdx) page.
+
+---
+
+## `v1:profile`
+
+**Source:** `crates/engine-host/engine_methoddb.rs`  
+**Scope:** server, client
+
+| Method | Purpose |
+|--------|---------|
+| `zone_begin` / `zone_end` | CPU profiling zone in the host's gamelib collector (tracy spans on tracy builds) |
+| `frame_mark` | Profiling frame boundary |
+
+---
+
 ## `v1:host`
 
 **Source:** `crates/engine-host/engine_methoddb.rs`  
@@ -385,12 +441,13 @@ Console and config files (`autoexec.cfg`, `config.cfg`) run through the command 
 
 | Method | Typical scope | Purpose |
 |--------|---------------|---------|
-| `register_main_console` | server | Hook game console |
-| `start_listen_map` | server | Begin listen server on map |
-| `flush_pending_albedos` | client | Apply deferred texture uploads |
+| `register_main_console` | server | Kept no-op — gamelib commands register directly on the shared `CmdSystem` |
+| `start_listen_map` | client | Start / switch the listen-server world (queues the map load on the sim thread) |
+| `loader_queue_set` / `loader_queue_clear` | server, client | Drive the loading-screen queue (active, done/total, status, hint) |
+| `flush_pending_albedos` | client | Kept legacy hook — near no-op; albedo/lightmap upload goes through material texture URIs |
 | `refresh_stream_meshes` | client | Streaming mesh refresh |
 | `client_track_static` | client | Static mesh tracking |
-| `client_apply_mesh_uri` | client | Apply mesh from URI |
+| `client_apply_mesh_uri` | client | Apply mesh from URI (`Mesh3D` on the client ECS) |
 
 ---
 

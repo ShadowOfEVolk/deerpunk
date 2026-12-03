@@ -1,0 +1,320 @@
+---
+tableOfContents: false
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Arrows, Fig, Sequence } from '@/components/fig';
+
+# Creating a project
+
+A deerpunk game is a Cargo workspace that produces two dynamic libraries — one for the
+server simulation, one for the client — plus a content directory the engine mounts as its
+gamedir. There is no project template yet: you assemble these pieces by hand, and this page
+is the assembly guide. The [showcase example](../../../examples/showcase/README.md) is the
+smallest complete reference; the ohmyblock game in a sibling repository is the large one, and
+its run script follows the same shape.
+
+## Anatomy of a game project
+
+<Arrows />
+<Fig label="PROJECT ANATOMY" caption="Game repo and content directory. The build installs the two cdylibs into the gamedir; the engine mounts the gamedir and loads the libraries from it.">
+  <svg class="dp-svg" viewBox="0 0 960 360" role="img" aria-label="A game project: a Cargo workspace with a server and a client cdylib crate next to a gamedir holding gameinfo.txt, the startup rc script, configs, shaders, UI files and the built libraries.">
+    <g>
+      <rect class="dp-box" x="40" y="40" width="430" height="280" />
+      <text class="dp-mono" x="56" y="64">game repo — cargo workspace</text>
+      <text class="dp-zonetag" x="454" y="64" text-anchor="end">RUST</text>
+
+      <text class="dp-mono" x="56" y="94">mygame/</text>
+      <text class="dp-mono" x="76" y="120">Cargo.toml</text>
+      <text class="dp-dim" x="454" y="120" text-anchor="end">workspace: two cdylib crates</text>
+      <text class="dp-mono" x="76" y="146">crates/server/</text>
+      <text class="dp-dim" x="454" y="146" text-anchor="end">cdylib mygame_amd64</text>
+      <text class="dp-mono" x="76" y="172">crates/client/</text>
+      <text class="dp-dim" x="454" y="172" text-anchor="end">cdylib client_amd64</text>
+      <text class="dp-mono" x="76" y="198">crates/shared/</text>
+      <text class="dp-dim" x="454" y="198" text-anchor="end">types both libraries import</text>
+      <text class="dp-mono" x="76" y="224">deerpunk.toml</text>
+      <text class="dp-dim" x="454" y="224" text-anchor="end">Studio project file</text>
+      <text class="dp-mono" x="76" y="250">gamedir/</text>
+      <text class="dp-dim" x="454" y="250" text-anchor="end">content the engine mounts</text>
+    </g>
+
+    <g>
+      <rect class="dp-box" x="520" y="40" width="400" height="280" />
+      <text class="dp-mono" x="536" y="64">gamedir/</text>
+      <text class="dp-zonetag" x="904" y="64" text-anchor="end">CONTENT</text>
+
+      <text class="dp-mono" x="536" y="94">gameinfo.txt</text>
+      <text class="dp-dim" x="904" y="94" text-anchor="end">window title · icon</text>
+      <text class="dp-mono" x="536" y="120">gamedir.rc</text>
+      <text class="dp-dim" x="904" y="120" text-anchor="end">startup; name = folder name</text>
+      <text class="dp-mono" x="536" y="146">configs/</text>
+      <text class="dp-dim" x="904" y="146" text-anchor="end">config.cfg is engine-written</text>
+      <text class="dp-mono" x="536" y="172">shaders/</text>
+      <text class="dp-dim" x="904" y="172" text-anchor="end">SHADER_DIR; required set</text>
+      <text class="dp-mono" x="536" y="198">ui/ · fonts/</text>
+      <text class="dp-dim" x="904" y="198" text-anchor="end">RmlUi widgets, styles, fonts</text>
+      <text class="dp-mono" x="536" y="224">dlls/server/</text>
+      <text class="dp-dim" x="904" y="224" text-anchor="end">host loads the server dylib</text>
+      <text class="dp-mono" x="536" y="250">dlls/client/</text>
+      <text class="dp-dim" x="904" y="250" text-anchor="end">host loads the client dylib</text>
+      <text class="dp-mono" x="536" y="276">maps/ materials/ textures/</text>
+      <text class="dp-dim" x="904" y="276" text-anchor="end">your content</text>
+    </g>
+
+    <path class="dp-arrow" d="M 470 148 L 495 148 L 495 237 L 520 237" />
+    <text class="dp-dim" x="495" y="132" text-anchor="middle">build + copy</text>
+  </svg>
+</Fig>
+
+The workspace crates are yours to shape — most games factor shared simulation types into a
+`shared` crate both libraries import, as ohmyblock does with a dozen `shared-*` crates. The
+two hard requirements are the pair of `cdylib` crates and the gamedir. The `_amd64` suffix on
+library names is a repo convention, not a contract: the host loads whatever path you pass.
+
+## The two libraries
+
+Each cdylib declares an artifact name and exports C symbols. The showcase server
+([examples/showcase/server/Cargo.toml](../../../examples/showcase/server/Cargo.toml)) is the
+minimal shape:
+
+```toml
+[lib]
+name = "showcase_amd64"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+deerpunk-engine-ffi = { path = "../../crates/engine-ffi" }
+deerpunk-sdk-common = { path = "../../crates/sdk-common" }
+log = "0.4"
+```
+
+Path-depend on the engine crates from your workspace; keep the engine out of your build
+graph's evolution by pinning a revision you control. What a real game adds on top:
+
+| Dependency | Crate name | When |
+| --- | --- | --- |
+| `crates/sdk-common` | `deerpunk_engine_sdk` | always — the typed facade and macros |
+| `crates/engine-ffi` | `deerpunk_engine_ffi` | always — init data and component layouts |
+| `crates/engine-api` | `deerpunk_engine_api` | re-exported by the SDK; needed directly for renderer/scene types |
+| `crates/engine-common` | `deerpunk_engine_common` | shared component types such as `TransformComponent` |
+| `crates/engine-gltf`, `engine-particles`, … | feature crates | when the client loads glTF scenes or emits effects |
+
+The boundary that actually matters: game libraries never link `engine-host`. The host is the
+other side of the FFI wall; everything behind it reaches you only through MethodDB.
+
+## Exports
+
+All exports are `unsafe extern "C"` functions marked `#[no_mangle]`. The host looks them up
+by symbol name when the library loads; required ones abort the load if missing, optional
+ones are probed and used when present.
+
+**Server library** — loaded on the simulation thread.
+
+| Export | Signature | Required |
+| --- | --- | --- |
+| `server_init` | `(data: ServerInitData)` | yes |
+| `server_frame` | `(dt: f32)` | yes |
+| `server_shutdown` | `()` | yes |
+| `server_player_connected` | `(slot: u32)` | no |
+| `server_player_disconnected` | `(slot: u32)` | no |
+| `server_join_init` | `(slot: u32, phase: u32)` | no |
+| `server_start_map` | `(world: *const u8, world_len: usize, seed: i64)` | no |
+
+**Client library** — loaded on the main thread.
+
+| Export | Signature | Required |
+| --- | --- | --- |
+| `client_init` | `(data: ClientInitData)` | yes |
+| `client_frame` | `(dt: f32)` | yes |
+| `client_shutdown` | `()` | yes |
+| `client_pre_render` | `(dt: f32)` | no — after the server tick, right before scene extract |
+| `client_post_frame` | `(dt: f32)` | no — end of frame |
+| `client_gamelib_ui_build` | `(args: *const GamelibUiBuildArgs) -> i32` | no — host UI overlay |
+| `client_gamelib_ui_render` | `(args: *const GamelibUiRenderArgs) -> i32` | no |
+| `client_audio_world_scene` | `(scene: u64)` | no — audio scene hook |
+| `client_scene_flushed` | `()` | no — after the host destroyed every client entity |
+| `client_compose_sky` | `(out: *mut u8, sky: *mut SkySceneCompose)` | no |
+
+`ServerInitData` and `ClientInitData` are the same `repr(C)` struct
+([crates/engine-ffi/init.rs](../../../crates/engine-ffi/init.rs)): the API version (currently
+`1`), the opaque host context pointer, and the MethodDB resolver. Your init export turns
+that into a session handle:
+
+```rust
+use deerpunk_engine_sdk::{install_engine, install_gamelib_logger, EngineApi};
+
+thread_local! {
+    static API: std::cell::Cell<Option<&'static EngineApi>> = const { Default::default() };
+}
+
+#[no_mangle]
+pub extern "C" fn server_init(data: deerpunk_engine_ffi::ServerInitData) {
+    let api = install_engine(data.ctx, data.resolver);
+    let _ = install_gamelib_logger(api); // route `log` into the host log
+    API.with(|c| c.set(Some(api)));
+}
+```
+
+`install_engine` resolves the whole `EngineApi` once (any unresolved name panics right
+there, which is the failure you want at init) and parks it in a process-wide slot, so prefab
+appliers and system callbacks can call [`engine()`](../../../crates/sdk-common/runtime.rs)
+without threading the pointer around. [lifecycle](../gamelib/lifecycle.mdx) explains what
+each hook should and must not do; [components-and-systems](../gamelib/components-and-systems.mdx)
+covers registering components and systems by name.
+
+<Aside>
+`install_gamelib_logger` installs the process-global `log` logger — one per process. In a
+listen server both your libraries live in one process, so install it from one side only
+(the showcase installs it in the server) or accept that the second call is a no-op.
+</Aside>
+
+## The gamedir
+
+The gamedir is the unit of content and the process's working directory: every content path
+the engine or your code resolves relatively lands inside it. `gameinfo.txt` and the startup
+script are read before the first frame:
+
+- **`gameinfo.txt`** — Xash-style `key value` lines with `//` comments. `title` becomes the
+  window title and `icon` (relative to the gamedir, default `game.ico`) the window icon.
+  `startmap`, `trainmap`, `gamedll` and `version` are parsed and stored but nothing consumes
+  them today. The game's folder name always comes from the gamedir directory name, not from
+  any key.
+- **Startup script** — the host executes `{gamename}.rc` after both libraries are up, where
+  `{gamename}` is the gamedir's folder name. Mount the content in a folder called `gamedir`
+  and your startup script is `gamedir.rc`. If it is missing the host falls back to
+  `configs/video.cfg` + `configs/config.cfg` + `stuffcmds`. The showcase's script is the
+  minimal real one:
+  ```text
+  exec configs/video.cfg
+  exec configs/config.cfg
+  r_speeds 3
+  stuffcmds
+  ```
+
+Everything else is convention with teeth in specific places:
+
+| Path | Role |
+| --- | --- |
+| `configs/` | `config.cfg` (archived cvars) and `video.cfg` (renderer cvars) are engine-written; `autoexec`-style scripts run from your rc file. |
+| `shaders/` | Exported as `SHADER_DIR`. The client panics at renderer init if the required shader set is missing — copy the showcase's set as a starting point ([assets: materials](../materials/materials.mdx)). |
+| `ui/` | RmlUi documents, styles, scripts and fonts; text renders only with a font present. |
+| `dlls/server/`, `dlls/client/` | Where a run script installs built libraries; the host reads explicit paths, so this layout is for your tooling. |
+| `maps/`, `materials/`, `textures/`, `particles/`, `datapacks/` | Content trees your code and the resource manager read ([assets: gamedir](../assets/gamedir.mdx)). |
+| `logs/` | `latest.log` — created by the engine. |
+
+## Load order
+
+The sequence below is what happens between your terminal command and the first frame. Note
+that the client library initializes first even though the server thread is spawned earlier —
+the host loads it from `main`, then hands the server library path to the already-running
+simulation thread.
+
+<Sequence
+  label="GAMELIB LOAD ORDER"
+  caption="Startup, then the steady-state frame calls. Config exec and the inspector start once the server library reports in."
+  actors={[
+    { id: 'host', label: 'Host · main', zone: 'shared' },
+    { id: 'clg', label: 'Client gamelib', zone: 'client' },
+    { id: 'sim', label: 'Sim thread', zone: 'server' },
+    { id: 'svg', label: 'Server gamelib', zone: 'server' },
+  ]}
+  messages={[
+    { from: 'host', to: 'clg', label: 'load dylib · client_init', kind: 'control' },
+    { from: 'host', to: 'sim', label: 'load server DLL', kind: 'control' },
+    { from: 'sim', to: 'svg', label: 'server_init · resolver', kind: 'control' },
+    { from: 'sim', to: 'host', label: 'server DLL started', kind: 'control' },
+    { from: 'host', to: 'host', label: 'exec rc · inspector', kind: 'control' },
+    { from: 'host', to: 'clg', label: 'client_frame', kind: 'control' },
+    { from: 'sim', to: 'svg', label: 'server_frame (fixed tick)', kind: 'control' },
+  ]}
+/>
+
+After `server DLL started` arrives, the main thread executes your `{gamename}.rc` and opens
+the inspector WebSocket — which is why cvars your `server_init` registers are already
+available to the rc script, and why tools should wait for the inspector port instead of
+polling earlier. The host also passes the resolver to `client_init` and `server_init` with
+the same version check: a library built against a different API generation fails at init,
+not somewhere random later.
+
+## How the host finds the libraries
+
+`main` resolves the gamedir and both library paths before touching the engine: explicit
+flags win, then environment variables (`GAMEDIR`, `SERVER_DLL`, `CLIENT_DLL`), then
+heuristics whose candidate lists are stale — see the resolution tables and the warning in
+[getting-started](./getting-started.mdx#running-the-binary). A build-and-run script removes
+the guesswork:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GAMEDIR="$ROOT/gamedir"
+DEERPUNK="${DEERPUNK:-$ROOT/../deerpunk}"
+
+cargo build -p mygame-server -p mygame-client
+mkdir -p "$GAMEDIR/dlls/server" "$GAMEDIR/dlls/client"
+cp -f target/debug/libmygame_amd64.dylib  "$GAMEDIR/dlls/server/mygame_amd64.dylib"
+cp -f target/debug/libclient_amd64.dylib  "$GAMEDIR/dlls/client/client_amd64.dylib"
+
+( cd "$DEERPUNK" && cargo build --no-default-features --features full-kira )
+( cd "$DEERPUNK" && cargo run --no-default-features --features full-kira -- \
+    --gamedir "$GAMEDIR" \
+    --cllib "$GAMEDIR/dlls/client/client_amd64.dylib" \
+    --svlib "$GAMEDIR/dlls/server/mygame_amd64.dylib" )
+```
+
+This is the showcase's [run.sh](../../../examples/showcase/run.sh) with the names swapped:
+build the libraries, copy them into the gamedir, build and run the engine against them. On
+Linux the files are `.so`, on Windows `.dll` without the `lib` prefix — the showcase script
+picks the suffix by platform.
+
+## deerpunk.toml for Studio
+
+Drop a `deerpunk.toml` next to your workspace and [Studio](../tooling/studio.mdx) opens the
+folder as a project — file browser, live inspector, launch pipeline:
+
+```toml
+[project]
+name = "mygame"
+
+[engine]
+gamedir = "./gamedir"   # content directory, relative to the project
+path = "../deerpunk"    # engine checkout to build and run
+
+[launch]
+commands = []           # extra console lines after launch
+
+[[launch.gamelibs]]
+package = "mygame-server"
+artifact = "mygame_amd64"
+slot = "server"
+
+[[launch.gamelibs]]
+package = "mygame-client"
+artifact = "client_amd64"
+slot = "client"
+```
+
+`slot` says which side the package builds; Studio's play pipeline turns this into the same
+build → install → run invocation the script above writes by hand. Build profiles and
+scenario sets live in `.deerpunk/profiles.toml` beside it.
+
+## Where it lives in the source
+
+| Piece | Where |
+| --- | --- |
+| Server exports and symbol lookup | [crates/engine-server/server_dll.rs](../../../crates/engine-server/server_dll.rs) |
+| Client exports and symbol lookup | [crates/engine-client/client_dll.rs](../../../crates/engine-client/client_dll.rs) |
+| Init data, API version, resolver type | [crates/engine-ffi/init.rs](../../../crates/engine-ffi/init.rs) |
+| `install_engine` / logger install | [crates/sdk-common](../../../crates/sdk-common/lib.rs) |
+| gameinfo parsing, rc naming | [crates/engine-host/gameinfo.rs](../../../crates/engine-host/gameinfo.rs), [exec_game_rc](../../../crates/engine-host/lib.rs) |
+| gamedir / DLL resolution | [src/main.rs](../../../src/main.rs) |
+
+## Related pages
+
+- [Introduction](./introduction.mdx) — the runtime planes and the MethodDB contract.
+- [Gamelib lifecycle](../gamelib/lifecycle.mdx) — what each export hook is for.
+- [Gamedir](../assets/gamedir.mdx) — content layout and formats in depth.
+- [Studio](../tooling/studio.mdx) — the IDE side of `deerpunk.toml`.
