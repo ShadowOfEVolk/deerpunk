@@ -99,7 +99,7 @@ fn materials_load(host: &mut crate::Host, path: &str) -> u64 {
 /// `props_json` — JSON-encoded Vec<(String, PropertyValueSer)>
 ///
 /// Texture properties take a URI the host `ResourceManager` can load
-/// (`file://…`, `wad://…`, a gamelib loader) or `"slot:N"` for a pre-uploaded
+/// (`file://…`, a gamelib loader) or `"slot:N"` for a pre-uploaded
 /// slot. Materials are keyed by content: the same shader, defines and
 /// properties return the handle of the material created earlier.
 fn materials_create(

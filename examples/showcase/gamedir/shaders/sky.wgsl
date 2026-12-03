@@ -1,3 +1,4 @@
+#@vertex none
 // Hosek horizon/zenith (linear) + day_fade in params[7].w from gamelib `shared-sky`.
 // `camera_pos.w` = scene time (seconds) for twinkle / debris.
 

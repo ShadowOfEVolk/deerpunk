@@ -134,8 +134,8 @@ the query and its column order.
 A prefab is one JSONC file at `{gamedir}/prefabs/<name>.prefab`: a `components` object keyed
 by component name, plus optional `children` (spawned with `spawn_child`, carrying the same
 prefab id). `spawn_prefab_entity` is the host-side entry; the gamelib path is
-`v1:world:spawn_prefab` with a `SpawnPrefabOpts` carrying optional `origin`, GoldSrc
-`angles` (pitch yaw roll, degrees) and keyvalues.
+`v1:world:spawn_prefab(name)` (SDK: `api.world.spawn_prefab`). The pose is set from code
+after spawning.
 
 Every component value goes through two layers. A registered applier wins — game components
 registered via `#[game_component(prefab)]` receive the value as CBOR, and components with DPK1
@@ -151,25 +151,19 @@ engine's built-in appliers:
 | `CharacterController` | Kinematic capsule with `radius`, `half_height`, `step_height`, `max_slope_deg`, `noclip`, `manual_move`. |
 | `PointLight`, `SoundEmitter`, `UiDocumentComponent`, `lua` | The obvious components; `lua` names a Luau module. |
 | `NetworkEntity` | Hot/cold replication field paths, `dormant` flag. |
-| `Worldspawn`, `MapKv`, `StudioModel` | Map-level fields; `Worldspawn.map` names the map. |
 
 After the components, the spawner stamps bookkeeping on the entity: the Flecs name (the
 prefab name), a `PrefabId` — the FNV-1a hash of the classname, identical in both worlds
-without shared state — and `NetworkEntity.prefab` when the entity replicates. Finally the map
-tail applies: `origin` and `angles` overwrite the transform, keyvalues land in a `MapKv`
-component, and a `light` keyvalue can turn the entity into a point light.
+without shared state — and `NetworkEntity.prefab` when the entity replicates.
 
 <Aside kind="caution">
 The built-in `TransformComponent` applier reads only `position` and `scale`. A `rotation`
 array in a prefab JSON is silently ignored — set the quaternion from code after spawning.
 </Aside>
 
-GoldSrc-style maps plug in through the same machinery: `engine-common` parses the BSP
-entities lump into keyvalue blocks, and `EntitySpawner` maps each block's `classname` to
-`prefabs/{classname}.prefab`, deriving `origin` from the keyvalue or from the `*N` brush
-submodel. The engine does not walk a map file for you — the game library decides what to load
-and calls `spawn_prefab` per entity. ohmyblock, for example, generates its voxel map itself
-and spawns players and item drops with `api.world.spawn_prefab("item_drop", &opts)`.
+Maps are the game's business: the engine parses no map format and places no entities from
+one. ohmyblock, for example, generates its voxel map itself and spawns players and item drops
+with `api.world.spawn_prefab("item_drop")`, then sets the transform from code.
 
 ## The client mirror
 

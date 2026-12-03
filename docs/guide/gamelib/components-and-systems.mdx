@@ -29,8 +29,8 @@ use deerpunk_engine_sdk::game_component;
 #[repr(C)]
 struct Countdown { ticks_left: u32, _tag: u8 }
 
-#[game_component(client, name = "BspWorldDebug")]
-struct BspWorldDebug { _m: u8 }
+#[game_component(client, name = "WorldDebug")]
+struct WorldDebug { _m: u8 }
 ```
 
 | Option | Effect |
@@ -126,7 +126,7 @@ This is how a shared crate works: `ohmyblock-shared-game` submits `InventoryComp
 subset without either listing types twice. You can also call `Component::register(api)`
 directly — the generated function is what both paths use.
 
-The batch macro `register_game_components!(api, Countdown, BspWorldDebug)` expands to a
+The batch macro `register_game_components!(api, Countdown, WorldDebug)` expands to a
 tuple of `::register(api)` calls — a shorthand for direct registration, not an inventory
 path.
 

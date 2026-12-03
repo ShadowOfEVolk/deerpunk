@@ -35,7 +35,6 @@ mod screenshot;
 pub mod script;
 mod server_ctx;
 mod server_thread;
-mod spawn_prefab;
 pub mod stdin_cmd;
 pub mod system_profiler;
 mod world_host_api;
@@ -577,8 +576,6 @@ impl Host {
             deerpunk_engine_common::scene::register_engine_component_inspect(w);
             w.component_init::<Terrain>();
             w.component_init::<TerrainSplatMaterial>();
-            w.component_init::<Worldspawn>();
-            w.component_init::<MapKv>();
             w.component_init::<Collider>();
             w.component_init::<ParticleEmitter>();
         };
@@ -632,9 +629,6 @@ impl Host {
             Ok(client) => {
                 unsafe {
                     client.init(ctx_ptr, resolver);
-                }
-                if let Some(ce) = self.client_engine.as_mut() {
-                    ce.set_audio_world_scene_hook(client.audio_world_scene_fn());
                 }
                 self.client_engine.as_mut().unwrap().dll = Some(client);
                 log::info!("client DLL loaded: {}", path);
@@ -781,7 +775,7 @@ impl Host {
         _world: &deerpunk_engine_common::world::World,
     ) -> u32 {
         // Lightmaps and albedo atlases are uploaded via material `_Lightmap` / `_BaseMap` URIs
-        // (`MaterialStore::attach_lightmaps_from_asset`, gamelib BSP loader). Kept for call sites.
+        // (`MaterialStore::attach_lightmaps_from_asset`, gamelib loader). Kept for call sites.
         0
     }
 

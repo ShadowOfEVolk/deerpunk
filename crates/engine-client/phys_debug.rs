@@ -1,10 +1,10 @@
-//! Host physics collider wireframe (`r_phys_debug`): camera ray → worldspawn part.
+//! Host physics collider wireframe (`r_phys_debug`): camera ray → static collider part.
 
 use crate::client_engine::{DebugColor, DebugDrawBuf};
-use deerpunk_engine_common::components::{CameraComponent, TransformComponent, Worldspawn};
+use deerpunk_engine_common::components::{CameraComponent, TransformComponent};
 use deerpunk_engine_common::physics::{
-    CharacterController, PhysCollider, PhysicsBackend, ShapeGeom, PARTS_HANDLE_INVALID,
-    SHAPE_HANDLE_INVALID,
+    CharacterController, PhysCollider, PhysicsBackend, ShapeGeom, BODY_TYPE_STATIC,
+    PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID,
 };
 use deerpunk_engine_common::world::World;
 use glam::{Quat, Vec3};
@@ -13,7 +13,7 @@ use deerpunk_engine_common::cvar::CvarSystem;
 
 const MAX_DIST: f32 = 4096.0;
 
-/// Fill `out` with wireframe of the worldspawn collider part under the crosshair.
+/// Fill `out` with wireframe of the static collider part under the crosshair.
 pub fn tick(
     cvar: &CvarSystem,
     client_world: &World,
@@ -145,17 +145,21 @@ fn pick_world_part(
         return None;
     };
     let t_id = world.component_init::<TransformComponent>();
-    let ws_id = world.component_init::<Worldspawn>();
 
     let o = Vec3::from_array(origin);
     let d = Vec3::from_array(dir);
     let mut best: Option<PartHit> = None;
 
     for e in world.inspect_entities() {
-        if !world.has(e.id, ws_id) || !world.has(e.id, col_id) {
+        if !world.has(e.id, col_id) {
             continue;
         }
         let col = unsafe { &*(world.get_raw(e.id, col_id) as *const PhysCollider) };
+        // Static bodies are the world geometry (map mesh, terrain, static props);
+        // dynamic props and any kinematic bodies are not part of it.
+        if col.body_type != BODY_TYPE_STATIC {
+            continue;
+        }
         if col.parts == PARTS_HANDLE_INVALID {
             continue;
         }

@@ -223,7 +223,6 @@ enum AbiType {
     MutCapsuleCastHitOut,
     ConstResourceLoaderDescPtr,
     ConstComponentRegisterDescPtr,
-    ConstSpawnPrefabOptsPtr,
     ScheduleSystemFn,
     WorldProgressSystemFn,
     ParticleRaycastFn,
@@ -288,14 +287,6 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                     .unwrap_or(false) =>
             {
                 Ok(AbiType::ConstComponentRegisterDescPtr)
-            }
-            Type::Path(syn::TypePath { qself: None, path, .. })
-                if r.mutability.is_none()
-                    && path_last_ident(path)
-                        .map(|i| i == "SpawnPrefabOpts")
-                        .unwrap_or(false) =>
-            {
-                Ok(AbiType::ConstSpawnPrefabOptsPtr)
             }
             _ => Err(syn::Error::new_spanned(
                 ty,
@@ -766,22 +757,6 @@ fn generate_tramp(
                         return 0;
                     }
                     let #desc_ref = unsafe { &*#ptr };
-                });
-                rust_args.push(quote! { #desc_ref });
-                arg_idx += 1;
-            }
-            AbiType::ConstSpawnPrefabOptsPtr => {
-                let ptr = format_ident!("__arg{}", arg_idx);
-                let desc_ref = format_ident!("__spawn_opts{}", arg_idx);
-                ffi_params.push(quote! {
-                    #ptr: *const deerpunk_engine_api::spawn_prefab::SpawnPrefabOpts
-                });
-                pre_call.push(quote! {
-                    let #desc_ref = if #ptr.is_null() {
-                        &deerpunk_engine_api::spawn_prefab::SpawnPrefabOpts::empty()
-                    } else {
-                        unsafe { &*#ptr }
-                    };
                 });
                 rust_args.push(quote! { #desc_ref });
                 arg_idx += 1;

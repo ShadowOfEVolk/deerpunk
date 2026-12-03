@@ -1,3 +1,4 @@
+#@vertex none
 // Film grain (darkdemo grain.frag). Input/output: linear LDR (sRGB encode on sRGB swapchain).
 
 struct GrainParams {

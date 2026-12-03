@@ -58,7 +58,7 @@ The binding index is **not** part of the line. `#@prop` lines queue up and attac
 
 ### `#@vertex`
 
-Declares the vertex buffer layout the pipeline will use; the engine derives locations (in order, starting at 0) and the byte stride from it. Channels, packed types and the presets are covered in [Vertex layouts](./vertex-layouts.mdx).
+Declares the vertex buffer layout the pipeline will use; the engine derives locations (in order, starting at 0) and the byte stride from it. Mandatory in every shader: a mesh shader lists its channels, a shader without a vertex buffer or with an engine-built layout writes `#@vertex none`. The engine never guesses a layout from the source. Channels, packed types and the presets are covered in [Vertex layouts](./vertex-layouts.mdx).
 
 ## The preprocessor
 

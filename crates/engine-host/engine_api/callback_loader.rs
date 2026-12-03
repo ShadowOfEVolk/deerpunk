@@ -4,7 +4,7 @@ use deerpunk_engine_api::dynamic_load::DynamicLoad;
 use deerpunk_engine_common::material::MaterialAsset;
 use deerpunk_engine_common::resource::loader::{LoadedAsset, Loader};
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
+use deerpunk_engine_common::texture_image::{RgbaImage, TextureImage};
 
 pub type LoadFn = extern "C" fn(
     user: *mut std::ffi::c_void,
@@ -178,14 +178,6 @@ fn unpack_dynamic_payload(
                 type_name: "material",
             })
         }
-        "bsp" => Ok(LoadedAsset {
-            data: Box::new(ExternAsset {
-                ptr: payload,
-                drop_fn,
-            }),
-            size: 0,
-            type_name: "bsp",
-        }),
         other => Err(format!("dynamic loader unknown type '{other}' for {path}")),
     }
 }

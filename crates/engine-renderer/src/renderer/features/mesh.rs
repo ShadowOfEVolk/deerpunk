@@ -926,7 +926,8 @@ impl Renderer {
             let p = self.build_shader_mesh_pipeline(
                 &def.wgsl,
                 format,
-                def.mesh_vertex_layout(),
+                def.mesh_vertex_layout()
+                    .expect("mesh pass shaders declare #@vertex"),
                 skinned,
                 transparent,
                 def.additive_blend(),
@@ -954,7 +955,8 @@ impl Renderer {
         if !self.depth_mesh_pipelines.contains_key(&key) {
             let p = self.build_depth_mesh_pipeline(
                 &def.wgsl,
-                def.mesh_vertex_layout(),
+                def.mesh_vertex_layout()
+                    .expect("mesh pass shaders declare #@vertex"),
                 skinned,
                 def.fragment_discards,
             );
@@ -1035,7 +1037,8 @@ impl Renderer {
         &mut self,
         mesh: &deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         vertex_layout: &VertexLayoutSpec,
-    ) -> crate::mesh_allocator::MeshHandle {
+    ) -> Result<crate::mesh_allocator::MeshHandle, crate::mesh_vertex_pack::VertexStrideMismatch>
+    {
         render_scope!("render/mesh_for_draw");
 
         let (content_id, revision, allocator_id) = self.mesh_upload_key(*mesh);
@@ -1047,7 +1050,7 @@ impl Renderer {
         let layout_key = vertex_layout.layout_key();
         self.free_stale_mesh_uploads(content_id, revision);
         if self.mesh_gpu.needs_upload(content_id, layout_key, revision) {
-            let (vertices, indices) = self.copy_mesh_upload(*mesh, vertex_layout);
+            let (vertices, indices) = self.copy_mesh_upload(*mesh, vertex_layout)?;
             let handle =
                 self.allocate_and_upload(allocator_id, &vertices, &indices, vertex_layout.stride);
             self.record_mesh_asset_upload(handle, content_id);
@@ -1059,9 +1062,10 @@ impl Renderer {
         }
         let revision_key = self.mesh_revision(*mesh);
         self.note_mesh_revision_uploaded(*mesh, revision_key);
-        self.mesh_gpu
+        Ok(self
+            .mesh_gpu
             .handle(content_id, layout_key)
-            .expect("mesh upload missing after needs_upload")
+            .expect("mesh upload missing after needs_upload"))
     }
 
     /// `mesh_revisions[idx]` differs from the revision last sent to the GPU.
@@ -1113,15 +1117,16 @@ impl Renderer {
         (mesh.content_id(), mesh.gpu_revision, mesh.allocator_id)
     }
 
-    /// Owned vertex and index bytes for one GPU upload.
+    /// Owned vertex and index bytes for one GPU upload. `Err` when the mesh's
+    /// packed stride is not the shader's `#@vertex` stride.
     fn copy_mesh_upload(
         &self,
         handle: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         layout: &VertexLayoutSpec,
-    ) -> (Vec<u8>, Vec<u32>) {
+    ) -> Result<(Vec<u8>, Vec<u32>), crate::mesh_vertex_pack::VertexStrideMismatch> {
         let mesh = self.registry_mesh(handle);
-        let vertices = crate::mesh_vertex_pack::pack_mesh_vertices(mesh, layout);
-        (vertices, mesh.indices.clone())
+        let vertices = crate::mesh_vertex_pack::pack_mesh_vertices(mesh, layout)?;
+        Ok((vertices, mesh.indices.clone()))
     }
 
     fn registry_mesh(

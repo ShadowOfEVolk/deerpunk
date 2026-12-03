@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::mesh::Mesh;
-use crate::wad::RgbaImage;
+use crate::texture_image::RgbaImage;
 
 pub fn parse_obj(data: &str) -> Result<Mesh, String> {
     let mut positions: Vec<[f32; 3]> = Vec::new();

@@ -7,7 +7,7 @@ import { Fig } from '@/components/fig';
 
 # Textures
 
-Every mesh texture is one layer of a `texture_2d_array`, grouped into pools by role. This page covers the size-class layout and the slot encoding, the upload paths (raw RGBA, WAD3/miptex, KTX2), atlases, and how lightmaps are referenced. A material only ever sees a `slot:N`-shaped number — see [Materials](./materials.mdx).
+Every mesh texture is one layer of a `texture_2d_array`, grouped into pools by role. This page covers the size-class layout and the slot encoding, the upload paths (raw RGBA, KTX2), atlases, and how lightmaps are referenced. A material only ever sees a `slot:N`-shaped number — see [Materials](./materials.mdx).
 
 ## Texture arrays
 
@@ -98,16 +98,6 @@ Rules the pools live by:
 
 Materials can also point at `slot:N` directly, which is how a gamelib-built atlas lands in a `.mat.json`-authored material without a file.
 
-## WAD3 and BSP miptex
-
-GoldSrc archives decode on the CPU to RGBA8 (`crates/engine-resource/src/wad.rs`):
-
-- A **WAD3** file starts with the `WAD2`/`WAD3` magic and a 32-byte-per-entry directory. Only type `0x43` (`'C'`) lumps — miptex — load; qpic entries are skipped. Names are 16-byte, NUL-padded, and normalized to lowercase.
-- A **miptex** blob is name + size + four mip offsets; the decoder reads mip 0 (capped at 2048×2048) and the 256-entry palette that sits after the four mips. An *external* miptex (mip offset 0, pixels expected in the BSP's texture lump) is rejected here.
-- `WadSet::from_gamedir` opens the worldspawn-listed WADs, the common defaults (`gfx.wad`, `halflife.wad`, …), and every `*.wad` in the gamedir; lookups walk the set in order.
-
-BSP surfaces reference these textures through materials with `wad://`-style URIs; the decoded RGBA enters the same pool path as any other upload.
-
 ## KTX2 mip chains
 
 Block-compressed textures skip CPU decode entirely: `CompressedImage` carries pre-baked **ASTC 4×4** or **BC7** blocks with their full mip chain, produced by the asset pipeline (`examples/showcase/prepare_bistro.py` encodes with `toktx`) and read by the minimal KTX2 reader in `crates/engine-gltf/src/ktx2.rs`. The reader accepts a strict subset — plain ASTC/BC7 payloads, no Basis transcode, no zstd supercompression — and names the offending `vkFormat` otherwise.
@@ -125,13 +115,13 @@ Both end in the same call: the texture-set helpers sample `u_albedo[class]` at l
 
 ## Lightmaps as material URIs
 
-Lightmap references are texture properties pointing into map assets, for example `file://maps/oldlifehome.bsp#lightmap:world` in `_Lightmap` — nothing uploads lightmap arrays directly; the URI reference is the only supported path.
+Lightmap references are texture properties pointing into map assets through a gamelib loader URI — for example `file://maps/<map>#lightmap:world` in `_Lightmap` — nothing uploads lightmap arrays directly; the URI reference is the only supported path.
 
 ## Where it lives in the source
 
 - [`crates/engine-renderer/src/texture_array.rs`](../../../crates/engine-renderer/src/texture_array.rs) — pools, size classes, slot packing, compressed upload
 - [`crates/engine-renderer/src/renderer/mod.rs`](../../../crates/engine-renderer/src/renderer/mod.rs) — the three pools and their defaults
-- [`crates/engine-resource/src/wad.rs`](../../../crates/engine-resource/src/wad.rs) — WAD3, BSP miptex, `CompressedImage`
+- [`crates/engine-resource/src/texture_image.rs`](../../../crates/engine-resource/src/texture_image.rs) — `RgbaImage`, `CompressedImage`, `TextureImage`
 - [`crates/engine-gltf/src/ktx2.rs`](../../../crates/engine-gltf/src/ktx2.rs) — the KTX2 reader
 - [`crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl) — the binding arrays and sample helpers
 - [`crates/engine-host/engine_api/renderer.rs`](../../../crates/engine-host/engine_api/renderer.rs) — `upload_texture_raw`, `reload_shaders`

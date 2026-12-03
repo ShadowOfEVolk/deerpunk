@@ -33,12 +33,12 @@ pub fn take_replication_dirty() -> HashSet<EntityId> {
     )
 }
 
-/// Spawn a prefab on the client. `net_id == 0` → not a NetworkEntity (e.g. worldspawn).
+/// Spawn a prefab on the client. `net_id == 0` → not a NetworkEntity (static/scene entity).
 #[derive(Clone, Debug)]
 pub struct SpawnPrefabRpc {
     pub net_id: u16,
     pub prefab: String,
-    /// Cold overrides / markers (whole components as PrefabDefault, or WorldspawnMap).
+    /// Cold overrides / markers (whole components as PrefabDefault).
     pub cold: Vec<(PropertyId, FieldValue)>,
     /// Hot snapshot so the entity appears in the correct pose immediately.
     pub hot: Vec<(PropertyId, FieldValue)>,
@@ -74,9 +74,7 @@ fn encode_field(path: PropertyId, value: &FieldValue, out: &mut Vec<u8>) {
     let tagged_str = reg.get(path).map(|d| {
         matches!(
             d.storage,
-            PropertyStorage::Mesh3dUri
-                | PropertyStorage::DrawMaterialUri
-                | PropertyStorage::MapKvStudioModel
+            PropertyStorage::Mesh3dUri | PropertyStorage::DrawMaterialUri
         )
     });
     if tagged_str == Some(true) {

@@ -613,7 +613,7 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
         // GPU-ready compressed blocks. Gamelib dynamic loaders (e.g. the
         // voxel atlas) still box bare `RgbaImage` payloads, hence the
         // legacy fallback load.
-        use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
+        use deerpunk_engine_common::texture_image::{RgbaImage, TextureImage};
         let handle = self.resources.load::<TextureImage>(uri);
         let image = match handle.try_get() {
             Some(image) => image,
@@ -677,6 +677,7 @@ mod tests {
     use super::*;
 
     const SHADER: &str = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3, normal float3, uv float2
 
 #@prop _BaseColor color [1,1,1,1]
 @group(0) @binding(0) var<uniform> u_material: MaterialUniform;

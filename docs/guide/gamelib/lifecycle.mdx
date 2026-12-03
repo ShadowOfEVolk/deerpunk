@@ -33,7 +33,7 @@ replicated packets, `client_frame` runs, the client ECS ticks and `client_post_f
 closes the half. In the render half, `client_pre_render` runs before scene extract and
 systems registered for the `renderer.prepare` stage run after it; `client_compose_sky`
 fires before the encode and the UI hooks around encode and present, and
-`client_scene_flushed` and `client_audio_world_scene` also land in this half.
+`client_scene_flushed` also lands in this half.
 
 ## Required exports
 
@@ -75,7 +75,6 @@ and finds nothing).
 | `client_scene_flushed` | `fn()` | main thread | After the host destroyed every client entity (disconnect, reconnect). Gamelib state only; engine calls resume next frame. |
 | `client_gamelib_ui_build` | `fn(args: *const GamelibUiBuildArgs) -> i32` | main thread | Every frame the host draws its Nuklear UI, with the GPU device/queue and surface format. |
 | `client_gamelib_ui_render` | `fn(args: *const GamelibUiRenderArgs) -> i32` | render path | During present; with the pipelined submit it runs on the submit thread. |
-| `client_audio_world_scene` | `fn(mesh_entity: u64)` | main thread | When a client-world entity carrying a valid `Mesh3D` appears — install the world mesh for spatial audio. |
 | `client_compose_sky` | `fn(ctx: *mut u8, io: *mut SkySceneCompose)` | main thread | Before encode, replacing the procedural default sky when `io.wrote != 0`. |
 
 ## The init data

@@ -196,50 +196,12 @@ impl VertexLayoutSpec {
         Self::parse_vertex_line("position float3 normal float3 uv float2").expect("legacy_basic")
     }
 
-    /// Historical extended mesh (80-byte stride, matches old `MeshVertex`).
-    pub fn legacy_extended() -> Self {
-        Self::parse_vertex_line(
-            "position float3 normal float3 uv float2 atlas_rect float4 ext_float2_0 float2 ext_float4_0 float4",
-        )
-        .map(|mut s| {
-            s.stride = 80;
-            s
-        })
-        .expect("legacy_extended")
-    }
-
     /// Default skinned studio mesh (64 bytes).
     pub fn legacy_skinned() -> Self {
         Self::parse_vertex_line(
             "position float3 normal float3 uv float2 joints uint4 weights float4",
         )
         .expect("legacy_skinned")
-    }
-
-    /// 20-byte quantized layout (Sodium-style packing).
-    pub fn compact_chunk() -> Self {
-        Self::parse_vertex_line(
-            "position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile",
-        )
-        .expect("compact_chunk")
-    }
-
-    /// Pick layout when `#@vertex` is omitted.
-    pub fn legacy_from_shader_source(meta_skinned: bool, wgsl: &str, lm_surface: bool) -> Self {
-        if meta_skinned {
-            return Self::legacy_skinned();
-        }
-        if wgsl.contains("packed_u20x3") || wgsl.contains("baked_color") {
-            return Self::compact_chunk();
-        }
-        if lm_surface
-            || wgsl.contains("atlas_rect")
-            || wgsl.contains("lm_uv")
-            || wgsl.contains("lm_styles")
-        {
-            return Self::legacy_extended();
-        }
-        Self::legacy_basic()
     }
 }
 
@@ -263,16 +225,5 @@ mod tests {
         .unwrap();
         assert_eq!(l.attrs.len(), 6);
         assert_eq!(l.stride, 72);
-    }
-
-    #[test]
-    fn parse_compact_layout() {
-        let l = VertexLayoutSpec::compact_chunk();
-        assert_eq!(l.stride, 20);
-    }
-
-    #[test]
-    fn legacy_extended_stride_80() {
-        assert_eq!(VertexLayoutSpec::legacy_extended().stride, 80);
     }
 }

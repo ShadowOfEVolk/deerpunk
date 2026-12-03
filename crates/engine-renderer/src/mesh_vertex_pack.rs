@@ -17,15 +17,27 @@ pub fn wgpu_vertex_format(ty: VertexAttrType) -> wgpu::VertexFormat {
     }
 }
 
-pub fn pack_mesh_vertices(mesh: &Mesh, spec: &VertexLayoutSpec) -> Vec<u8> {
+/// A mesh is packed with a stride that differs from the shader's `#@vertex`
+/// stride, so the two cannot be bound together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VertexStrideMismatch {
+    pub mesh_vertex_size: u32,
+    pub shader_stride: u32,
+}
+
+pub fn pack_mesh_vertices(
+    mesh: &Mesh,
+    spec: &VertexLayoutSpec,
+) -> Result<Vec<u8>, VertexStrideMismatch> {
     assert!(
         mesh.vertex_size > 0 && mesh.uses_prepacked_vertices(),
         "mesh GPU upload requires vertex_bytes and vertex_size"
     );
-    assert_eq!(
-        mesh.vertex_size, spec.stride,
-        "mesh vertex_size {} != shader layout stride {}",
-        mesh.vertex_size, spec.stride
-    );
-    mesh.vertex_bytes.clone()
+    if mesh.vertex_size != spec.stride {
+        return Err(VertexStrideMismatch {
+            mesh_vertex_size: mesh.vertex_size,
+            shader_stride: spec.stride,
+        });
+    }
+    Ok(mesh.vertex_bytes.clone())
 }

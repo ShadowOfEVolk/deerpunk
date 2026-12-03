@@ -1,6 +1,6 @@
-//! Simple shelf atlas packer for GoldSrc albedo textures.
+//! Simple shelf atlas packer for albedo textures.
 
-use crate::wad::RgbaImage;
+use crate::texture_image::RgbaImage;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AtlasRect {

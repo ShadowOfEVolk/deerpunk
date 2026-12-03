@@ -10,7 +10,7 @@ pub type FieldPathId = PropertyId;
 pub enum FieldValue {
     Vec3([f32; 3]),
     Quat([f32; 4]),
-    /// UTF-8 string (Worldspawn.map, mesh URI, …), max 255 bytes on wire (except mesh tag encoding).
+    /// UTF-8 string (mesh URI, material URI, …), max 255 bytes on wire (except mesh tag encoding).
     Str(String),
     /// Marker: apply whole component from local prefab (no payload).
     PrefabDefault,
@@ -47,9 +47,7 @@ impl FieldValue {
         let desc = reg.get(field)?;
         match &desc.storage {
             PropertyStorage::WholeComponent { .. } => Some(Self::PrefabDefault),
-            PropertyStorage::Mesh3dUri
-            | PropertyStorage::DrawMaterialUri
-            | PropertyStorage::MapKvStudioModel => {
+            PropertyStorage::Mesh3dUri | PropertyStorage::DrawMaterialUri => {
                 let tag = data.u8()?;
                 if tag == 0 {
                     Some(Self::PrefabDefault)
@@ -58,7 +56,6 @@ impl FieldValue {
                     Some(Self::Str(String::from_utf8_lossy(bytes).into_owned()))
                 }
             }
-            PropertyStorage::WorldspawnMap => Some(Self::Str(data.string()?)),
             PropertyStorage::Memory { wire, .. } => decode_wire(*wire, data),
         }
     }

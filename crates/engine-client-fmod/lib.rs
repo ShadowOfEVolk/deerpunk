@@ -367,7 +367,7 @@ impl FmodBackend {
             return;
         };
 
-        // No BSP scene / still cooling down — keep pending (stay paused).
+        // No world scene / still cooling down — keep pending (stay paused).
         if !steam.simulation_manager.sim_ready() {
             return;
         }
@@ -592,7 +592,7 @@ impl AudioBackend for FmodBackend {
     }
 
     fn set_world_scene(&mut self, mesh: &deerpunk_engine_common::resource::mesh::Mesh) {
-        // TEMP: BSP Simulator::SetScene heap-corrupts (0xC0000374) with phonon_fmod.
+        // TEMP: Steam Audio Simulator::SetScene heap-corrupts (0xC0000374) with phonon_fmod.
         // Skip scene/occlusion/reflections; HRTF spatialize still works via bridge.
         const ENABLE_STEAM_SCENE_SIM: bool = false;
         if !ENABLE_STEAM_SCENE_SIM {
@@ -605,7 +605,7 @@ impl AudioBackend for FmodBackend {
         }
 
         let Some(steam) = self.steam.as_ref() else {
-            log::warn!("[fmod] set_world_scene: Steam Audio not init — BSP scene skipped");
+            log::warn!("[fmod] set_world_scene: Steam Audio not init — world scene skipped");
             return;
         };
         let tris = mesh.indices.len() / 3;

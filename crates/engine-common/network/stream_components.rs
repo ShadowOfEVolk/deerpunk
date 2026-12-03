@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use crate::components::{Mesh3D, NetworkEntity, StudioModel, Worldspawn};
+use crate::components::{Mesh3D, NetworkEntity};
 use crate::material::DrawMaterial;
 use crate::network::field_apply::read_field;
 use crate::network::field_path::{FieldValue, PropertyId};
@@ -50,17 +50,6 @@ pub fn build_stream_in_components(
         }
     }
 
-    if world.has(entity, world.component_init::<StudioModel>()) {
-        let path = PropertyId::MAPKV_STUDIO_MODEL;
-        if !hot.contains(&path.as_u32()) && !net.cold_paths().any(|p| p.as_u32() == path.as_u32()) {
-            if let Some(FieldValue::Str(uri)) = read_field(world, entity, path) {
-                if !uri.is_empty() {
-                    merge_field_into_components(path, &FieldValue::Str(uri), &mut components);
-                }
-            }
-        }
-    }
-
     components
 }
 
@@ -75,9 +64,6 @@ fn merge_field_into_components(
         }
         FieldValue::Str(s) if path == PropertyId::DRAW_MATERIAL_URI => {
             patch_component(out, "DrawMaterial", json!({ "uri": s }));
-        }
-        FieldValue::Str(map) if path == PropertyId::WORLDSPAWN_MAP => {
-            patch_component(out, "Worldspawn", json!({ "map": map }));
         }
         FieldValue::Vec3(v) if path == PropertyId::TRANSFORM_POSITION => {
             patch_transform(out, "position", v);
@@ -95,9 +81,6 @@ fn merge_field_into_components(
                     Value::Array(v.iter().map(|f| Value::from(*f as f64)).collect()),
                 );
             }
-        }
-        FieldValue::Str(s) if path == PropertyId::MAPKV_STUDIO_MODEL => {
-            patch_component(out, "MapKv", json!({ "model": s }));
         }
         FieldValue::U32(v) => {
             let reg = PropertyRegistry::global()
@@ -139,7 +122,6 @@ fn merge_whole_component_from_ecs(
     match component.as_str() {
         "Mesh3D" => export_mesh3d(world, entity, out),
         "DrawMaterial" => export_draw_material(world, entity, out),
-        "Worldspawn" => export_worldspawn(world, entity, out),
         _ => {}
     }
 }
@@ -169,20 +151,6 @@ fn export_draw_material(world: &World, entity: EntityId, out: &mut HashMap<Strin
     let uri = m.uri_str();
     if !uri.is_empty() {
         patch_component(out, "DrawMaterial", json!({ "uri": uri }));
-    }
-}
-
-fn export_worldspawn(world: &World, entity: EntityId, out: &mut HashMap<String, Value>) {
-    let id = world.component_init::<Worldspawn>();
-    if !world.has(entity, id) {
-        return;
-    }
-    let Some(ws) = world.get::<Worldspawn>(entity, id) else {
-        return;
-    };
-    let map = ws.map_str();
-    if !map.is_empty() {
-        patch_component(out, "Worldspawn", json!({ "map": map }));
     }
 }
 

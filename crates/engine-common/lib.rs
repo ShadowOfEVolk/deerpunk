@@ -1,5 +1,4 @@
 pub mod atlas;
-pub mod bsp_entities;
 pub mod component_inspect;
 pub mod components;
 pub mod console_cmd;
@@ -13,8 +12,8 @@ pub mod prefab;
 pub mod prefab_layout_apply;
 pub mod property;
 pub mod scene;
-pub mod wad {
-    pub use deerpunk_engine_resource::wad::*;
+pub mod texture_image {
+    pub use deerpunk_engine_resource::texture_image::*;
 }
 pub mod ecs_observer;
 pub mod ecs_validate;
@@ -37,10 +36,10 @@ pub mod transform_hierarchy;
 pub mod ui_draw;
 
 pub use components::{
-    CameraComponent, MapKv, MeshRenderer, MeshTexture, NetReplicatedComponent, NetworkEntity,
+    CameraComponent, MeshRenderer, MeshTexture, NetReplicatedComponent, NetworkEntity,
     PendingAlbedoAtlas, PointLight, SimpleEntity, Terrain, TerrainCollider, TerrainNeedRebuild,
-    TerrainRenderer, TerrainSplatMaterial, TransformComponent, UiDocumentComponent, Worldspawn,
-    NET_FIELDS_MAX, NET_PREFAB_MAX,
+    TerrainRenderer, TerrainSplatMaterial, TransformComponent, UiDocumentComponent, NET_FIELDS_MAX,
+    NET_PREFAB_MAX,
 };
 pub use network::replication::{NetworkComponent, NetworkField};
 
@@ -49,9 +48,8 @@ pub mod util;
 
 pub use layout_meta::{
     decode as decode_layout_meta, draw_material_layout, encode as encode_layout_meta,
-    layout_to_json_schema, mesh3d_layout, transform_component_layout, worldspawn_layout,
-    ComponentRole, FieldFlags, FieldId, FieldMeta, LayoutDescribe, LayoutMeta, LayoutMetaRegistry,
-    WireKind,
+    layout_to_json_schema, mesh3d_layout, transform_component_layout, ComponentRole, FieldFlags,
+    FieldId, FieldMeta, LayoutDescribe, LayoutMeta, LayoutMetaRegistry, WireKind,
 };
 pub use material::{
     DrawMaterial, GpuMaterialIndex, MaterialAsset, MaterialHandle, PropertyValueSer, SceneLighting,

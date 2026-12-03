@@ -1,3 +1,4 @@
+#@vertex none
 struct SkyUniform {
     inv_view_proj: mat4x4<f32>,
     view_proj: mat4x4<f32>,

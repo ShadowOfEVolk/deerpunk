@@ -1,3 +1,4 @@
+#@vertex none
 #include "inc/color_space.wgsl"
 
 struct Globals {

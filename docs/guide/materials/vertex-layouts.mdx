@@ -34,7 +34,7 @@ Parsing (`VertexLayoutSpec::parse_vertex_line` in `crates/engine-common/material
 | `joints` | — | `joint_indices` | `joints` |
 | `weights` | — | `joint_weights` | `weights` |
 
-The engine assigns no game-specific meaning to the two extension channels; `ext_float2_0` / `ext_float4_0` are just optional per-vertex float slots (BSP lightmap data today).
+The engine assigns no game-specific meaning to the two extension channels; `ext_float2_0` / `ext_float4_0` are just optional per-vertex float slots.
 
 ### Types
 
@@ -51,18 +51,16 @@ The engine assigns no game-specific meaning to the two extension channels; `ext_
 
 ## Presets
 
-Shaders without a `#@vertex` line get one picked by heuristic (`legacy_from_shader_source`): `skinned` meta wins, then a compact marker in the source (`packed_u20x3` or `baked_color`), then lightmap markers (`atlas_rect`, `lm_uv`, `lm_styles`), then the plain default. Write the line explicitly; the heuristic exists for the built-in shaders.
+Every shader declares `#@vertex`; a shader without the line fails to load with `missing #@vertex line`. A mesh shader lists its channels. A shader without a vertex buffer, or one whose layout the engine builds in code (fullscreen passes, skybox, UI, sprites, debug lines), writes `#@vertex none`. A mesh is drawn only when its packed stride equals the line's stride; otherwise the log names the shader and both strides, and the mesh is skipped.
 
 | Preset | Line | Stride |
 |---|---|---|
 | `legacy_basic` | `position float3, normal float3, uv float2` | 32 B |
 | `legacy_skinned` | `position float3, normal float3, uv float2, joints uint4, weights float4` | 64 B |
-| `legacy_extended` | basic + `atlas_rect float4, ext_float2_0 float2, ext_float4_0 float4` | 80 B (attributes end at 72; 8 bytes pad) |
-| `compact_chunk` | `position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile` | 20 B |
 
 ## The 20-byte compact vertex
 
-Chunk meshes quantize everything. The Rust encoder lives in `crates/engine-resource/src/mesh_compact.rs`, the WGSL decoder in ohmyblock's `gamedir/shaders/inc/compact_mesh.wgsl`; the two mirror each other field for field.
+A compact vertex is 20 bytes instead of 32: every attribute is an integer. A game declares it as `#@vertex position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile`. The engine knows only the packed types; the code that writes the bytes and the shader that reads them belong to the game. ohmyblock keeps both sides: `push_compact_vertex` in `crates/shared-voxel/src/mesh_compact.rs` and `inc/compact_mesh.wgsl` in its gamedir. They mirror each other field for field.
 
 <Fig label="COMPACT VERTEX" caption="The 20-byte chunk vertex: position lanes, baked tint, packed UV, tile and light bits.">
   <svg class="dp-svg" viewBox="0 0 960 470" role="img" aria-label="Byte layout of the 20-byte compact vertex: two u32 position words with 10-bit x y z lanes, four unorm8 bytes, a u32 with two 16-bit UV halves, and a light-tile u32 with tile, block and sky fields">
@@ -149,7 +147,7 @@ The tile index stays per-fragment work: the shader maps a tiled UV into the tile
 
 ## Where the meshes come from
 
-`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; `mesh_compact.rs` has the push helpers for the 20-byte form (`push_compact_vertex`, and `push_compact_vertex_rgba` for overlay meshes). `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
+`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; the packing helpers are the game's own (ohmyblock's `shared-voxel` has `push_compact_vertex` and `push_compact_vertex_rgba` for the 20-byte form). `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
 
 ## Per-draw data
 
@@ -168,7 +166,6 @@ The vertex layout describes only vertex bytes. Per-draw state arrives through gr
 ## Where it lives in the source
 
 - [`crates/engine-common/material/vertex_layout.rs`](../../../crates/engine-common/material/vertex_layout.rs) — `#@vertex` parsing, channels, types, presets
-- [`crates/engine-resource/src/mesh_compact.rs`](../../../crates/engine-resource/src/mesh_compact.rs) — the 20-byte encoder
 - [`crates/engine-resource/src/mesh.rs`](../../../crates/engine-resource/src/mesh.rs) — `Mesh` SoA / packed storage
 - [`crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl) — per-draw rows
 - `ohmyblock gamedir/shaders/inc/compact_mesh.wgsl` — the WGSL decoder mirror

@@ -118,8 +118,6 @@ impl ServerThreadCtx {
         deerpunk_engine_common::scene::register_engine_component_inspect(world);
         world.component_init::<Terrain>();
         world.component_init::<TerrainSplatMaterial>();
-        world.component_init::<Worldspawn>();
-        world.component_init::<MapKv>();
         world.component_init::<Collider>();
         world.component_init::<ParticleEmitter>();
     }
@@ -852,19 +850,13 @@ impl ServerThreadCtx {
     }
 
     /// Spawn `{gamedir}/prefabs/{name}.prefab` into the server world.
-    pub fn spawn_prefab(
-        &mut self,
-        name: &str,
-        opts: &deerpunk_engine_api::spawn_prefab::SpawnPrefabOpts,
-    ) -> Result<u64, String> {
-        let map = crate::spawn_prefab::map_spawn_opts_from_ffi(opts)?;
+    pub fn spawn_prefab(&mut self, name: &str) -> Result<u64, String> {
         deerpunk_engine_common::scene::spawn_prefab_entity(
             &mut self.engine.world,
             &mut self.mesh_registry,
             &self.gamedir,
             &self.resources,
             name,
-            map.as_ref(),
         )
         .map_err(|e| e.message)
     }
@@ -1001,15 +993,11 @@ impl ServerThreadCtx {
 
     /// Spawn `{gamedir}/prefabs/{name}.prefab` into the server world.
     #[methoddb::bind(name = "spawn_prefab")]
-    pub fn api_world_spawn_prefab(
-        &mut self,
-        name: &str,
-        opts: &deerpunk_engine_api::spawn_prefab::SpawnPrefabOpts,
-    ) -> u64 {
+    pub fn api_world_spawn_prefab(&mut self, name: &str) -> u64 {
         if name.is_empty() {
             return 0;
         }
-        match self.spawn_prefab(name, opts) {
+        match self.spawn_prefab(name) {
             Ok(id) => id,
             Err(e) => {
                 log::error!("[world] spawn_prefab {name}: {e}");

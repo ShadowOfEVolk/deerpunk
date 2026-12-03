@@ -30,6 +30,7 @@ struct LightsUniform {
 };
 
 #@shader pass=mesh_transparent queue=1000 filter=linear
+#@vertex position float3, normal float3, uv float2
 
 #@prop _BaseColor color [1,1,1,1]
 #include "internal://shaders/inc/mesh_uniform_slot.wgsl"

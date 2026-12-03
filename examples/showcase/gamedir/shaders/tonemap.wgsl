@@ -1,3 +1,4 @@
+#@vertex none
 #include "inc/fxaa.wgsl"
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;

@@ -1,6 +1,6 @@
-//! Steam Audio scene built from the client BSP world mesh + probe batch.
+//! Steam Audio scene built from the client world mesh + probe batch.
 //! Ported from game-lib client-audio/scene_builder.rs (data source differs:
-//! we already have a resolved Mesh + BspFaceDebug with texture names).
+//! we already have a resolved Mesh with texture names).
 
 use audionimbus::geometry::{
     Point, Scene, SceneSettings, StaticMesh, StaticMeshSettings, Triangle,

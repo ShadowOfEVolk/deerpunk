@@ -45,29 +45,6 @@ pub fn transform_component_layout() -> LayoutMeta {
     }
 }
 
-pub fn worldspawn_layout() -> LayoutMeta {
-    use std::mem::{align_of, offset_of, size_of};
-
-    use crate::components::Worldspawn;
-
-    LayoutMeta {
-        name: "Worldspawn".into(),
-        size: size_of::<Worldspawn>() as u32,
-        align: align_of::<Worldspawn>() as u32,
-        role: ComponentRole::Replicated,
-        fields: vec![FieldMeta {
-            id: 0,
-            name: "map".into(),
-            offset: offset_of!(Worldspawn, map) as u32,
-            size: 64,
-            align: 1,
-            wire: WireKind::Indirect,
-            flags: FieldFlags::REPLICATE_COLD,
-            doc: Some("BSP map name".into()),
-        }],
-    }
-}
-
 pub fn draw_material_layout() -> LayoutMeta {
     use std::mem::{align_of, offset_of, size_of};
 
@@ -114,55 +91,9 @@ pub fn mesh3d_layout() -> LayoutMeta {
     }
 }
 
-/// Built-in layout for engine `StudioModel`.
-pub fn studio_model_layout() -> LayoutMeta {
-    use std::mem::{align_of, offset_of, size_of};
-
-    use crate::components::StudioModel;
-
-    LayoutMeta {
-        name: "StudioModel".into(),
-        size: size_of::<StudioModel>() as u32,
-        align: align_of::<StudioModel>() as u32,
-        role: ComponentRole::Replicated,
-        fields: vec![
-            FieldMeta {
-                id: 0,
-                name: "body".into(),
-                offset: offset_of!(StudioModel, body) as u32,
-                size: 4,
-                align: 4,
-                wire: WireKind::U32,
-                flags: FieldFlags::PREFAB | FieldFlags::INSPECT | FieldFlags::REPLICATE_HOT,
-                doc: Some("Bodygroup variant".into()),
-            },
-            FieldMeta {
-                id: 1,
-                name: "skin".into(),
-                offset: offset_of!(StudioModel, skin) as u32,
-                size: 4,
-                align: 4,
-                wire: WireKind::U32,
-                flags: FieldFlags::PREFAB | FieldFlags::INSPECT | FieldFlags::REPLICATE_HOT,
-                doc: Some("Skin index".into()),
-            },
-        ],
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn roundtrip_studio_model() {
-        let meta = studio_model_layout();
-        let bytes = encode(&meta);
-        let back = decode(&bytes).expect("decode");
-        assert_eq!(back, meta);
-        assert!(back.resolve_path("StudioModel.body").is_some());
-        assert!(back.resolve_path("body").is_some());
-    }
 
     #[test]
     fn transform_component_layout_offsets() {
@@ -185,13 +116,27 @@ mod tests {
 
     #[test]
     fn json_schema_has_properties() {
-        let meta = studio_model_layout();
+        let meta = LayoutMeta {
+            name: "TestComponent".into(),
+            size: 8,
+            align: 4,
+            role: ComponentRole::Replicated,
+            fields: vec![FieldMeta {
+                id: 0,
+                name: "value".into(),
+                offset: 0,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::PREFAB | FieldFlags::INSPECT,
+                doc: None,
+            }],
+        };
         let schema = layout_to_json_schema(&meta);
         let props = schema
             .get("properties")
             .and_then(|v| v.as_object())
             .unwrap();
-        assert!(props.contains_key("body"));
-        assert!(props.contains_key("skin"));
+        assert!(props.contains_key("value"));
     }
 }

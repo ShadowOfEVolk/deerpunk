@@ -12,7 +12,6 @@ use serde_json::Value;
 
 use super::apply::apply_prefab_component_value;
 use super::format::PrefabFile;
-use super::map_spawn::{apply_map_spawn_tail, MapSpawnOpts};
 use super::prefab_manager::PrefabManager;
 
 #[derive(Debug)]
@@ -57,7 +56,6 @@ pub fn spawn_prefab_entity(
     gamedir: &Path,
     resources: &ResourceManager,
     name: &str,
-    map: Option<&MapSpawnOpts>,
 ) -> Result<EntityId, SceneLoadError> {
     log::info!("[scene] spawning prefab '{name}'");
     let prefab = load_prefab_file(gamedir, name)?;
@@ -79,9 +77,6 @@ pub fn spawn_prefab_entity(
         name,
     )?;
     stamp_network_prefab_name(world, entity, name);
-    if let Some(map) = map {
-        apply_map_spawn_tail(world, entity, map);
-    }
     log::info!("[scene] spawned prefab '{name}' entity={entity:#x}");
     Ok(entity)
 }
@@ -147,7 +142,7 @@ pub fn spawn_prefab_filtered(
 }
 
 /// Like [`spawn_prefab_filtered`], but applies field overrides before component apply
-/// (e.g. `Worldspawn.map` from the server).
+/// (e.g. server-pushed transform baselines).
 pub fn spawn_prefab_filtered_with_overrides(
     world: &World,
     meshes: &mut MeshRegistry,
@@ -321,14 +316,6 @@ fn apply_overrides_to_prefab(
 ) {
     for (path, value) in overrides {
         match (*path, value) {
-            (NetFieldId::WORLDSPAWN_MAP, FieldValue::Str(map)) => {
-                let entry = components
-                    .entry("Worldspawn".to_string())
-                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("map".into(), Value::String(map.clone()));
-                }
-            }
             (NetFieldId::TRANSFORM_POSITION, FieldValue::Vec3(v)) => {
                 patch_transform(components, "position", v);
             }

@@ -1,11 +1,10 @@
 //! Built-in prefab appliers (engine). Registered on server/client world init.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use crate::components::{
-    CameraComponent, LuaScript, MapKv, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight,
-    SimpleEntity, SoundEmitter, StudioModel, TransformComponent, UiDocumentComponent, Worldspawn,
+    CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight,
+    SimpleEntity, SoundEmitter, TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
 use crate::network::net_field::register_engine_layout_net_fields;
@@ -421,75 +420,6 @@ fn apply_point_light(
     Ok(())
 }
 
-fn json_value_to_kv_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn apply_map_kv(
-    world: &World,
-    _meshes: &mut MeshRegistry,
-    _gamedir: &Path,
-    _resources: &ResourceManager,
-    entity: EntityId,
-    comp: ComponentId,
-    value: &Value,
-) -> Result<(), String> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| "MapKv must be a JSON object".to_string())?;
-    let mut map = HashMap::new();
-    for (k, v) in obj {
-        map.insert(k.clone(), json_value_to_kv_string(v));
-    }
-    world.set(entity, comp, MapKv::new(map));
-    super::map_spawn::post_map_kv_applied(world, entity);
-    Ok(())
-}
-
-fn apply_studio_model(
-    world: &World,
-    _meshes: &mut MeshRegistry,
-    _gamedir: &Path,
-    _resources: &ResourceManager,
-    entity: EntityId,
-    comp: ComponentId,
-    value: &Value,
-) -> Result<(), String> {
-    let body = value
-        .get("body")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as u32)
-        .unwrap_or(0);
-    let skin = value
-        .get("skin")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as u32)
-        .unwrap_or(0);
-    world.set(entity, comp, StudioModel { body, skin });
-    super::studio_present::sync_studio_presentation(world, entity);
-    Ok(())
-}
-
-fn apply_worldspawn(
-    world: &World,
-    _meshes: &mut MeshRegistry,
-    _gamedir: &Path,
-    _resources: &ResourceManager,
-    entity: EntityId,
-    comp: ComponentId,
-    value: &Value,
-) -> Result<(), String> {
-    let map = value.get("map").and_then(|v| v.as_str()).unwrap_or("");
-    world.set(entity, comp, Worldspawn::new(map));
-    Ok(())
-}
-
 fn apply_network_entity(
     world: &World,
     _meshes: &mut MeshRegistry,
@@ -538,18 +468,6 @@ fn attach<T: 'static>(world: &World, prefab_key: &str, apply: NativePrefabApplyF
     world.attach_native_prefab_applier(prefab_key, id, apply);
 }
 
-/// Register ECS types + prefab JSON appliers for engine built-ins.
-fn register_builtin_layouts(world: &World) {
-    use crate::layout_meta::studio_model_layout;
-    let id = world.component_init::<StudioModel>();
-    let layout = studio_model_layout();
-    if let Err(e) = world.layout_registry().register(id, layout.clone()) {
-        log::warn!("StudioModel layout meta: {e}");
-    } else {
-        crate::network::net_field::sync_net_fields_from_layout(id, &layout);
-    }
-}
-
 pub fn register_engine_prefab_appliers(world: &World) {
     register_engine_layout_net_fields(world);
     attach::<UiDocumentComponent>(world, "UiDocumentComponent", apply_ui_document);
@@ -563,13 +481,8 @@ pub fn register_engine_prefab_appliers(world: &World) {
     attach::<Mesh3D>(world, "Mesh3D", apply_mesh3d);
     attach::<PointLight>(world, "PointLight", apply_point_light);
     attach::<NetworkEntity>(world, "NetworkEntity", apply_network_entity);
-    attach::<StudioModel>(world, "StudioModel", apply_studio_model);
-    attach::<MapKv>(world, "MapKv", apply_map_kv);
-    attach::<Worldspawn>(world, "Worldspawn", apply_worldspawn);
 
     // Types used by prefab appliers but not standalone prefab keys:
     world.component_init::<PendingAlbedoAtlas>();
     world.component_init::<SimpleEntity>();
-    register_builtin_layouts(world);
-    super::studio_present::register_studio_present_observers(world);
 }

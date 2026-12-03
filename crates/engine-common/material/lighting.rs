@@ -18,7 +18,7 @@ pub struct SceneLighting {
 impl Default for SceneLighting {
     fn default() -> Self {
         Self {
-            // No sun by default; gamelib sets from light_environment / worldspawn.
+            // No sun by default; gamelib sets one from its own lighting config.
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0, 0.0, 0.0, 0.0],
         }

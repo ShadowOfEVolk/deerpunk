@@ -11,7 +11,6 @@ type ClientGamelibUiBuildFn =
 type ClientGamelibUiRenderFn =
     unsafe extern "C" fn(*const deerpunk_engine_ffi::GamelibUiRenderArgs) -> i32;
 type ClientShutdownFn = unsafe extern "C" fn();
-type ClientAudioWorldSceneFn = unsafe extern "C" fn(u64);
 type ClientSceneFlushedFn = unsafe extern "C" fn();
 type ClientComposeSkyFn = unsafe extern "C" fn(*mut u8, *mut crate::scene::SkySceneCompose);
 
@@ -23,7 +22,6 @@ pub struct ClientDll {
     pre_render_fn: Option<ClientPreRenderFn>,
     gamelib_ui_build_fn: Option<ClientGamelibUiBuildFn>,
     gamelib_ui_render_fn: Option<ClientGamelibUiRenderFn>,
-    audio_world_scene_fn: Option<ClientAudioWorldSceneFn>,
     scene_flushed_fn: Option<ClientSceneFlushedFn>,
     compose_sky_fn: Option<ClientComposeSkyFn>,
     shutdown_fn: ClientShutdownFn,
@@ -54,11 +52,6 @@ impl ClientDll {
                 .ok()
                 .map(|s| *s)
         };
-        let audio_world_scene_fn = unsafe {
-            lib.get::<ClientAudioWorldSceneFn>(b"client_audio_world_scene")
-                .ok()
-                .map(|s| *s)
-        };
         let scene_flushed_fn = unsafe {
             lib.get::<ClientSceneFlushedFn>(b"client_scene_flushed")
                 .ok()
@@ -78,7 +71,6 @@ impl ClientDll {
             pre_render_fn,
             gamelib_ui_build_fn,
             gamelib_ui_render_fn,
-            audio_world_scene_fn,
             scene_flushed_fn,
             compose_sky_fn,
             shutdown_fn,
@@ -121,10 +113,6 @@ impl ClientDll {
 
     pub fn gamelib_ui_render_fn(&self) -> Option<ClientGamelibUiRenderFn> {
         self.gamelib_ui_render_fn
-    }
-
-    pub fn audio_world_scene_fn(&self) -> Option<ClientAudioWorldSceneFn> {
-        self.audio_world_scene_fn
     }
 
     pub fn compose_sky_fn(&self) -> Option<ClientComposeSkyFn> {

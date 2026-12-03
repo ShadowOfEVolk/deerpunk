@@ -185,7 +185,8 @@ impl crate::Host {
         };
         ce.shader_registry
             .get(shader_id)
-            .map(|def| def.mesh_vertex_layout().stride)
+            .and_then(|def| def.mesh_vertex_layout())
+            .map(|layout| layout.stride)
             .unwrap_or(0)
     }
 

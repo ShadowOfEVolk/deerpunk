@@ -105,12 +105,12 @@ The palette is capped at 128 bones per block — a skeleton larger than that mus
 
 ## Streaming helpers
 
-For meshes that arrive by URI over the network or from BSP map data, the host exposes three `v1:host` binds used by streaming world code:
+For meshes that arrive by URI over the network or from the game's map loader, the host exposes three `v1:host` binds used by streaming world code:
 
 | Method | What it does |
 |--------|--------------|
 | `client_track_static` | Adopts the entity's mesh into the registry refcount and marks it a tracked static entity. |
-| `client_apply_mesh_uri` | Resolves `Mesh3D.uri` on a client entity — `cube`, `file://…`, BSP references like `#mesh:world` / `#brush:N` — installs the `MeshHandle` and adopts it. |
+| `client_apply_mesh_uri` | Resolves `Mesh3D.uri` on a client entity — `cube`, `file://…`, a gamelib loader URI such as `ohmyblock://…` — installs the `MeshHandle` and adopts it. |
 | `refresh_stream_meshes` | Re-runs URI resolution and adoption for every replicated entity; call after a level change or when URIs became resolvable late. |
 
 URI resolution itself lives in `crates/engine-common/scene/mesh_uri.rs` and goes through the same `ResourceManager` as everything else.

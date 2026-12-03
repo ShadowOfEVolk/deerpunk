@@ -120,7 +120,7 @@ Every content path you write — in `.mat.json`, prefab JSON, sound banks, conso
 - `#` and `?` split a URI into fragment and query before any loader sees it, so no real file may contain them. The fragment merges into the query string (`file://m.obj#scale=2` behaves like `?scale=2`).
 - Query strings carry loader parameters for meshes: `file://models/pipe.obj?scale=0.01&translate=1,2,3&rotate=90,0,0`.
 - `internal://` names files compiled into the engine binary — shader includes such as `internal://shaders/inc/dither.wgsl`. Gamedir files cannot shadow them; pick one or the other explicitly.
-- URIs whose scheme matches a registered loader route to that loader before extension rules apply — that is how `wad://game.wad/concrete`, `gltf://…` and game schemes like `ohmyblock://blocks_atlas` work.
+- URIs whose scheme matches a registered loader route to that loader before extension rules apply — that is how `gltf://…` and game schemes like `ohmyblock://blocks_atlas` work.
 
 The full set of schemes and the loader behind each one is the subject of [Resources and loaders](./resource-pipeline.mdx).
 

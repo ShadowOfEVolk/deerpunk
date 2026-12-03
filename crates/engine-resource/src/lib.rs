@@ -5,11 +5,10 @@ pub mod loader;
 pub mod loaders;
 pub mod mesh;
 pub mod mesh_allocator;
-pub mod mesh_compact;
 pub mod mesh_content;
 pub mod mesh_handle;
 pub mod mesh_registry;
-pub mod wad;
+pub mod texture_image;
 
 use loader::Loader;
 use mesh::Mesh;
@@ -31,7 +30,7 @@ pub use loader::{LoadOpts, LoadedAsset};
 pub use loaders::obj;
 pub use loaders::{
     fallback_name_to_texgen_uri, register_default_loaders, AudioClip, FileLoader, InternalLoader,
-    ShaderLoader, ShaderSource, TexgenLoader, WadLoader,
+    ShaderLoader, ShaderSource, TexgenLoader,
 };
 
 /// Stable id for a loaded (or failed) asset. Survives aliases.
@@ -146,12 +145,6 @@ impl ResourceManager {
         let mut inner = self.inner.borrow_mut();
         inner.base_dir = dir;
         let root = inner.base_dir.clone();
-        if inner.loaders.contains_key("wad") {
-            Self::register_loader_inner(
-                &mut inner,
-                Box::new(loaders::WadLoader { root: root.clone() }),
-            );
-        }
         if inner.loaders.contains_key("shader") {
             Self::register_loader_inner(
                 &mut inner,
@@ -449,14 +442,8 @@ impl ResourceManager {
         if protocol != "file" && inner.loaders.contains_key(protocol) {
             return protocol.to_string();
         }
-        if file_extension(path).as_deref() == Some("bsp") && inner.loaders.contains_key("bsp") {
-            return "bsp".to_string();
-        }
         if file_extension(path).as_deref() == Some("wgsl") && inner.loaders.contains_key("shader") {
             return "shader".to_string();
-        }
-        if file_extension(path).as_deref() == Some("mdl") && inner.loaders.contains_key("studio") {
-            return "studio".to_string();
         }
         if let Some(kind) = query.split(':').next() {
             if !kind.is_empty() && inner.loaders.contains_key(kind) {

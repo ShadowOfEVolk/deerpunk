@@ -93,7 +93,7 @@ impl ClientPrefabReplication {
         entities
     }
 
-    /// Re-resolve `Mesh3D` / `DrawMaterial` URIs (e.g. after BSP session is ready).
+    /// Re-resolve `Mesh3D` / `DrawMaterial` URIs (e.g. after the client session is ready).
     pub fn refresh_mesh_uri_overrides(
         &self,
         client: &mut ClientEngine,

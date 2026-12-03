@@ -29,8 +29,9 @@ pub struct ShaderDef {
     pub bindings: Vec<BindingEntry>,
     /// Set when the requested WGSL failed and [`ERROR_MESH_WGSL`] was substituted.
     pub compile_error: Option<String>,
-    /// Resolved mesh vertex packing (`#@vertex` or legacy heuristic).
-    pub vertex_layout: VertexLayoutSpec,
+    /// The `#@vertex` layout. A mesh pass always carries one: the preprocessor
+    /// rejects a mesh shader without the line. Other passes have none.
+    pub vertex_layout: Option<VertexLayoutSpec>,
     /// True when any function of the compiled WGSL contains a `discard`
     /// (`naga::Statement::Kill`; over-approximation). The occlusion depth
     /// prepass keeps such fragment stages — cutout texels must not write
@@ -230,13 +231,10 @@ impl Default for ShaderRegistry {
 }
 
 impl ShaderDef {
-    /// BSP / brush shaders use extended vertex inputs (`atlas_rect`, `lm_uv`, …).
-    pub fn uses_extended_mesh_vertex(&self) -> bool {
-        self.vertex_layout.stride > VertexLayoutSpec::legacy_basic().stride
-    }
-
-    pub fn mesh_vertex_layout(&self) -> &VertexLayoutSpec {
-        &self.vertex_layout
+    /// The `#@vertex` layout; mesh passes always carry one, because the
+    /// preprocessor rejects a mesh shader without the line.
+    pub fn mesh_vertex_layout(&self) -> Option<&VertexLayoutSpec> {
+        self.vertex_layout.as_ref()
     }
 
     /// Skinned opaque mesh: bone palette in group 0 binding 1 (`mesh_skinned` layout).
@@ -305,14 +303,8 @@ fn make_shader_def(
     fragment_discards: bool,
     compile_error: Option<String>,
 ) -> ShaderDef {
-    // The texture set binds `texture_2d_array`s in group 1 for every mesh
-    // shader, so a group-1 array no longer signals an extended (lightmap
-    // brush) vertex format — the legacy heuristic relies on source markers
-    // (`atlas_rect`, `lm_uv`, …) alone.
-    let vertex_layout = meta
-        .vertex_layout
-        .clone()
-        .unwrap_or_else(|| VertexLayoutSpec::legacy_from_shader_source(meta.skinned, &wgsl, false));
+    // A mesh pass without `#@vertex` never reaches this point: the preprocessor rejects it.
+    let vertex_layout = meta.vertex_layout.clone();
     ShaderDef {
         id,
         path: path.to_string(),
@@ -444,6 +436,7 @@ mod tests {
     #[test]
     fn load_and_reflect() {
         let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
 
 #@prop _BaseColor color [1,1,1,1]
 @group(0) @binding(0) var<uniform> u_material: MaterialUniform;
@@ -490,6 +483,7 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     fn binding_array_reflects_element_kind() {
         let src = r#"enable wgpu_binding_array;
 #@shader pass=mesh_opaque queue=1000
+#@vertex position float3
 struct MaterialData {
     color: vec4<f32>,
 };
@@ -541,6 +535,7 @@ struct LightsUniform2 {
     #[test]
     fn cache_dedup() {
         let src = r#"#@shader pass=mesh_opaque queue=0
+#@vertex position float3
 @group(0) @binding(0) var<uniform> u: f32;
 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
@@ -557,11 +552,13 @@ struct LightsUniform2 {
     #[test]
     fn fragment_discards_flags_kill_statements() {
         let plain = r#"#@shader pass=mesh_opaque queue=0
+#@vertex position float3
 @group(0) @binding(0) var<uniform> u: f32;
 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
 "#;
         let cutout = r#"#@shader pass=mesh_opaque queue=0
+#@vertex position float3
 @group(0) @binding(0) var<uniform> u: f32;
 @vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
 @fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {

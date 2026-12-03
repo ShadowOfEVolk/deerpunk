@@ -1,7 +1,7 @@
 //! glTF primitives → engine `Mesh` bytes.
 //!
 //! The `mesh` shader family reads position (loc 0), normal (loc 1) and uv
-//! (loc 2); without a `#@vertex` line the layout is `legacy_basic` —
+//! (loc 2), declared as `#@vertex position float3, normal float3, uv float2` —
 //! 12 + 12 + 8 = 32-byte stride (`VertexLayoutSpec::legacy_basic`). Tangents
 //! are skipped: `mesh.wgsl` builds the TBN frame from screen-space
 //! derivatives, no tangent attribute is bound. Indices widen to `u32`.

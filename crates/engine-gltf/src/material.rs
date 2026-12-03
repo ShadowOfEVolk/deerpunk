@@ -10,7 +10,7 @@ use crate::options::GltfLoadOptions;
 use crate::textures::SharedImage;
 use deerpunk_engine_api::EngineApi;
 use deerpunk_engine_common::material::PropertyValueSer;
-use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
+use deerpunk_engine_common::texture_image::{RgbaImage, TextureImage};
 use std::collections::HashMap;
 
 /// Which shader a material renders through.

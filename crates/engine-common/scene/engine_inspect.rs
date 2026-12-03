@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 
 use crate::component_inspect::NativeInspectDumpFn;
 use crate::components::{
-    CameraComponent, EntityName, LuaScript, MapKv, Mesh3D, NetworkEntity, PointLight, PrefabId,
-    SkinnedMesh3D, SoundEmitter, StudioModel, TransformComponent, UiDocumentComponent,
+    CameraComponent, EntityName, LuaScript, Mesh3D, NetworkEntity, PointLight, PrefabId,
+    SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
 };
 use crate::material::DrawMaterial;
 use crate::physics::{CharacterController, Collider, PhysBodyHandle, RigidBody, Velocity};
@@ -100,32 +100,6 @@ fn dump_sound_emitter(world: &World, entity: EntityId, comp: ComponentId) -> Res
         "event": s.event_str(),
         "volume": s.volume,
     }))
-}
-
-fn dump_studio_model(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
-    let s = world
-        .get::<StudioModel>(entity, comp)
-        .ok_or("StudioModel missing")?;
-    Ok(json!({
-        "body": s.body,
-        "skin": s.skin,
-    }))
-}
-
-fn dump_map_kv(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
-    if !world.has(entity, comp) {
-        return Err("MapKv missing".into());
-    }
-    let ptr = world.get_raw(entity, comp) as *const MapKv;
-    if ptr.is_null() {
-        return Err("MapKv missing".into());
-    }
-    let kv = unsafe { &*ptr };
-    let mut obj = serde_json::Map::new();
-    for (k, v) in &kv.kv {
-        obj.insert(k.clone(), Value::String(v.clone()));
-    }
-    Ok(Value::Object(obj))
 }
 
 fn dump_network_entity(
@@ -454,24 +428,6 @@ pub fn register_engine_component_inspect(world: &World) {
         json!({ "type": "object" }),
         dump_network_entity,
     );
-
-    let id = world.component_init::<StudioModel>();
-    reg(
-        world,
-        "StudioModel",
-        id,
-        json!({
-            "type": "object",
-            "properties": {
-                "body": { "type": "integer" },
-                "skin": { "type": "integer" },
-            }
-        }),
-        dump_studio_model,
-    );
-
-    let id = world.component_init::<MapKv>();
-    reg(world, "MapKv", id, json!({ "type": "object" }), dump_map_kv);
 
     let id = world.component_init::<PrefabId>();
     reg(

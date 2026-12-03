@@ -1,3 +1,4 @@
+#@vertex none
 // Separable 9-tap Gaussian blur. soft_or_horizontal > 0.5 = H, else V.
 
 struct BloomParams {

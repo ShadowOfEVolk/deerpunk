@@ -15,7 +15,7 @@
 //! after by `load_scene`.
 
 use deerpunk_engine_api::{drop_dynamic, pack_dynamic_load, EngineApi};
-use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
+use deerpunk_engine_common::texture_image::{RgbaImage, TextureImage};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, LazyLock, Mutex, Once};
@@ -38,7 +38,7 @@ pub(crate) type SharedImage = Arc<TextureImage>;
 /// every other slot waits for the `Images` stage to fill it.
 pub(crate) enum ImageSource {
     /// GPU-ready blocks from the sibling KTX2 file.
-    Ktx2(deerpunk_engine_common::wad::CompressedImage),
+    Ktx2(deerpunk_engine_common::texture_image::CompressedImage),
     /// glTF image the staged `Images` stage decodes (empty until then).
     Decode(gltf::image::Data),
 }

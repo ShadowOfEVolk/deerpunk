@@ -71,7 +71,7 @@ impl Renderer {
     pub fn upload_compressed_texture_for(
         &mut self,
         role: TextureRole,
-        image: &deerpunk_engine_common::wad::CompressedImage,
+        image: &deerpunk_engine_common::texture_image::CompressedImage,
     ) -> MeshTexture {
         let pool = &mut self.textures[role as usize];
         match pool.upload_compressed(

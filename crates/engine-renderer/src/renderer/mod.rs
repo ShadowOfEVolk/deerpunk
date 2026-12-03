@@ -306,7 +306,7 @@ pub(crate) struct MeshVertex {
     uv: [f32; 2],
     /// Albedo atlas rect `[min_u, min_v, size_u, size_v]` (full tex → `[0,0,1,1]`).
     atlas_rect: [f32; 4],
-    /// BSP lightmap UV (atlas). Unused meshes → [0,0].
+    /// Map lightmap UV (atlas). Unused meshes → [0,0].
     lm_uv: [f32; 2],
     /// Per-vertex lightmap style indices (255 = unused slot). Empty → all unused.
     lm_styles: [f32; 4],

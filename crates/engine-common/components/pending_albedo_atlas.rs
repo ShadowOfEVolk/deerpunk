@@ -1,4 +1,4 @@
-use crate::wad::RgbaImage;
+use crate::texture_image::RgbaImage;
 
 /// Albedo atlas awaiting GPU upload → material `_BaseMap` via [`DrawMaterial`] resolve.
 #[derive(Clone, Default)]

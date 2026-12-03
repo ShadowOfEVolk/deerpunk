@@ -1,7 +1,6 @@
 use std::ffi::c_void;
 
 use crate::components::{no_prefab_apply, ComponentRegisterDesc};
-use crate::spawn_prefab::SpawnPrefabOpts;
 use crate::Resolver;
 
 pub type EntityId = u64;
@@ -51,7 +50,7 @@ pub struct WorldApiResolved {
         extern "C" fn(u64, *const *const c_void, usize, *mut c_void),
         *mut c_void,
     ),
-    spawn_prefab_fn: extern "C" fn(*mut u8, *const u8, usize, *const SpawnPrefabOpts) -> u64,
+    spawn_prefab_fn: extern "C" fn(*mut u8, *const u8, usize) -> u64,
     component_register_fn: extern "C" fn(*mut u8, *const ComponentRegisterDesc) -> u64,
     system_register_fn: extern "C" fn(
         *mut u8,
@@ -329,13 +328,10 @@ impl WorldApiResolved {
         (self.system_set_stage_fn)(self.ctx, system_id, stage.as_ptr(), stage.len())
     }
 
-    /// Trace a line against the server BSP world mesh.
-    /// Returns `Some(result)` on hit (with hit point, fraction, texture name),
-    /// `None` on miss.
     /// Spawn `{gamedir}/prefabs/{name}.prefab` into the server world.
-    pub fn spawn_prefab(&self, name: &str, opts: &SpawnPrefabOpts) -> Result<EntityId, String> {
+    pub fn spawn_prefab(&self, name: &str) -> Result<EntityId, String> {
         let bytes = name.as_bytes();
-        let id = (self.spawn_prefab_fn)(self.ctx, bytes.as_ptr(), bytes.len(), opts as *const _);
+        let id = (self.spawn_prefab_fn)(self.ctx, bytes.as_ptr(), bytes.len());
         if id == 0 {
             Err(format!("spawn_prefab failed: {name}"))
         } else {

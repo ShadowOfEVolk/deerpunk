@@ -2,7 +2,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 # Resources and loaders
 
-Every read of game content — a material, a mesh file, a WAD texture, a datapack sound — goes through one `ResourceManager`. It is a URI-keyed cache with a loader registry: you hand it a URI, it picks a loader by scheme, extension or query, and returns a typed handle you can poll or unwrap.
+Every read of game content — a material, a mesh file, a texture, a datapack sound — goes through one `ResourceManager`. It is a URI-keyed cache with a loader registry: you hand it a URI, it picks a loader by scheme, extension or query, and returns a typed handle you can poll or unwrap.
 
 Games rarely call it directly; engine methods like `v1:materials:load` and the mesh URI resolution in `Mesh3D` use it for you. You reach for this page when you add a new file format (a custom loader through `v1:resources:register`) or need to understand why a URI fails to load.
 
@@ -21,10 +21,10 @@ A few properties fall out of this design:
 
 `parse_uri` splits `scheme://path?query#fragment` (a bare path counts as `file://`; the fragment merges into the query). With that, `resolve_loader_id` walks a fixed order:
 
-1. An explicit loader id from `LoadOpts` (`"bsp"`, `"file"`, …).
-2. A non-`file` scheme that matches a registered loader id — `wad://`, `texgen://`, `internal://`, `gltf://`, game schemes. This wins over extension rules, so `internal://…wgsl` never falls into the gamedir shader loader.
-3. Extension special cases: `.bsp` → a game-registered `bsp` loader, `.wgsl` → `shader`, `.mdl` → a game-registered `studio` loader (all only when registered).
-4. A query of the shape `kind:…` selects the loader named `kind` — this is how BSP sub-model URIs like `#mesh:world` reach the right loader.
+1. An explicit loader id from `LoadOpts` (`"file"`, a game's own id, …).
+2. A non-`file` scheme that matches a registered loader id — `texgen://`, `internal://`, `gltf://`, game schemes. This wins over extension rules, so `internal://…wgsl` never falls into the gamedir shader loader.
+3. Extension special cases: `.wgsl` → `shader` (when registered).
+4. A query of the shape `kind:…` selects the loader named `kind` — this is how a game's sub-asset URIs, like `#mesh:world` in a gamelib map loader, reach the right loader.
 5. The extension map filled at registration time (`"obj" → file`, `"ktx2"` if a game registers one, …).
 6. The scheme itself as loader id — `file://` paths end at the `file` loader.
 
@@ -39,14 +39,12 @@ Extension matching is case-insensitive. A URI with no scheme, no known extension
 | `file` | `file://…` with extension `obj`, `fbx`, `png`, `jpg`, `jpeg`, `ogg`, `wav` | `Mesh` (OBJ/FBX, with the query transform applied), `RgbaImage` (images), `AudioClip` (raw encoded bytes) |
 | `shader` | `.wgsl` extension or the `shader` scheme | `ShaderSource` (raw WGSL text; compile happens later in the renderer) |
 | `internal` | `internal://…` | `ShaderSource` from files embedded in the engine binary |
-| `wad` | `wad://file.wad/texname` | `RgbaImage` — GoldSrc WAD3 (and embedded BSP miptex) texture |
 | `texgen` | `texgen://white`, `black`, `normal`, `orm` | `RgbaImage` solid procedural presets |
 
 Details worth knowing per loader:
 
 - **OBJ** (`loaders/obj.rs`): parses `v`/`vn`/`vt`/`f` only. Faces are fan-triangulated, negative indices work, missing normals become `[0,0,1]` and missing UVs `[0,0]`. Materials, groups and smoothing are ignored; helper functions extract the first `map_Kd` from the MTL for prefab albedo lookup. See [Meshes](./meshes.mdx) for the vertex format and the query transform.
 - **FBX** (`loaders/fbx.rs`): a minimal binary FBX reader for static geometry.
-- **WAD**: the URI needs the texture name — `wad://game.wad/concrete`; loading "the whole archive" is an explicit error.
 - **Shader vs file**: `file://shaders/x.wgsl` resolves to the `shader` loader through the `.wgsl` special case, not the `file` loader. Both return `ShaderSource`; only the file root differs.
 - **Audio**: `.ogg`/`.wav` come back as raw bytes in an `AudioClip`; decoding happens in the audio backend. See [Audio](../audio/audio.mdx).
 

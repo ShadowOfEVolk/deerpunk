@@ -1,3 +1,4 @@
+#@vertex none
 // 2D cloud sheet: 3-octave value-noise FBM projected on the layer plane
 // (view ray ∩ plane at `params.z` meters above the camera eye). Tinted from
 // the sky horizon (`sky_color.rgb`) — no hardcoded lit/shade pair.

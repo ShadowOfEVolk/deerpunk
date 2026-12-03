@@ -14,7 +14,7 @@ Folders are prefixed so engine vs gamelib SDK are easy to tell apart.
 | `deerpunk-physics` | `deerpunk-physics` | Rapier backend + voxel-volume collision, character controller |
 | `engine-world` | `deerpunk-engine-world` | Flecs ECS wrapper, layout meta, prefabs |
 | `engine-network` | `deerpunk-engine-network` (wire / session / LAN; rep stays in common) |
-| `engine-resource` | `deerpunk-engine-resource` (registry, mesh, `wad`; loaders in `src/loaders/`) |
+| `engine-resource` | `deerpunk-engine-resource` (registry, mesh, texture payloads; loaders in `src/loaders/`) |
 | `engine-ffi` | `deerpunk-engine-ffi` | Raw `repr(C)` host ↔ gamelib contract (no engine logic) |
 | `engine-host` | `deerpunk-engine-host` | Host process: subsystems, MethodDB, server sim thread, inspector |
 | `engine-inspector-protocol` | `deerpunk-inspector-protocol` | JSON-RPC wire protocol for `deerpunk-inspector` |

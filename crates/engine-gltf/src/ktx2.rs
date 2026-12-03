@@ -9,7 +9,7 @@
 //!
 //! KTX 2.0 spec: https://registry.khronos.org/KTX/specs/2.0/ktxspec.v2.html
 
-use deerpunk_engine_common::wad::{CompressedFormat, CompressedImage};
+use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 use std::path::{Path, PathBuf};
 
 /// KTX2 identifier: `«KTX 20»\r\n\x1A\n`.

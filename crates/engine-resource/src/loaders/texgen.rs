@@ -1,7 +1,7 @@
 //! Procedural RGBA textures: `texgen://white`, `texgen://normal`, …
 
 use crate::loader::{LoadedAsset, Loader};
-use crate::wad::RgbaImage;
+use crate::texture_image::RgbaImage;
 
 pub struct TexgenLoader;
 

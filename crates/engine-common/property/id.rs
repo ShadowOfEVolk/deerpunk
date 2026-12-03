@@ -14,13 +14,8 @@ impl PropertyId {
     pub const CHARACTER_CONTROLLER: Self = Self(11);
     pub const SOUND_EMITTER: Self = Self(12);
     pub const MATERIAL: Self = Self(13);
-    pub const WORLDSPAWN: Self = Self(14);
     pub const MESH3D: Self = Self(15);
-    pub const WORLDSPAWN_MAP: Self = Self(16);
     pub const MESH3D_MESH: Self = Self(18);
-    pub const STUDIO_MODEL_BODY: Self = Self(19);
-    pub const STUDIO_MODEL_SKIN: Self = Self(20);
-    pub const MAPKV_STUDIO_MODEL: Self = Self(21);
     pub const DRAW_MATERIAL_URI: Self = Self(22);
 
     #[inline]

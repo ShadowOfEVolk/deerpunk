@@ -11,7 +11,7 @@ pub enum SVC {
     /// Start / one-shot sound ([`super::sound_event::SoundPlayRpc`], server `sound_id`).
     SoundPlay = 2,
     /// Spawn prefab on client (`SpawnPrefabRpc`).
-    /// `net_id == 0` → static/scene (e.g. worldspawn); else NetworkEntity.
+    /// `net_id == 0` → static/scene entity (no NetworkEntity); else NetworkEntity.
     SpawnPrefab = 3,
     /// Hot-field delta for a NetworkEntity (`NetDeltaRpc`).
     NetDelta = 4,

@@ -1,3 +1,4 @@
+#@vertex none
 // Extract bright pixels (soft knee + firefly cap). Half-res target.
 
 struct BloomParams {

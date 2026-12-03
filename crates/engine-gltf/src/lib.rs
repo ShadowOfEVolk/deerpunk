@@ -1102,7 +1102,7 @@ fn upload_packed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deerpunk_engine_common::wad::{CompressedImage, TextureImage};
+    use deerpunk_engine_common::texture_image::{CompressedImage, TextureImage};
 
     // ── LoadProgress::fraction ──
 
@@ -1497,8 +1497,8 @@ mod tests {
         // Simulate the materials hand-off having published an entry.
         textures::publish(
             &format!("{prefix}img0"),
-            std::sync::Arc::new(deerpunk_engine_common::wad::TextureImage::Rgba(
-                deerpunk_engine_common::wad::RgbaImage {
+            std::sync::Arc::new(deerpunk_engine_common::texture_image::TextureImage::Rgba(
+                deerpunk_engine_common::texture_image::RgbaImage {
                     width: 1,
                     height: 1,
                     pixels: vec![0; 4],

@@ -8,6 +8,10 @@ use crate::frame::context::FrameCtx;
 use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
 use crate::render_profile::lap_ms;
 use crate::renderer::{Renderer, SceneUploadStats, FRAME_RING_SLOTS};
+use std::collections::HashSet;
+use std::sync::{LazyLock, Mutex};
+
+use crate::mesh_vertex_pack::VertexStrideMismatch;
 
 macro_rules! render_scope {
     ($label:literal) => {
@@ -20,13 +24,45 @@ macro_rules! render_scope {
 /// Vertex layout a slot's mesh is uploaded with: the registry shader's
 /// `#@vertex` spec, or the plain position/normal/uv layout for the built-in
 /// terrain splat pass (its shader id is the sentinel, not a registry entry).
+/// `None` for an unregistered shader or a non-mesh one: such a slot never resolves.
 fn slot_vertex_layout(ctx: &FrameCtx<'_>, shader_id: ShaderId) -> Option<VertexLayoutSpec> {
     if shader_id == SHADER_TERRAIN_SPLAT {
         return Some(VertexLayoutSpec::legacy_basic());
     }
     ctx.shaders
         .get(shader_id)
-        .map(|def| def.mesh_vertex_layout().clone())
+        .and_then(|def| def.mesh_vertex_layout().cloned())
+}
+
+/// Stride mismatches already logged: one line per shader and mesh stride, so a
+/// slot that stays unresolved does not spam the log every frame.
+static REPORTED_STRIDE_MISMATCHES: LazyLock<Mutex<HashSet<(ShaderId, u32)>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// `mesh_for_draw` refused the mesh: it is packed with a stride the shader's
+/// `#@vertex` line does not declare. The mesh is not drawn.
+fn report_vertex_stride_mismatch(
+    ctx: &FrameCtx<'_>,
+    mesh: MeshHandle,
+    shader_id: ShaderId,
+    err: VertexStrideMismatch,
+) {
+    let path = ctx
+        .shaders
+        .get(shader_id)
+        .map_or("<unregistered shader>", |def| def.path.as_str());
+    let first = REPORTED_STRIDE_MISMATCHES
+        .lock()
+        .map(|mut seen| seen.insert((shader_id, err.mesh_vertex_size)))
+        .unwrap_or(true);
+    if first {
+        log::error!(
+            "[render] mesh handle idx={} is packed with vertex_size {} but shader '{path}' declares #@vertex stride {}: the mesh is not drawn",
+            mesh.idx(),
+            err.mesh_vertex_size,
+            err.shader_stride
+        );
+    }
 }
 
 impl Renderer {
@@ -45,7 +81,14 @@ impl Renderer {
                 continue;
             };
             let mesh = entry.mesh;
-            let handle = self.mesh_for_draw(&mesh, &layout);
+            let shader_id = entry.shader_id;
+            let handle = match self.mesh_for_draw(&mesh, &layout) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    report_vertex_stride_mismatch(ctx, mesh, shader_id, err);
+                    continue;
+                }
+            };
             self.scene.resolve(slot, handle);
         }
     }
@@ -145,7 +188,13 @@ impl Renderer {
             let Some(layout) = slot_vertex_layout(ctx, shader_id) else {
                 continue;
             };
-            let handle = self.mesh_for_draw(&mesh, &layout);
+            let handle = match self.mesh_for_draw(&mesh, &layout) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    report_vertex_stride_mismatch(ctx, mesh, shader_id, err);
+                    continue;
+                }
+            };
             fresh.push((mesh, handle));
         }
         if !fresh.is_empty() {

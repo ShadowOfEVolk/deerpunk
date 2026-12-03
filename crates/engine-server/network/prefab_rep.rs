@@ -165,7 +165,7 @@ impl ServerPrefabReplication {
         names
     }
 
-    /// Join init: `stream.in` for every [`NetworkEntity`] (worldspawn, player, func_*, …).
+    /// Join init: `stream.in` for every [`NetworkEntity`] (static scene, player, doors, …).
     pub fn snapshot(&mut self, world: &World) -> Vec<Vec<u8>> {
         self.emit_network_spawns(world, true)
     }

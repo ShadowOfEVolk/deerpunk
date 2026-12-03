@@ -20,10 +20,8 @@ pub enum PropertyStorage {
     WholeComponent {
         component: String,
     },
-    WorldspawnMap,
     Mesh3dUri,
     DrawMaterialUri,
-    MapKvStudioModel,
 }
 
 #[derive(Clone, Debug)]
@@ -38,10 +36,7 @@ impl PropertyDescriptor {
     pub fn wire_kind(&self) -> WireKind {
         match &self.storage {
             PropertyStorage::Memory { wire, .. } => *wire,
-            PropertyStorage::WorldspawnMap
-            | PropertyStorage::Mesh3dUri
-            | PropertyStorage::DrawMaterialUri
-            | PropertyStorage::MapKvStudioModel => WireKind::Indirect,
+            PropertyStorage::Mesh3dUri | PropertyStorage::DrawMaterialUri => WireKind::Indirect,
             PropertyStorage::WholeComponent { .. } => WireKind::Void,
         }
     }
@@ -50,10 +45,8 @@ impl PropertyDescriptor {
         match &self.storage {
             PropertyStorage::Memory { component, .. } => component.as_str(),
             PropertyStorage::WholeComponent { component } => component.as_str(),
-            PropertyStorage::WorldspawnMap => "Worldspawn",
             PropertyStorage::Mesh3dUri => "Mesh3D",
             PropertyStorage::DrawMaterialUri => "DrawMaterial",
-            PropertyStorage::MapKvStudioModel => "MapKv",
         }
     }
 }
@@ -77,15 +70,9 @@ impl PropertyRegistry {
             next_id: 32,
         };
         r.register_well_known();
-        use crate::layout_meta::{
-            studio_model_layout, transform_component_layout, worldspawn_layout,
-        };
+        use crate::layout_meta::transform_component_layout;
         let placeholder: ComponentId = 0;
-        for layout in [
-            transform_component_layout(),
-            worldspawn_layout(),
-            studio_model_layout(),
-        ] {
+        for layout in [transform_component_layout()] {
             r.register_layout(placeholder, &layout);
         }
         r
@@ -140,7 +127,6 @@ impl PropertyRegistry {
         let path = canonical_property_path(path);
         let id = self.id_for_path(&path);
         let storage = match path.as_str() {
-            "Worldspawn.map" => PropertyStorage::WorldspawnMap,
             "Mesh3D.uri" => PropertyStorage::Mesh3dUri,
             "DrawMaterial.uri" => PropertyStorage::DrawMaterialUri,
             _ => PropertyStorage::Memory {
@@ -170,11 +156,8 @@ impl PropertyRegistry {
             "TransformComponent.position" => PropertyId::TRANSFORM_POSITION,
             "TransformComponent.rotation" => PropertyId::TRANSFORM_ROTATION,
             "TransformComponent.scale" => PropertyId::TRANSFORM_SCALE,
-            "Worldspawn.map" => PropertyId::WORLDSPAWN_MAP,
             "Mesh3D.uri" => PropertyId::MESH3D_MESH,
             "DrawMaterial.uri" => PropertyId::DRAW_MATERIAL_URI,
-            "StudioModel.body" => PropertyId::STUDIO_MODEL_BODY,
-            "StudioModel.skin" => PropertyId::STUDIO_MODEL_SKIN,
             _ => {
                 let id = PropertyId(self.next_id);
                 self.next_id += 1;
@@ -188,18 +171,11 @@ impl PropertyRegistry {
             (PropertyId::CAMERA_COMPONENT, "CameraComponent"),
             (PropertyId::CHARACTER_CONTROLLER, "CharacterController"),
             (PropertyId::SOUND_EMITTER, "SoundEmitter"),
-            (PropertyId::WORLDSPAWN, "Worldspawn"),
             (PropertyId::MESH3D, "Mesh3D"),
         ];
         for (id, name) in wholes {
             self.insert_whole(id, name, FieldFlags::REPLICATE_COLD);
         }
-        self.insert_special(
-            PropertyId::MAPKV_STUDIO_MODEL,
-            "MapKv.model",
-            PropertyStorage::MapKvStudioModel,
-            FieldFlags::REPLICATE_COLD,
-        );
     }
 
     fn insert_whole(&mut self, id: PropertyId, component: &str, flags: FieldFlags) {
@@ -211,24 +187,6 @@ impl PropertyRegistry {
             storage: PropertyStorage::WholeComponent {
                 component: component.into(),
             },
-        };
-        self.by_id.insert(id.0, desc);
-        self.by_path.insert(path, id);
-    }
-
-    fn insert_special(
-        &mut self,
-        id: PropertyId,
-        path: &str,
-        storage: PropertyStorage,
-        flags: FieldFlags,
-    ) {
-        let path = canonical_property_path(path);
-        let desc = PropertyDescriptor {
-            id,
-            path: path.clone(),
-            flags,
-            storage,
         };
         self.by_id.insert(id.0, desc);
         self.by_path.insert(path, id);
@@ -260,19 +218,12 @@ pub fn sync_properties_from_layout(component_id: ComponentId, layout: &LayoutMet
 
 /// Engine builtins at world init.
 pub fn register_engine_layout_properties(world: &World) {
-    use crate::layout_meta::{
-        draw_material_layout, mesh3d_layout, transform_component_layout, worldspawn_layout,
-    };
+    use crate::layout_meta::{draw_material_layout, mesh3d_layout, transform_component_layout};
 
     let t_id = world.component_init::<crate::components::TransformComponent>();
     let layout = transform_component_layout();
     let _ = world.layout_registry().register(t_id, layout.clone());
     sync_properties_from_layout(t_id, &layout);
-
-    let ws_id = world.component_init::<crate::components::Worldspawn>();
-    let layout = worldspawn_layout();
-    let _ = world.layout_registry().register(ws_id, layout.clone());
-    sync_properties_from_layout(ws_id, &layout);
 
     let mesh_id = world.component_init::<crate::components::Mesh3D>();
     let layout = mesh3d_layout();

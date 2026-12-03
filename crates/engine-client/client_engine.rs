@@ -104,14 +104,9 @@ pub struct ClientEngine {
     /// Server `sound_id` → loop instance (FMOD key = sound_id).
     server_sound_loops: HashMap<u32, ServerLoopSound>,
     audio_query: Option<QueryId>,
-    audio_scene_query: Option<QueryId>,
     /// Prepared `NetworkEntity + TransformComponent` query for the
     /// snapshot-interpolation sampling pass (see `network::interp`).
     net_interp_query: Option<QueryId>,
-    /// Entity whose mesh was passed to the gamelib audio scene hook.
-    audio_scene_entity: Option<u64>,
-    /// Optional `client_audio_world_scene` from the client gamelib DLL.
-    audio_world_scene_hook: Option<unsafe extern "C" fn(u64)>,
     /// Master volume (from `s_volume`), applied in the per-frame update.
     audio_volume: f32,
     /// Accumulated client time (seconds) for postfx / animated shaders.
@@ -209,10 +204,7 @@ impl ClientEngine {
             audio_started: HashSet::new(),
             server_sound_loops: HashMap::new(),
             audio_query: None,
-            audio_scene_query: None,
             net_interp_query: None,
-            audio_scene_entity: None,
-            audio_world_scene_hook: None,
             audio_volume: 1.0,
             time: 0.0,
             pending_debug_draw: DebugDraw::new(),
@@ -681,11 +673,9 @@ impl ClientEngine {
         self.pending_debug_draw = DebugDraw::new();
         self.audio_started.clear();
         self.server_sound_loops.clear();
-        self.audio_scene_entity = None;
         self.usercmd_channel.reset();
         self.local_sim.clear();
         self.audio_query = None;
-        self.audio_scene_query = None;
         if self.extractor.is_some() {
             self.init_extractor();
         }
@@ -947,9 +937,6 @@ impl ClientEngine {
             }
         }
 
-        // Install the Steam Audio world scene when a (new) BSP mesh appears.
-        self.audio_scene_tick();
-
         let assets_ptr = self.audio_assets;
         let Some(backend) = self.audio.as_mut() else {
             return;
@@ -968,64 +955,6 @@ impl ClientEngine {
         }
 
         backend.update(&listener, &attached, self.audio_volume);
-    }
-
-    /// Notifies gamelib when a world mesh entity appears (gamelib installs audio via API).
-    fn audio_scene_tick(&mut self) {
-        let hook = self.audio_world_scene_hook;
-        if hook.is_none() {
-            return;
-        }
-        let mesh_id = self
-            .world
-            .component_init::<deerpunk_engine_common::components::mesh3d::Mesh3D>();
-        let ws_id = self
-            .world
-            .component_init::<deerpunk_engine_common::components::Worldspawn>();
-        let q = match self.audio_scene_query {
-            Some(q) => q,
-            None => {
-                let q = self.world.query_prepare_ids(&[ws_id, mesh_id]);
-                self.audio_scene_query = Some(q);
-                q
-            }
-        };
-        let mut installed = self.audio_scene_entity;
-        let mut found = false;
-        if let Some(batches) = self.world.query_batches(q) {
-            for batch in batches {
-                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                let meshes = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.columns[1]
-                            as *const deerpunk_engine_common::components::mesh3d::Mesh3D,
-                        batch.count,
-                    )
-                };
-                for (i, e) in ents.iter().enumerate() {
-                    if !meshes[i].mesh.is_valid() {
-                        continue;
-                    }
-                    found = true;
-                    if self.audio_scene_entity != Some(*e) {
-                        log::info!("[client] audio: world scene hook (entity {e:#x})");
-                        unsafe {
-                            hook.unwrap()(*e);
-                        }
-                        self.audio_scene_entity = Some(*e);
-                    }
-                    installed = Some(*e);
-                    break;
-                }
-            }
-        }
-        self.world.query_release(q);
-        self.audio_scene_entity = if found { installed } else { None };
-    }
-
-    pub fn set_audio_world_scene_hook(&mut self, hook: Option<unsafe extern "C" fn(u64)>) {
-        self.audio_world_scene_hook = hook;
-        self.audio_scene_entity = None;
     }
 
     /// Gamelib `v1:audio:set_world_mesh` — mesh from client world entity.

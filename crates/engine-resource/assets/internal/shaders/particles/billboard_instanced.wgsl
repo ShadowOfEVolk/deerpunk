@@ -1,3 +1,4 @@
+#@vertex none
 // Engine built-in instanced particle shader (native particle pass).
 // Drawn by `renderer/features/particles.rs`: one static corner quad
 // (vertex-step) + one `GpuParticle` per instance (instance-step, 40-byte

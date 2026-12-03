@@ -1096,7 +1096,7 @@ impl crate::Host {
         }
     }
 
-    /// Load `Mesh3D` on the client ECS from a mesh URI (BSP `#mesh:world`, `#brush:N`, …).
+    /// Load `Mesh3D` on the client ECS from a mesh URI.
     #[methoddb::bind(name = "client_apply_mesh_uri")]
     pub fn api_host_client_apply_mesh_uri(
         &mut self,
@@ -1986,11 +1986,7 @@ impl crate::Host {
     pub fn api_world_free_value(&mut self, _ptr: *mut c_void) {}
 
     #[methoddb::bind(name = "spawn_prefab")]
-    pub fn api_world_spawn_prefab(
-        &mut self,
-        _name: &str,
-        _opts: &deerpunk_engine_api::spawn_prefab::SpawnPrefabOpts,
-    ) -> u64 {
+    pub fn api_world_spawn_prefab(&mut self, _name: &str) -> u64 {
         0
     }
 

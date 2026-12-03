@@ -79,14 +79,14 @@ The `NetworkEntity` component splits them in two groups:
 
 | Group | Sent | Typical content |
 |---|---|---|
-| **cold** | once, at spawn | Whole-component markers, mesh and material URIs, `MapKv.model`, `Worldspawn.map`, `ItemDropComponent.item_id` |
+| **cold** | once, at spawn | Whole-component markers, mesh and material URIs, `ItemDropComponent.item_id` |
 | **hot** | every change | `TransformComponent.position`, `TransformComponent.rotation`, health, ammo |
 
 The split is a property of the *field descriptor* (`FieldFlags::REPLICATE_COLD` /
 `REPLICATE_HOT` in the component layout), not of the packet. On spawn the server also
 forces a few extra fields into the cold list when they are not already listed: the
-transform baseline (position, rotation, scale — the map-placed pose), the `MapKv.model`
-for `StudioModel` entities, and the `Mesh3D` / `DrawMaterial` URIs. That way an entity
+transform baseline (position, rotation, scale) and the `Mesh3D` / `DrawMaterial` URIs. That
+way an entity
 appears in the correct pose without the game listing its transform as cold.
 
 `WholeComponent` descriptors (for example `CameraComponent`, `SoundEmitter`) encode as a
@@ -199,7 +199,7 @@ A field list is a count byte followed by `(PropertyId, value)` pairs — `Proper
 | `Str` | `u8` length + UTF-8 bytes, at most 255 |
 | `U32` | 4 bytes LE |
 | `PrefabDefault` | nothing — marker only |
-| tagged string (`Mesh3D.uri`, `DrawMaterial.uri`, `MapKv.model`) | `0` = prefab default, `1..255` = length + bytes |
+| tagged string (`Mesh3D.uri`, `DrawMaterial.uri`) | `0` = prefab default, `1..255` = length + bytes |
 
 `StreamIn` = `net_id: u16`, `generation: u8`, `prefab_id: u16`, cold list, hot list.
 `StreamUpdate` = a count byte (up to 255) of `net_id` + field list entries. Decoding is

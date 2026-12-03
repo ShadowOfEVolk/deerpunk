@@ -110,7 +110,7 @@ fn default_aabb(t: &TransformComponent) -> ([f32; 3], [f32; 3]) {
     obb_to_aabb(p, [h, h, h], t.rotation)
 }
 
-/// BSP `*N` meshes: vertices are already in world space (no entity translation).
+/// Static-world meshes: vertices are already absolute (no entity translation).
 fn mesh_aabb_brush_world(meshes: &MeshRegistry, mesh: &Mesh3D) -> ([f32; 3], [f32; 3]) {
     let Some(m) = meshes.get(mesh.mesh) else {
         return ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);

@@ -21,7 +21,6 @@ pub mod resources;
 pub mod scene;
 pub mod schedule;
 pub mod server;
-pub mod spawn_prefab;
 pub mod ui;
 pub mod version;
 pub mod world;

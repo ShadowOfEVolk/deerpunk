@@ -26,6 +26,7 @@ struct LightsUniform {
 };
 
 #@shader pass=mesh_opaque queue=1000
+#@vertex position float3, normal float3, uv float2, atlas_rect float4, ext_float2_0 float2, ext_float4_0 float4
 
 @group(2) @binding(0) var<uniform> lights_u: LightsUniform;
 

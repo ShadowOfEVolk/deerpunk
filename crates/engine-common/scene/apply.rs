@@ -1,10 +1,8 @@
 use std::path::Path;
 
-use std::collections::HashMap;
-
 use crate::components::{
-    CameraComponent, LuaScript, MapKv, NetworkEntity, PointLight, SoundEmitter, TransformComponent,
-    UiDocumentComponent, Worldspawn,
+    CameraComponent, LuaScript, NetworkEntity, PointLight, SoundEmitter, TransformComponent,
+    UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
 use crate::physics::CharacterController;
@@ -164,32 +162,6 @@ pub fn apply_component(
             }
             let id = world.component_init::<PointLight>();
             world.set(entity, id, light);
-            Ok(())
-        }
-        "Worldspawn" => {
-            let map = value.get("map").and_then(|v| v.as_str()).unwrap_or("");
-            let id = world.component_init::<Worldspawn>();
-            world.set(entity, id, Worldspawn::new(map));
-            Ok(())
-        }
-        "MapKv" => {
-            let obj = value
-                .as_object()
-                .ok_or_else(|| "MapKv must be a JSON object".to_string())?;
-            let mut map = HashMap::new();
-            for (k, v) in obj {
-                let s = match v {
-                    Value::String(s) => s.clone(),
-                    Value::Number(n) => n.to_string(),
-                    Value::Bool(b) => b.to_string(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                map.insert(k.clone(), s);
-            }
-            let id = world.component_init::<MapKv>();
-            world.set(entity, id, MapKv::new(map));
-            crate::scene::map_spawn::post_map_kv_applied(world, entity);
             Ok(())
         }
         "NetworkEntity" => {

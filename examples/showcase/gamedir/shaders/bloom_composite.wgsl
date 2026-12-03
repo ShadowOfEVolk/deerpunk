@@ -1,3 +1,4 @@
+#@vertex none
 // hdr + bloom * intensity → HDR
 
 struct BloomParams {

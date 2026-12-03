@@ -125,6 +125,8 @@ impl ShaderPreprocessor {
 
         let mut pending_props: VecDeque<(String, PropertyKind, PropDefault)> = VecDeque::new();
         let mut ifdef_stack: Vec<(bool, bool)> = Vec::new();
+        // Every shader declares `#@vertex`, even if only to say `none`.
+        let mut vertex_declared = false;
 
         for line in source.lines() {
             let trimmed = line.trim();
@@ -173,16 +175,23 @@ impl ShaderPreprocessor {
 
                 if let Some(rest) = directive.strip_prefix("shader ") {
                     parse_shader_line(rest, &mut meta)?;
-                } else if let Some(rest) = directive.strip_prefix("vertex ") {
-                    if meta.vertex_layout.is_some() {
+                } else if let Some(rest) = directive.strip_prefix("vertex") {
+                    if vertex_declared {
                         return Err(ShaderError::PropParse(
                             "duplicate #@vertex directive".into(),
                         ));
                     }
-                    meta.vertex_layout = Some(
-                        super::vertex_layout::VertexLayoutSpec::parse_vertex_line(rest)
-                            .map_err(ShaderError::PropParse)?,
-                    );
+                    vertex_declared = true;
+                    // `none`: no vertex buffer, or the engine builds the layout in code.
+                    let rest = rest.trim();
+                    meta.vertex_layout = if rest == "none" {
+                        None
+                    } else {
+                        Some(
+                            super::vertex_layout::VertexLayoutSpec::parse_vertex_line(rest)
+                                .map_err(ShaderError::PropParse)?,
+                        )
+                    };
                 } else if let Some(rest) = directive.strip_prefix("prop ") {
                     if let Some((name, kind, default)) = parse_prop_line(rest)? {
                         pending_props.push_back((name, kind, default));
@@ -218,6 +227,12 @@ impl ShaderPreprocessor {
 
         if let Some((name, _, _)) = pending_props.front() {
             return Err(ShaderError::DanglingProp(name.clone()));
+        }
+
+        if !vertex_declared {
+            return Err(ShaderError::PropParse(
+                "missing #@vertex line (write '#@vertex none' for a shader without a vertex buffer)".into(),
+            ));
         }
 
         Ok(PreprocessedShader { meta, wgsl: output })
@@ -557,6 +572,7 @@ mod tests {
     #[test]
     fn parse_skinned_flag() {
         let src = r#"#@shader pass=mesh_opaque queue=1000 skinned
+#@vertex position float3
 @group(0) @binding(0) var<uniform> u: f32;
 "#;
         let result = ShaderPreprocessor::process(src, &[]).unwrap();
@@ -566,6 +582,7 @@ mod tests {
     #[test]
     fn parse_basic_shader() {
         let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
 
 #@prop _BaseColor color [1,1,1,1]
 @group(0) @binding(0) var<uniform> u_material: MaterialUniform;
@@ -585,6 +602,7 @@ mod tests {
     #[test]
     fn ifdef_excludes_block() {
         let src = r#"#@shader pass=mesh_opaque queue=0
+#@vertex position float3
 #ifdef ALPHA_MASK
 @group(1) @binding(0) var<uniform> alpha_mask: f32;
 #endif
@@ -604,11 +622,36 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// `#@vertex` is mandatory in every shader; `none` declares no layout.
+    #[test]
+    fn vertex_line_is_mandatory() {
+        let vs = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n";
+        for pass in ["mesh_transparent", "fullscreen"] {
+            let err = match ShaderPreprocessor::process(&format!("#@shader pass={pass}\n{vs}"), &[])
+            {
+                Ok(_) => panic!("a {pass} shader without #@vertex must be rejected"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(&err, ShaderError::PropParse(msg) if msg.contains("missing #@vertex line")),
+                "{err:?}"
+            );
+        }
+
+        let out = ShaderPreprocessor::process(
+            &format!("#@shader pass=fullscreen\n#@vertex none\n{vs}"),
+            &[],
+        )
+        .expect("#@vertex none is a valid declaration");
+        assert!(out.meta.vertex_layout.is_none());
+    }
+
     /// N consecutive `#@prop` lines attach, in order, to the next N
     /// binding-carrying lines (the texture-set include layout).
     #[test]
     fn consecutive_props_attach_in_order() {
         let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
 #@prop _Metallic float 0.0
 #@prop _BaseMap texture2d white
 #@prop _Roughness float 0.5
@@ -649,6 +692,7 @@ mod tests {
     #[test]
     fn non_binding_lines_do_not_consume_props() {
         let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
 #@prop _BaseColor color [1,1,1,1]
 // a comment, not a binding
 struct Foo {
@@ -678,7 +722,7 @@ struct Foo {
     fn include_inlines_once() {
         let dir = temp_shader_dir();
         fs::write(dir.join("common.wgsl"), "const FOO: f32 = 1.0;\n").unwrap();
-        let root = r#"
+        let root = r#"#@vertex none
 #include "common.wgsl"
 #include "common.wgsl"
 fn main() {}
@@ -696,7 +740,7 @@ fn main() {}
         fs::create_dir_all(dir.join("inc")).unwrap();
         fs::write(dir.join("inc/a.wgsl"), "#include \"../b.wgsl\"\n").unwrap();
         fs::write(dir.join("b.wgsl"), "const B: f32 = 2.0;\n").unwrap();
-        let root = "#include \"inc/a.wgsl\"\n";
+        let root = "#@vertex none\n#include \"inc/a.wgsl\"\n";
         let out = ShaderPreprocessor::process_at(root, &[], Some(&dir))
             .unwrap()
             .wgsl;
@@ -716,7 +760,8 @@ fn main() {}
 
     #[test]
     fn include_internal_embedded() {
-        let root = r#"#include "internal://shaders/inc/dither.wgsl"
+        let root = r#"#@vertex none
+#include "internal://shaders/inc/dither.wgsl"
 fn main() {}
 "#;
         let out = ShaderPreprocessor::process_at(root, &[], Some(Path::new("/unused")))
@@ -781,7 +826,7 @@ mod particle_shader_tests {
     #[test]
     fn shader_filter_key() {
         let out = ShaderPreprocessor::process_at(
-            "#@shader pass=mesh_opaque filter=linear\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            "#@shader pass=mesh_opaque filter=linear\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
             &[],
             Some(Path::new("/")),
         )
@@ -789,7 +834,7 @@ mod particle_shader_tests {
         assert_eq!(out.meta.texture_filter, TextureFilter::Linear);
 
         let out = ShaderPreprocessor::process_at(
-            "#@shader pass=mesh_opaque\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            "#@shader pass=mesh_opaque\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
             &[],
             Some(Path::new("/")),
         )
@@ -797,7 +842,7 @@ mod particle_shader_tests {
         assert_eq!(out.meta.texture_filter, TextureFilter::Nearest);
 
         let err = ShaderPreprocessor::process_at(
-            "#@shader pass=mesh_opaque filter=crisp\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            "#@shader pass=mesh_opaque filter=crisp\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
             &[],
             Some(Path::new("/")),
         )

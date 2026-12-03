@@ -1,10 +1,8 @@
-import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
-
 # Prefabs and maps
 
 A prefab is a JSON file in `prefabs/` that lists components and their field values; spawning it creates an entity and applies each entry through a chain of appliers. Maps are the level format — and here the engine stops at the plumbing: it defines the prefab format, the spawn API and the appliers for its own components, while the map format itself and everything game-specific belong to the game library.
 
-Examples on this page come from ohmyblock's real prefabs (`player`, `item_drop`) and the engine's BSP map-entity path.
+Examples on this page come from ohmyblock's real prefabs (`player`, `item_drop`).
 
 ## The prefab file
 
@@ -46,12 +44,11 @@ The loader accepts `id`, `icon`, `icon_color` and `meta` as optional tooling fie
 
 ### Server
 
-`v1:world:spawn_prefab(name, opts)` is the entry point (SDK: `api.world.spawn_prefab`). `opts` carries an optional origin, optional angles and a keyvalue list. The spawn runs on the sim thread:
+`v1:world:spawn_prefab(name)` is the entry point (SDK: `api.world.spawn_prefab`). The spawn runs on the sim thread:
 
 1. Load the def — from the `PrefabManager` cache if a server-pushed or preloaded def exists, otherwise from disk.
 2. Spawn the entity and apply each `components` entry in file order (see the applier chain below). Children recurse, each stamped with `PrefabId`.
 3. Stamp `NetworkEntity.prefab` when the entity carries a `NetworkEntity`.
-4. Apply the map tail: origin/angles onto `TransformComponent`, keyvalues into `MapKv`, then post-`MapKv` hooks (point-light setup from keyvalues, Studio model presentation sync).
 
 The spawned entity's world name is the classname.
 
@@ -84,28 +81,16 @@ For each component name in the JSON, the spawn tries three things in order:
 | `UiDocumentComponent` | `path`, `visible` |
 | `lua` | `module` — a Luau module the server attaches after map load |
 | `NetworkEntity` | `hot`, `cold` (arrays of field paths like `TransformComponent.position`), `dormant` |
-| `StudioModel` | `body`, `skin` |
-| `MapKv` | any JSON object, values stringified |
-| `Worldspawn` | `map` |
 
 Unknown category names in `Collider.categories`/`masks` are hard errors (`terrain`, `tank`, `projectile`, `sensor`, `player` are the engine's names); the same is true for unknown `RigidBody.type` values. A failing applier logs a warning and continues — the entity keeps the components that applied.
 
 ## Maps
 
-The engine's own map machinery is the GoldSrc/BSP path: map entities are descriptors — classname, `origin`, `angles`, keyvalues — and the `EntitySpawner` resolves each classname against `prefabs/`, then spawns it. BSP specifics it understands: `model "*N"` keys pick the origin from submodel N (or its AABB center), and `angles` follows the GoldSrc pitch-yaw-roll convention converted into the engine's Z-up quaternion. Everything else in the keyvalues lands in `MapKv` untouched, where game systems and the inspector can read it.
+The engine has no map format and no map-entity pipeline. `spawn_prefab(name)` turns a classname into a fully-applied entity — with replication, prefab identity and inspector metadata — and nothing else. What a "map" is belongs to the game, and `server_start_map` is where loading one starts.
 
-What a "map" actually is depends on the game:
+In ohmyblock a map is a save directory under `maps/<name>/`: `level.json` (seed, world type, spawn point, playtime, tick counters), `players.json` (per-slot player state), `preview.png` and `regions/r.X.Y.ohr` voxel region files. The gamelib loads it in its `server_start_map` export — the engine hands over the map name and seed, the game does the loading, generation and its own registry setup. Prefabs enter play as *game behavior*: joining spawns the `player` prefab and positions it, breaking a block spawns an `item_drop` prefab with the dropped item's fields.
 
-<Tabs>
-<TabItem label="ohmyblock (voxel world)">
-A map is a save directory under `maps/<name>/`: `level.json` (seed, world type, spawn point, playtime, tick counters), `players.json` (per-slot player state), `preview.png` and `regions/r.X.Y.ohr` voxel region files. The gamelib loads it in its `server_start_map` export — the engine hands over the map name and seed, the game does the loading, generation and its own registry setup. Prefabs enter play as *game behavior*: joining spawns the `player` prefab and positions it, breaking a block spawns an `item_drop` prefab with the dropped item's fields.
-</TabItem>
-<TabItem label="BSP maps (engine path)">
-A compiled BSP file provides geometry, submodels and the entity block; the engine parses the entity block and hands the descriptors to `EntitySpawner`, which applies the prefab per classname. The showcase example instead loads glTF scenes on the client (`scenes/bistro`) — see [Meshes](./meshes.mdx) — because its "maps" are empty worlds that only host camera tests.
-</TabItem>
-</Tabs>
-
-The split to keep in mind: the engine guarantees that a classname plus transform plus keyvalues becomes a fully-applied entity — with replication, prefab identity and inspector metadata. It does not parse your map format; that lives in the gamelib and is why `server_start_map` exists.
+The showcase example has no maps: its worlds are empty and host camera tests, and the client loads glTF scenes directly (`scenes/bistro`) — see [Meshes](./meshes.mdx).
 
 ## Where it lives in the source
 
@@ -113,7 +98,6 @@ The split to keep in mind: the engine guarantees that a classname plus transform
 - `../../../crates/engine-common/scene/load.rs` — `spawn_prefab_entity` and the filtered/override variants.
 - `../../../crates/engine-common/scene/prefab_appliers.rs` — the engine applier table.
 - `../../../crates/engine-world/src/prefab_layout_apply.rs` — layout-driven field reflection.
-- `../../../crates/engine-host/spawn_prefab.rs` — FFI opts parsing for `v1:world:spawn_prefab`.
 - `../../../crates/engine-client/network/prefab_rep.rs` — `PrefabDef` / `StreamIn` client handling.
 - `../../../crates/sdk-macro/src/game_component.rs` — the `prefab` applier generation.
 

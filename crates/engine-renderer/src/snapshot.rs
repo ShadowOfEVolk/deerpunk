@@ -214,7 +214,7 @@ pub struct RenderSnapshot {
     pub pass_mask: u32,
     /// Depth attachment (target id + load policy) for this camera's passes.
     pub depth: deerpunk_engine_common::components::DepthAttachment,
-    /// BSP / map static lights visible this frame (gamelib may set).
+    /// Map static lights visible this frame (gamelib may set).
     pub visible_world_lights: u32,
     /// PVS occluder volumes tested (reserved).
     pub visible_occluders: u32,

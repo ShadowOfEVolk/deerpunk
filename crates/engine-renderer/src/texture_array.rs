@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use deerpunk_engine_common::wad::{CompressedFormat, CompressedImage};
+use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 use deerpunk_engine_common::MeshTexture;
 
 /// Size classes one pool can hold. Mirrors the `binding_array` lengths in
@@ -777,7 +777,7 @@ mod tests {
         layer_chain_bytes, pack_slot, slot_class, slot_layer, validate_compressed_levels,
         with_linear_filter, TextureArrayPool, FILTER_LINEAR_BIT, LAYER_MASK, MAX_SIZE_CLASSES,
     };
-    use deerpunk_engine_common::wad::{CompressedFormat, CompressedImage};
+    use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 
     #[test]
     fn slot_round_trips_class_and_layer() {

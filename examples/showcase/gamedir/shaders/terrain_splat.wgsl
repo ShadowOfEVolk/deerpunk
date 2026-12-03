@@ -1,3 +1,4 @@
+#@vertex none
 #include "internal://shaders/inc/mesh_uniform_slot.wgsl"
 
 // Group 1: terrain splat layers (4 albedo textures + splat map + sampler)

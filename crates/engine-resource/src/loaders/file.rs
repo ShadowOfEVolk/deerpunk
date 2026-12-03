@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::loader::{LoadedAsset, Loader};
 use crate::resolve_content_path;
-use crate::wad::RgbaImage;
+use crate::texture_image::RgbaImage;
 
 use super::audio_clip::AudioClip;
 use super::fbx;

@@ -8,17 +8,13 @@ use glam::{Quat, Vec3};
 
 use std::collections::HashSet;
 
-use crate::components::{
-    MapKv, Mesh3D, NetworkEntity, StudioModel, TransformComponent, Worldspawn,
-};
+use crate::components::{Mesh3D, NetworkEntity, TransformComponent};
 use crate::layout_meta::WireKind;
 use crate::material::DrawMaterial;
 use crate::network::field_path::{FieldValue, PropertyId};
 use crate::property::{PropertyRegistry, PropertyStorage};
 use crate::resource::{MeshRegistry, ResourceManager};
 use crate::world::{EntityId, World};
-
-pub const MAPKV_STUDIO_MODEL_KEY: &str = "model";
 
 pub fn read_field(world: &World, entity: EntityId, field: PropertyId) -> Option<FieldValue> {
     let reg = PropertyRegistry::global()
@@ -33,20 +29,12 @@ pub fn read_field(world: &World, entity: EntityId, field: PropertyId) -> Option<
         PropertyStorage::DrawMaterialUri => read_draw_material_uri(world, entity)
             .map(FieldValue::Str)
             .or(Some(FieldValue::PrefabDefault)),
-        PropertyStorage::MapKvStudioModel => read_mapkv_studio_model(world, entity)
-            .map(FieldValue::Str)
-            .or(Some(FieldValue::PrefabDefault)),
-        PropertyStorage::WorldspawnMap => read_worldspawn_map(world, entity),
         PropertyStorage::Memory {
             offset,
             wire,
             component,
-            field: fname,
             ..
         } => {
-            if component == "Worldspawn" && fname == "map" {
-                return read_worldspawn_map(world, entity);
-            }
             let cid = world.component_lookup(component)?;
             read_memory_field(world, entity, cid, *offset, *wire)
         }
@@ -84,20 +72,6 @@ pub fn stream_in_field_snapshot(
         if let Some(val) = read_field(world, entity, path) {
             cold.push((path, val));
             cold_paths.insert(id);
-        }
-    }
-
-    let studio_id = world.component_init::<StudioModel>();
-    if world.has(entity, studio_id) {
-        let path = PropertyId::MAPKV_STUDIO_MODEL;
-        let id = path.as_u32();
-        if !hot_paths.contains(&id) && !cold_paths.contains(&id) {
-            if let Some(uri) = read_mapkv_studio_model(world, entity) {
-                if !uri.is_empty() {
-                    cold.push((path, FieldValue::Str(uri)));
-                    cold_paths.insert(id);
-                }
-            }
         }
     }
 
@@ -146,11 +120,6 @@ pub fn apply_field_ex(
         (PropertyStorage::WholeComponent { .. }, FieldValue::PrefabDefault) => true,
         (PropertyStorage::Mesh3dUri, FieldValue::PrefabDefault) => true,
         (PropertyStorage::DrawMaterialUri, FieldValue::PrefabDefault) => true,
-        (PropertyStorage::MapKvStudioModel, FieldValue::PrefabDefault) => true,
-        (PropertyStorage::MapKvStudioModel, FieldValue::Str(uri)) => {
-            apply_mapkv_studio_model(world, entity, uri);
-            true
-        }
         (PropertyStorage::Mesh3dUri, FieldValue::Str(uri)) => {
             if uri.is_empty() {
                 return true;
@@ -171,10 +140,6 @@ pub fn apply_field_ex(
             crate::scene::set_draw_material_uri(world, entity, uri);
             true
         }
-        (PropertyStorage::WorldspawnMap, FieldValue::Str(map)) => {
-            apply_worldspawn_map(world, entity, map);
-            true
-        }
         (
             PropertyStorage::Memory {
                 component,
@@ -190,7 +155,6 @@ pub fn apply_field_ex(
             };
             apply_memory_field(world, entity, cid, *offset, *wire, value)
         }
-        (_, FieldValue::PrefabDefault) => true,
         _ => {
             log::warn!("[net] apply_field mismatch field={field:?} value={value:?}");
             false
@@ -391,63 +355,6 @@ fn write_pod_f32x3(
         *(p.add(4) as *mut f32) = v[1];
         *(p.add(8) as *mut f32) = v[2];
     }
-}
-
-fn read_worldspawn_map(world: &World, entity: EntityId) -> Option<FieldValue> {
-    let ws_id = world.component_init::<Worldspawn>();
-    if !world.has(entity, ws_id) {
-        return None;
-    }
-    let ptr = world.get_raw(entity, ws_id) as *const Worldspawn;
-    if ptr.is_null() {
-        return None;
-    }
-    Some(FieldValue::Str(unsafe { (*ptr).map_str() }.to_string()))
-}
-
-fn apply_worldspawn_map(world: &World, entity: EntityId, map: &str) {
-    let ws_id = world.component_init::<Worldspawn>();
-    if world.has(entity, ws_id) {
-        let ptr = world.get_raw(entity, ws_id) as *mut Worldspawn;
-        if !ptr.is_null() {
-            unsafe {
-                (*ptr).set_map(map);
-            }
-        }
-    }
-}
-
-fn read_mapkv_studio_model(world: &World, entity: EntityId) -> Option<String> {
-    let kv_id = world.component_init::<MapKv>();
-    if !world.has(entity, kv_id) {
-        return None;
-    }
-    let ptr = world.get_raw(entity, kv_id) as *const MapKv;
-    if ptr.is_null() {
-        return None;
-    }
-    let kv = unsafe { &*ptr };
-    kv.get(MAPKV_STUDIO_MODEL_KEY).map(str::to_string)
-}
-
-fn apply_mapkv_studio_model(world: &World, entity: EntityId, model: &str) {
-    if model.is_empty() {
-        return;
-    }
-    let kv_id = world.component_init::<MapKv>();
-    let mut map = if world.has(entity, kv_id) {
-        let ptr = world.get_raw(entity, kv_id) as *const MapKv;
-        if ptr.is_null() {
-            std::collections::HashMap::new()
-        } else {
-            unsafe { (*ptr).kv.clone() }
-        }
-    } else {
-        std::collections::HashMap::new()
-    };
-    map.insert(MAPKV_STUDIO_MODEL_KEY.into(), model.to_string());
-    world.set(entity, kv_id, MapKv::new(map));
-    crate::scene::sync_studio_presentation(world, entity);
 }
 
 fn read_draw_material_uri(world: &World, entity: EntityId) -> Option<String> {

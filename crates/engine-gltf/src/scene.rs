@@ -13,7 +13,7 @@ use crate::textures::{
     clamp_size, flip_normal_green, image_data_to_rgba, ImageSource, SharedImage,
 };
 use crate::vertex::{pack_primitive, PackedPrimitive};
-use deerpunk_engine_common::wad::{CompressedFormat, TextureImage};
+use deerpunk_engine_common::texture_image::{CompressedFormat, TextureImage};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
