@@ -1,0 +1,10 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+<StarlightPage frontmatter={{ title: 'Page not found', description: 'This page does not exist.', tableOfContents: false }}>
+  <p>
+    The page you are looking for does not exist. Head back to the <a href={`${base}/`}>start page</a>.
+  </p>
+</StarlightPage>

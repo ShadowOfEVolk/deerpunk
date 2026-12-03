@@ -5,3 +5,6 @@ crash_world_dump.txt
 .cortexkit/
 .cargo/
 tools/
+/docs/node_modules
+/docs/dist
+/docs/.astro

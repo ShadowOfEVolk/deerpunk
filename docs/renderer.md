@@ -7,7 +7,7 @@ The GPU stack lives in **`crates/engine-renderer`**. The client (`crates/engine-
 | Layer | Technology |
 |-------|------------|
 | GPU API | **wgpu** (Vulkan / DX12 / Metal backends) |
-| Shaders | **WGSL**, compiled through **naga**; layouts reflected in [`ShaderRegistry`](../../crates/engine-renderer/src/shader_registry.rs) |
+| Shaders | **WGSL**, compiled through **naga**; layouts reflected in [`ShaderRegistry`](../crates/engine-renderer/src/shader_registry.rs) |
 | Math | **glam** (`Mat4`, frustum, transforms) |
 | CPU ↔ GPU structs | **bytemuck** (`Pod` uniforms: `MeshUniform`, `LightsUniform`, …) |
 | Color | **Linear HDR** scene color → tonemap → linear LDR → optional `post_fx` WGSL chain → swapchain (sRGB encodes gamma) |

@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="deerpunk">
+  <rect width="64" height="64" rx="14" fill="hsl(224, 10%, 10%)"/>
+  <text x="32" y="45" font-family="ui-monospace, monospace" font-size="38" font-weight="700" fill="hsl(224, 100%, 72%)" text-anchor="middle">d</text>
+</svg>

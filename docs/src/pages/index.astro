@@ -1,0 +1,60 @@
+---
+import { CardGrid, LinkCard } from '@astrojs/starlight/components';
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro';
+
+// `BASE_URL` has no trailing slash, so every page link is built from this form.
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const page = (slug: string) => `${base}/${slug}/`;
+const description =
+  'Modular game engine: authoritative server simulation, client-side rendering, MethodDB API for game libraries.';
+---
+
+<StarlightPage
+  frontmatter={{
+    title: 'Documentation',
+    description,
+    tableOfContents: false,
+    hero: {
+      title: 'deerpunk',
+      tagline: description,
+      actions: [
+        { link: page('architecture'), text: 'Get started' },
+        { link: page('api'), text: 'API reference' },
+      ],
+    },
+  }}
+  template="splash"
+>
+  <CardGrid>
+    <LinkCard
+      title="Architecture"
+      description="Process model, host loop, client versus server, and how rendering is driven."
+      href={page('architecture')}
+    />
+    <LinkCard
+      title="Networking"
+      description="Wire protocol, replication, user messages, and sounds."
+      href={page('network')}
+    />
+    <LinkCard
+      title="Assets and content"
+      description="Gamedir layout, materials, meshes, and resources."
+      href={page('assets')}
+    />
+    <LinkCard
+      title="Renderer"
+      description="GPU pipeline: extract, prepare, cull, mesh allocators, indirect draw."
+      href={page('renderer')}
+    />
+    <LinkCard
+      title="MethodDB API"
+      description="Every v1:* method with its source file and DLL scope."
+      href={page('api')}
+    />
+    <LinkCard
+      title="Mesh draw slot"
+      description="How mesh shaders read per-draw data through instance_index."
+      href={page('shaders/mesh_draw_slot')}
+    />
+  </CardGrid>
+</StarlightPage>

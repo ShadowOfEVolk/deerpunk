@@ -1,0 +1,17 @@
+/*
+ * Mermaid diagrams are rendered in the visitor's browser (src/scripts/mermaid.js), which
+ * replaces the diagram source inside each container with an SVG. Until that happens the
+ * source stays invisible so it never flashes on screen; a diagram Mermaid fails to parse
+ * stays hidden, but its error is reported to the console by the renderer.
+ */
+.sl-markdown-content pre.mermaid:not(:has(> svg)) {
+  visibility: hidden;
+}
+
+.sl-markdown-content pre.mermaid > svg {
+  /* Mermaid sizes SVGs with an inline `max-width` in pixels plus `width="100%"`; `height:
+     auto` keeps the aspect ratio while that width caps the diagram at the content width. */
+  display: block;
+  height: auto;
+  margin-inline: auto;
+}
