@@ -1,25 +1,30 @@
-//! HiZ occlusion support: the primary camera's depth pyramid of the previous
-//! frame and the fragment passes that build it.
+//! HiZ occlusion support: the primary camera's same-frame occluder depth
+//! pyramid and the fragment passes that build it.
 //!
 //! Frame flow (one encode):
 //!
-//! 1. `cull_compute` runs the cull with binding 5 = pyramid ring slot
-//!    `frame_ring ^ 1` — the pyramid built from the depth of the frame
-//!    before it (one-frame latency, like the query occlusion it replaced).
-//!    `CullParams.hiz_mips == 0` gates the test off for the other cameras
-//!    and until the first pyramid exists.
-//! 2. `mesh` renders into depth ring slot `frame_ring`.
-//! 3. `hiz_build` (this module, primary camera only) rebuilds pyramid ring
-//!    slot `frame_ring` from that depth: level 0 copies the depth texels,
-//!    every next level takes the dilated minimum of its 2x2 source block.
+//! 1. `cull_compute` runs the frustum cull for both streams; the primary
+//!    camera's opaque run is a provisional dispatch (`CullParams.recheck`)
+//!    whose commands feed the depth prepass.
+//! 2. `depth_prepass` renders that opaque run depth-only into depth ring
+//!    slot `frame_ring` — the slot the mesh pass loads afterwards.
+//! 3. `hiz_build` (this module, primary camera only) rebuilds pyramid slot
+//!    `frame_ring` from that depth: level 0 copies the depth texels, every
+//!    next level takes the maximum of its 2x2 source block.
+//! 4. `cull_occlusion` re-dispatches the opaque run against the pyramid
+//!    (`CullParams.hiz_mips != 0`): occlusion decided before the mesh pass
+//!    opens, no frame of latency. Other cameras keep the plain frustum cull.
+//! 5. `mesh` draws, loading the prepass depth.
 //!
-//! Both sides ring over two slots, so a frame never samples depth it is
-//! writing and never rewrites the pyramid the cull is reading.
+//! The pyramid ring over two slots exists for the pipelined submit (two
+//! frames in flight): the next frame's build must not overwrite the pyramid
+//! the previous frame's cull still reads. Within a frame the build writes
+//! and the cull reads the same slot, ordered by the encoder.
 
 use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 use crate::frame::context::FrameCtx;
-use crate::renderer::Renderer;
+use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
 
 /// `internal://shaders/gpu_scene/hiz_down.wgsl`, embedded for the pipelines
 /// and the parse test.
@@ -28,10 +33,6 @@ pub(crate) const HIZ_WGSL: &str =
 
 /// Cleared pyramid texels: far depth occludes nothing.
 const FAR_DEPTH: f64 = 1.0;
-
-/// Pyramid slot count: the cull reads slot `frame_ring ^ 1` while this
-/// frame's build writes slot `frame_ring`.
-const HIZ_RING_SLOTS: usize = 2;
 
 /// The two downsample pipelines over `hiz_down.wgsl` (level 0 from depth,
 /// levels ≥ 1 from the previous level).
@@ -155,12 +156,12 @@ fn uniform_buffer(device: &wgpu::Device, label: &str, data: &[u8]) -> wgpu::Buff
 /// downsample bind groups; rebuilt when the depth size changed.
 struct HizPyramids {
     /// Full-chain views: what `cull.wgsl` binds (explicit-mip loads).
-    full_views: [wgpu::TextureView; HIZ_RING_SLOTS],
+    full_views: [wgpu::TextureView; FRAME_RING_SLOTS],
     /// Per slot, per level: single-mip views — attachment of level L, source
     /// of level L+1.
-    level_views: [Vec<wgpu::TextureView>; HIZ_RING_SLOTS],
+    level_views: [Vec<wgpu::TextureView>; FRAME_RING_SLOTS],
     /// Per slot, per level ≥ 1: bind group sampling level L-1 into level L.
-    down_bgs: [Vec<wgpu::BindGroup>; HIZ_RING_SLOTS],
+    down_bgs: [Vec<wgpu::BindGroup>; FRAME_RING_SLOTS],
     /// Level-0 size (the depth size).
     dims: (u32, u32),
     mips: u32,
@@ -178,7 +179,7 @@ impl HizPyramids {
     ) -> Self {
         // ~log2(max(w, h)) + 1 levels: the full mip chain down to 1x1.
         let mips = (32 - (w.max(h) - 1).leading_zeros()).max(1);
-        let textures: [wgpu::Texture; HIZ_RING_SLOTS] = [0; HIZ_RING_SLOTS].map(|_| {
+        let textures: [wgpu::Texture; FRAME_RING_SLOTS] = per_slot(|_| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("gpu_scene_hiz"),
                 size: wgpu::Extent3d {
@@ -198,24 +199,23 @@ impl HizPyramids {
         let full_views = textures
             .each_ref()
             .map(|t| t.create_view(&Default::default()));
-        let level_views: [Vec<wgpu::TextureView>; HIZ_RING_SLOTS] =
-            [0; HIZ_RING_SLOTS].map(|slot| {
-                (0..mips)
-                    .map(|level| {
-                        textures[slot as usize].create_view(&wgpu::TextureViewDescriptor {
-                            label: Some("gpu_scene_hiz_level"),
-                            format: Some(wgpu::TextureFormat::R32Float),
-                            dimension: Some(wgpu::TextureViewDimension::D2),
-                            usage: None,
-                            aspect: wgpu::TextureAspect::All,
-                            base_mip_level: level,
-                            mip_level_count: Some(1),
-                            base_array_layer: 0,
-                            array_layer_count: None,
-                        })
+        let level_views: [Vec<wgpu::TextureView>; FRAME_RING_SLOTS] = per_slot(|slot| {
+            (0..mips)
+                .map(|level| {
+                    textures[slot].create_view(&wgpu::TextureViewDescriptor {
+                        label: Some("gpu_scene_hiz_level"),
+                        format: Some(wgpu::TextureFormat::R32Float),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        usage: None,
+                        aspect: wgpu::TextureAspect::All,
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        base_array_layer: 0,
+                        array_layer_count: None,
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
         // Level L-1 dimensions for the border clamp; written at creation —
         // dims change only with the pyramid itself.
         let dims_uniforms: Vec<wgpu::Buffer> = (1..mips)
@@ -225,7 +225,7 @@ impl HizPyramids {
                 uniform_buffer(device, "gpu_scene_hiz_dims", bytemuck::bytes_of(&data))
             })
             .collect();
-        let down_bgs: [Vec<wgpu::BindGroup>; HIZ_RING_SLOTS] = [0; HIZ_RING_SLOTS].map(|slot| {
+        let down_bgs: [Vec<wgpu::BindGroup>; FRAME_RING_SLOTS] = per_slot(|slot| {
             (1..mips)
                 .map(|level| {
                     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -235,7 +235,7 @@ impl HizPyramids {
                             wgpu::BindGroupEntry {
                                 binding: 1,
                                 resource: wgpu::BindingResource::TextureView(
-                                    &level_views[slot as usize][(level - 1) as usize],
+                                    &level_views[slot][(level - 1) as usize],
                                 ),
                             },
                             wgpu::BindGroupEntry {
@@ -282,15 +282,16 @@ impl Hiz {
         self.pyramids = Some(HizPyramids::new(device, &self.pipelines, w, h, generation));
     }
 
-    /// The pyramid the cull tests against this frame: slot `frame_ring ^ 1`,
-    /// built from the depth of the frame before it. `None` until the first
-    /// `hiz_build` ran.
+    /// The pyramid the occlusion cull tests against this frame: slot
+    /// `frame_ring`, built from this frame's depth-prepass depth (`hiz_build`
+    /// ran earlier in the same frame, ordered by the encoder). `None` until
+    /// the first `hiz_build` ran.
     pub(crate) fn cull_binding(
         &self,
         frame_ring: usize,
     ) -> Option<(&wgpu::TextureView, [u32; 2], u32, u64)> {
         let pyramids = self.pyramids.as_ref()?;
-        let slot = frame_ring ^ 1;
+        let slot = frame_ring;
         Some((
             &pyramids.full_views[slot],
             [pyramids.dims.0, pyramids.dims.1],
@@ -302,8 +303,9 @@ impl Hiz {
 
 impl Renderer {
     /// Rebuild the primary camera's HiZ pyramid from this frame's depth
-    /// (ring slot `frame_ring`), one fragment pass per mip level. Runs after
-    /// the mesh pass; the cull of the next frame reads the result.
+    /// prepass (ring slot `frame_ring`), one fragment pass per mip level.
+    /// Runs after `depth_prepass` and before `cull_occlusion`; the same
+    /// frame's occlusion re-check reads the result.
     pub(crate) fn pass_hiz_build(
         &mut self,
         ctx: &mut FrameCtx<'_>,
@@ -315,9 +317,9 @@ impl Renderer {
         let w = frame_width().max(1);
         let h = frame_height().max(1);
         let target = ctx.snapshot.depth.target;
-        // Current depth slot: what this frame's mesh pass just wrote.
+        // Current depth slot: what this frame's depth prepass just wrote.
         self.ensure_depth(target, w, h);
-        let ring = (self.frame_uniform_ring as usize) & 1;
+        let ring = self.frame_ring();
         let Renderer {
             gpu,
             hiz,
@@ -378,17 +380,22 @@ mod tests {
 
     // ---- Pure references of the WGSL math (see the tests below) ----
 
-    /// Largest pyramid level whose texel (2^L pixels) still fits at least
-    /// twice into an `extent` of level-0 pixels, clamped to the last level.
-    /// Rust reference of `hiz_level` in `gpu_scene/cull.wgsl`: two texels
-    /// then fit into the rectangle's smaller edge, so the block-aligned
-    /// fully-inside region is never empty and its corner texels bound it.
+    /// Smallest level whose texel (2^L pixels) is at least as wide as
+    /// `extent` (the rectangle's larger edge), clamped to the last level.
+    /// Rust reference of `ceil_log2` + the clamp in `hiz_occluded`
+    /// (`gpu_scene/cull.wgsl`): with `extent <= 2^level` the texels
+    /// containing the rectangle's first and last pixels differ by at most
+    /// one per axis, so the <= 2x2 taps cover the whole rectangle.
     fn hiz_mip_for_extent(extent: u32, mips: u32) -> u32 {
-        let mut level = 0u32;
-        while level + 1 < mips.max(1) && (2u32 << (level + 1)) <= extent {
-            level += 1;
-        }
-        level
+        debug_assert!(extent >= 1);
+        let exact = 32 - (extent - 1).leading_zeros(); // ceil_log2
+        exact.min(mips.max(1) - 1)
+    }
+
+    /// Texels containing the rectangle's first and last pixels on one axis
+    /// at `level` — the pyramid taps of `hiz_occluded`.
+    fn hiz_taps(p0: u32, p1: u32, level: u32) -> (u32, u32) {
+        (p0 >> level, p1 >> level)
     }
 
     /// Inclusive pixel rectangle a box projects to, plus its nearest depth.
@@ -405,7 +412,7 @@ mod tests {
     }
 
     impl ScreenRect {
-        /// Largest edge in level-0 pixels.
+        /// Larger edge in level-0 pixels.
         pub fn extent(&self) -> u32 {
             (self.x1 - self.x0 + 1).max(self.y1 - self.y0 + 1)
         }
@@ -482,15 +489,6 @@ mod tests {
         Some(rect)
     }
 
-    /// The cull's hysteresis rule: a slot keeps drawing on the first consecutive
-    /// "occluded" verdict and drops on the second; any non-occluded frame shows
-    /// it again. `prev_occluded` mirrors `hiz_state[slot]` (1 = the previous
-    /// frame's test said occluded). The one-frame-latency pyramid makes a single
-    /// occluded verdict unreliable at silhouette edges — two in a row are.
-    fn hiz_hysteresis_hides(prev_occluded: bool, occluded: bool) -> bool {
-        occluded && prev_occluded
-    }
-
     #[test]
     fn hiz_down_wgsl_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(HIZ_WGSL).expect("parse hiz_down.wgsl");
@@ -504,50 +502,79 @@ mod tests {
 
     #[test]
     fn mip_covers_rect_extent() {
-        // The chosen texel (2^level px) fits at least twice into the extent,
-        // so the block-aligned fully-inside region of a rectangle with that
-        // smaller edge is never empty and its corner texels bound it.
+        // The chosen texel (2^level px) is at least as wide as the
+        // rectangle's larger edge: ceil_log2, clamped to the last level.
         let cases = [
             (1u32, 0u32),
-            (2, 0),
-            (3, 0),
-            (4, 1),
-            (5, 1),
-            (8, 2),
-            (9, 2),
-            (16, 3),
+            (2, 1),
+            (3, 2),
+            (4, 2),
+            (5, 3),
+            (8, 3),
+            (9, 4),
+            (16, 4),
         ];
         for (extent, expected) in cases {
             assert_eq!(hiz_mip_for_extent(extent, 11), expected, "extent {extent}");
         }
-        // A rect wider than the chain clamps to the last level.
-        assert_eq!(hiz_mip_for_extent(1920, 11), 9);
-        assert_eq!(hiz_mip_for_extent(100, 3), 2);
-        // A one-level pyramid never selects level 1.
-        assert_eq!(hiz_mip_for_extent(64, 1), 0);
     }
 
-    /// The inside-region corner texels lie fully within the rectangle: the
-    /// guard against sampling third-party (nearer) geometry next to it.
+    /// The chosen level satisfies `extent <= 2^level`, so the taps (the
+    /// texels of the rectangle's first and last pixels) differ by at most
+    /// one per axis and their blocks cover the whole rectangle: no pixel of
+    /// the rectangle goes untested.
     #[test]
-    fn inside_taps_stay_within_the_rect() {
-        let (x0, x1, level) = (1600u32, 2315u32, 6u32); // plateau case: 715 px wide
-        let t = 1u32 << level;
-        let k0 = (x0 + t - 1) / t;
-        let k1 = (x1 + 1 - t) / t;
-        assert!(
-            k0 * t >= x0 && k0 * t + t <= x1 + 1,
-            "first tap block inside"
-        );
-        assert!(
-            k1 * t >= x0 && k1 * t + t <= x1 + 1,
-            "last tap block inside"
-        );
-        assert!(k1 >= k0, "region never empty when two texels fit");
-        // Smallest case: level 0 taps are the rectangle's own corner pixels.
-        let k0 = (x0 + 1 - 1) / 1;
-        let k1 = (x1 + 1 - 1) / 1;
-        assert_eq!((k0, k1), (x0, x1));
+    fn taps_cover_the_whole_rect() {
+        let rects = [
+            (0u32, 0u32), // one pixel
+            (100, 419),   // 320 px wide
+            (511, 512),   // straddles the 512 texel boundary
+            (0, 1919),    // full HD row
+            (137, 137),   // smaller than any texel above level 0
+            (1600, 2315), // 715 px
+            (2047, 2048), // straddles the 2048 boundary
+        ];
+        for (p0, p1) in rects {
+            let extent = p1 - p0 + 1;
+            let level = hiz_mip_for_extent(extent, 12);
+            assert!(
+                extent <= (1u32 << level),
+                "extent {extent} > texel 2^{level}"
+            );
+            let (t0, t1) = hiz_taps(p0, p1, level);
+            assert!(
+                t1 - t0 <= 1,
+                "rect {p0}..{p1}: taps {t0}..{t1} skip the middle"
+            );
+            // First pixel inside the first tap's block, last pixel inside
+            // the last tap's block: the taps' blocks tile the rectangle.
+            assert!(t0 << level <= p0);
+            assert!(p1 < ((t1 + 1) << level));
+        }
+    }
+
+    /// Worked examples of the level + tap rule (mirrors `hiz_occluded`).
+    #[test]
+    fn level_and_tap_examples() {
+        // Rect 100..419 px (extent 320): ceil_log2(320) = 9, both ends land
+        // in texel 0 of level 9 (512 px blocks).
+        let level = hiz_mip_for_extent(419 - 100 + 1, 12);
+        assert_eq!(level, 9);
+        assert_eq!(hiz_taps(100, 419, level), (0, 0));
+        // A rect smaller than one level-0 texel stays at level 0 and taps
+        // its own pixel.
+        assert_eq!(hiz_mip_for_extent(1, 12), 0);
+        assert_eq!(hiz_taps(137, 137, 0), (137, 137));
+        // A rect straddling a texel boundary takes two adjacent taps.
+        assert_eq!(hiz_mip_for_extent(2, 12), 1);
+        assert_eq!(hiz_taps(511, 512, 1), (255, 256));
+        // A rect wider than the top level clamps: the taps may skip its
+        // middle, which only ever misses an occlusion (never a false one).
+        assert_eq!(hiz_mip_for_extent(1920, 11), 10);
+        assert_eq!(hiz_taps(0, 1919, 10), (0, 1));
+        // A one-level pyramid never selects level 1.
+        assert_eq!(hiz_mip_for_extent(64, 1), 0);
+        assert_eq!(hiz_mip_for_extent(100, 3), 2);
     }
 
     /// The production matrices: identity rotation looks down world +Y.
@@ -576,8 +603,8 @@ mod tests {
         assert!(rect.x1 < viewport[0] && rect.y1 < viewport[1]);
         // In front of the camera, inside [0, 1].
         assert!((0.0..=1.0).contains(&rect.nearest_depth));
-        // The mip covering the rect's extent keeps a 2x2 window inside the
-        // chain for this size.
+        // The mip covering the rect's extent stays inside the chain for
+        // this size.
         let level = hiz_mip_for_extent(rect.extent(), hiz_mip_count(viewport));
         assert!(level < hiz_mip_count(viewport));
     }
@@ -613,26 +640,6 @@ mod tests {
         // Invalid bounds never occlude.
         let invalid = Aabb::from_min_max(glam::vec3(1.0, 1.0, 1.0), glam::vec3(0.0, 0.0, 0.0));
         assert!(aabb_screen_rect(&vp, [0.0; 3], invalid, viewport).is_none());
-    }
-
-    #[test]
-    fn hysteresis_needs_two_consecutive_occluded_frames() {
-        let mut prev = false;
-        let mut draw = |occluded| {
-            let hide = hiz_hysteresis_hides(prev, occluded);
-            prev = occluded;
-            !hide
-        };
-        // Visible until the first occluded verdict (still drawn).
-        assert!(draw(false));
-        assert!(draw(true), "first occluded frame keeps drawing");
-        assert!(!draw(true), "second occluded frame hides");
-        assert!(!draw(true), "stays hidden while occluded");
-        // One non-occluded frame shows it again.
-        assert!(draw(false));
-        // And the rule restarts.
-        assert!(draw(true));
-        assert!(!draw(true));
     }
 
     /// Pyramid level count: `~log2(max(w, h)) + 1`, matching the mip chain

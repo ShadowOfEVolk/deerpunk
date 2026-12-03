@@ -292,9 +292,6 @@ pub struct SceneStats {
 struct SceneGpu {
     meta: wgpu::Buffer,
     geo: wgpu::Buffer,
-    /// HiZ hysteresis state, one `u32` per slot (see [`GpuScene::hiz_state_buffer`]);
-    /// never written by the CPU, so no `COPY_DST`.
-    hiz_state: wgpu::Buffer,
     meta_capacity: u32,
     geo_capacity: u32,
 }
@@ -702,12 +699,6 @@ impl GpuScene {
                     geo_capacity,
                     std::mem::size_of::<SceneGeoGpu>(),
                 ),
-                hiz_state: Self::create_buffer(
-                    device,
-                    "scene_hiz_state",
-                    meta_capacity,
-                    std::mem::size_of::<u32>(),
-                ),
                 meta_capacity,
                 geo_capacity,
             });
@@ -752,19 +743,6 @@ impl GpuScene {
             .as_ref()
             .expect("sync_gpu before binding the scene")
             .geo
-    }
-
-    /// HiZ hysteresis state, one `u32` per slot: `1` = the slot's previous
-    /// HiZ test said occluded (`gpu_scene/cull.wgsl`). Owned by the GPU cull —
-    /// the CPU never writes it, zero on creation means "not occluded" — and
-    /// recreated with the meta array (grow resets it: a reset slot may draw
-    /// one extra frame before re-hiding).
-    pub fn hiz_state_buffer(&self) -> &wgpu::Buffer {
-        &self
-            .gpu
-            .as_ref()
-            .expect("sync_gpu before binding the scene")
-            .hiz_state
     }
 
     /// Apply `edit` to a row and queue it for the next [`Self::sync_gpu`].

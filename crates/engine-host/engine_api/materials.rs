@@ -79,7 +79,7 @@ fn materials_resolve(host: &mut crate::Host, asset_id: u64) -> u32 {
         log::error!("[materials] resolve '{path}': no client engine");
         return 0;
     };
-    match ce.load_material_from_asset(&path, &asset, &host.resources) {
+    match ce.load_material_from_file(&path, &asset, &host.resources) {
         Ok(h) => h.0,
         Err(e) => {
             log::error!("[materials] resolve '{path}': {e}");
@@ -98,9 +98,10 @@ fn materials_load(host: &mut crate::Host, path: &str) -> u64 {
 /// `defines` — comma-joined preprocessor defines
 /// `props_json` — JSON-encoded Vec<(String, PropertyValueSer)>
 ///
-/// Texture properties may use the `"slot:N"` convention to reference a
-/// pre-uploaded texture slot (e.g. the BSP albedo atlas uploaded via
-/// `renderer.upload_texture_raw`). Any other path resolves to white.
+/// Texture properties take a URI the host `ResourceManager` can load
+/// (`file://…`, `wad://…`, a gamelib loader) or `"slot:N"` for a pre-uploaded
+/// slot. Materials are keyed by content: the same shader, defines and
+/// properties return the handle of the material created earlier.
 fn materials_create(
     host: &mut crate::Host,
     shader_path: &str,
@@ -132,8 +133,7 @@ fn materials_create(
         properties: props,
     };
 
-    let debug_path = format!("create:{}#{}", shader_path, asset.properties.len());
-    match ce.load_material_from_asset(&debug_path, &asset, &host.resources) {
+    match ce.create_runtime_material(&asset, &host.resources) {
         Ok(handle) => {
             log::info!("[materials] created '{shader_path}' -> handle {}", handle.0);
             handle.0

@@ -34,9 +34,9 @@ use bytemuck::{Pod, Zeroable};
 use crate::frame::context::FrameCtx;
 use crate::gpu_scene::{GpuScene, SceneSlot, SCENE_FLAG_TRANSPARENT};
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, RING_SLOTS, STREAM_TRANSPARENT,
+    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT,
 };
-use crate::renderer::Renderer;
+use crate::renderer::{Renderer, FRAME_RING_SLOTS};
 
 /// `internal://shaders/gpu_scene/transparent_sort.wgsl`, embedded for the
 /// pipelines and the parse test.
@@ -380,7 +380,7 @@ impl GpuBitonicSort {
             .max(std::mem::size_of::<SortParams>() as u32)
             .next_power_of_two();
         let entries = (MAX_SORT_PASSES + 1) as u64;
-        let params = (0..MAX_CAMERAS * RING_SLOTS)
+        let params = (0..MAX_CAMERAS * FRAME_RING_SLOTS)
             .map(|_| {
                 device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("gpu_scene_sort_params"),
@@ -852,10 +852,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         let geo_count = self.scene.persistent_geo_count() as u32;
-        let ring_slot = ring_index(
-            ctx.camera.min(MAX_CAMERAS - 1),
-            self.frame_uniform_ring as usize,
-        );
+        let ring_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         // Size the slot before anything writes its positions buffer (the
         // cull encode below would size it too late).
         self.gpu_cull.ensure_slot(ring_slot, geo_count);

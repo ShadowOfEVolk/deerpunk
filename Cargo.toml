@@ -20,6 +20,9 @@ members = [
     "crates/sdk-client",
     "crates/sdk-common",
     "crates/sdk-macro",
+    "crates/engine-gltf",
+    "examples/showcase/client",
+    "examples/showcase/server",
 ]
 resolver = "2"
 
@@ -31,6 +34,8 @@ tiny-skia = "0.11"
 pollster = "0.4"
 bytemuck = "1"
 raw-window-handle = "0.6"
+gltf = "1"
+image = "0.25"
 [package]
 name = "deerpunk"
 version = "0.1.0"

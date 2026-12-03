@@ -101,9 +101,9 @@ fn run_forward_pass(
             render_scope!("render/cull_compute");
             r.pass_cull_compute(ctx, encoder);
         }
-        ForwardPass::Mesh => {
-            render_scope!("render/mesh");
-            r.pass_mesh(ctx, encoder);
+        ForwardPass::DepthPrepass => {
+            render_scope!("render/depth_prepass");
+            r.pass_depth_prepass(ctx, encoder);
         }
         ForwardPass::HizBuild => {
             render_scope!("render/hiz_build");
@@ -114,6 +114,20 @@ fn run_forward_pass(
                 skipped = true;
                 let _ = lap_ms(ctx.lap);
             }
+        }
+        ForwardPass::CullOcclusion => {
+            render_scope!("render/cull_occlusion");
+            // The occlusion re-check is the primary camera's; other cameras skip.
+            if ctx.primary {
+                r.pass_cull_occlusion(ctx, encoder);
+            } else {
+                skipped = true;
+                let _ = lap_ms(ctx.lap);
+            }
+        }
+        ForwardPass::Mesh => {
+            render_scope!("render/mesh");
+            r.pass_mesh(ctx, encoder);
         }
         ForwardPass::Particles => {
             if !ctx.primary {
@@ -177,15 +191,17 @@ pub fn format_graph_speeds_lines(
 ) -> Vec<String> {
     use crate::render_graph::ForwardPass;
 
-    const CAM: [ForwardPass; 10] = [
+    const CAM: [ForwardPass; 12] = [
         ForwardPass::UploadPrep,
         ForwardPass::Sky,
         ForwardPass::ClearHdr,
         ForwardPass::Sprites3d,
         ForwardPass::TransparentSort,
         ForwardPass::CullCompute,
-        ForwardPass::Mesh,
+        ForwardPass::DepthPrepass,
         ForwardPass::HizBuild,
+        ForwardPass::CullOcclusion,
+        ForwardPass::Mesh,
         ForwardPass::Particles,
         ForwardPass::Debug,
     ];
@@ -299,7 +315,7 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        assert_eq!(lines.len(), 17, "{lines:?}");
+        assert_eq!(lines.len(), 19, "{lines:?}");
         assert!(lines[0].starts_with("graph 3.80 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
@@ -308,6 +324,8 @@ mod speeds_tests {
         assert!(tree.contains("`-- post"), "{tree}");
         assert!(tree.contains("|   `-- debug"), "{tree}");
         assert!(tree.contains("|   |-- hiz_build"), "{tree}");
+        assert!(tree.contains("|   |-- depth_prepass"), "{tree}");
+        assert!(tree.contains("|   |-- cull_occlusion"), "{tree}");
         assert!(tree.contains("    |-- tonemap_ui"), "{tree}");
         assert!(tree.contains("    `-- post_fx"), "{tree}");
         // Passes in execution order, one per line.
@@ -318,8 +336,10 @@ mod speeds_tests {
             "sprites_3d",
             "transparent_sort",
             "cull_compute",
-            "mesh",
+            "depth_prepass",
             "hiz_build",
+            "cull_occlusion",
+            "mesh",
             "particles",
             "debug",
             "hud",

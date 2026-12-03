@@ -1,0 +1,253 @@
+/* Showcase main menu — minimalist dark overlay: a left-aligned, vertically
+   centered column with a single accent (#7fb3e0), a scrim that keeps the
+   paused scene visible, and a loading panel with a progress bar.
+   Fonts: LatoLatin is loaded by the engine from ui/fonts (see engine-ui
+   `load_default_fonts`).
+
+   The engine's RmlUi loads no default element rules, so display and margins
+   are explicit on every element. RmlUi border shorthands take width and
+   colour only (there is no border-style; borders are solid). */
+
+body {
+	display: block;
+	/* The document body does not auto-size to the window; absolute children
+	   (#root, #footer) need a real containing block. */
+	width: 100%;
+	height: 100%;
+	font-family: LatoLatin;
+	color: #e8e8ee;
+	/* Semi-transparent scrim: the scene stays visible behind the menu. */
+	background-color: rgba(8, 10, 14, 0.62);
+}
+
+/* Panel: one left-aligned column, vertically centered in the space below
+   the renderer HUD (`r_speeds` prints top-left and would cover the header
+   on small windows). */
+#root.shell {
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	position: absolute;
+	left: 72dp;
+	top: 264dp;
+	bottom: 0dp;
+	width: 520dp;
+}
+
+/* Header: the 4dp accent bar is the border-left, text padded 16dp off it. */
+#header {
+	display: block;
+	border-left: 4dp #7fb3e0;
+	padding-left: 16dp;
+}
+
+#overline {
+	display: block;
+	font-size: 12dp;
+	letter-spacing: 2dp;
+	color: #7fb3e0;
+}
+
+#menu-title {
+	display: block;
+	margin: 8dp 0 0 0;
+	font-size: 40dp;
+	font-weight: bold;
+	color: #e8e8ee;
+}
+
+#subtitle {
+	display: block;
+	margin: 6dp 0 0 0;
+	font-size: 15dp;
+	color: #9aa0ad;
+}
+
+/* One-line status under the header; display is toggled by TestMenu.set_status. */
+#status {
+	display: none;
+	margin: 16dp 0 0 0;
+	font-size: 14dp;
+	color: #e07f7f;
+}
+
+/* Scene list: one card per row. Shares min-height with the loading block so
+   the vertically centered header does not jump on begin_load. */
+#test-list {
+	display: block;
+	margin: 28dp 0 0 0;
+	min-height: 160dp;
+}
+
+.test-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	margin-bottom: 8dp;
+	padding: 16dp 20dp;
+	background-color: rgba(255, 255, 255, 0.04);
+	/* Invisible until hover turns it into the accent bar. */
+	border-left: 3dp transparent;
+	border-radius: 4dp;
+	cursor: pointer;
+}
+
+.test-row:hover {
+	background-color: rgba(255, 255, 255, 0.09);
+	border-left: 3dp #7fb3e0;
+}
+
+.test-main {
+	display: block;
+}
+
+.test-name {
+	display: block;
+	font-size: 20dp;
+	font-weight: bold;
+	color: #f2f2f6;
+}
+
+.test-file {
+	display: block;
+	margin-top: 4dp;
+	font-size: 13dp;
+	color: #9aa0ad;
+}
+
+/* Right side of a row: optional note and the chevron, vertically centered. */
+.test-side {
+	display: flex;
+	align-items: center;
+}
+
+.test-note {
+	display: inline-block;
+	font-size: 13dp;
+	color: #9aa0ad;
+}
+
+.test-chevron {
+	display: inline-block;
+	margin-left: 12dp;
+	font-size: 24dp;
+	color: #9aa0ad;
+}
+
+.test-empty {
+	display: block;
+	font-size: 15dp;
+	color: #9aa0ad;
+}
+
+/* Loading panel: swaps in for the list at the same slot (same min-height). */
+#loading {
+	display: none;
+	margin: 28dp 0 0 0;
+	min-height: 160dp;
+}
+
+#load-name {
+	display: block;
+	font-size: 24dp;
+	font-weight: bold;
+	color: #f2f2f6;
+}
+
+#load-file {
+	display: block;
+	margin-top: 4dp;
+	font-size: 13dp;
+	color: #9aa0ad;
+}
+
+#load-track {
+	display: block;
+	height: 6dp;
+	margin-top: 20dp;
+	background-color: rgba(255, 255, 255, 0.10);
+	border-radius: 3dp;
+}
+
+/* Width is set per update by TestMenu.set_progress (e.g. "53%"). */
+#load-fill {
+	display: block;
+	height: 6dp;
+	width: 0%;
+	background-color: #7fb3e0;
+	border-radius: 3dp;
+}
+
+#load-row {
+	display: flex;
+	justify-content: space-between;
+	margin-top: 10dp;
+}
+
+#load-stage {
+	display: inline-block;
+	font-size: 13dp;
+	color: #9aa0ad;
+}
+
+#load-pct {
+	display: inline-block;
+	font-size: 13dp;
+	color: #7fb3e0;
+}
+
+/* Footer pinned to the bottom of the screen, independent of the panel. */
+#footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	position: absolute;
+	left: 72dp;
+	right: 72dp;
+	bottom: 40dp;
+}
+
+#hints {
+	display: flex;
+	align-items: center;
+}
+
+.key {
+	display: inline-block;
+	margin-right: 6dp;
+	padding: 3dp 8dp;
+	font-size: 12dp;
+	color: #c8ccd6;
+	border: 1dp #3a3f4b;
+	border-radius: 3dp;
+}
+
+.hint-label {
+	display: inline-block;
+	margin-right: 6dp;
+	font-size: 13dp;
+	color: #7d838f;
+}
+
+.hint-dot {
+	display: inline-block;
+	margin-right: 14dp;
+	font-size: 13dp;
+	color: #7d838f;
+}
+
+/* Ghost Quit button. */
+#quit-btn {
+	display: inline-block;
+	padding: 10dp 24dp;
+	font-size: 15dp;
+	color: #e8e8ee;
+	background-color: transparent;
+	border: 1dp #3a3f4b;
+	border-radius: 4dp;
+	cursor: pointer;
+}
+
+#quit-btn:hover {
+	border: 1dp #7fb3e0;
+}

@@ -71,6 +71,9 @@ enum CapturePhase {
 pub(crate) struct CaptureState {
     /// Capture requested by the game, not yet recorded on an encoder.
     pending: bool,
+    /// Copy after the UI passes instead of before them
+    /// ([`Renderer::capture_request_after_ui`]).
+    after_ui: bool,
     phase: Option<CapturePhase>,
     /// Finished frame waiting for `capture_take`.
     captured: Option<CapturedFrame>,
@@ -80,6 +83,7 @@ impl CaptureState {
     pub(crate) const fn new() -> Self {
         Self {
             pending: false,
+            after_ui: false,
             phase: None,
             captured: None,
         }
@@ -100,10 +104,30 @@ impl Renderer {
     /// queued; `false` when there is no surface or a capture is already in
     /// flight.
     pub fn capture_request(&mut self) -> bool {
+        self.request_capture(false)
+    }
+
+    /// Like [`Self::capture_request`], but the copy is recorded after the UI
+    /// passes: the frame comes out as presented, menu and HUD included.
+    pub fn capture_request_after_ui(&mut self) -> bool {
+        self.request_capture(true)
+    }
+
+    /// Block until an in-flight capture landed. Manual frame stepping has no
+    /// next frame to poll on, so it waits for the GPU here instead.
+    pub fn settle_capture(&mut self) {
+        if self.capture.phase.is_some() {
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            self.process_capture_readback();
+        }
+    }
+
+    fn request_capture(&mut self, after_ui: bool) -> bool {
         if self.surface_config.is_none() || self.capture.busy() {
             return false;
         }
         self.capture.pending = true;
+        self.capture.after_ui = after_ui;
         true
     }
 
@@ -124,13 +148,25 @@ impl Renderer {
         1
     }
 
-    /// Record the surface copy for a pending capture. Called from
+    /// Record the surface copy for a pending pre-UI capture. Called from
     /// `pass_postfx` after the tonemap / post chain, before the UI pass.
     pub(crate) fn encode_capture_copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        if !self.capture.pending {
+        if !self.capture.pending || self.capture.after_ui {
             return;
         }
-        // The swapchain texture is stashed by the render entry point of this
+        self.encode_pending_capture(encoder);
+    }
+
+    /// Record the surface copy for a pending post-UI capture. Called from
+    /// `finish_surface_encoder` after the last UI pass, before the submit.
+    pub(crate) fn encode_capture_copy_after_ui(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.capture.pending || !self.capture.after_ui {
+            return;
+        }
+        self.encode_pending_capture(encoder);
+    }
+
+    fn encode_pending_capture(&mut self, encoder: &mut wgpu::CommandEncoder) {
         // frame; without it (headless/offscreen frame) the request stays queued.
         let Some(texture) = self.frame_surface_texture.take() else {
             return;

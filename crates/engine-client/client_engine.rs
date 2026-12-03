@@ -1948,22 +1948,36 @@ impl ClientEngine {
         Ok(handle)
     }
 
-    /// Create a GPU material from an in-memory [`MaterialAsset`] (e.g. from RM).
-    pub fn load_material_from_asset(
+    /// Create a GPU material built at runtime (no file behind it). Keyed by
+    /// content, not by path — see `MaterialStore::create_runtime`.
+    pub fn create_runtime_material(
+        &mut self,
+        asset: &deerpunk_engine_common::material::MaterialAsset,
+        resources: &ResourceManager,
+    ) -> Result<deerpunk_engine_common::material::MaterialHandle, String> {
+        self.material_store.create_runtime_with_gpu(
+            asset,
+            resources,
+            &mut self.renderer,
+            &mut self.shader_registry,
+        )
+    }
+
+    /// Create a GPU material from a loaded [`MaterialAsset`] that came from
+    /// `path` (a resource URI): keyed by that path first.
+    pub fn load_material_from_file(
         &mut self,
         path: &str,
         asset: &deerpunk_engine_common::material::MaterialAsset,
         resources: &ResourceManager,
     ) -> Result<deerpunk_engine_common::material::MaterialHandle, String> {
-        let shader_registry = &mut self.shader_registry;
-        let handle = self.material_store.create_from_asset_with_gpu(
+        self.material_store.create_from_file_with_gpu(
             path,
             asset,
             resources,
             &mut self.renderer,
-            shader_registry,
-        )?;
-        Ok(handle)
+            &mut self.shader_registry,
+        )
     }
 
     /// Re-read WGSL from gamedir: built-in passes (sky, postfx, …) + all [`ShaderRegistry`] variants.

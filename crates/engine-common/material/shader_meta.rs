@@ -2,7 +2,7 @@
 //!
 //! Format (inline in WGSL, stripped by preprocessor before naga):
 //! ```wgsl
-//! #@shader pass=mesh_opaque queue=1000
+//! #@shader pass=mesh_opaque queue=1000 filter=linear
 //!
 //! #@vertex position float3, normal float3, uv float2, atlas_rect float4, ext_float2_0 float2, ext_float4_0 float4
 //!
@@ -16,6 +16,10 @@
 //! Binding index comes from the actual `@binding(N)` in WGSL — not duplicated
 //! in the `#@prop` line. The preprocessor associates each `#@prop` with the
 //! next `@group/@binding var` or struct field below it.
+//!
+//! `#@shader` keys: `pass` (pipeline category), `queue` (sort key), `skinned`
+//! (bone palette in group 0), `blend` (alpha output mode) and `filter`
+//! (how the material textures are sampled, see [`TextureFilter`]).
 
 /// Render pass / pipeline category. Parsed from `#@shader pass=...`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -127,6 +131,27 @@ impl BlendMode {
     }
 }
 
+/// How a shader's material textures are sampled. Parsed from
+/// `#@shader filter=...`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextureFilter {
+    /// Nearest texels with a linear mip chain: pixel atlases. The default.
+    #[default]
+    Nearest,
+    /// Trilinear with anisotropy: photographs and baked scenes.
+    Linear,
+}
+
+impl TextureFilter {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "nearest" | "" => Some(Self::Nearest),
+            "linear" => Some(Self::Linear),
+            _ => None,
+        }
+    }
+}
+
 /// Shader-level metadata, extracted from `#@shader` line(s).
 #[derive(Clone, Debug, Default)]
 pub struct ShaderMeta {
@@ -142,4 +167,6 @@ pub struct ShaderMeta {
     pub vertex_layout: Option<super::vertex_layout::VertexLayoutSpec>,
     /// Property declarations, in source order.
     pub properties: Vec<ShaderPropertyMeta>,
+    /// Texture sampling of the materials (`filter=linear` for photographs).
+    pub texture_filter: TextureFilter,
 }

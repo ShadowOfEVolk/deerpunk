@@ -33,6 +33,9 @@ pub(crate) mod features;
 pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 
 mod capture;
+mod frame_ring;
+
+pub(crate) use frame_ring::{per_slot, FRAME_RING_SLOTS};
 pub mod frame;
 mod hdr;
 
@@ -188,12 +191,55 @@ pub(crate) struct DepthTexture {
     sample_view: wgpu::TextureView,
 }
 
-/// Two depth buffers per target id: the frame's mesh pass writes slot
-/// `frame_uniform_ring`, the HiZ build samples the same slot after it; the
-/// next frame writes the other one. RING=2 keeps the frame from sampling a
-/// depth attachment it is writing and matches the HiZ pyramid ring.
+impl DepthTexture {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("depth_sample"),
+            format: Some(DEPTH_FORMAT),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+        });
+        Self {
+            texture,
+            view,
+            sample_view,
+        }
+    }
+}
+
+/// One depth buffer per frame-ring slot for a target id: the frame's depth
+/// prepass writes slot [`Renderer::frame_ring`], the mesh pass and the HiZ
+/// build read the same slot; the next frame uses the other one.
 pub(crate) struct DepthRing {
-    slots: [DepthTexture; 2],
+    slots: [DepthTexture; FRAME_RING_SLOTS],
+}
+
+impl DepthRing {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            slots: per_slot(|_| DepthTexture::new(device, w, h)),
+        }
+    }
 }
 
 pub struct ShaderSources {
@@ -328,9 +374,6 @@ pub(crate) struct DebugViewUniform {
     camera_pos: [f32; 4],
     params: [[f32; 4]; 8],
 }
-
-/// Per-frame uniform / indirect copies. Slot N is written while the GPU may still read N-1.
-pub(crate) const FRAME_UNIFORM_RING: usize = 2;
 
 /// Ошибка отрисовки кадра в окно.
 #[derive(Debug)]
@@ -489,15 +532,16 @@ pub struct Renderer {
     /// Group 0 of static mesh pipelines: binding 0 = `scene.meta_buffer()`,
     /// binding 2 = the view uniform. `None` until the first scene sync; rebuilt
     /// whenever `mesh_globals_bgs_generation` differs from `scene.generation()`.
-    mesh_globals_bgs: [Option<wgpu::BindGroup>; FRAME_UNIFORM_RING],
-    mesh_view_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
+    mesh_globals_bgs: [Option<wgpu::BindGroup>; FRAME_RING_SLOTS],
+    mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
     /// Scene generation the group 0 bind groups were built at.
     mesh_globals_bgs_generation: u64,
-    frame_uniform_ring: u8,
+    /// Ring slot of the frame being encoded, read through [`Self::frame_ring`].
+    frame_ring_slot: u8,
     skinned_mesh_globals_bg_layout: wgpu::BindGroupLayout,
     skinned_mesh_pipeline_layout: wgpu::PipelineLayout,
     bone_gpu_bufs: HashMap<u32, wgpu::Buffer>,
-    skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_UNIFORM_RING]>,
+    skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_RING_SLOTS]>,
     /// Group 1 of terrain splat pipelines: five layer textures + splat map + sampler.
     terrain_splat_bg_layout: wgpu::BindGroupLayout,
     /// Pipeline layout of terrain splat pipelines (group 0 = mesh globals,
@@ -527,11 +571,14 @@ pub struct Renderer {
     shader_mesh_pipelines:
         HashMap<(ShaderId, wgpu::TextureFormat, bool, bool), wgpu::RenderPipeline>,
     repeat_sampler: wgpu::Sampler,
+    /// Trilinear with anisotropy: the materials of shaders declaring
+    /// `#@shader filter=linear` (bit 15 of their texture slots).
+    linear_sampler: wgpu::Sampler,
     /// `r_fullbright` — mesh lighting forced off in the shader.
     fullbright: bool,
     wireframe: bool,
-    lights_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING],
-    lights_bgs: [wgpu::BindGroup; FRAME_UNIFORM_RING],
+    lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS],
 
     sky: features::sky::Sky,
 
@@ -583,6 +630,11 @@ pub struct Renderer {
     /// `nextDrawable` at the display refresh even with `r_vsync 0`, so
     /// every-frame presents cap the loop at the monitor rate.
     benchmark: bool,
+    /// Inspector frame stepping: every frame renders into the offscreen
+    /// target and never acquires or presents the swapchain, whatever
+    /// `benchmark` says. The host loop is paused around it and renders only
+    /// on request, so frames do not depend on the display.
+    manual_stepping: bool,
     /// When the last swapchain frame was presented (`None` = present now).
     benchmark_last_present: Option<std::time::Instant>,
     /// Offscreen final-color target for benchmark frames; matches
@@ -600,7 +652,7 @@ pub struct Renderer {
     /// overlay camera with its own near plane never corrupts the world depth).
     depth_pool:
         std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthRing>,
-    /// HiZ depth pyramids of the previous frame + the passes that build them
+    /// Same-frame occluder depth pyramids + the passes that build them
     /// (primary camera only).
     hiz: crate::renderer::features::hiz::Hiz,
 
@@ -634,10 +686,22 @@ pub struct Renderer {
     /// Transparent stream ordering: the `r_transparent_sort` strategy
     /// dispatcher + per-frame item scratch (`renderer/features/transparent.rs`).
     transparent_sort: crate::renderer::features::transparent::TransparentSort,
+    /// Depth-only mesh pipelines of the occlusion prepass, keyed by
+    /// `(shader, skinned vertex)`; fragment stages survive only where they
+    /// `discard` (see `Renderer::build_depth_mesh_pipeline`).
+    depth_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
+    /// Depth-only terrain splat pipeline (no color target ⇒ no format key).
+    terrain_splat_depth_pipeline: Option<wgpu::RenderPipeline>,
+    /// `depth_prepass` ran for this camera: the view uniform is uploaded and
+    /// the depth already holds the opaque stream (the mesh pass loads it).
+    /// Reset by `pass_upload_prep`, the first pass of every camera.
+    depth_prepass_ran: bool,
     /// `upload_prep` already ran for this frame (multi-camera).
     upload_prepped: bool,
     /// `r_drawtransparent` — alpha-blended mesh stream.
     draw_transparent: bool,
+    /// `r_occlusion` — HiZ cull after the depth prepass (off = prepass only).
+    occlusion: bool,
     /// Inspector asset inventory (textures / arrays / meshes). Materials rebuilt on query.
     asset_meta: HashMap<u64, AssetEntry>,
     next_mesh_asset_id: u32,
@@ -823,8 +887,8 @@ impl Renderer {
                 ],
             });
         // Storage-array stride (16). Camera lives in `mesh_view`, not in each slot.
-        let mut mesh_view_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
-        for i in 0..FRAME_UNIFORM_RING {
+        let mut mesh_view_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
+        for i in 0..FRAME_RING_SLOTS {
             let mesh_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh view {i}")),
                 size: 256,
@@ -833,7 +897,7 @@ impl Renderer {
             });
             mesh_view_bufs.push(mesh_view_buf);
         }
-        let mesh_view_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
+        let mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
             mesh_view_bufs.try_into().expect("mesh view ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
         let texture_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
@@ -845,6 +909,12 @@ impl Renderer {
                 multisampled: false,
             },
             count: std::num::NonZeroU32::new(MAX_SIZE_CLASSES),
+        };
+        let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
         };
         let texture_set_bg_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -863,12 +933,8 @@ impl Renderer {
                     texture_array_entry(1),
                     texture_array_entry(2),
                     texture_array_entry(3),
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
+                    sampler_entry(4),
+                    sampler_entry(5),
                 ],
             });
         let material_allocator = crate::material_allocator::MaterialAllocator::new(device);
@@ -925,9 +991,9 @@ impl Renderer {
                 count: None,
             }],
         });
-        let mut lights_bufs = Vec::with_capacity(FRAME_UNIFORM_RING);
-        let mut lights_bgs = Vec::with_capacity(FRAME_UNIFORM_RING);
-        for i in 0..FRAME_UNIFORM_RING {
+        let mut lights_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
+        let mut lights_bgs = Vec::with_capacity(FRAME_RING_SLOTS);
+        for i in 0..FRAME_RING_SLOTS {
             let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("point lights {i}")),
                 size: std::mem::size_of::<LightsUniform>() as u64,
@@ -945,9 +1011,9 @@ impl Renderer {
             lights_bufs.push(lights_buf);
             lights_bgs.push(lights_bg);
         }
-        let lights_bufs: [wgpu::Buffer; FRAME_UNIFORM_RING] =
+        let lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
             lights_bufs.try_into().expect("lights ring");
-        let lights_bgs: [wgpu::BindGroup; FRAME_UNIFORM_RING] =
+        let lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
             lights_bgs.try_into().expect("lights bg ring");
 
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1056,6 +1122,18 @@ impl Renderer {
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // Trilinear with anisotropy for photographic materials (`#@shader filter=linear`).
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("repeat trilinear anisotropic"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 16,
             ..Default::default()
         });
         let sky = features::sky::Sky::new(device);
@@ -1361,7 +1439,7 @@ impl Renderer {
             mesh_globals_bgs: std::array::from_fn(|_| None),
             mesh_view_bufs,
             mesh_globals_bgs_generation: 0,
-            frame_uniform_ring: 0,
+            frame_ring_slot: 0,
             skinned_mesh_globals_bg_layout,
             skinned_mesh_pipeline_layout,
             bone_gpu_bufs: HashMap::new(),
@@ -1381,6 +1459,7 @@ impl Renderer {
             texture_unused_view,
             shader_mesh_pipelines: HashMap::new(),
             repeat_sampler,
+            linear_sampler,
             fullbright: false,
             wireframe: false,
             lights_bufs,
@@ -1423,6 +1502,7 @@ impl Renderer {
             surface_config: None,
             vsync_enabled: true,
             benchmark: false,
+            manual_stepping: false,
             benchmark_last_present: None,
             benchmark_target: None,
             offscreen: None,
@@ -1450,9 +1530,13 @@ impl Renderer {
             cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
             gpu_cull,
             transparent_sort,
+            depth_mesh_pipelines: HashMap::new(),
+            terrain_splat_depth_pipeline: None,
+            depth_prepass_ran: false,
             hiz,
             upload_prepped: false,
             draw_transparent: true,
+            occlusion: true,
             asset_meta: HashMap::new(),
             next_mesh_asset_id: 1,
 
@@ -1554,6 +1638,12 @@ impl Renderer {
         &self.last_profile
     }
 
+    /// Ring slot of the frame being encoded: every per-frame GPU resource
+    /// (`frame_ring.rs`) is indexed by it. Advanced by `encode_compose`.
+    pub(crate) fn frame_ring(&self) -> usize {
+        usize::from(self.frame_ring_slot)
+    }
+
     /// Ensure (and return a clone of) the depth view of the current ring slot
     /// for a given target id, sized to the frame. First use of a target id
     /// allocates both ring slots; subsequent cameras with the same id share
@@ -1566,7 +1656,7 @@ impl Renderer {
         w: u32,
         h: u32,
     ) -> wgpu::TextureView {
-        let ring = (self.frame_uniform_ring as usize) & 1;
+        let ring = self.frame_ring();
         let needs = match self.depth_pool.get(&target) {
             Some(d) => d
                 .slots
@@ -1575,41 +1665,8 @@ impl Renderer {
             None => true,
         };
         if needs {
-            let slots: [DepthTexture; 2] = [0; 2].map(|_| {
-                let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("depth"),
-                    size: wgpu::Extent3d {
-                        width: w.max(1),
-                        height: h.max(1),
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: DEPTH_FORMAT,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                });
-                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    label: Some("depth_sample"),
-                    format: Some(DEPTH_FORMAT),
-                    dimension: Some(wgpu::TextureViewDimension::D2),
-                    usage: None,
-                    aspect: wgpu::TextureAspect::DepthOnly,
-                    base_mip_level: 0,
-                    mip_level_count: Some(1),
-                    base_array_layer: 0,
-                    array_layer_count: None,
-                });
-                DepthTexture {
-                    texture,
-                    view,
-                    sample_view,
-                }
-            });
-            self.depth_pool.insert(target, DepthRing { slots });
+            let ring = DepthRing::new(&self.gpu.device, w, h);
+            self.depth_pool.insert(target, ring);
         }
         self.depth_pool.get(&target).unwrap().slots[ring]
             .view
@@ -1783,6 +1840,14 @@ impl Renderer {
 
     pub fn benchmark_enabled(&self) -> bool {
         self.benchmark
+    }
+
+    /// See the `manual_stepping` field.
+    pub fn set_manual_stepping(&mut self, on: bool) {
+        self.manual_stepping = on;
+        if !on {
+            self.benchmark_target = None;
+        }
     }
 
     /// `true` when the swapchain must be acquired + presented this frame:
@@ -2054,6 +2119,8 @@ impl Renderer {
         if self.wireframe != wireframe {
             self.wireframe = wireframe;
             self.shader_mesh_pipelines.clear();
+            self.depth_mesh_pipelines.clear();
+            self.terrain_splat_depth_pipeline = None;
         }
     }
 
@@ -2062,7 +2129,9 @@ impl Renderer {
         self.shaders = sources;
         self.pipelines.clear();
         self.shader_mesh_pipelines.clear();
+        self.depth_mesh_pipelines.clear();
         self.terrain_splat_pipelines.clear();
+        self.terrain_splat_depth_pipeline = None;
         self.sky.clear_pipelines();
         self.debug_pipeline = None;
         self.debug_pipeline_occluded = None;
@@ -2278,7 +2347,8 @@ impl Renderer {
         // so presenting every frame caps the loop at the monitor rate. Frames
         // without a due present render into the swapchain-format offscreen
         // target instead and never touch the drawable.
-        let present_due = !self.benchmark || self.benchmark_present_due();
+        let present_due =
+            !self.manual_stepping && (!self.benchmark || self.benchmark_present_due());
         let (current, surface_view, capture_stash) = if present_due {
             if self.benchmark {
                 self.benchmark_last_present = Some(std::time::Instant::now());
@@ -2386,8 +2456,7 @@ impl Renderer {
         // submit. The uniform ring keeps the previous frame's slot alive. Do not
         // `poll(wait_indefinitely)` here — that stalls the GPU for a full frame.
         self.upload_prepped = false;
-        self.frame_uniform_ring =
-            self.frame_uniform_ring.wrapping_add(1) % FRAME_UNIFORM_RING as u8;
+        self.frame_ring_slot = self.frame_ring_slot.wrapping_add(1) % FRAME_RING_SLOTS as u8;
         let frame_start = std::time::Instant::now();
         let mut lap = frame_start;
         let mut prof = RenderFrameProfile::default();
@@ -2574,6 +2643,7 @@ impl Renderer {
         let after_host_ui_ms = tail_start.elapsed().as_secs_f32() * 1000.0;
 
         let lum_copied = self.append_lum_copy_to_encoder(&mut encoder);
+        self.encode_capture_copy_after_ui(&mut encoder);
 
         let finish_start = std::time::Instant::now();
         crate::gamelib_profile::zone_begin("render.finish");

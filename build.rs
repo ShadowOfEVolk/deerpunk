@@ -1,15 +1,16 @@
+//! Link-time setup for the engine binary.
+//!
+//! The bundled SDL2 (`sdl2-sys` feature `bundled`) ends up next to the binary
+//! in `target/<profile>`. `cargo run` puts that directory on the dynamic
+//! library path; a direct launch of the binary does not, and the loader fails
+//! on `@rpath/libSDL2-2.0.0.dylib`. The `@executable_path` rpath makes
+//! `target/<profile>/deerpunk` start on its own.
+
 use std::env;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // FMOD runtime DLLs (fmod.dll / fmodstudio.dll) are loaded manually via
-    // LoadLibrary from `{gamedir}/cl_dlls` before the first libfmod call
-    // (crates/engine-client-fmod). Delay-load so the exe can start without them.
-    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
-    {
-        println!("cargo:rustc-link-arg=/DELAYLOAD:fmod.dll");
-        println!("cargo:rustc-link-arg=/DELAYLOAD:fmodstudio.dll");
-        println!("cargo:rustc-link-arg=delayimp.lib");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
     }
 }

@@ -20,13 +20,24 @@ pub enum ForwardPass {
     /// Skipped when the plan has no transparent run.
     TransparentSort,
     /// Compute cull: fills this camera's indirect command arena from the
-    /// persistent scene (opaque stream, then transparent).
+    /// persistent scene (opaque stream, then transparent). Frustum-only; the
+    /// primary camera's opaque run is a provisional dispatch whose commands
+    /// feed the depth prepass.
     CullCompute,
-    Mesh,
+    /// Depth-only render of the opaque stream into the camera's depth (the
+    /// camera's load semantics move here from the mesh pass). Occluder depth
+    /// first, so occlusion is decided before the mesh pass opens.
+    DepthPrepass,
     /// HiZ depth pyramid build for the primary camera: fragment downsample
-    /// passes over the depth the mesh pass just wrote (primary only; the cull
-    /// of the next frame reads it).
+    /// passes over the depth the prepass just wrote (`max` per texel; the
+    /// same frame's `cull_occlusion` reads it).
     HizBuild,
+    /// Occlusion re-check of the primary camera's opaque run against this
+    /// frame's pyramid (`hiz_mips != 0`): rewrites the arena's opaque
+    /// commands before the mesh pass opens. Primary only; skipped without a
+    /// pyramid or an opaque run.
+    CullOcclusion,
+    Mesh,
     Particles,
     Debug,
     Hud,
@@ -45,8 +56,10 @@ impl ForwardPass {
             ForwardPass::Sprites3d => "sprites_3d",
             ForwardPass::TransparentSort => "transparent_sort",
             ForwardPass::CullCompute => "cull_compute",
-            ForwardPass::Mesh => "mesh",
+            ForwardPass::DepthPrepass => "depth_prepass",
             ForwardPass::HizBuild => "hiz_build",
+            ForwardPass::CullOcclusion => "cull_occlusion",
+            ForwardPass::Mesh => "mesh",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
             ForwardPass::Hud => "hud",
@@ -59,15 +72,17 @@ impl ForwardPass {
 /// The forward frame (HDR → … → surface), in execution order. Static: every
 /// pass reads frame state through `FrameCtx`, so there is nothing to build or
 /// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 13] = [
+pub const FORWARD_PASSES: [ForwardPass; 15] = [
     ForwardPass::UploadPrep,
     ForwardPass::Sky,
     ForwardPass::ClearHdr,
     ForwardPass::Sprites3d,
     ForwardPass::TransparentSort,
     ForwardPass::CullCompute,
-    ForwardPass::Mesh,
+    ForwardPass::DepthPrepass,
     ForwardPass::HizBuild,
+    ForwardPass::CullOcclusion,
+    ForwardPass::Mesh,
     ForwardPass::Particles,
     ForwardPass::Debug,
     ForwardPass::Hud,

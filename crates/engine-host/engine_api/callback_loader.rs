@@ -4,7 +4,7 @@ use deerpunk_engine_api::dynamic_load::DynamicLoad;
 use deerpunk_engine_common::material::MaterialAsset;
 use deerpunk_engine_common::resource::loader::{LoadedAsset, Loader};
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::wad::RgbaImage;
+use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
 
 pub type LoadFn = extern "C" fn(
     user: *mut std::ffi::c_void,
@@ -158,6 +158,16 @@ fn unpack_dynamic_payload(
                 data: Box::new(img),
                 size: 0,
                 type_name: "rgba-image",
+            })
+        }
+        // Engine texture loaders (engine-gltf) hand over one payload type for
+        // decoded and GPU-compressed textures alike (`TextureImage`).
+        "texture-image" => {
+            let img = unsafe { *Box::from_raw(payload as *mut TextureImage) };
+            Ok(LoadedAsset {
+                data: Box::new(img),
+                size: 0,
+                type_name: "texture-image",
             })
         }
         "material" => {

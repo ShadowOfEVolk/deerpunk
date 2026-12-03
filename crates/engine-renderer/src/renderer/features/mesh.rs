@@ -12,16 +12,17 @@ use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec};
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
 use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
 use crate::frame::context::FrameCtx;
-use crate::gpu_scene::{family_kind, family_key};
+use crate::gpu_scene::{family_key, family_kind};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CullHiz, CullParams, MAX_CAMERAS, STREAM_OPAQUE, STREAM_TRANSPARENT,
+    ring_index, CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE,
+    PARAM_SLOT_OPAQUE_RECHECK, PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
-    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_UNIFORM_RING, MAX_POINT_LIGHTS,
+    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, MAX_POINT_LIGHTS,
 };
 use crate::shader_registry::ShaderRegistry;
 
@@ -72,6 +73,22 @@ macro_rules! render_scope {
     };
 }
 
+/// `VertexLayoutSpec` → wgpu vertex attributes; shared by the material and
+/// depth-only mesh pipelines (and the terrain splat pipeline).
+pub(in crate::renderer) fn mesh_vertex_attributes(
+    vertex_layout: &VertexLayoutSpec,
+) -> Vec<wgpu::VertexAttribute> {
+    vertex_layout
+        .attrs
+        .iter()
+        .map(|a| wgpu::VertexAttribute {
+            offset: a.offset as u64,
+            format: mesh_vertex_pack::wgpu_vertex_format(a.ty),
+            shader_location: a.location,
+        })
+        .collect()
+}
+
 fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> wgpu::LoadOp<f32> {
     match load {
         deerpunk_engine_common::components::DepthLoad::Clear(v) => wgpu::LoadOp::Clear(v),
@@ -98,6 +115,31 @@ fn begin_geometry_pass<'a>(
                 store: wgpu::StoreOp::Store,
             },
         })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: depth_load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Depth-only variant for the occlusion prepass: the camera's depth with the
+/// camera's load semantics, no color attachments.
+fn begin_depth_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &'static str,
+    depth: &'a wgpu::TextureView,
+    depth_load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth,
             depth_ops: Some(wgpu::Operations {
@@ -139,8 +181,10 @@ impl StaticDrawStats<'_> {
 impl Renderer {
     /// GPU cull dispatches for this camera: one per non-empty stream run
     /// (opaque, then transparent), each into the camera's arena ring slot.
-    /// The command arena the mesh passes read is filled here, before any of
-    /// them opens — the plan itself is built once per frame in `upload_prep`.
+    /// Frustum-only — HiZ occlusion is the separate `pass_cull_occlusion`
+    /// against this frame's depth-prepass pyramid (primary camera only). The
+    /// command arena the mesh passes read is filled here, before any of them
+    /// opens — the plan itself is built once per frame in `upload_prep`.
     pub(crate) fn pass_cull_compute(
         &mut self,
         ctx: &mut FrameCtx<'_>,
@@ -155,34 +199,18 @@ impl Renderer {
         if opaque.is_empty() && transparent.is_empty() {
             return;
         }
-        let arena_slot = ring_index(
-            ctx.camera.min(MAX_CAMERAS - 1),
-            self.frame_uniform_ring as usize,
-        );
-        // HiZ occlusion reads the pyramid built from last frame's depth. The
-        // pyramid + per-slot hysteresis state belong to the primary camera
-        // (`camera == 0`); the other cameras run the plain frustum cull with
-        // `hiz_mips == 0`, until the first `hiz_build` has run.
-        let frame_ring = (self.frame_uniform_ring as usize) & 1;
-        let hiz = self.hiz.cull_binding(frame_ring ^ 1);
+        let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         // Exactly the matrix the mesh shaders clip with: the camera-rotation-only
         // mesh-clip form the snapshot carries (`MeshViewUniform.view_proj`).
         // `geo_count` is the dispatch's walk range and what `encode` sizes the
         // command arena against.
-        let mut camera = CullParams {
+        let camera = CullParams {
             view_proj: ctx.snapshot.view_proj,
             camera_pos: ctx.snapshot.camera_pos,
             layer_mask: ctx.snapshot.layer_mask,
             geo_count,
             ..CullParams::zeroed()
         };
-        if ctx.camera == 0 {
-            if let Some((_, dims, mips, _)) = hiz {
-                camera.viewport_w = dims[0] as f32;
-                camera.viewport_h = dims[1] as f32;
-                camera.hiz_mips = mips;
-            }
-        }
         let scene = &mut self.scene;
         let cull = &mut self.gpu_cull;
         let plan = &self.cull_groups;
@@ -194,9 +222,76 @@ impl Renderer {
             let mut params = camera;
             params.stream = stream;
             params.group_base = plan.run_base(stream);
-            let hiz = hiz.map(|(view, _, _, generation)| CullHiz { view, generation });
-            cull.encode(encoder, groups, stream, &params, scene, arena_slot, hiz);
+            // The primary camera's opaque run feeds the depth prepass: write
+            // provisional commands (visible ones, no counting — the
+            // occlusion re-check does the run's accounting), then
+            // `pass_cull_occlusion` rewrites them with the HiZ verdict.
+            let recheck = ctx.camera == 0 && stream == STREAM_OPAQUE;
+            params.recheck = u32::from(recheck);
+            // The re-check dispatch owns `PARAM_SLOT_OPAQUE_RECHECK`; the
+            // provisional params must not land there too, or the later
+            // write would turn this dispatch into an occlusion test against
+            // the previous pyramid.
+            let param_slot = match stream {
+                STREAM_TRANSPARENT => PARAM_SLOT_TRANSPARENT,
+                _ => PARAM_SLOT_OPAQUE,
+            };
+            cull.encode(
+                encoder, groups, stream, &params, scene, arena_slot, None, param_slot,
+            );
         }
+    }
+
+    /// Occlusion re-check of the primary camera's opaque run against this
+    /// frame's depth-prepass pyramid (`hiz_build` ran earlier in the frame,
+    /// so the verdict is exact — no frame of latency). Re-dispatches into the
+    /// same arena slot: every command is rewritten, the prepass-drawn
+    /// provisional set is replaced by the occlusion-tested one before the
+    /// mesh pass opens. Skipped without a pyramid (before the first
+    /// `hiz_build`) or without an opaque run.
+    pub(crate) fn pass_cull_occlusion(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !ctx.primary || !self.occlusion {
+            return;
+        }
+        let opaque = self.cull_groups.run(STREAM_OPAQUE);
+        if opaque.is_empty() {
+            return;
+        }
+        let frame_ring = self.frame_ring();
+        let Some((view, dims, mips, generation)) = self.hiz.cull_binding(frame_ring) else {
+            return;
+        };
+        let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), frame_ring);
+        let params = CullParams {
+            view_proj: ctx.snapshot.view_proj,
+            camera_pos: ctx.snapshot.camera_pos,
+            layer_mask: ctx.snapshot.layer_mask,
+            geo_count: self.scene.persistent_geo_count() as u32,
+            stream: STREAM_OPAQUE,
+            group_base: self.cull_groups.run_base(STREAM_OPAQUE),
+            viewport_w: dims[0] as f32,
+            viewport_h: dims[1] as f32,
+            hiz_mips: mips,
+            recheck: 0,
+            _pad: 0,
+        };
+        let hiz = CullHiz { view, generation };
+        let scene = &mut self.scene;
+        let cull = &mut self.gpu_cull;
+        cull.encode(
+            encoder,
+            opaque,
+            STREAM_OPAQUE,
+            &params,
+            scene,
+            arena_slot,
+            Some(hiz),
+            PARAM_SLOT_OPAQUE_RECHECK,
+        );
     }
 
     pub(crate) fn pass_mesh(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut wgpu::CommandEncoder) {
@@ -212,11 +307,15 @@ impl Renderer {
 
         // 2. Upload view and scene lights once for both passes; per-slot rows
         //    live in the scene's persistent buffers (upload_prep keeps them fresh).
-        //    Bone palettes of the frame's skinned slots go up here too.
-        self.prepare_mesh_frame(ctx);
+        //    Bone palettes of the frame's skinned slots go up here too. The
+        //    depth prepass prepared the camera already when it ran (and wrote
+        //    the opaque stream's depth — the flag also tells step 4 to load).
+        if !self.depth_prepass_ran {
+            self.prepare_mesh_frame(ctx);
+        }
 
-        // 3. Depth target. The first stream pass applies the camera load; later
-        //    passes load the result.
+        // 3. Depth target. The first depth-writing pass applied the camera
+        //    load; later passes load the result.
         let depth_view = {
             render_scope!("ensure_depth");
             self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
@@ -224,19 +323,26 @@ impl Renderer {
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
 
-        let ring = self.frame_uniform_ring as usize;
+        let ring = self.frame_ring();
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
 
         // 4. Opaque stream (statics, skinned, terrain splat): one render pass,
-        //    one indirect call per group.
+        //    one indirect call per group. The depth prepass rendered this
+        //    stream already and applied the camera's load op there.
         let mut drew = false;
         if opaque_groups > 0 {
             render_scope!("encode_static_mesh_pass");
+            let opaque_depth_load = if self.depth_prepass_ran {
+                wgpu::LoadOp::Load
+            } else {
+                depth_load
+            };
             self.encode_group_stream_pass(
                 ctx,
                 encoder,
+                Some(ctx.hdr_view),
                 &depth_view,
-                depth_load,
+                opaque_depth_load,
                 "static mesh pass",
                 STREAM_OPAQUE,
                 arena_slot,
@@ -248,14 +354,11 @@ impl Renderer {
         // 5. Transparent stream: blends over everything opaque.
         if transparent_groups > 0 && self.draw_transparent {
             render_scope!("encode_transparent_mesh_pass");
-            let transparent_depth_load = if drew {
-                wgpu::LoadOp::Load
-            } else {
-                depth_load
-            };
+            let transparent_depth_load = if drew { wgpu::LoadOp::Load } else { depth_load };
             self.encode_group_stream_pass(
                 ctx,
                 encoder,
+                Some(ctx.hdr_view),
                 &depth_view,
                 transparent_depth_load,
                 "transparent mesh pass",
@@ -281,6 +384,48 @@ impl Renderer {
         ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
     }
 
+    /// Depth-only occluder prepass over the opaque stream (Unreal-style:
+    /// occluder depth first, so `hiz_build` + `cull_occlusion` decide
+    /// occlusion before the mesh pass opens, and the mesh pass draws over
+    /// the finished depth). Applies the camera's depth load semantics — the
+    /// camera's clear moves here from the mesh pass. Also runs
+    /// `prepare_mesh_frame` (the depth-only vertex stages read the view
+    /// uniform); `pass_mesh` skips its own prepare via `depth_prepass_ran`.
+    /// Skipped when the opaque run is empty (no occluders, nothing to write).
+    pub(crate) fn pass_depth_prepass(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if self.cull_groups.run(STREAM_OPAQUE).is_empty() {
+            return;
+        }
+        self.prepare_mesh_frame(ctx);
+        self.depth_prepass_ran = true;
+
+        let depth_view = {
+            render_scope!("ensure_depth");
+            self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
+        };
+        let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
+        let ring = self.frame_ring();
+        let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
+        // No color target, depth pipelines, and no `r_speeds` draw accounting
+        // (the mesh pass reports the scene's draws; the prepass is hidden).
+        let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
+        self.encode_group_stream_pass(
+            ctx,
+            encoder,
+            None,
+            &depth_view,
+            depth_load,
+            "depth prepass",
+            STREAM_OPAQUE,
+            arena_slot,
+            &mut shader_bins,
+        );
+    }
+
     /// Camera view and scene lights for the mesh passes. Per-slot `scene_meta`
     /// rows are persistent — only `upload_prep` writes them (dirty rows only).
     pub(in crate::renderer) fn prepare_mesh_frame(&mut self, ctx: &mut FrameCtx<'_>) {
@@ -290,7 +435,7 @@ impl Renderer {
             self.ensure_skinned_bone_bind_group(palette.handle, &palette.matrices);
         }
 
-        let ring = self.frame_uniform_ring as usize;
+        let ring = self.frame_ring();
         self.gpu.queue.write_buffer(
             &self.mesh_view_bufs[ring],
             0,
@@ -336,10 +481,16 @@ impl Renderer {
     /// this camera's cull dispatch into the arena at `arena_slot`; the GPU
     /// zeroes culled commands, so every candidate is issued at the cost of a
     /// single indirect call per group.
+    ///
+    /// `color == None` encodes the depth-only occlusion prepass: no color
+    /// attachments, depth-only pipelines (fragment survives only where it
+    /// `discard`s), and no `r_speeds` draw accounting — the mesh pass owns
+    /// the scene's reported draws.
     pub(in crate::renderer) fn encode_group_stream_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        color: Option<&wgpu::TextureView>,
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
         label: &'static str,
@@ -353,15 +504,27 @@ impl Renderer {
         if groups.is_empty() {
             return;
         }
+        let depth_only = color.is_none();
 
-        ctx.draw_acc.note_pass();
+        if !depth_only {
+            ctx.draw_acc.note_pass();
+        }
         crate::bind_log::begin_pass();
-        let mut pass = begin_geometry_pass(encoder, label, ctx.hdr_view, depth_view, depth_load);
-        let ring = self.frame_uniform_ring as usize;
-        ctx.draw_acc.note_bind();
+        let mut pass = match color {
+            Some(color_view) => {
+                begin_geometry_pass(encoder, label, color_view, depth_view, depth_load)
+            }
+            None => begin_depth_pass(encoder, label, depth_view, depth_load),
+        };
+        let ring = self.frame_ring();
+        if !depth_only {
+            ctx.draw_acc.note_bind();
+        }
         pass.set_bind_group(2, &self.lights_bgs[ring], &[]);
         crate::bind_log::group(2, "lights");
-        ctx.draw_acc.note_bind();
+        if !depth_only {
+            ctx.draw_acc.note_bind();
+        }
         pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
         crate::bind_log::group(1, "texture set");
 
@@ -380,27 +543,49 @@ impl Renderer {
                 let pipe_key = family.pipeline_key(ctx.shaders, group.shader);
                 if last_pipeline != Some(pipe_key) {
                     let pipeline = match family {
-                        FamilyBind::Static => self.ensure_shader_mesh_pipeline(
-                            ctx.shaders,
-                            group.shader,
-                            ctx.hdr_format,
-                            false,
-                        ),
-                        FamilyBind::Skinned(_) => self.ensure_shader_mesh_pipeline(
-                            ctx.shaders,
-                            group.shader,
-                            ctx.hdr_format,
-                            true,
-                        ),
-                        FamilyBind::Terrain(_) => self.ensure_terrain_splat_pipeline(ctx.hdr_format),
+                        FamilyBind::Static => {
+                            if depth_only {
+                                self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, false)
+                            } else {
+                                self.ensure_shader_mesh_pipeline(
+                                    ctx.shaders,
+                                    group.shader,
+                                    ctx.hdr_format,
+                                    false,
+                                )
+                            }
+                        }
+                        FamilyBind::Skinned(_) => {
+                            if depth_only {
+                                self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, true)
+                            } else {
+                                self.ensure_shader_mesh_pipeline(
+                                    ctx.shaders,
+                                    group.shader,
+                                    ctx.hdr_format,
+                                    true,
+                                )
+                            }
+                        }
+                        FamilyBind::Terrain(_) => {
+                            if depth_only {
+                                self.ensure_terrain_splat_depth_pipeline()
+                            } else {
+                                self.ensure_terrain_splat_pipeline(ctx.hdr_format)
+                            }
+                        }
                     };
-                    ctx.draw_acc.note_pipeline();
+                    if !depth_only {
+                        ctx.draw_acc.note_pipeline();
+                    }
                     pass.set_pipeline(pipeline);
                     last_pipeline = Some(pipe_key);
                     bound_family = None;
                 }
                 if bound_family != Some(family) {
-                    ctx.draw_acc.note_bind();
+                    if !depth_only {
+                        ctx.draw_acc.note_bind();
+                    }
                     match family {
                         FamilyBind::Static => {
                             let globals_bg = self.mesh_globals_bgs[ring]
@@ -412,11 +597,10 @@ impl Renderer {
                             crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Skinned(palette) => {
-                            let bone_bg = &self
-                                .skinned_mesh_globals_bgs
-                                .get(&palette)
-                                .expect("bone palette missing — upload bone_palettes before draw")
-                                [ring];
+                            let bone_bg =
+                                &self.skinned_mesh_globals_bgs.get(&palette).expect(
+                                    "bone palette missing — upload bone_palettes before draw",
+                                )[ring];
                             pass.set_bind_group(0, bone_bg, &[]);
                             crate::bind_log::group(0, "skinned_globals");
                             pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
@@ -436,31 +620,41 @@ impl Renderer {
                     bound_family = Some(family);
                 }
                 if bound_buffer != group.buffer_id {
-                    ctx.draw_acc.note_vertex_buffer();
+                    if !depth_only {
+                        ctx.draw_acc.note_vertex_buffer();
+                    }
                     pass.set_vertex_buffer(
                         0,
                         self.mesh_pool.vertex_buffer(group.buffer_id).slice(..),
                     );
-                    ctx.draw_acc.note_index_buffer();
+                    if !depth_only {
+                        ctx.draw_acc.note_index_buffer();
+                    }
                     pass.set_index_buffer(
                         self.mesh_pool.index_buffer(group.buffer_id).slice(..),
                         wgpu::IndexFormat::Uint32,
                     );
                     bound_buffer = group.buffer_id;
                 }
-                ctx.draw_acc.note_indirect();
+                if !depth_only {
+                    ctx.draw_acc.note_indirect();
+                }
                 let arena = self.gpu_cull.arena_buffer(arena_slot);
                 pass.multi_draw_indexed_indirect(arena, group.byte_offset, group.cmd_count);
                 // The group's candidate range: the upper bound of what its
                 // commands draw (the GPU cull zeroes the culled ones).
                 let indices = group.index_count.min(u64::from(u32::MAX)) as u32;
-                ctx.draw_acc.note_draw_indexed(indices);
-                ctx.prof.mesh_stats.indirect_batches += 1;
-                ctx.prof.mesh_stats.indirect_commands += group.cmd_count;
-                ctx.prof.mesh_index_count += group.index_count;
-                stats.record(ctx, group.shader, group.cmd_count, group.index_count);
-                if family_kind(group.family) == 2 {
-                    ctx.prof.terrain_draws += group.cmd_count;
+                if !depth_only {
+                    ctx.draw_acc.note_draw_indexed(indices);
+                }
+                if !depth_only {
+                    ctx.prof.mesh_stats.indirect_batches += 1;
+                    ctx.prof.mesh_stats.indirect_commands += group.cmd_count;
+                    ctx.prof.mesh_index_count += group.index_count;
+                    stats.record(ctx, group.shader, group.cmd_count, group.index_count);
+                    if family_kind(group.family) == 2 {
+                        ctx.prof.terrain_draws += group.cmd_count;
+                    }
                 }
             }
         }
@@ -487,8 +681,8 @@ impl Renderer {
         }
         if !self.skinned_mesh_globals_bgs.contains_key(&handle) {
             let bone_buf = self.bone_gpu_bufs.get(&handle).expect("bone palette buf");
-            let mut bgs = Vec::with_capacity(FRAME_UNIFORM_RING);
-            for slot in 0..FRAME_UNIFORM_RING {
+            let mut bgs = Vec::with_capacity(FRAME_RING_SLOTS);
+            for slot in 0..FRAME_RING_SLOTS {
                 bgs.push(
                     self.gpu
                         .device
@@ -516,7 +710,7 @@ impl Renderer {
                         }),
                 );
             }
-            let bgs: [wgpu::BindGroup; FRAME_UNIFORM_RING] =
+            let bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
                 bgs.try_into().expect("skinned globals ring");
             self.skinned_mesh_globals_bgs.insert(handle, bgs);
         }
@@ -525,7 +719,7 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(buf, 0, bytemuck::bytes_of(&block));
-        &self.skinned_mesh_globals_bgs.get(&handle).unwrap()[self.frame_uniform_ring as usize]
+        &self.skinned_mesh_globals_bgs.get(&handle).unwrap()[self.frame_ring()]
     }
 
     pub(in crate::renderer) fn build_shader_mesh_pipeline(
@@ -544,19 +738,10 @@ impl Renderer {
                 label: Some("registry mesh shader"),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
             });
-        let wgpu_attributes: Vec<wgpu::VertexAttribute> = vertex_layout
-            .attrs
-            .iter()
-            .map(|a| wgpu::VertexAttribute {
-                offset: a.offset as u64,
-                format: mesh_vertex_pack::wgpu_vertex_format(a.ty),
-                shader_location: a.location,
-            })
-            .collect();
         let vertex_buf_layout = wgpu::VertexBufferLayout {
             array_stride: vertex_layout.stride as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu_attributes,
+            attributes: &mesh_vertex_attributes(vertex_layout),
         };
         let layout = if skinned_vertex {
             &self.skinned_mesh_pipeline_layout
@@ -621,13 +806,99 @@ impl Renderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: Some(!transparent),
-                    depth_compare: Some(if transparent {
-                        wgpu::CompareFunction::LessEqual
-                    } else {
-                        wgpu::CompareFunction::Less
-                    }),
+                    // Opaque draws over the depth prepass with `LessEqual`
+                    // (coplanar surfaces pass at their own depth); transparent
+                    // always tested with it.
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
+
+    /// Depth-only variant of the material pipeline for the occlusion
+    /// prepass: same vertex stage, vertex buffer layout and pipeline layout,
+    /// same primitive state, depth write on with `LessEqual`, **no color
+    /// targets**. The fragment stage survives only when the shader
+    /// `discard`s (`ShaderDef::fragment_discards`) — cutout texels must not
+    /// write depth; wgpu ignores fragment outputs without color targets.
+    pub(in crate::renderer) fn build_depth_mesh_pipeline(
+        &self,
+        wgsl: &str,
+        vertex_layout: &VertexLayoutSpec,
+        skinned_vertex: bool,
+        fragment_discards: bool,
+    ) -> wgpu::RenderPipeline {
+        let shader = self
+            .gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("registry depth mesh shader"),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+        let vertex_buf_layout = wgpu::VertexBufferLayout {
+            array_stride: vertex_layout.stride as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &mesh_vertex_attributes(vertex_layout),
+        };
+        let layout = if skinned_vertex {
+            &self.skinned_mesh_pipeline_layout
+        } else {
+            &self.mesh_pipeline_layout
+        };
+        self.gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("shader depth mesh pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(vertex_buf_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                // Kept for `discard`ing (cutout) shaders; their outputs are
+                // ignored without color targets.
+                fragment: fragment_discards.then(|| wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    polygon_mode: if self.wireframe {
+                        wgpu::PolygonMode::Line
+                    } else {
+                        wgpu::PolygonMode::Fill
+                    },
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    // Push occluder depth a few ULPs farther than the mesh
+                    // pass rasterizes the same triangles: the depth-only
+                    // pipelines compile to a slightly different z path on
+                    // Metal, and an exact `LessEqual` against the prepass
+                    // rejects coplanar fragments of the main pass (large
+                    // near triangles reject in blocks). A tiny positive bias
+                    // keeps the prepass conservative — occluder depth reads
+                    // a hair farther, so HiZ culls strictly less.
+                    bias: wgpu::DepthBiasState {
+                        constant: 8,
+                        slope_scale: 8.0,
+                        clamp: 0.0,
+                    },
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
@@ -663,6 +934,33 @@ impl Renderer {
             self.shader_mesh_pipelines.insert(key, p);
         }
         self.shader_mesh_pipelines.get(&key).unwrap()
+    }
+
+    /// Depth-only pipeline of a scene shader for the occlusion prepass,
+    /// cached by `(shader, skinned vertex)` — the same vertex stage as the
+    /// material pipeline (`skinned_layout` collapses the same way), no color
+    /// targets.
+    pub(in crate::renderer) fn ensure_depth_mesh_pipeline(
+        &mut self,
+        shaders: &ShaderRegistry,
+        shader_id: ShaderId,
+        skinned_layout: bool,
+    ) -> &wgpu::RenderPipeline {
+        let def = shaders
+            .get(shader_id)
+            .expect("scene slot shader_id not in ShaderRegistry");
+        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
+        let key = (shader_id, skinned);
+        if !self.depth_mesh_pipelines.contains_key(&key) {
+            let p = self.build_depth_mesh_pipeline(
+                &def.wgsl,
+                def.mesh_vertex_layout(),
+                skinned,
+                def.fragment_discards,
+            );
+            self.depth_mesh_pipelines.insert(key, p);
+        }
+        self.depth_mesh_pipelines.get(&key).unwrap()
     }
 
     pub fn mesh_retain(&mut self, content_id: u64, allocator_id: u32) {
@@ -974,6 +1272,11 @@ impl Renderer {
     /// `r_drawtransparent` — skip the alpha-blended mesh stream when off.
     pub fn set_draw_transparent(&mut self, on: bool) {
         self.draw_transparent = on;
+    }
+
+    /// `r_occlusion` — skip the HiZ cull when off (the prepass stays).
+    pub fn set_occlusion(&mut self, on: bool) {
+        self.occlusion = on;
     }
 
     pub(in crate::renderer) fn create_sampled_texture_2d(

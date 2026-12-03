@@ -55,6 +55,12 @@ impl App {
         // macOS + wgpu/Metal: need SDL_WINDOW_METAL + SDL_Metal_CreateView (see WindowBuilder::metal_view).
         // If `SDL_Metal_CreateView` returns NULL (e.g. Homebrew `sdl2-compat` shim), raw_window_handle panics.
         let mut wb = video.window(title, width, height);
+        // `--headless` (`DEERPUNK_HEADLESS=1`): hidden window — the surface
+        // stays valid, frames render offscreen via the inspector's
+        // `frame.step` (the swapchain is never acquired or presented).
+        if std::env::var_os("DEERPUNK_HEADLESS").is_some() {
+            wb.hidden();
+        }
         wb.resizable();
         wb.allow_highdpi();
         #[cfg(target_os = "macos")]

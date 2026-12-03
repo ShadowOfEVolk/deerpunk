@@ -45,7 +45,7 @@ pub fn resolve_draw_material_uri(
     let path = resources
         .uri_for(deerpunk_engine_common::resource::AssetId(asset_id_raw))
         .unwrap_or_else(|| format!("asset:{asset_id_raw}"));
-    let mat = client.load_material_from_asset(&path, &asset, resources)?;
+    let mat = client.load_material_from_file(&path, &asset, resources)?;
     dm.handle = mat;
     client.world.set(entity, id, dm);
     Ok(())

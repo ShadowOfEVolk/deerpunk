@@ -93,6 +93,12 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_occlusion",
+    "1",
+    "HiZ occlusion after the depth prepass (0 = the prepass still writes depth, nothing is culled by occlusion; for A/B checks).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_transparent_sort",
     "cpu",
     "Transparent stream sort: cpu = CPU depth sort of the scene mirror, gpu = compute bitonic sort (back-to-front per group either way).",

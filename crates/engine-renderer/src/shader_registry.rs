@@ -31,6 +31,11 @@ pub struct ShaderDef {
     pub compile_error: Option<String>,
     /// Resolved mesh vertex packing (`#@vertex` or legacy heuristic).
     pub vertex_layout: VertexLayoutSpec,
+    /// True when any function of the compiled WGSL contains a `discard`
+    /// (`naga::Statement::Kill`; over-approximation). The occlusion depth
+    /// prepass keeps such fragment stages — cutout texels must not write
+    /// depth — and drops the fragment stage of everything else.
+    pub fragment_discards: bool,
 }
 
 /// A reflected binding entry from naga.
@@ -99,10 +104,16 @@ impl ShaderRegistry {
         }
 
         match compile_shader_source(path, defines, source, content_root) {
-            Ok((meta, wgsl, bindings)) => {
+            Ok((meta, wgsl, bindings, fragment_discards)) => {
                 let id = self.defs.len() as ShaderId + 1;
                 self.defs.push(Arc::new(make_shader_def(
-                    id, path, meta, wgsl, bindings, None,
+                    id,
+                    path,
+                    meta,
+                    wgsl,
+                    bindings,
+                    fragment_discards,
+                    None,
                 )));
                 self.cache.insert(cache_key, id);
                 crate::upload_log::shader(path, &defines_key);
@@ -112,7 +123,7 @@ impl ShaderRegistry {
                 log::error!(
                     "[shader] '{path}' (defines={defines_key:?}): {e} — using engine error material"
                 );
-                let (meta, wgsl, bindings) =
+                let (meta, wgsl, bindings, fragment_discards) =
                     compile_shader_source(path, &[], ERROR_MESH_WGSL, content_root)
                         .map_err(|e2| format!("engine error shader failed: {e2}"))?;
                 let id = self.defs.len() as ShaderId + 1;
@@ -122,6 +133,7 @@ impl ShaderRegistry {
                     meta,
                     wgsl,
                     bindings,
+                    fragment_discards,
                     Some(e),
                 )));
                 self.cache.insert(cache_key, id);
@@ -178,19 +190,33 @@ impl ShaderRegistry {
             .ok_or_else(|| format!("shader not loaded: {path}"))?;
 
         match compile_shader_source(path, defines, source, content_root) {
-            Ok((meta, wgsl, bindings)) => {
-                self.defs[id as usize - 1] =
-                    Arc::new(make_shader_def(id, path, meta, wgsl, bindings, None));
+            Ok((meta, wgsl, bindings, fragment_discards)) => {
+                self.defs[id as usize - 1] = Arc::new(make_shader_def(
+                    id,
+                    path,
+                    meta,
+                    wgsl,
+                    bindings,
+                    fragment_discards,
+                    None,
+                ));
             }
             Err(e) => {
                 log::error!(
                     "[shader] reload '{path}' (defines={defines_key:?}): {e} — using engine error material"
                 );
-                let (meta, wgsl, bindings) =
+                let (meta, wgsl, bindings, fragment_discards) =
                     compile_shader_source(path, &[], ERROR_MESH_WGSL, content_root)
                         .map_err(|e2| format!("engine error shader failed: {e2}"))?;
-                self.defs[id as usize - 1] =
-                    Arc::new(make_shader_def(id, path, meta, wgsl, bindings, Some(e)));
+                self.defs[id as usize - 1] = Arc::new(make_shader_def(
+                    id,
+                    path,
+                    meta,
+                    wgsl,
+                    bindings,
+                    fragment_discards,
+                    Some(e),
+                ));
             }
         }
         Ok(id)
@@ -255,13 +281,19 @@ fn compile_shader_source(
     defines: &[String],
     source: &str,
     content_root: &Path,
-) -> Result<(ShaderMeta, String, Vec<BindingEntry>), String> {
+) -> Result<(ShaderMeta, String, Vec<BindingEntry>, bool), String> {
     let base = ShaderPreprocessor::shader_include_base(content_root, path);
     let preprocessed = ShaderPreprocessor::process_at(source, defines, base.as_deref())
         .map_err(|e| format!("shader preprocess '{path}': {e}"))?;
-    let bindings = reflect_bindings(&preprocessed.wgsl)
-        .map_err(|e| format!("shader reflect '{path}': {e}"))?;
-    Ok((preprocessed.meta, preprocessed.wgsl, bindings))
+    let module = parse_and_validate(&preprocessed.wgsl)?;
+    let bindings = reflect_bindings(&module);
+    let fragment_discards = module_fragment_discards(&module);
+    Ok((
+        preprocessed.meta,
+        preprocessed.wgsl,
+        bindings,
+        fragment_discards,
+    ))
 }
 
 fn make_shader_def(
@@ -270,6 +302,7 @@ fn make_shader_def(
     meta: ShaderMeta,
     wgsl: String,
     bindings: Vec<BindingEntry>,
+    fragment_discards: bool,
     compile_error: Option<String>,
 ) -> ShaderDef {
     // The texture set binds `texture_2d_array`s in group 1 for every mesh
@@ -288,23 +321,57 @@ fn make_shader_def(
         bindings,
         compile_error,
         vertex_layout,
+        fragment_discards,
     }
 }
 
-/// Reflect bind group entries from WGSL source using naga.
-///
-/// Parses the WGSL and extracts all `@group(N) @binding(M)` resource bindings.
-fn reflect_bindings(wgsl: &str) -> Result<Vec<BindingEntry>, String> {
-    use naga::front::wgsl;
+/// Parse the WGSL and validate it, catching errors early.
+fn parse_and_validate(wgsl: &str) -> Result<naga::Module, String> {
     use naga::valid::{Capabilities, ValidationFlags, Validator};
-
-    let module = wgsl::parse_str(wgsl).map_err(|e| format!("naga parse: {e:?}"))?;
-
-    // Validate to catch errors early.
+    let module = naga::front::wgsl::parse_str(wgsl).map_err(|e| format!("naga parse: {e:?}"))?;
     let _ = Validator::new(ValidationFlags::all(), Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("naga validate: {e:?}"))?;
+    Ok(module)
+}
 
+/// True when any function of the module contains a `discard` statement
+/// (`naga::Statement::Kill`), nested blocks included. Over-approximates: the
+/// occlusion depth prepass keeps such fragment stages, never drops one.
+pub(crate) fn module_fragment_discards(module: &naga::Module) -> bool {
+    fn block_discards(block: &naga::Block) -> bool {
+        block.iter().any(|statement| match statement {
+            naga::Statement::Kill => true,
+            naga::Statement::Block(inner) => block_discards(inner),
+            naga::Statement::If { accept, reject, .. } => {
+                block_discards(accept) || block_discards(reject)
+            }
+            naga::Statement::Switch { cases, .. } => {
+                cases.iter().any(|case| block_discards(&case.body))
+            }
+            naga::Statement::Loop {
+                body,
+                continuing,
+                break_if: _,
+            } => block_discards(body) || block_discards(continuing),
+            _ => false,
+        })
+    }
+    // Entry points (`@fragment fs_main`, …) live outside `module.functions`.
+    module
+        .functions
+        .iter()
+        .any(|(_, function)| block_discards(&function.body))
+        || module
+            .entry_points
+            .iter()
+            .any(|entry| block_discards(&entry.function.body))
+}
+
+/// Reflect bind group entries from a parsed naga module.
+///
+/// Extracts all `@group(N) @binding(M)` resource bindings.
+fn reflect_bindings(module: &naga::Module) -> Vec<BindingEntry> {
     let mut entries = Vec::new();
 
     // Walk module types and global variables for @group/@binding.
@@ -332,7 +399,7 @@ fn reflect_bindings(wgsl: &str) -> Result<Vec<BindingEntry>, String> {
     }
 
     entries.sort_by_key(|e| (e.group, e.binding));
-    Ok(entries)
+    entries
 }
 
 /// Classify a naga global variable into a BindingKind, plus whether it is a
@@ -482,6 +549,35 @@ struct LightsUniform2 {
         let id1 = reg.load("a.wgsl", &[], src, Path::new(".")).unwrap();
         let id2 = reg.load("a.wgsl", &[], src, Path::new(".")).unwrap();
         assert_eq!(id1, id2);
+    }
+
+    /// `discard` detection drives the depth prepass: a discarding fragment
+    /// stage survives in the depth-only pipeline (cutout texels must not
+    /// write depth), a plain one is dropped. Nested blocks count too.
+    #[test]
+    fn fragment_discards_flags_kill_statements() {
+        let plain = r#"#@shader pass=mesh_opaque queue=0
+@group(0) @binding(0) var<uniform> u: f32;
+@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#;
+        let cutout = r#"#@shader pass=mesh_opaque queue=0
+@group(0) @binding(0) var<uniform> u: f32;
+@vertex fn vs(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
+    if (uv.x < 0.5) {
+        discard;
+    }
+    return vec4<f32>(1.0);
+}
+"#;
+        let mut reg = ShaderRegistry::new();
+        let plain_id = reg.load("plain.wgsl", &[], plain, Path::new(".")).unwrap();
+        assert!(!reg.get(plain_id).unwrap().fragment_discards);
+        let cutout_id = reg
+            .load("cutout.wgsl", &[], cutout, Path::new("."))
+            .unwrap();
+        assert!(reg.get(cutout_id).unwrap().fragment_discards);
     }
 }
 #[cfg(test)]

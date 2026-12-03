@@ -210,8 +210,9 @@ pub struct RenderFrameProfile {
     pub scene_candidates: u32,
     /// Candidates the GPU cull kept visible (frustum / layer / hidden / face).
     pub scene_visible: u32,
-    /// Candidates the HiZ hysteresis dropped (second consecutive occluded
-    /// frame; the first one still draws). Part of `GpuCull::last_stats`.
+    /// Candidates the HiZ occlusion test dropped this frame (the depth
+    /// prepass + `cull_occlusion` decide before the mesh pass). Part of
+    /// `GpuCull::last_stats`.
     pub scene_occluded: u32,
     /// Transparent sort CPU time this frame (whichever `r_transparent_sort`
     /// strategy ran: gather + CPU sort/upload encode or GPU pass encode), ms.

@@ -1,0 +1,11 @@
+// deerpunk showcase startup (after gamelibs load).
+//
+// The engine's default startup for a gamedir without an rc file is
+// `configs/video.cfg` + `configs/config.cfg` (written by the engine) +
+// `stuffcmds`; this adds the renderer HUD — the showcase exists to be read
+// off `r_speeds`, so it is on by default. Drop to `r_speeds 0` in game for a
+// clean screenshot; this line turns it back on at the next launch.
+exec configs/video.cfg
+exec configs/config.cfg
+r_speeds 3
+stuffcmds

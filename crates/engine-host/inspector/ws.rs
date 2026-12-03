@@ -111,10 +111,34 @@ impl WsConnection {
             frame.extend_from_slice(&(len as u64).to_be_bytes());
         }
         frame.extend_from_slice(payload);
-        self.stream
-            .write_all(&frame)
-            .map_err(|e| format!("write frame: {e}"))?;
-        Ok(())
+        // The socket is non-blocking (the main thread polls it). A reply
+        // larger than the socket buffer — a capture with its PNG — fills it
+        // and comes back `WouldBlock` part-way: finish that write blocking
+        // (loopback, a few MB at most) instead of dropping the reply.
+        let mut sent = 0usize;
+        let mut blocking = false;
+        let result = loop {
+            match self.stream.write(&frame[sent..]) {
+                Ok(0) => break Err("write frame: connection closed".to_string()),
+                Ok(n) => {
+                    sent += n;
+                    if sent == frame.len() {
+                        break Ok(());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && !blocking => {
+                    if let Err(e) = self.stream.set_nonblocking(false) {
+                        break Err(format!("write frame: blocking mode: {e}"));
+                    }
+                    blocking = true;
+                }
+                Err(e) => break Err(format!("write frame: {e}")),
+            }
+        };
+        if blocking {
+            let _ = self.stream.set_nonblocking(true);
+        }
+        result
     }
 
     fn try_parse_frame(&mut self) -> Result<Option<WsIncoming>, String> {

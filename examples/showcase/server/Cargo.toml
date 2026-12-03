@@ -1,0 +1,14 @@
+[package]
+name = "showcase-server"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "showcase_amd64"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+deerpunk-engine-ffi = { path = "../../../crates/engine-ffi" }
+deerpunk-sdk-common = { path = "../../../crates/sdk-common" }
+log = "0.4"

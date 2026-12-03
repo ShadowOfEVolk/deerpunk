@@ -1,0 +1,7 @@
+basedir		"gamedir"
+gamedir		"gamedir"
+title		"deerpunk showcase"
+version		1
+type		"Multiplayer"
+dllpath		"dlls/client"
+gamedll		"dlls/server/showcase_amd64.dll"

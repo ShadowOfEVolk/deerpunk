@@ -16,7 +16,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
-    BlendMode, PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta,
+    BlendMode, PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta, TextureFilter,
 };
 
 /// Error during shader preprocessing.
@@ -453,6 +453,10 @@ fn parse_shader_line(rest: &str, meta: &mut ShaderMeta) -> Result<(), ShaderErro
                     meta.blend = BlendMode::parse(val)
                         .ok_or_else(|| ShaderError::UnknownShaderKey(format!("blend={val}")))?;
                 }
+                "filter" => {
+                    meta.texture_filter = TextureFilter::parse(val)
+                        .ok_or_else(|| ShaderError::UnknownShaderKey(format!("filter={val}")))?;
+                }
                 _ => return Err(ShaderError::UnknownShaderKey(key.to_string())),
             }
         }
@@ -770,5 +774,35 @@ mod particle_shader_tests {
         );
         assert!(out.wgsl.contains("vs_main"));
         assert!(out.wgsl.contains("dither_keep"), "Bayer include expanded");
+    }
+
+    /// `#@shader filter=` picks the texture sampling of the materials; the
+    /// default is nearest, and any other value is an unknown key.
+    #[test]
+    fn shader_filter_key() {
+        let out = ShaderPreprocessor::process_at(
+            "#@shader pass=mesh_opaque filter=linear\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            &[],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(out.meta.texture_filter, TextureFilter::Linear);
+
+        let out = ShaderPreprocessor::process_at(
+            "#@shader pass=mesh_opaque\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            &[],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(out.meta.texture_filter, TextureFilter::Nearest);
+
+        let err = ShaderPreprocessor::process_at(
+            "#@shader pass=mesh_opaque filter=crisp\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+            &[],
+            Some(Path::new("/")),
+        )
+        .err()
+        .expect("unknown filter value");
+        assert!(matches!(err, ShaderError::UnknownShaderKey(k) if k == "filter=crisp"));
     }
 }

@@ -84,14 +84,16 @@ flowchart LR
     SP[sprites_3d]
     TS[transparent_sort]
     CC[cull_compute]
-    M[mesh]
+    DP[depth_prepass]
     HZ[hiz_build]
+    CO[cull_occlusion]
+    M[mesh]
     PA[particles]
     DB[debug]
     HUD[hud]
     TT[tonemap_ui]
     PF[post_fx]
-    UP --> SKY --> CLR --> SP --> TS --> CC --> M --> HZ --> PA --> DB --> HUD --> TT --> PF
+    UP --> SKY --> CLR --> SP --> TS --> CC --> DP --> HZ --> CO --> M --> PA --> DB --> HUD --> TT --> PF
 ```
 
 | Node | Role |
@@ -101,16 +103,18 @@ flowchart LR
 | **clear_hdr** | Solid clear when sky pass absent |
 | **sprites_3d** | Billboard / map / font quads (batched by texture) |
 | **transparent_sort** | Transparent stream ordering: the `r_transparent_sort` strategy assigns every transparent persistent geo its command position, back-to-front, per camera (skipped when the transparent run is empty) |
-| **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent) |
-| **mesh** | The scene's draw streams (one `multi_draw_indexed_indirect` per batch group) — statics, skinned slots and terrain splats alike, depth test |
-| **hiz_build** | HiZ depth pyramid of the primary camera's depth (fragment downsample passes; consumed by the next frame's `cull_compute`, see [Culling](#culling)) |
+| **cull_compute** | GPU cull dispatch: persistent scene → indirect draw commands (opaque stream, then transparent), frustum-only. The primary camera's opaque run is the provisional set the depth prepass draws |
+| **depth_prepass** | Depth-only render of the opaque stream into the camera's depth (the camera's depth load semantics move here from the mesh pass); occluder depth first, so occlusion is decided before the mesh pass opens. Skipped when the opaque run is empty |
+| **hiz_build** | HiZ depth pyramid of the primary camera's depth-prepass depth (fragment downsample passes storing the **maximum** depth per texel; consumed by the same frame's `cull_occlusion`, see [Culling](#culling)). Primary only |
+| **cull_occlusion** | Re-dispatch of the primary camera's opaque run against this frame's pyramid: rewrites the arena's opaque commands with the occlusion verdict before the mesh pass opens. Primary only; skipped without a pyramid or an opaque run |
+| **mesh** | The scene's draw streams (one `multi_draw_indexed_indirect` per batch group) — statics, skinned slots and terrain splats alike; the opaque pass loads the prepass depth |
 | **particles** | Particle systems draw (instance data uploaded as dirty spans by `particle_arena`) |
 | **debug** | Debug line primitives |
 | **hud** | 2D HUD instances in HDR |
 | **tonemap_ui** | Exposure + tonemap (god rays, FXAA). Writes the linear LDR intermediate when the post chain is active, otherwise **swapchain** |
 | **post_fx** | LDR post chain (`gamedir/shaders/post_fx/chain.toml`): fullscreen WGSL passes ping-ponging between two `Rgba16Float` intermediates, last pass → **swapchain**; then one-shot capture copy + RmlUi composite (crisp UI on top of the post-processed scene). No manifest ⇒ pass only does capture + UI. The ohmyblock gamedir ships a 15-pass port of riteg's VHS.V9 filter (`step_00` tape mask … `step_14` final_rgb); `globals.frame` = `floor(elapsed_s * 30)` reproduces riteg's 30 fps `iFrame` authoring rate. No cvars: the chain is configured entirely by `chain.toml` |
 
-Views live outside the pass list: **HDR color** and **surface** come from `FrameCtx`, **depth** from the per-target depth ring (`Renderer::ensure_depth`, two textures per `DepthTargetId`; the HiZ build samples the slot the mesh pass just wrote).
+Views live outside the pass list: **HDR color** and **surface** come from `FrameCtx`, **depth** from the per-target depth ring (`Renderer::ensure_depth`, one texture per frame-ring slot per `DepthTargetId`; the HiZ build samples the slot the depth prepass just wrote). The frame ring (`renderer/frame_ring.rs`) is one mechanism for every per-frame GPU resource — frame uniforms, depth, the HiZ pyramid, the cull command arenas — each in `FRAME_RING_SLOTS` instances indexed by `Renderer::frame_ring()`, so that under the pipelined submit the next frame never writes what the previous frame still reads.
 
 ---
 
@@ -152,7 +156,7 @@ The scene has exactly one draw path and no CPU fallback: the old per-frame CPU s
 | Indirect batches / arena commands | `mesh: batches=N cmds=M` | `render.mesh_stats_indirect_batches`, `render.mesh_stats_indirect_commands` |
 | Culled (zeroed) commands | `zero cmds` in the scene line | `render.scene_zero_cmds` |
 | Scene candidates → visible | `scene total→visible v/c` | `render.scene_candidates`, `render.scene_visible` |
-| HiZ occluded (hysteresis drops) | `hiz-occluded N` | `render.scene_occluded` |
+| HiZ occluded (dropped commands) | `hiz-occluded N` | `render.scene_occluded` |
 | Transparent sort mode / geos / ms | `transparent sort cpu N geos X ms` | `render.transparent_sort_gpu` (bit), `render.transparent_sorted`, `render.transparent_sort_ms` |
 | Particle upload bytes | `particles … upload N B` | `render.particle_upload_bytes` |
 
@@ -200,9 +204,17 @@ classDiagram
 
 Once per frame, `CommandGroups::build` plans the batch groups (`(stream, shader, buffer, family)`) over the geos; per camera, the `cull_compute` pass dispatches `cull.wgsl` (one invocation per geo): frustum test on bounds (camera-relative clip, the exact matrix the mesh vertex shaders use), layer mask, hidden flag and cardinal-face test, then writes each visible geo as a `DrawIndexedIndirectArgs` command (zeroed when culled). The mesh passes draw one `multi_draw_indexed_indirect` per group; the CPU issues exactly the command count the plan knows, so `MULTI_DRAW_INDIRECT_COUNT` is not needed. Stats read back one frame late (`scene visible/candidates` in `r_speeds`).
 
+### Occlusion: same-frame depth prepass (primary camera)
+
+Occlusion is Unreal-style: **occluder depth first, occlusion decided before the main pass**. After the frustum-only `cull_compute`, the `depth_prepass` pass renders the opaque stream depth-only into the camera's depth (the camera's depth load semantics move there from the mesh pass; pipelines are depth-only variants of the material pipelines — the fragment stage survives only where the shader `discard`s, so cutout texels never write depth — with a small positive depth bias, `constant: 8, slope_scale: 8.0`: the depth-only vertex paths compile to a slightly different z on Metal, and without the bias the main pass's coplanar fragments reject against the prepass in large-triangle blocks). `hiz_build` (`renderer/features/hiz.rs` + `shaders/gpu_scene/hiz_down.wgsl`) then rebuilds an `R32Float` **max-depth** mip chain from that depth, and `cull_occlusion` re-dispatches the opaque run against it, rewriting the arena's opaque commands before the mesh pass opens. No frame of latency, and the verdict uses the depth of the frame being drawn. Depth lives in a ring of two textures per `DepthTargetId` (`Renderer::ensure_depth`), the pyramid in a ring of two — the ring exists for the pipelined submit, so the next frame's build never overwrites a pyramid still being read.
+
+The user rule: **never drop visible geometry; overdraw is fine.** The test in `cull.wgsl` (`hiz_occluded`) is exact for this frame: project the slot's world AABB with the same camera-relative clip matrix the frustum test uses, take its inclusive level-0 pixel rectangle (y flips: ndc +y is the top row; edges round outward), pick the smallest mip whose texel is at least as wide as the rectangle's **larger** edge (`ceil_log2`, clamped to the last level), then `textureLoad` the texels containing the rectangle's first and last pixels per axis — at most 2×2 taps, and their blocks cover the whole rectangle (a box smaller than the rectangle's covering texels is still conservatively covered). Each texel stores the **maximum** (farthest) depth of its block, so every tap nearer than the box's nearest corner (minus a float-rounding bias) means every pixel the rectangle covers is nearer than any point of the box — the box is truly hidden. A rectangle wider than a top-level texel skips its middle, which only ever **misses** an occlusion (a box that might be hidden stays drawn), never the reverse. A box straddling the near plane is never occluded (the projection is undefined). Other cameras keep the plain frustum cull (`CullParams.hiz_mips == 0`).
+
+Only the opaque stream is occlusion-tested (it is what the prepass depths against; transparent draws after opaque regardless). The primary camera's opaque run is dispatched twice: the provisional `cull_compute` dispatch feeds the prepass and counts nothing, the `cull_occlusion` dispatch produces the final commands and the run's whole accounting (`scene candidates/visible/hiz-occluded` stay exact).
+
 ### Skinned and terrain slots: the same GPU cull
 
-Skinned meshes are persistent scene slots (`SceneSync` diffs `SkinnedMesh3D` entities; the slot flags `SCENE_FLAG_SKINNED` and carries the bone palette handle in `aux`), so the same dispatch frustum-, layer-, hidden- and HiZ-tests them with everything else. Bone palette matrices stay a per-frame upload (`fill_bone_palettes` + the skinned group 0 bind per family) — that is animation, not redundancy. Terrain splats are slots under the built-in `SHADER_TERRAIN_SPLAT` pass, one bind family per splat material (`renderer/features/terrain_splat.rs` interns the material's five textures; the mesh pass binds it as the family's group 1).
+Skinned meshes are persistent scene slots (`SceneSync` diffs `SkinnedMesh3D` entities; the slot flags `SCENE_FLAG_SKINNED` and carries the bone palette handle in `aux`), so the same dispatch frustum-, layer-, hidden- and occlusion-tests them with everything else (the prepass draws them depth-only with the palette's bones bound). Bone palette matrices stay a per-frame upload (`fill_bone_palettes` + the skinned group 0 bind per family) — that is animation, not redundancy. Terrain splats are slots under the built-in `SHADER_TERRAIN_SPLAT` pass, one bind family per splat material (`renderer/features/terrain_splat.rs` interns the material's five textures; the mesh pass binds it as the family's group 1).
 
 ### Transparent stream: back-to-front sort
 
@@ -215,14 +227,6 @@ The depth key is the view-space distance of the slot's world AABB centre, farthe
 **`gpu`** encodes three compute stages (`shaders/gpu_scene/transparent_sort.wgsl`) before the camera's cull dispatch: a key build (`u64` packed as the WGSL `vec2<u32>` pair: transparent group rank in the top 16 bits, inverted top-16 bits of the distance quantum next, geo index last — the group bits keep one global bitonic network from interleaving groups), a bitonic network over the power-of-two padded run (one dispatch per `(k, j)` of the classic pass sequence, params addressed by dynamic offset), and a scatter writing `positions[geo] = sorted index`. The cull reads the positions buffer (binding 8) for its transparent stream instead of `geo.cmd_index`; the opaque stream is untouched.
 
 `r_speeds` 3 reports `transparent sort <mode> <geos> <ms>`; the inspector carries `render.transparent_sort_ms` / `render.transparent_sorted` / `cvars.r_transparent_sort`. The GPU path quantizes the distance key to its top 16 bits (HiZ-style), so near-equal distances can order differently than the CPU path; caps (group rank ≥ `0xFFFE`, run > 64 K geos) fall back to the plan order.
-
-### HiZ occlusion (primary camera)
-
-Occlusion of the static scene is a HiZ depth pyramid of the **previous** frame's depth: the `hiz_build` pass (`renderer/features/hiz.rs` + `shaders/gpu_scene/hiz_down.wgsl`) runs after `mesh` in the frame graph and rebuilds an `R32Float` min-depth mip chain from the depth the mesh pass just wrote; the `cull_compute` dispatch of the next frame reads it (one-frame latency, like the GPU query-set occlusion it replaced). Depth lives in a ring of two textures per `DepthTargetId` (`Renderer::ensure_depth`), the pyramid in a ring of two — a frame never samples depth it is writing.
-
-The test in `cull.wgsl` (`hiz_occluded`): project the slot's world AABB with the same camera-relative clip matrix the frustum test uses, take its inclusive level-0 pixel rectangle (y flips: ndc +y is the top row; edges round outward), pick the largest mip whose texel still fits twice into the rectangle's **smaller** edge, then `textureLoad` the four corner texels of the rectangle's block-aligned **fully-inside** region. A texel fully inside the rectangle can only contain the box's own (previous frame's) depth or its occluder's — never third-party geometry — so the test cannot falsely occlude a box against nearer screen-space neighbours (the flat ground below the horizon); the rectangle's edges and middle go unchecked, which only ever misses an occlusion, never fakes one. Occluded only if **every** tap is strictly nearer than the box's nearest corner depth; a corner at or behind the near plane (`w <= 0`) is never occluded. The downsample chain stores exact 2x2 minima (no border dilation: with `textureLoad` there is no hardware quad straddling a block, and a dilated border would compound per level and let a texel's minimum pick up nearer geometry outside its block).
-
-Hysteresis keeps silhouette edges from flickering: a per-slot `u32` state buffer (`GpuScene::hiz_state_buffer`, GPU-written only) remembers whether the slot's previous test said occluded. The first occluded verdict keeps drawing; the second consecutive one zeroes the command (`scene_occluded` stat); any non-occluded verdict shows the slot again. Only camera `0` runs the test (`CullParams.hiz_mips != 0`); other cameras keep the plain frustum cull and never touch the state.
 
 ---
 
@@ -300,6 +304,19 @@ Groups sort by the key, so binds change as little as possible. The GPU cull zero
 
 ---
 
+## Texture set and texture arrays
+
+Mesh textures live in **three array pools per role** (`texture_array.rs`): albedo (sRGB — the sampler decodes it), normal and ORM (linear data). A pool groups its textures into at most `MAX_SIZE_CLASSES` (8) classes; a class is a **(format, size)** pair, so RGBA8 and block-compressed textures of one size occupy separate array entries. A material's texture slot packs `(class, layer)` in the low bits and the linear-filter flag in bit 15; the mesh pass binds one texture set (material SSBO + one array view per class + two samplers) for every draw.
+
+Uploads come in two shapes:
+
+- **RGBA8** (`upload_texture_for`): the CPU builds the mip chain (`build_rgba_mipmap_chain`) and every level is written per layer. This stays the path for generated and pixel-art textures (defaults included — class 0 layer 0 is the white / flat-normal default).
+- **Block-compressed** (`upload_compressed_texture_for`): the payload arrives as pre-baked ASTC 4×4 / BC7 blocks (sRGB variant in the albedo pool, linear in the data pools — the same blocks serve either; the role decides). Validation happens before any GPU call: whole 4×4-block dimensions, the full mip chain, exact per-level block footprints — a bad payload is a typed `TextureArrayError` and degrades to the default slot with an error log, like any failed upload. Two platform facts shape this path: the device requests `TEXTURE_COMPRESSION_BC` / `TEXTURE_COMPRESSION_ASTC` when the adapter decodes them (`gpu.rs`; an asset from a machine of the other family degrades per-texture), and wgpu copies address whole blocks only, so an array carries the chain **down to the last block-aligned level** (a 1024² texture keeps 9 levels to 4×4; the sub-block tail stays in the file unused). Each level goes up with `Queue::write_texture` under wgpu's row rule: one block row takes no pitch, several rows need a 256-byte-multiple pitch — the level's own when it already is one (wide levels), else a 256-padded copy (small levels only).
+
+The KTX2 files come from the loader: with `GltfLoadOptions::prefer_ktx2(true)` a texture URI with a sibling `<stem>.ktx2` loads its blocks instead of decoding the PNG (engine-gltf `ktx2.rs` parser; Basis / zstd supercompression and other `vkFormat`s are rejected by name). `examples/showcase/prepare_bistro.py` encodes the Bistro textures with KTX-Software: `toktx --t2 --genmipmap --encode astc --astc_blk_d 4x4 --astc_quality fast --assign_oetf srgb|linear` on macOS (ASTC 4×4, `*_BaseColor` sRGB, the rest linear) and UASTC + `ktx transcode --target bc7` on desktop GPUs; images without whole 4×4 dimensions get no sibling and keep their PNG decode. Uploaded slots appear in the asset inventory with their format; upload failures log with the format name.
+
+---
+
 ## Shaders and bind layout (mesh)
 
 Mesh pass pipelines:
@@ -307,7 +324,7 @@ Mesh pass pipelines:
 | Group | Contents |
 |-------|----------|
 | 0 | `scene_meta` slots + view uniform (skinned: + bone palette of the family) |
-| 1 | Texture set (material SSBO + albedo/normal/orm arrays + sampler); terrain splat families bind their five splat textures instead |
+| 1 | Texture set (material SSBO + albedo/normal/orm arrays + two samplers: nearest by default, trilinear with anisotropy for materials of a shader declaring `#@shader filter=linear`, kept as bit 15 of their texture slots); terrain splat families bind their five splat textures instead |
 | 2 | **`LightsUniform`** (sun, ambient, zenith, point lights) |
 
 Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shaders`**.
@@ -336,6 +353,7 @@ Shaders load from **`gamedir/shaders/`**; reload via **`v1:renderer:reload_shade
 | `r_fullbright` | Lighting debug: skip mesh lighting, albedo only |
 | `r_exposure`, `r_tonemap`, `r_bloom`, `r_grain` | Post FX |
 | `r_drawtransparent` | Draw the alpha-blended mesh stream (default on; `0` = skip) |
+| `r_occlusion` | HiZ cull after the depth prepass (default on; off = prepass only, for A/B checks) |
 | `r_transparent_sort` | Transparent stream order: `cpu` = CPU depth sort of the scene mirror (default), `gpu` = compute bitonic sort (see [Culling](#culling)) |
 | `r_showalloc` | Mesh allocator visualization |
 | `r_drawentities` | Entity draw debug |

@@ -27,5 +27,7 @@ pub use handle::{
 pub use lighting::SceneLighting;
 pub use pipeline_desc::PipelineDesc;
 pub use preprocessor::{screen_dither_preprocessor_defines, ShaderError, ShaderPreprocessor};
-pub use shader_meta::{PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta};
+pub use shader_meta::{
+    PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta, TextureFilter,
+};
 pub use vertex_layout::{MeshVertexChannel, VertexAttrType, VertexAttributeSpec, VertexLayoutSpec};

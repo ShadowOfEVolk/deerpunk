@@ -1,0 +1,20 @@
+[project]
+name = "showcase"
+
+[engine]
+# This example lives inside the engine repo (examples/showcase).
+gamedir = "./gamedir"
+path = "../.."
+
+[launch]
+commands = []
+
+[[launch.gamelibs]]
+package = "showcase-server"
+artifact = "showcase_amd64"
+slot = "server"
+
+[[launch.gamelibs]]
+package = "showcase-client"
+artifact = "client_amd64"
+slot = "client"

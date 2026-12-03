@@ -75,7 +75,9 @@ fn write_config_cfg(cvar: &CvarSystem, fs: &FileSystem) -> std::io::Result<()> {
 }
 
 fn push_cvar_line(out: &mut String, name: &str, value: &str) {
-    if value.is_empty() || value.contains(char::is_whitespace) {
+    // `;` splits command statements on exec — quote it so the value survives
+    // the config round-trip.
+    if value.is_empty() || value.contains(char::is_whitespace) || value.contains(';') {
         out.push_str(&format!("{name} \"{}\"\n", escape_cfg(value)));
     } else {
         out.push_str(&format!("{name} {value}\n"));

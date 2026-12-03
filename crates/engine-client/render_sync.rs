@@ -32,6 +32,7 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_sky_albedo([a, a, a]);
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
+    r.set_occlusion(cvar.get_bool_or("r_occlusion", true));
     r.set_transparent_sort_mode(
         cvar.get_string("r_transparent_sort")
             .as_deref()

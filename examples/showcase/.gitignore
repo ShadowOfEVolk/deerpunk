@@ -1,0 +1,15 @@
+# Downloaded renderer test assets (Amazon Bistro et al) — not in git. The
+# generated occlusion scene (tools/make_occlusion_scene.py) is tracked.
+/gamedir/scenes/*
+!/gamedir/scenes/occlusion/
+# Built gamelib dylibs (copied by run.sh).
+/gamedir/dlls/
+/.tools/
+# Python bytecode cache (prepare_bistro.py).
+__pycache__/
+# Written by the engine at run time.
+/gamedir/configs/*.cfg
+/gamedir/logs/
+/gamedir/screenshots/
+/gamedir/netcode.key
+/gamedir/crash_world_dump.txt

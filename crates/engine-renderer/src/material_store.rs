@@ -9,12 +9,13 @@ use std::collections::HashMap;
 
 use deerpunk_engine_common::material::{
     MaterialAsset, MaterialHandle, PropertyValueSer, RenderPass, ShaderId, ShaderMeta,
+    TextureFilter,
 };
 use deerpunk_engine_common::MeshTexture;
 
 use crate::material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 use crate::shader_registry::ShaderRegistry;
-use crate::texture_array::TextureRole;
+use crate::texture_array::{with_linear_filter, TextureRole, FILTER_LINEAR_BIT};
 
 /// Resolved property value — textures resolved to GPU slots, scalars inline.
 #[derive(Clone, Debug)]
@@ -141,67 +142,47 @@ impl MaterialStore {
         self.create_from_asset(path, &asset, shaders, tex_resolver)
     }
 
-    /// Create a material from an asset (no file). Dedup by path and content hash.
+    /// Create a material backed by a file. Dedup by path, then by content
+    /// hash: a file loaded twice is one material.
     pub fn create_from_asset(
         &mut self,
-        debug_path: &str,
+        path: &str,
         asset: &MaterialAsset,
         shaders: &mut ShaderRegistry,
         tex_resolver: &mut dyn TextureResolver,
     ) -> Result<MaterialHandle, String> {
-        if let Some(&h) = self.by_path.get(debug_path) {
+        if let Some(&h) = self.by_path.get(path) {
             return Ok(h);
         }
-        let asset = asset.clone();
-        let hash = material_asset_hash(&asset);
-        if let Some(&h) = self.by_hash.get(&hash) {
-            self.by_path.insert(debug_path.to_string(), h);
-            return Ok(h);
-        }
-        let shader_id =
-            resolve_shader_id(shaders, tex_resolver, &asset.shader, &asset.shader_defines)?;
-        let shader_def = shaders
-            .get(shader_id)
-            .ok_or_else(|| format!("shader not loaded: {}", asset.shader))?;
-        let shader_meta = shader_def.meta.clone();
-
-        // Resolve properties against shader schema.
-        let props = resolve_properties(&asset, &shader_meta, tex_resolver)?;
-
-        let handle = MaterialHandle(self.entries.len() as u32 + 1);
-        let mut entry = MaterialEntry::white();
-        entry.shader = shader_id;
-        entry.render_pass = shader_meta.pass.unwrap_or(RenderPass::MeshOpaque);
-        entry.props = props;
-        fill_draw_fields(&mut entry, &shader_meta);
-
-        self.entries.push(entry);
-        self.by_path.insert(debug_path.to_string(), handle);
-        self.by_hash.insert(hash, handle);
-
-        crate::upload_log::material_created(debug_path, handle.0);
-
+        let handle = self.create_by_content(asset, shaders, tex_resolver)?;
+        self.by_path.insert(path.to_string(), handle);
         Ok(handle)
     }
 
-    /// Same as [`Self::create_from_asset`] but owns the GPU texture URI cache on this store.
-    pub fn create_from_asset_with_gpu(
+    /// Create a material built at runtime (no file behind it). Keyed by
+    /// content alone: the same shader, defines and properties give the same
+    /// handle, and materials that differ in any property are distinct — even
+    /// with the same shader and the same number of properties.
+    pub fn create_runtime(
         &mut self,
-        debug_path: &str,
+        asset: &MaterialAsset,
+        shaders: &mut ShaderRegistry,
+        tex_resolver: &mut dyn TextureResolver,
+    ) -> Result<MaterialHandle, String> {
+        self.create_by_content(asset, shaders, tex_resolver)
+    }
+
+    /// [`Self::create_runtime`] with this store's GPU texture URI cache.
+    pub fn create_runtime_with_gpu(
+        &mut self,
         asset: &MaterialAsset,
         resources: &deerpunk_engine_common::resource::ResourceManager,
         renderer: &mut crate::renderer::Renderer,
         shaders: &mut ShaderRegistry,
     ) -> Result<MaterialHandle, String> {
-        let mut texture_cache = std::mem::take(&mut self.texture_by_uri);
-        let mut resolver = GpuTextureResolver {
-            resources,
-            renderer,
-            uploaded: &mut texture_cache,
-        };
-        let result = self.create_from_asset(debug_path, asset, shaders, &mut resolver);
-        self.texture_by_uri = texture_cache;
-        result
+        self.with_gpu_resolver(resources, renderer, |store, resolver| {
+            store.create_runtime(asset, shaders, resolver)
+        })
     }
 
     /// Load `.mat` JSON with persistent GPU texture dedup on this store.
@@ -218,7 +199,76 @@ impl MaterialStore {
         }
         let asset = MaterialAsset::from_json(source)
             .map_err(|e| format!("material parse '{path}': {e}"))?;
-        self.create_from_asset_with_gpu(path, &asset, resources, renderer, shaders)
+        self.create_from_file_with_gpu(path, &asset, resources, renderer, shaders)
+    }
+
+    /// [`Self::create_from_asset`] with this store's GPU texture URI cache.
+    pub fn create_from_file_with_gpu(
+        &mut self,
+        path: &str,
+        asset: &MaterialAsset,
+        resources: &deerpunk_engine_common::resource::ResourceManager,
+        renderer: &mut crate::renderer::Renderer,
+        shaders: &mut ShaderRegistry,
+    ) -> Result<MaterialHandle, String> {
+        self.with_gpu_resolver(resources, renderer, |store, resolver| {
+            store.create_from_asset(path, asset, shaders, resolver)
+        })
+    }
+
+    /// Run `f` with a [`GpuTextureResolver`] over this store's texture URI
+    /// cache, and keep what it uploaded.
+    fn with_gpu_resolver<R>(
+        &mut self,
+        resources: &deerpunk_engine_common::resource::ResourceManager,
+        renderer: &mut crate::renderer::Renderer,
+        f: impl FnOnce(&mut Self, &mut dyn TextureResolver) -> R,
+    ) -> R {
+        let mut texture_cache = std::mem::take(&mut self.texture_by_uri);
+        let mut resolver = GpuTextureResolver {
+            resources,
+            renderer,
+            uploaded: &mut texture_cache,
+        };
+        let result = f(self, &mut resolver);
+        self.texture_by_uri = texture_cache;
+        result
+    }
+
+    /// Content-hash dedup, then creation. No path bookkeeping.
+    fn create_by_content(
+        &mut self,
+        asset: &MaterialAsset,
+        shaders: &mut ShaderRegistry,
+        tex_resolver: &mut dyn TextureResolver,
+    ) -> Result<MaterialHandle, String> {
+        let hash = material_asset_hash(asset);
+        if let Some(&h) = self.by_hash.get(&hash) {
+            return Ok(h);
+        }
+        let shader_id =
+            resolve_shader_id(shaders, tex_resolver, &asset.shader, &asset.shader_defines)?;
+        let shader_def = shaders
+            .get(shader_id)
+            .ok_or_else(|| format!("shader not loaded: {}", asset.shader))?;
+        let shader_meta = shader_def.meta.clone();
+
+        // Resolve properties against shader schema.
+        let props = resolve_properties(asset, &shader_meta, tex_resolver)?;
+
+        let handle = MaterialHandle(self.entries.len() as u32 + 1);
+        let mut entry = MaterialEntry::white();
+        entry.shader = shader_id;
+        entry.render_pass = shader_meta.pass.unwrap_or(RenderPass::MeshOpaque);
+        entry.props = props;
+        fill_draw_fields(&mut entry, &shader_meta);
+
+        self.entries.push(entry);
+        self.by_hash.insert(hash, handle);
+
+        crate::upload_log::material_created(&asset.shader, handle.0);
+
+        Ok(handle)
     }
 
     /// Get a material entry by handle.
@@ -309,6 +359,18 @@ impl MaterialStore {
         let Some(entry) = self.entries.get_mut(handle.0 as usize - 1) else {
             return false;
         };
+        // A replacement keeps the material's filtering: the flag lives in the slot.
+        let current = match prop_name {
+            "_BaseMap" => entry.albedo,
+            "_NormalMap" => entry.normal,
+            "_ORMMap" => entry.orm,
+            _ => return false,
+        };
+        let slot = if current.0 & FILTER_LINEAR_BIT != 0 {
+            with_linear_filter(slot)
+        } else {
+            slot
+        };
         match prop_name {
             "_BaseMap" => entry.albedo = slot,
             "_NormalMap" => entry.normal = slot,
@@ -365,6 +427,14 @@ fn resolve_properties(
                     tex_resolver,
                 )
             });
+        let value = match value {
+            // The shader's `filter=linear` marks every texture slot of its
+            // materials; the shader include picks the sampler from the bit.
+            PropertyValue::Texture(slot) if meta.texture_filter == TextureFilter::Linear => {
+                PropertyValue::Texture(with_linear_filter(slot))
+            }
+            value => value,
+        };
         result.push(value);
     }
     Ok(result)
@@ -539,15 +609,48 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
             return Ok(slot);
         }
 
-        use deerpunk_engine_common::wad::RgbaImage;
-        let handle = self.resources.load::<RgbaImage>(uri);
-        let img = handle
-            .try_get()
-            .ok_or_else(|| format!("texture not loaded: '{uri}' (asset={:?})", handle.id()))?;
-        let slot = self
-            .renderer
-            .upload_texture_for(role, &img.pixels, img.width, img.height);
-        crate::upload_log::texture(&format!("`{uri}`"), img.width, img.height, img.pixels.len());
+        // Engine texture loaders serve one payload type: decoded RGBA8 or
+        // GPU-ready compressed blocks. Gamelib dynamic loaders (e.g. the
+        // voxel atlas) still box bare `RgbaImage` payloads, hence the
+        // legacy fallback load.
+        use deerpunk_engine_common::wad::{RgbaImage, TextureImage};
+        let handle = self.resources.load::<TextureImage>(uri);
+        let image = match handle.try_get() {
+            Some(image) => image,
+            None => match self.resources.load::<RgbaImage>(uri).try_get() {
+                Some(image) => TextureImage::Rgba(image),
+                None => {
+                    return Err(format!(
+                        "texture not loaded as TextureImage or RgbaImage: '{uri}' (asset={:?})",
+                        handle.id()
+                    ));
+                }
+            },
+        };
+        let slot = match &image {
+            TextureImage::Compressed(img) => {
+                let slot = self.renderer.upload_compressed_texture_for(role, img);
+                crate::upload_log::texture(
+                    &format!("`{uri}` {}", img.format.name()),
+                    img.width,
+                    img.height,
+                    img.payload_bytes(),
+                );
+                slot
+            }
+            TextureImage::Rgba(img) => {
+                let slot =
+                    self.renderer
+                        .upload_texture_for(role, &img.pixels, img.width, img.height);
+                crate::upload_log::texture(
+                    &format!("`{uri}`"),
+                    img.width,
+                    img.height,
+                    img.pixels.len(),
+                );
+                slot
+            }
+        };
         self.uploaded.insert((role, uri.to_string()), slot);
         Ok(slot)
     }
@@ -568,3 +671,125 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
 
 /// Back-compat alias.
 pub type UriTextureResolver<'a> = GpuTextureResolver<'a>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHADER: &str = r#"#@shader pass=mesh_opaque queue=1000
+
+#@prop _BaseColor color [1,1,1,1]
+@group(0) @binding(0) var<uniform> u_material: MaterialUniform;
+
+#@prop _BaseMap texture2d white
+@group(0) @binding(1) var base_map: texture_2d<f32>;
+
+@group(0) @binding(2) var samp: sampler;
+
+struct MaterialUniform {
+    base_color: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return u_material.base_color;
+}
+"#;
+
+    /// One slot per distinct texture URI; no GPU.
+    struct FakeResolver(HashMap<String, MeshTexture>);
+
+    impl TextureResolver for FakeResolver {
+        fn resolve(&mut self, path: &str, _role: TextureRole) -> Result<MeshTexture, String> {
+            let next = self.0.len() as u32 + 1;
+            Ok(*self.0.entry(path.to_owned()).or_insert(MeshTexture(next)))
+        }
+
+        fn load_shader_source(&mut self, path: &str) -> Result<String, String> {
+            // `linear.wgsl` is the same shader with `#@shader filter=linear`.
+            if path == "linear.wgsl" {
+                return Ok(SHADER.replacen("queue=1000", "queue=1000 filter=linear", 1));
+            }
+            Ok(SHADER.to_owned())
+        }
+
+        fn shader_content_root(&self) -> std::path::PathBuf {
+            std::path::PathBuf::new()
+        }
+    }
+
+    fn asset(albedo: &str) -> MaterialAsset {
+        MaterialAsset {
+            shader: "test.wgsl".to_owned(),
+            shader_defines: Vec::new(),
+            properties: vec![(
+                "_BaseMap".to_owned(),
+                PropertyValueSer::Texture(albedo.to_owned()),
+            )],
+        }
+    }
+
+    /// Runtime materials with the same shader and property count but
+    /// different values are distinct materials; identical content reuses one.
+    #[test]
+    fn runtime_materials_are_keyed_by_content() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        let a = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+        let b = store
+            .create_runtime(&asset("texgen://b"), &mut shaders, &mut resolver)
+            .unwrap();
+        let a_again = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+
+        assert_ne!(a, b, "different textures must not share a material");
+        assert_eq!(a, a_again, "identical content reuses the material");
+        assert_eq!(store.get(a).unwrap().albedo, MeshTexture(1));
+        assert_eq!(store.get(b).unwrap().albedo, MeshTexture(2));
+        assert_eq!(store.len(), 2);
+    }
+
+    /// `#@shader filter=linear` marks the texture slots of its materials, a
+    /// nearest shader leaves them plain, and `set_texture` keeps the mark.
+    #[test]
+    fn shader_filter_marks_texture_slots() {
+        use crate::texture_array::slot_layer;
+
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        let mut linear = asset("texgen://a");
+        linear.shader = "linear.wgsl".to_owned();
+        let linear = store
+            .create_runtime(&linear, &mut shaders, &mut resolver)
+            .unwrap();
+        let nearest = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+
+        let slot = store.get(linear).unwrap().albedo.0;
+        assert_ne!(slot & FILTER_LINEAR_BIT, 0, "linear shader marks its slots");
+        assert_eq!(slot_layer(slot), 1, "the layer stays readable");
+        assert_eq!(
+            store.get(nearest).unwrap().albedo.0 & FILTER_LINEAR_BIT,
+            0,
+            "nearest shader leaves the slot plain"
+        );
+
+        assert!(store.set_texture(linear, "_BaseMap", MeshTexture(7)));
+        let slot = store.get(linear).unwrap().albedo.0;
+        assert_ne!(slot & FILTER_LINEAR_BIT, 0, "set_texture keeps the mark");
+        assert_eq!(slot_layer(slot), 7);
+    }
+}

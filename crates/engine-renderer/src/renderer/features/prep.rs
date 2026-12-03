@@ -7,7 +7,7 @@ use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 use crate::frame::context::FrameCtx;
 use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
 use crate::render_profile::lap_ms;
-use crate::renderer::{Renderer, SceneUploadStats, FRAME_UNIFORM_RING};
+use crate::renderer::{Renderer, SceneUploadStats, FRAME_RING_SLOTS};
 
 macro_rules! render_scope {
     ($label:literal) => {
@@ -56,7 +56,7 @@ impl Renderer {
         self.scene.sync_gpu(&self.gpu.device, &self.gpu.queue);
         let generation = self.scene.generation();
         if self.mesh_globals_bgs_generation != generation {
-            for i in 0..FRAME_UNIFORM_RING {
+            for i in 0..FRAME_RING_SLOTS {
                 let meta = self.scene.meta_buffer();
                 let mesh_view = &self.mesh_view_bufs[i];
                 let bg = self
@@ -170,6 +170,9 @@ impl Renderer {
     }
 
     pub(crate) fn pass_upload_prep(&mut self, ctx: &mut FrameCtx<'_>) {
+        // Every camera starts its pass list here: the depth prepass of the
+        // previous camera must not leak into this one's mesh pass.
+        self.depth_prepass_ran = false;
         // SceneSync may have interned new terrain families during this frame's
         // extract: learn their textures before the mesh pass draws them.
         self.absorb_terrain_families();

@@ -1,6 +1,29 @@
 //! Wire protocol for `deerpunk-inspector` (JSON-RPC 2.0 over WebSocket).
 //!
 //! Component fields: JSON Schema + instance data via `component_register` (schema/dump as CBOR).
+//!
+//! # Control methods
+//!
+//! Besides the read-only collections, the host executes control requests on
+//! its main thread between frames and replies when the work is done (the
+//! `capabilities` of `inspector.initialize` list them):
+//!
+//! - `cmd.execute { line }` → `{ line, output: [string] }`: run one console
+//!   command line; `output` holds the log lines appended while it ran.
+//! - `frame.step { frames?: u32 = 1 (0..=600), capture?: bool = false,
+//!   ui?: bool = true, name?: string, inline?: bool = true,
+//!   max_width?: u32 = 0 }` → `{ frames, paused: true, capture }`: advance
+//!   `frames` frames at dt = 1/60, rendered offscreen — the swapchain is
+//!   neither acquired nor presented, so stepping works with the window
+//!   hidden, minimized or behind a locked screen. The loop stays paused
+//!   (no frames of its own) until `frame.resume`. `capture` is `null` or
+//!   `{ width, height, path, png? }` (`png`: base64, present when `inline`;
+//!   `max_width` downscales, 0 keeps the native size); with `ui` the frame
+//!   includes the menu and HUD, without it the scene alone.
+//! - `frame.resume { }` → `{ paused: false }`: back to the normal frame loop.
+//! - `log.tail { since?: u64 = 0, max_lines?: u32 = 128 (≤ 512) }` →
+//!   `{ lines: [string], mark }`: the newest log lines after `since`
+//!   (a previous `mark`); the engine log ring keeps the last 512 lines.
 
 pub mod jsonrpc;
 pub mod types;
@@ -62,6 +85,9 @@ pub fn initialize_result(
             "componentFields": true,
             "eventsStream": false,
             "deltas": true,
+            "cmd": true,
+            "frameControl": true,
+            "logTail": true,
         })),
     }
 }

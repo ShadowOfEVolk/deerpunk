@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,10 @@ use crate::fs::FileSystem;
 use deerpunk_engine_macro as methoddb;
 
 const CMD_MAX_BUFFER: usize = 256;
+
+/// Alias expansions allowed per executed line — recursion guard (`alias a "b"`,
+/// `alias b "a"` must log an error instead of hanging the console).
+const ALIAS_MAX_EXPANSIONS: u32 = 16;
 
 pub struct CommandExecutionContext<'a> {
     pub cmd: &'a CmdSystem,
@@ -96,21 +100,35 @@ fn invoke_dll_cmd(dll: &DllCmd, args: &[&str]) {
     (dll.callback)(argc, ptrs.as_ptr(), lens.as_ptr(), dll.user);
 }
 
+/// Console command queue: FIFO, capped at [`CMD_MAX_BUFFER`] lines. On
+/// overflow the oldest line is dropped (same policy as the previous ring
+/// buffer).
 pub struct CmdBuffer {
-    commands: [Option<String>; CMD_MAX_BUFFER],
-    write_pos: usize,
-    read_pos: usize,
-    count: usize,
+    commands: VecDeque<String>,
 }
 
 impl CmdBuffer {
     pub fn new() -> Self {
         Self {
-            commands: [(); CMD_MAX_BUFFER].map(|_| None),
-            write_pos: 0,
-            read_pos: 0,
-            count: 0,
+            commands: VecDeque::with_capacity(CMD_MAX_BUFFER),
         }
+    }
+
+    fn push_back(&mut self, line: String) {
+        if self.commands.len() >= CMD_MAX_BUFFER {
+            self.commands.pop_front();
+        }
+        self.commands.push_back(line);
+    }
+
+    /// Requeue at the front (the `wait` builtin putting the rest of its line
+    /// back ahead of the queued commands). Overflow drops the newest queued
+    /// line: the front must keep the statement the sequence resumes with.
+    fn push_front(&mut self, line: String) {
+        if self.commands.len() >= CMD_MAX_BUFFER {
+            self.commands.pop_back();
+        }
+        self.commands.push_front(line);
     }
 }
 
@@ -118,6 +136,13 @@ pub struct CmdSystem {
     initialized: bool,
     buffer: RefCell<CmdBuffer>,
     commands: HashMap<String, CommandEntry>,
+    /// Session-only console macros (`alias name "cmds"`), never archived.
+    aliases: RefCell<HashMap<String, String>>,
+    /// Game frames the buffer stays frozen (`wait` builtin); counts down in
+    /// [`CmdSystem::advance_frame`].
+    wait_frames_left: Cell<u32>,
+    /// Alias expansions left for the line being executed (recursion guard).
+    alias_expansions: Cell<u32>,
     cvar: *const CvarSystem,
     fs: *const FileSystem,
     /// Process argv (`+map foo` …), consumed once by `stuffcmds`.
@@ -148,6 +173,9 @@ impl CmdSystem {
             commands: HashMap::new(),
             cvar: std::ptr::null(),
             fs: std::ptr::null(),
+            aliases: RefCell::new(HashMap::new()),
+            wait_frames_left: Cell::new(0),
+            alias_expansions: Cell::new(0),
             cmdline: Vec::new(),
             stuffcmds_done: Cell::new(false),
             quit_requested: AtomicBool::new(false),
@@ -228,6 +256,7 @@ impl CmdSystem {
         self.register_toggle_command();
         self.register_toggle_smart_command();
         self.register_stuffcmds_command();
+        self.register_alias_commands();
         self.register(CommandRegistration::new("quit").execute(|ctx| ctx.cmd.request_quit()));
         #[cfg(any(feature = "client", feature = "full"))]
         self.register_s_play_command();
@@ -281,6 +310,70 @@ impl CmdSystem {
         self.register(CommandRegistration::new("stuffcmds").execute(|ctx| {
             ctx.cmd.exec_stuffcmds();
         }));
+    }
+
+    /// `alias`, `unalias`, `unaliasall` — session-only console macros.
+    fn register_alias_commands(&mut self) {
+        self.register(CommandRegistration::new("alias").execute(|ctx| {
+            ctx.cmd.alias_command(ctx.args);
+        }));
+        self.register(CommandRegistration::new("unalias").execute(|ctx| {
+            ctx.cmd.unalias_command(ctx.args);
+        }));
+        self.register(CommandRegistration::new("unaliasall").execute(|ctx| {
+            let removed = ctx.cmd.aliases.borrow().len();
+            ctx.cmd.aliases.borrow_mut().clear();
+            log::info!("[alias] removed all aliases ({removed})");
+        }));
+    }
+
+    /// `alias` lists all, `alias <name>` prints one, `alias <name> "<body>"`
+    /// defines one. Bodies are stored verbatim (quotes stripped by the
+    /// tokenizer) and expand inline when the name is called.
+    fn alias_command(&self, args: Vec<&str>) {
+        if args.is_empty() {
+            let aliases = self.aliases.borrow();
+            let mut names: Vec<&String> = aliases.keys().collect();
+            names.sort();
+            if names.is_empty() {
+                log::info!("[alias] no aliases");
+                return;
+            }
+            for name in names {
+                log::info!("[alias] {} \"{}\"", name, aliases[name.as_str()]);
+            }
+            return;
+        }
+        let name = args[0];
+        if args.len() == 1 {
+            match self.aliases.borrow().get(name) {
+                Some(body) => log::info!("[alias] \"{name}\" is \"{body}\""),
+                None => log::info!("[alias] \"{name}\" is unknown"),
+            }
+            return;
+        }
+        if self.commands.contains_key(name) {
+            log::error!("[alias] '{name}' is a console command — alias refused");
+            return;
+        }
+        let body = args[1..].join(" ");
+        self.aliases
+            .borrow_mut()
+            .insert(name.to_string(), body.clone());
+        log::info!("[alias] '{name}' = \"{body}\"");
+    }
+
+    /// `unalias <name>`.
+    fn unalias_command(&self, args: Vec<&str>) {
+        let Some(name) = args.first() else {
+            log::info!("Usage: unalias <name>");
+            return;
+        };
+        if self.aliases.borrow_mut().remove(*name).is_some() {
+            log::info!("[alias] removed \"{name}\"");
+        } else {
+            log::info!("[alias] \"{name}\" is unknown");
+        }
     }
 
     pub fn exec_stuffcmds(&self) {
@@ -467,48 +560,56 @@ impl CmdSystem {
     pub fn shutdown(&mut self) {
         self.initialized = false;
         self.buffer.replace(CmdBuffer::new());
+        // Aliases are session-only: never carried across sessions.
+        self.aliases.replace(HashMap::new());
+        self.wait_frames_left.set(0);
     }
 
-    pub fn frame(&mut self) {
+    /// One game frame of the console clock, once per `Host::frame`: counts
+    /// `wait` and the `after` hooks down. A frame stepped through the
+    /// inspector counts exactly like a rendered one; the idle iterations of a
+    /// paused loop do not count.
+    pub fn advance_frame(&mut self) {
         if !self.initialized {
             return;
         }
+        let left = self.wait_frames_left.get();
+        self.wait_frames_left.set(left.saturating_sub(1));
+        crate::hooks::global().advance_frame(self);
+    }
+
+    /// Service pass, every host loop iteration: fire the log hooks whose
+    /// lines arrived, then run what the command buffer holds — unless a
+    /// `wait` froze it. Idempotent per frame: running it twice changes
+    /// nothing.
+    pub fn tick(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        crate::hooks::global().tick(self);
         self.process_buffer();
     }
 
     pub fn process_buffer(&self) {
-        let commands_to_execute = {
-            let mut buffer = self.buffer.borrow_mut();
-            let mut commands = Vec::new();
-            let initial_count = buffer.count;
-            for _ in 0..initial_count {
-                let read_pos = buffer.read_pos;
-                if let Some(command_line) = buffer.commands[read_pos].take() {
-                    buffer.read_pos = (read_pos + 1) % CMD_MAX_BUFFER;
-                    buffer.count -= 1;
-                    commands.push(command_line);
-                } else {
-                    buffer.read_pos = (read_pos + 1) % CMD_MAX_BUFFER;
-                    buffer.count = buffer.count.saturating_sub(1);
-                }
+        // Execute exactly the lines queued when the call started; lines
+        // enqueued while they run wait for the next call (unchanged behavior).
+        let budget = self.buffer.borrow().commands.len();
+        for _ in 0..budget {
+            // A `wait` froze the buffer: everything behind it stays queued
+            // until `frame` ticks the countdown to zero.
+            if self.wait_frames_left.get() > 0 {
+                return;
             }
-            commands
-        };
-        for command in commands_to_execute {
+            let command = self.buffer.borrow_mut().commands.pop_front();
+            let Some(command) = command else {
+                break;
+            };
             self.execute_command(&command);
         }
     }
 
     pub fn add_command(&self, command: String) {
-        let mut buffer = self.buffer.borrow_mut();
-        let write_pos = buffer.write_pos;
-        if buffer.count >= CMD_MAX_BUFFER {
-            buffer.read_pos = (buffer.read_pos + 1) % CMD_MAX_BUFFER;
-            buffer.count -= 1;
-        }
-        buffer.commands[write_pos] = Some(command);
-        buffer.write_pos = (buffer.write_pos + 1) % CMD_MAX_BUFFER;
-        buffer.count += 1;
+        self.buffer.borrow_mut().push_back(command);
     }
 
     #[methoddb::bind(name = "register")]
@@ -531,18 +632,100 @@ impl CmdSystem {
 
     #[methoddb::bind(name = "execute")]
     pub fn execute_command(&self, command_line: &str) {
-        let tokens = self.tokenize(command_line);
-        if tokens.is_empty() {
+        let statements = split_command_line(command_line);
+        if statements.is_empty() {
             return;
         }
+        self.run_statements(statements);
+    }
+
+    /// Run `;`-separated statements in order. An alias call expands its body
+    /// inline into this sequence (so a `wait` inside the alias defers the
+    /// caller's rest too — GoldSrc semantics); `wait` requeues everything
+    /// still pending (rest of the line + buffered lines) and stops until
+    /// [`CmdSystem::advance_frame`] has ticked the requested number of game frames.
+    fn run_statements(&self, statements: Vec<String>) {
+        let mut queue: VecDeque<String> = statements.into_iter().collect();
+        self.alias_expansions.set(ALIAS_MAX_EXPANSIONS);
+        while let Some(statement) = queue.pop_front() {
+            let statement = statement.trim();
+            if statement.is_empty() {
+                continue;
+            }
+            let tokens = self.tokenize(statement);
+            let Some(command_name) = tokens.first().map(String::as_str) else {
+                continue;
+            };
+            // Registered commands win over aliases (aliases cannot shadow
+            // builtins or gamelib commands).
+            if !self.commands.contains_key(command_name) {
+                if let Some(body) = self.aliases.borrow().get(command_name).cloned() {
+                    let left = self.alias_expansions.get();
+                    if left == 0 {
+                        log::error!(
+                            "[alias] '{command_name}': expansion limit \
+                             {ALIAS_MAX_EXPANSIONS} reached — stopping the \
+                             sequence (recursion guard)"
+                        );
+                        return;
+                    }
+                    self.alias_expansions.set(left - 1);
+                    for stmt in split_command_line(&body).into_iter().rev() {
+                        queue.push_front(stmt);
+                    }
+                    continue;
+                }
+            }
+            // `wait` is a statement-level builtin (it needs the rest of the
+            // sequence, which command handlers cannot see). With nothing
+            // pending it is a plain no-op.
+            if command_name == "wait" && !self.commands.contains_key(command_name) {
+                if self.begin_wait(&tokens, &queue) {
+                    return;
+                }
+                continue;
+            }
+            self.execute_tokens(&tokens);
+        }
+    }
+
+    /// The `wait` statement: requeue the rest of the current line ahead of
+    /// the buffered commands and freeze the buffer for N game frames
+    /// ([`CmdSystem::advance_frame`] counts down). Returns `false` when there is
+    /// nothing pending (plain no-op) or N is 0.
+    fn begin_wait(&self, tokens: &[String], rest: &VecDeque<String>) -> bool {
+        let frames = tokens
+            .get(1)
+            .and_then(|f| f.parse::<u32>().ok())
+            .unwrap_or(1);
+        if frames == 0 {
+            return false;
+        }
+        let pending_behind = !rest.is_empty() || {
+            let buffer = self.buffer.borrow();
+            !buffer.commands.is_empty()
+        };
+        if !pending_behind {
+            return false;
+        }
+        {
+            let mut buffer = self.buffer.borrow_mut();
+            for stmt in rest.iter().rev() {
+                buffer.push_front(stmt.clone());
+            }
+        }
+        self.wait_frames_left.set(frames);
+        true
+    }
+
+    /// Dispatch one tokenized statement: registered command, else GoldSrc
+    /// `name value` cvar set, else cvar query / unknown.
+    fn execute_tokens(&self, tokens: &[String]) {
         let command_name = tokens[0].as_str();
         let args: Vec<&str> = tokens[1..].iter().map(|s| s.as_str()).collect();
 
         if let Some(entry) = self.commands.get(command_name) {
-            (entry.execute)(CommandExecutionContext {
-                cmd: self,
-                args: args.to_vec(),
-            });
+            (entry.execute)(CommandExecutionContext { cmd: self, args });
         } else if !args.is_empty() {
             // GoldSrc / Xash: `name value` sets silently (no echo).
             self.cvar().set_or_create(command_name, &args.join(" "));
@@ -631,6 +814,33 @@ impl Default for CmdSystem {
     }
 }
 
+/// Split a command line into `;`-separated statements. A `;` inside double
+/// quotes does not separate (quotes are kept verbatim for the tokenizer).
+/// Empty statements are dropped.
+fn split_command_line(line: &str) -> Vec<String> {
+    let mut statements = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for ch in line.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ';' if !in_quotes => {
+                statements.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    statements.push(current);
+    statements
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Strip matching surrounding quotes from a cfg value (`"0.0.0.0"` → `0.0.0.0`).
 fn strip_cfg_quotes(value: &str) -> &str {
     let v = value.trim();
@@ -697,9 +907,179 @@ impl deerpunk_engine_common::console_cmd::ConsoleCmdSink for CmdSystem {
 #[cfg(test)]
 mod tests {
     use super::collect_plus_commands;
+    use super::*;
+    use std::sync::{Arc, Mutex};
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Fresh command system with `frame()` enabled and live cvar/fs refs —
+    /// unknown statements fall through to the cvar path.
+    struct TestHost {
+        cmd: CmdSystem,
+        // `CmdSystem` holds raw pointers into these. `Box` keeps the
+        // referents at a stable address while the struct moves.
+        _cvar: Box<CvarSystem>,
+        _fs: Box<FileSystem>,
+    }
+
+    fn test_cmd() -> TestHost {
+        let cvar = Box::new(CvarSystem::new());
+        let fs = Box::new(FileSystem::new());
+        let mut cmd = CmdSystem::new();
+        cmd.initialized = true;
+        cmd.register_alias_commands();
+        cmd.set_refs(&cvar, &fs);
+        TestHost {
+            cmd,
+            _cvar: cvar,
+            _fs: fs,
+        }
+    }
+
+    impl std::ops::Deref for TestHost {
+        type Target = CmdSystem;
+
+        fn deref(&self) -> &CmdSystem {
+            &self.cmd
+        }
+    }
+
+    impl std::ops::DerefMut for TestHost {
+        fn deref_mut(&mut self) -> &mut CmdSystem {
+            &mut self.cmd
+        }
+    }
+
+    /// `mark <tag>` — records tags in order, for sequence assertions.
+    fn register_mark(cmd: &mut CmdSystem, log: &Arc<Mutex<Vec<String>>>) {
+        let log = Arc::clone(log);
+        cmd.register(CommandRegistration::new("mark").execute(move |ctx| {
+            log.lock().unwrap().push(ctx.args.join(" "));
+        }));
+    }
+
+    /// One game frame of the console: the frame clock, then the service pass.
+    fn run_frame(cmd: &mut CmdSystem) {
+        cmd.advance_frame();
+        cmd.tick();
+    }
+
+    #[test]
+    fn splits_statements_on_semicolons_outside_quotes() {
+        assert_eq!(split_command_line("a; b; c"), vec!["a", "b", "c"]);
+        assert_eq!(split_command_line("a;; ; b"), vec!["a", "b"]);
+        assert_eq!(
+            split_command_line("mark \"x; y\"; mark z"),
+            vec!["mark \"x; y\"", "mark z"]
+        );
+        assert!(split_command_line("  ;;  ").is_empty());
+        assert!(split_command_line("").is_empty());
+    }
+
+    #[test]
+    fn quoted_semicolon_stays_one_command() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("mark \"a;b\"; mark c");
+        assert_eq!(*log.lock().unwrap(), vec!["a;b", "c"]);
+    }
+
+    #[test]
+    fn wait_defers_rest_of_line_and_queued_commands() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.add_command("mark queued".to_string());
+        cmd.execute_command("mark first; wait 2; mark second");
+        assert_eq!(*log.lock().unwrap(), vec!["first"]);
+        // One game frame per call; the countdown starts with the first frame
+        // after `wait` ran.
+        run_frame(&mut cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["first"]);
+        run_frame(&mut cmd);
+        // Rest of the line first, then the command queued behind it.
+        assert_eq!(*log.lock().unwrap(), vec!["first", "second", "queued"]);
+    }
+
+    #[test]
+    fn wait_from_direct_execute_command_resumes_on_frame() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("mark a; wait; mark b");
+        assert_eq!(*log.lock().unwrap(), vec!["a"]);
+        run_frame(&mut cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn wait_without_pending_is_a_noop() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("wait");
+        cmd.execute_command("wait 5");
+        // Nothing was frozen: queued lines still run on the next process call.
+        cmd.add_command("mark x".to_string());
+        cmd.process_buffer();
+        assert_eq!(*log.lock().unwrap(), vec!["x"]);
+    }
+
+    #[test]
+    fn alias_body_shares_callers_wait_window() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("alias step \"mark s1; wait 1; mark s2\"");
+        cmd.execute_command("mark caller; step; mark after");
+        assert_eq!(*log.lock().unwrap(), vec!["caller", "s1"]);
+        run_frame(&mut cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["caller", "s1", "s2", "after"]);
+    }
+
+    #[test]
+    fn alias_recursion_is_guarded() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("alias loop1 \"mark z; loop1\"");
+        cmd.execute_command("loop1");
+        assert_eq!(log.lock().unwrap().len(), ALIAS_MAX_EXPANSIONS as usize);
+        // Mutual recursion terminates too, and the console stays usable.
+        cmd.execute_command("alias ping \"pong\"");
+        cmd.execute_command("alias pong \"ping\"");
+        cmd.execute_command("ping");
+        cmd.execute_command("mark done");
+        assert_eq!(*log.lock().unwrap().last().unwrap(), "done");
+    }
+
+    #[test]
+    fn alias_lifecycle_commands() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("alias intro \"mark hi; mark yo\"");
+        cmd.execute_command("alias");
+        cmd.execute_command("alias intro");
+        cmd.execute_command("intro");
+        assert_eq!(*log.lock().unwrap(), vec!["hi", "yo"]);
+        // After `unalias` the call no longer expands.
+        cmd.execute_command("unalias intro");
+        cmd.execute_command("intro");
+        assert_eq!(*log.lock().unwrap(), vec!["hi", "yo"]);
+    }
+
+    #[test]
+    fn alias_cannot_shadow_a_registered_command() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.execute_command("alias mark \"echo nope\"");
+        cmd.execute_command("mark ok");
+        assert_eq!(*log.lock().unwrap(), vec!["ok"]);
     }
 
     #[test]

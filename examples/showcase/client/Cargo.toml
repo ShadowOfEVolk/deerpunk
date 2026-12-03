@@ -1,0 +1,18 @@
+[package]
+name = "showcase-client"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "client_amd64"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+deerpunk-engine-ffi = { path = "../../../crates/engine-ffi" }
+deerpunk-engine-api = { path = "../../../crates/engine-api" }
+deerpunk-sdk-common = { path = "../../../crates/sdk-common" }
+deerpunk-engine-common = { path = "../../../crates/engine-common" }
+deerpunk-engine-gltf = { path = "../../../crates/engine-gltf" }
+log = "0.4"
+glam = "0.33"

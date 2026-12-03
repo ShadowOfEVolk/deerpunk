@@ -8,10 +8,12 @@
 //!    queues moved mirror rows through [`GpuScene::set_geo_cmd_index`].
 //! 2. `GpuScene::sync_gpu` uploads the dirty rows, so the GPU `scene_geo`
 //!    array carries the same `slot` / `cmd_index` the plan assigned.
-//! 3. [`GpuCull::encode`] fills one run (the opaque groups, then the
-//!    transparent ones) of the camera's [`CullArena`]: one dispatch over the
-//!    persistent geos writes every command of the run — the draw's arguments
-//!    for visible geos, zeros for culled ones.
+//! 3. [`GpuCull::encode`] fills one run of the camera's [`CullArena`]: one
+//!    dispatch over the persistent geos writes every command of the run —
+//!    the draw's arguments for visible geos, zeros for culled ones. The
+//!    primary camera's opaque run is dispatched twice: frustum-only first
+//!    (its commands feed the depth prepass, see `renderer::features::hiz`),
+//!    then re-culled with HiZ occlusion before the mesh pass.
 //! 4. The mesh pass draws each group with `multi_draw_indexed_indirect` at
 //!    `CommandGroup::byte_offset`; zero commands are skipped by the GPU.
 //!
@@ -25,6 +27,7 @@ use std::sync::mpsc;
 use bytemuck::{Pod, Zeroable};
 
 use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
+use crate::renderer::FRAME_RING_SLOTS;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -36,9 +39,6 @@ pub const CULL_WORKGROUP_SIZE: u32 = 64;
 
 /// Cameras the cull keeps arenas for; a camera beyond this shares slot `0`.
 pub const MAX_CAMERAS: usize = 4;
-/// Command arenas per camera: the mesh pass reads a previous frame's commands
-/// while the cull fills the current one.
-pub const RING_SLOTS: usize = 2;
 
 /// `0` = opaque stream, `1` = transparent (`SCENE_FLAG_TRANSPARENT`).
 pub const STREAM_OPAQUE: u32 = 0;
@@ -80,15 +80,29 @@ pub struct CullParams {
     /// at. Level-0 pyramid texels are depth pixels.
     pub viewport_w: f32,
     pub viewport_h: f32,
-    /// Pyramid level count; `0` disables the HiZ test and its state update
-    /// (non-primary cameras, or before the first pyramid exists).
+    /// Pyramid level count; `0` disables the HiZ test (frustum-only
+    /// dispatch: non-primary cameras, the provisional prepass feed, or
+    /// before the first pyramid exists).
     pub hiz_mips: u32,
-    pub _pad: [u32; 2],
+    /// `!= 0` with `hiz_mips == 0`: the provisional dispatch feeding the
+    /// depth prepass. Visible commands are written but not counted — the
+    /// occlusion re-check dispatches the run again and does the accounting.
+    pub recheck: u32,
+    /// Tail pad to the uniform alignment of 16.
+    pub _pad: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CullParams>() == 112);
 const _: () = assert!(std::mem::offset_of!(CullParams, viewport_w) == 92);
 const _: () = assert!(std::mem::offset_of!(CullParams, hiz_mips) == 100);
+const _: () = assert!(std::mem::offset_of!(CullParams, recheck) == 104);
+
+/// Params dynamic-offset slots of an arena's params buffer.
+pub const PARAM_SLOT_OPAQUE: usize = 0;
+pub const PARAM_SLOT_TRANSPARENT: usize = 1;
+/// The occlusion re-check dispatch of the primary camera's opaque run.
+pub const PARAM_SLOT_OPAQUE_RECHECK: usize = 2;
+pub const PARAM_SLOTS: usize = 3;
 
 /// One `(stream, shader, buffer, family)` batch of the plan: a contiguous
 /// command run in the arena the mesh pass draws with one
@@ -182,7 +196,12 @@ impl CommandGroups {
             }
             let slot = geo.gpu.slot;
             let stream = u32::from(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT != 0);
-            let key = (stream, geo.gpu.batch_key, geo.gpu.buffer_id, scene.entry(slot).family);
+            let key = (
+                stream,
+                geo.gpu.batch_key,
+                geo.gpu.buffer_id,
+                scene.entry(slot).family,
+            );
             let next = self.scratch.len() as u32;
             let group = *self.keys.entry(key).or_insert(next);
             if group == next {
@@ -294,11 +313,12 @@ pub struct CullArena {
     /// Base command index per stream run (one `u32` per group run).
     group_bases: wgpu::Buffer,
     /// `atomic<u32> x3` counters: candidates, visible, hiz-occluded. Zeroed
-    /// by every dispatch, so both streams of a frame accumulate in one value.
+    /// by every dispatch, so a frame's dispatches accumulate in one value.
     stats: wgpu::Buffer,
     /// `stats` readback staging (`map_async` after submit, polled next frame).
     staging: wgpu::Buffer,
-    /// Uniforms for both streams, addressed by dynamic offset.
+    /// Uniforms for the frame's dispatches (`PARAM_SLOT_*`), addressed by
+    /// dynamic offset.
     params: wgpu::Buffer,
     /// Alignment the params uniform buffer was carved up by.
     params_align: u32,
@@ -394,8 +414,8 @@ impl CullPipelines {
                     },
                     count: None,
                 },
-                // 5 HiZ occlusion pyramid: R32Float mip chain of the previous
-                // frame's depth (see `renderer::features::hiz`)
+                // 5 HiZ occlusion pyramid: R32Float max-depth mip chain of
+                // this frame's depth prepass (see `renderer::features::hiz`)
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -403,20 +423,6 @@ impl CullPipelines {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
-                    },
-                    count: None,
-                },
-                // 7 per-slot HiZ hysteresis state (`u32`, GPU-written only;
-                // see `GpuScene::hiz_state_buffer`)
-                wgpu::BindGroupLayoutEntry {
-                    binding: 7,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: Some(
-                            wgpu::BufferSize::new(4).expect("non-zero binding size"),
-                        ),
                     },
                     count: None,
                 },
@@ -481,7 +487,6 @@ impl CullPipelines {
         hiz_generation: u64,
         meta: &wgpu::Buffer,
         geo: &wgpu::Buffer,
-        hiz_state: &wgpu::Buffer,
         hiz_view: &wgpu::TextureView,
         arena: &CullArena,
     ) -> wgpu::BindGroup {
@@ -526,10 +531,6 @@ impl CullPipelines {
                     }),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: hiz_state.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
                     binding: 8,
                     resource: arena.positions.as_entire_binding(),
                 },
@@ -541,7 +542,8 @@ impl CullPipelines {
 }
 
 /// The HiZ pyramid binding for a cull dispatch (see
-/// `renderer::features::hiz`): the previous frame's pyramid.
+/// `renderer::features::hiz`): this frame's occluder pyramid, built from the
+/// depth prepass earlier in the same frame.
 pub struct CullHiz<'a> {
     /// Full-chain `R32Float` view; the shader loads explicit mips.
     pub view: &'a wgpu::TextureView,
@@ -567,9 +569,9 @@ pub struct GpuCull {
     last_stats: Option<(u32, u32, u32)>,
 }
 
-/// Flat arena slot: `camera * RING_SLOTS + frame_ring`.
+/// Flat arena slot: `camera * FRAME_RING_SLOTS + frame_ring`.
 pub const fn ring_index(camera: usize, ring: usize) -> usize {
-    camera * RING_SLOTS + ring
+    camera * FRAME_RING_SLOTS + ring
 }
 
 impl GpuCull {
@@ -580,7 +582,7 @@ impl GpuCull {
         // but the first write the first slot's buffers (empty draws, zeroed
         // stats readback). `ensure_arena` keeps handing out fresh ids.
         let mut arena_generation = 0u64;
-        let arenas = (0..MAX_CAMERAS * RING_SLOTS)
+        let arenas = (0..MAX_CAMERAS * FRAME_RING_SLOTS)
             .map(|_| {
                 arena_generation += 1;
                 CullArena {
@@ -609,7 +611,7 @@ impl GpuCull {
                     }),
                     params: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_params"),
-                        size: u64::from(params_align) * 2,
+                        size: u64::from(params_align) * PARAM_SLOTS as u64,
                         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }),
@@ -692,16 +694,20 @@ impl GpuCull {
         self.ensure_arena(ring_index, commands);
     }
 
-    /// Record the cull of one stream run: fill `group_bases` and `params` for
-    /// the run, zero the stats, dispatch once over the persistent geos. The
-    /// caller gives the run's groups (see [`CommandGroups::run`]) and a flat
-    /// slot ([`ring_index`]); `scene` must have had [`GpuScene::sync_gpu`].
-    /// `hiz` binds the previous frame's pyramid when the dispatch should run
-    /// the occlusion test (`params.hiz_mips != 0`); `None` binds the dummy
-    /// texture the test never reads.
+    /// Record the cull of one stream run: fill `group_bases` and `params`
+    /// at `param_slot` for the run, zero the stats, dispatch once over the
+    /// persistent geos. The caller gives the run's groups (see
+    /// [`CommandGroups::run`]) and a flat slot ([`ring_index`]); `scene`
+    /// must have had [`GpuScene::sync_gpu`]. `param_slot` selects the params
+    /// dynamic offset — dispatches of the same run that must not share a
+    /// params slot (the opaque run's provisional and re-check dispatches)
+    /// pass different slots. `hiz` binds this frame's pyramid when the
+    /// dispatch should run the occlusion test (`params.hiz_mips != 0`);
+    /// `None` binds the dummy texture the test never reads.
     ///
     /// No-op when the run or the scene is empty (`dispatch_workgroups(0)` is
     /// invalid).
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -711,11 +717,16 @@ impl GpuCull {
         scene: &mut GpuScene,
         ring_index: usize,
         hiz: Option<CullHiz<'_>>,
+        param_slot: usize,
     ) {
         assert!(stream <= STREAM_TRANSPARENT, "stream is 0 or 1");
         assert!(
-            ring_index < MAX_CAMERAS * RING_SLOTS,
-            "ring_index = camera * RING_SLOTS + frame ring"
+            ring_index < MAX_CAMERAS * FRAME_RING_SLOTS,
+            "ring_index = camera * FRAME_RING_SLOTS + frame ring"
+        );
+        assert!(
+            param_slot < PARAM_SLOTS,
+            "params buffer holds {PARAM_SLOTS} slots"
         );
         debug_assert_eq!(params.stream, stream);
         if groups.is_empty() || params.geo_count == 0 {
@@ -734,12 +745,14 @@ impl GpuCull {
         let arena = &mut arenas[ring_index];
 
         // Queue writes are ordered before the submitted encoder runs, so the
-        // dispatch reads exactly these values. Both streams write disjoint
-        // halves of the params / group_bases buffers and zero the same stats,
-        // so one frame's two dispatches accumulate into one counter triple.
+        // dispatch reads exactly these values. Dispatches of a frame write
+        // disjoint params slots, group_bases entries per stream run, and zero
+        // the same stats, so they accumulate into one counter triple. The
+        // opaque run's provisional and re-check dispatches both write the
+        // opaque group base — same value, idempotent.
         queue.write_buffer(
             &arena.params,
-            u64::from(stream) * u64::from(arena.params_align),
+            param_slot as u64 * u64::from(arena.params_align),
             bytemuck::bytes_of(params),
         );
         queue.write_buffer(
@@ -759,7 +772,6 @@ impl GpuCull {
             hiz_generation,
             scene.meta_buffer(),
             scene.geo_buffer(),
-            scene.hiz_state_buffer(),
             hiz_view,
             arena,
         );
@@ -769,7 +781,7 @@ impl GpuCull {
                 ..Default::default()
             });
             pass.set_pipeline(&pipelines.pipeline);
-            pass.set_bind_group(0, &bind_group, &[stream * arena.params_align]);
+            pass.set_bind_group(0, &bind_group, &[(param_slot as u32) * arena.params_align]);
             pass.dispatch_workgroups(params.geo_count.div_ceil(CULL_WORKGROUP_SIZE), 1, 1);
         }
         // Readback copy for the next poll. Skipped while a previous frame's
@@ -862,8 +874,8 @@ impl GpuCull {
     }
 
     /// `(candidates, visible, hiz-occluded)` of the most recent completed
-    /// stats readback. `occluded` counts the commands the hysteresis dropped
-    /// this frame (the first occluded frame still draws).
+    /// stats readback. `occluded` counts the commands the HiZ occlusion test
+    /// dropped this frame.
     pub fn last_stats(&self) -> Option<(u32, u32, u32)> {
         self.last_stats
     }
@@ -1108,7 +1120,9 @@ mod tests {
     /// possible. A family change re-keys the slot into another group.
     #[test]
     fn families_group_skinned_and_terrain_slots() {
-        use crate::gpu_scene::{FAMILY_SKINNED, FAMILY_STATIC, FAMILY_TERRAIN, SHADER_TERRAIN_SPLAT};
+        use crate::gpu_scene::{
+            FAMILY_SKINNED, FAMILY_STATIC, FAMILY_TERRAIN, SHADER_TERRAIN_SPLAT,
+        };
 
         let mut scene = GpuScene::new();
         // Two statics (family 0) and one skinned slot on the same shader and
@@ -1118,7 +1132,12 @@ mod tests {
         let b = scene.insert(record(7, 0, &one_bin())).unwrap();
         scene.resolve(b, handle(2, 100, 100));
         let mob = scene
-            .insert(family_record(7, crate::gpu_scene::SCENE_FLAG_SKINNED, FAMILY_SKINNED | 3, &one_bin()))
+            .insert(family_record(
+                7,
+                crate::gpu_scene::SCENE_FLAG_SKINNED,
+                FAMILY_SKINNED | 3,
+                &one_bin(),
+            ))
             .unwrap();
         scene.resolve(mob, handle(2, 200, 100));
         let other_palette = scene
@@ -1126,7 +1145,12 @@ mod tests {
             .unwrap();
         scene.resolve(other_palette, handle(2, 300, 100));
         let ground = scene
-            .insert(family_record(SHADER_TERRAIN_SPLAT, 0, FAMILY_TERRAIN | 1, &one_bin()))
+            .insert(family_record(
+                SHADER_TERRAIN_SPLAT,
+                0,
+                FAMILY_TERRAIN | 1,
+                &one_bin(),
+            ))
             .unwrap();
         scene.resolve(ground, handle(2, 400, 100));
 
@@ -1139,7 +1163,10 @@ mod tests {
         let groups = plan.groups();
         assert_eq!(groups.len(), 4);
         assert_eq!(
-            groups.iter().map(|g| (g.shader, g.family)).collect::<Vec<_>>(),
+            groups
+                .iter()
+                .map(|g| (g.shader, g.family))
+                .collect::<Vec<_>>(),
             &[
                 (7, FAMILY_STATIC),
                 (7, FAMILY_SKINNED | 3),
@@ -1147,7 +1174,10 @@ mod tests {
                 (SHADER_TERRAIN_SPLAT, FAMILY_TERRAIN | 1),
             ]
         );
-        assert_eq!(groups.iter().map(|g| g.cmd_count).collect::<Vec<_>>(), &[2, 1, 1, 1]);
+        assert_eq!(
+            groups.iter().map(|g| g.cmd_count).collect::<Vec<_>>(),
+            &[2, 1, 1, 1]
+        );
         // All groups here are in the opaque run (run base 0): a geo's command
         // index is its offset inside the run, in arena order.
         assert_eq!(plan.cmd_indices(), &[0, 1, 2, 3, 4]);
@@ -1177,10 +1207,10 @@ mod tests {
     fn flat_ring_index_separates_cameras_and_rings() {
         assert_eq!(ring_index(0, 0), 0);
         assert_eq!(ring_index(0, 1), 1);
-        assert_eq!(ring_index(1, 0), RING_SLOTS);
+        assert_eq!(ring_index(1, 0), FRAME_RING_SLOTS);
         assert_eq!(
-            ring_index(MAX_CAMERAS - 1, RING_SLOTS - 1),
-            MAX_CAMERAS * RING_SLOTS - 1
+            ring_index(MAX_CAMERAS - 1, FRAME_RING_SLOTS - 1),
+            MAX_CAMERAS * FRAME_RING_SLOTS - 1
         );
     }
 

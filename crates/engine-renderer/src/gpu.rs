@@ -12,6 +12,13 @@ const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::POLYGON_MODE_LINE
     .union(wgpu::Features::TEXTURE_BINDING_ARRAY)
     .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
 
+/// Block-compression families the texture arrays may upload, enabled when
+/// the adapter decodes them (Apple GPUs: both; desktop: at least BC).
+/// Compressed textures from machines without a family degrade to the white
+/// slot with a logged error instead of failing the device request.
+const COMPRESSION_FEATURES: wgpu::Features =
+    wgpu::Features::TEXTURE_COMPRESSION_BC.union(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+
 /// Adapter capability below the WebGPU baseline that the scene path needs:
 /// `INDIRECT_EXECUTION` carries multi-draw indirect and compute dispatch.
 const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_EXECUTION;
@@ -86,7 +93,8 @@ impl Gpu {
             );
         }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: REQUIRED_FEATURES,
+            required_features:
+                REQUIRED_FEATURES.union(COMPRESSION_FEATURES.intersection(adapter.features())),
             required_limits,
             ..Default::default()
         }))

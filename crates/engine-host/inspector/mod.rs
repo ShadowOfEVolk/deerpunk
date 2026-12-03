@@ -29,7 +29,7 @@ pub(crate) use server_share::ServerInspectShare;
 
 pub(crate) use ws::{WsConnection, WsIncoming};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::time::{Duration, Instant};
@@ -156,10 +156,50 @@ struct ActiveInspector {
     cliententities_delta: CollectionDelta,
 }
 
+/// Capture request attached to a `frame.step` job (`capture: true`).
+#[derive(Clone, Debug)]
+pub struct CaptureParams {
+    /// File stem for `screenshots/<name>.png` (sanitized; timestamp fallback).
+    pub name: Option<String>,
+    /// Copy after the UI passes (menu + HUD in the frame), not before them.
+    pub ui: bool,
+    /// Attach the PNG as base64 in the reply (`png` field).
+    pub inline: bool,
+    /// Downscale target width (aspect preserved); 0 keeps the native size.
+    pub max_width: u32,
+}
+
+/// A control request that needs the whole `Host` mutable. Parsed in
+/// [`Inspector::poll`], executed by the host loop between frames
+/// ([`crate::Host::run_inspector_jobs`]).
+#[derive(Clone, Debug)]
+pub struct InspectorJob {
+    /// WS client to reply to (silently dropped when it disconnected).
+    pub client: u64,
+    pub request_id: Value,
+    pub kind: InspectorJobKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum InspectorJobKind {
+    /// `cmd.execute { line }` — one console command line.
+    Cmd { line: String },
+    /// `frame.step { frames, capture }` — manual frames at dt = 1/60.
+    Step {
+        frames: u32,
+        capture: Option<CaptureParams>,
+    },
+    /// `frame.resume { }` — back to the normal frame loop.
+    Resume,
+}
+
 /// Owned by [`crate::Host`].
 pub struct Inspector {
     extra_collections: Vec<proto::CollectionDescriptor>,
     active: Option<ActiveInspector>,
+    /// Control jobs queued by read-only [`Inspector::poll`], drained by the
+    /// host loop between frames (they need the whole `Host` mutable).
+    jobs: VecDeque<InspectorJob>,
 }
 
 impl Inspector {
@@ -176,11 +216,52 @@ impl Inspector {
         Self {
             extra_collections,
             active: None,
+            jobs: VecDeque::new(),
         }
     }
 
     pub fn is_running(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Pop one queued control job (host loop). Drain to the end: a job may
+    /// queue more (a step's `frame()` polls the inspector).
+    pub fn take_job(&mut self) -> Option<InspectorJob> {
+        self.jobs.pop_front()
+    }
+
+    /// Reply `result` to a control job's client; silently dropped when it
+    /// disconnected.
+    pub fn reply(&mut self, job: &InspectorJob, result: Value) {
+        let Some(insp) = self.active.as_mut() else {
+            return;
+        };
+        let Some(client) = insp.clients.get_mut(&job.client) else {
+            return;
+        };
+        let _ = client.socket.send_text(&proto::ok(&job.request_id, result));
+    }
+
+    /// Reply a JSON-RPC error to a control job's client (e.g. `frame.step`
+    /// with no client engine); silently dropped when it disconnected.
+    pub fn reply_err(&mut self, job: &InspectorJob, code: i64, message: impl AsRef<str>) {
+        let Some(insp) = self.active.as_mut() else {
+            return;
+        };
+        let Some(client) = insp.clients.get_mut(&job.client) else {
+            return;
+        };
+        let _ = client
+            .socket
+            .send_text(&proto::err(&job.request_id, code, message));
+    }
+
+    /// Any WS client connected? Drives the host loop's auto-resume: a tool
+    /// that stepped and then vanished must not leave the game frozen.
+    pub fn has_clients(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|insp| !insp.clients.is_empty())
     }
 
     fn merged_collections(&self) -> Vec<proto::CollectionDescriptor> {
@@ -300,6 +381,8 @@ impl Inspector {
                             &insp.collections,
                             client,
                             &mut insp.cliententities_delta,
+                            id,
+                            &mut self.jobs,
                         ) {
                             Ok(msgs) => {
                                 for m in msgs {
@@ -596,6 +679,8 @@ fn handle_message(
     collections: &[proto::CollectionDescriptor],
     client: &mut ClientState,
     client_delta: &mut CollectionDelta,
+    client_id: u64,
+    jobs: &mut VecDeque<InspectorJob>,
 ) -> Result<Vec<String>, String> {
     if line.is_empty() {
         return Ok(Vec::new());
@@ -626,6 +711,55 @@ fn handle_message(
     let Some(id) = id else {
         return Ok(Vec::new());
     };
+
+    // Control methods carry no `<collection>.` prefix: they need the whole
+    // `Host` mutable, so (except `log.tail`, answered from the log ring)
+    // they are queued as jobs for the host loop between frames.
+    match method {
+        "cmd.execute" => {
+            return match parse_cmd_params(&params) {
+                Ok(line) => {
+                    jobs.push_back(InspectorJob {
+                        client: client_id,
+                        request_id: id,
+                        kind: InspectorJobKind::Cmd { line },
+                    });
+                    Ok(Vec::new())
+                }
+                Err(msg) => Ok(vec![proto::err(&id, proto::ERR_INVALID_PARAMS, msg)]),
+            };
+        }
+        "frame.step" => {
+            return match parse_step_params(&params) {
+                Ok((frames, capture)) => {
+                    jobs.push_back(InspectorJob {
+                        client: client_id,
+                        request_id: id,
+                        kind: InspectorJobKind::Step { frames, capture },
+                    });
+                    Ok(Vec::new())
+                }
+                Err(msg) => Ok(vec![proto::err(&id, proto::ERR_INVALID_PARAMS, msg)]),
+            };
+        }
+        "frame.resume" => {
+            jobs.push_back(InspectorJob {
+                client: client_id,
+                request_id: id,
+                kind: InspectorJobKind::Resume,
+            });
+            return Ok(Vec::new());
+        }
+        "log.tail" => {
+            return match parse_log_tail_params(&params) {
+                Ok((since, max_lines)) => {
+                    Ok(vec![proto::ok(&id, log_tail_value(since, max_lines))])
+                }
+                Err(msg) => Ok(vec![proto::err(&id, proto::ERR_INVALID_PARAMS, msg)]),
+            };
+        }
+        _ => {}
+    }
 
     let Some((col_id, action)) = method.rsplit_once('.') else {
         return Ok(vec![proto::err(
@@ -684,6 +818,106 @@ fn handle_message(
         proto::ERR_METHOD_NOT_FOUND,
         format!("unknown method: {method}"),
     )])
+}
+
+/// `cmd.execute { line }` — the console command line (string, required).
+fn parse_cmd_params(params: &Value) -> Result<String, String> {
+    match params.get("line") {
+        Some(Value::String(line)) => Ok(line.clone()),
+        Some(_) => Err("field 'line' must be a string".into()),
+        None => Err("missing field 'line'".into()),
+    }
+}
+
+/// `frame.step` params: `frames` (default 1, clamped to 0..=600) and, when
+/// `capture` is set, the capture request (`ui` default true, `inline`
+/// default true, `max_width` default 0 = native size).
+fn parse_step_params(params: &Value) -> Result<(u32, Option<CaptureParams>), String> {
+    let frames = match params.get("frames") {
+        None | Some(Value::Null) => 1,
+        Some(v) => match v.as_u64() {
+            Some(n) => n.clamp(0, MAX_STEP_FRAMES) as u32,
+            None => return Err("field 'frames' must be an integer".into()),
+        },
+    };
+    let capture = match params.get("capture") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("field 'capture' must be a boolean".into()),
+    };
+    if !capture {
+        return Ok((frames, None));
+    }
+    let name = match params.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return Err("field 'name' must be a string".into()),
+    };
+    let ui = match params.get("ui") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("field 'ui' must be a boolean".into()),
+    };
+    let inline = match params.get("inline") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => return Err("field 'inline' must be a boolean".into()),
+    };
+    let max_width = match params.get("max_width") {
+        None | Some(Value::Null) => 0,
+        Some(v) => match v.as_u64() {
+            Some(n) => n.min(u32::MAX as u64) as u32,
+            None => return Err("field 'max_width' must be an integer".into()),
+        },
+    };
+    Ok((
+        frames,
+        Some(CaptureParams {
+            name,
+            ui,
+            inline,
+            max_width,
+        }),
+    ))
+}
+
+/// Upper bound on one `frame.step` request (per the protocol contract).
+const MAX_STEP_FRAMES: u64 = 600;
+
+/// `log.tail` params: `since` mark (default 0) and `max_lines` (default 128,
+/// clamped to 512 — the log ring's capacity).
+fn parse_log_tail_params(params: &Value) -> Result<(u64, usize), String> {
+    let since = match params.get("since") {
+        None | Some(Value::Null) => 0,
+        Some(v) => v.as_u64().ok_or("field 'since' must be an integer")?,
+    };
+    let max_lines = match params.get("max_lines") {
+        None | Some(Value::Null) => 128,
+        Some(v) => match v.as_u64() {
+            Some(n) => n.min(MAX_TAIL_LINES as u64) as usize,
+            None => return Err("field 'max_lines' must be an integer".into()),
+        },
+    };
+    Ok((since, max_lines))
+}
+
+/// The log ring keeps the last 512 lines ([`deerpunk_engine_common::logger::LOG_RING_CAP`]).
+const MAX_TAIL_LINES: usize = 512;
+
+/// `log.tail` reply: the newest `max_lines` log lines pushed after `since`,
+/// plus the ring mark to hand back as `since` next time.
+fn log_tail_value(since: u64, max_lines: usize) -> Value {
+    let mut lines: VecDeque<String> = VecDeque::new();
+    let mark = deerpunk_engine_common::logger::lines_since(since, |raw| {
+        if max_lines == 0 {
+            return;
+        }
+        if lines.len() == max_lines {
+            lines.pop_front();
+        }
+        lines.push_back(String::from_utf8_lossy(raw).into_owned());
+    });
+    json!({ "lines": lines.into_iter().collect::<Vec<_>>(), "mark": mark })
 }
 
 fn fmod_events(ctx: &InspectorRpcCtx<'_>) -> Vec<FmodEventSnap> {
@@ -1048,5 +1282,110 @@ fn collection_get(col_id: &str, id: &Value, params: &Value, ctx: &InspectorRpcCt
             proto::ERR_METHOD_NOT_FOUND,
             format!("unknown collection: {col_id}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_execute_requires_a_string_line() {
+        assert_eq!(
+            parse_cmd_params(&json!({ "line": "r_speeds 3" })),
+            Ok("r_speeds 3".to_string())
+        );
+        assert_eq!(
+            parse_cmd_params(&json!({})).unwrap_err(),
+            "missing field 'line'"
+        );
+        let err = parse_cmd_params(&json!({ "line": 3 })).unwrap_err();
+        assert!(err.contains("'line'"), "error must name the field: {err}");
+    }
+
+    #[test]
+    fn step_defaults_to_one_frame_without_capture() {
+        let (frames, capture) = parse_step_params(&json!({})).unwrap();
+        assert_eq!(frames, 1);
+        assert!(capture.is_none());
+    }
+
+    #[test]
+    fn step_clamps_frames_and_names_wrong_types() {
+        let (frames, _) = parse_step_params(&json!({ "frames": 100_000 })).unwrap();
+        assert_eq!(frames, 600);
+        let (frames, _) = parse_step_params(&json!({ "frames": 0 })).unwrap();
+        assert_eq!(frames, 0);
+        let err = parse_step_params(&json!({ "frames": "three" })).unwrap_err();
+        assert!(err.contains("'frames'"), "error must name the field: {err}");
+        let err = parse_step_params(&json!({ "capture": "yes" })).unwrap_err();
+        assert!(
+            err.contains("'capture'"),
+            "error must name the field: {err}"
+        );
+    }
+
+    #[test]
+    fn step_capture_defaults_ui_and_inline_on() {
+        let (_, capture) = parse_step_params(&json!({ "capture": true })).unwrap();
+        let cap = capture.expect("capture requested");
+        assert!(cap.ui);
+        assert!(cap.inline);
+        assert_eq!(cap.max_width, 0);
+        assert_eq!(cap.name, None);
+
+        let (_, capture) = parse_step_params(&json!({
+            "capture": true,
+            "name": "shot",
+            "ui": false,
+            "inline": false,
+            "max_width": 640,
+        }))
+        .unwrap();
+        let cap = capture.expect("capture requested");
+        assert!(!cap.ui);
+        assert!(!cap.inline);
+        assert_eq!(cap.max_width, 640);
+        assert_eq!(cap.name.as_deref(), Some("shot"));
+    }
+
+    #[test]
+    fn log_tail_defaults_and_clamps() {
+        let (since, max_lines) = parse_log_tail_params(&json!({})).unwrap();
+        assert_eq!((since, max_lines), (0, 128));
+        let (since, _) = parse_log_tail_params(&json!({ "since": 42 })).unwrap();
+        assert_eq!(since, 42);
+        let (_, max_lines) = parse_log_tail_params(&json!({ "max_lines": 10_000 })).unwrap();
+        assert_eq!(max_lines, 512);
+        let err = parse_log_tail_params(&json!({ "since": -1 })).unwrap_err();
+        assert!(err.contains("'since'"), "error must name the field: {err}");
+        let err = parse_log_tail_params(&json!({ "max_lines": true })).unwrap_err();
+        assert!(
+            err.contains("'max_lines'"),
+            "error must name the field: {err}"
+        );
+    }
+
+    #[test]
+    fn log_tail_keeps_only_the_newest_lines() {
+        deerpunk_engine_common::logger::push_line_bytes(b"tail-old");
+        let mark = deerpunk_engine_common::logger::mark();
+        for i in 0..5 {
+            deerpunk_engine_common::logger::push_line_bytes(format!("tail-{i}").as_bytes());
+        }
+        let value = log_tail_value(mark, 3);
+        let lines = value.get("lines").and_then(Value::as_array).unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], json!("tail-2"));
+        assert_eq!(lines[2], json!("tail-4"));
+        assert_eq!(value.get("mark").and_then(Value::as_u64), Some(mark + 5));
+
+        // `max_lines: 0` means no lines, but the mark still advances.
+        let value = log_tail_value(mark, 0);
+        assert_eq!(
+            value.get("lines").and_then(Value::as_array).map(Vec::len),
+            Some(0)
+        );
+        assert_eq!(value.get("mark").and_then(Value::as_u64), Some(mark + 5));
     }
 }

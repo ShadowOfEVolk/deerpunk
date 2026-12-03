@@ -1,8 +1,9 @@
 //! Texture set: group 1 shared by every mesh draw of a pass (material SSBO +
-//! one texture array per size class), and uploads into those arrays.
+//! one texture array per size class, two samplers), and uploads into those
+//! arrays.
 //!
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
-//! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..4).
+//! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..5).
 
 use deerpunk_engine_common::MeshTexture;
 
@@ -15,6 +16,7 @@ const TEXTURE_SET_ALBEDO_BINDING: u32 = 1;
 const TEXTURE_SET_NORMAL_BINDING: u32 = 2;
 const TEXTURE_SET_ORM_BINDING: u32 = 3;
 const TEXTURE_SET_SAMPLER_BINDING: u32 = 4;
+const TEXTURE_SET_FILTERED_SAMPLER_BINDING: u32 = 5;
 
 impl Renderer {
     /// Upload an RGBA8 texture into the albedo arrays. Returns its slot;
@@ -54,6 +56,60 @@ impl Renderer {
                 // Bounded degradation: the draw stays valid with the default texture.
                 log::error!(
                     "[renderer] {role:?} texture {w}x{h} not uploaded: {err}; drawing with the default texture"
+                );
+                MeshTexture::WHITE
+            }
+        }
+    }
+
+    /// Upload a GPU block-compressed texture (pre-baked mip chain, no CPU
+    /// decode) into the array of one [`TextureRole`]. The colour space
+    /// follows the role: the albedo pool is sRGB, normal / ORM pools are
+    /// linear — the same ASTC/BC7 blocks serve either. Falls back to the
+    /// default slot like [`Self::upload_texture_for`] on a validation error
+    /// or an adapter without the compression family.
+    pub fn upload_compressed_texture_for(
+        &mut self,
+        role: TextureRole,
+        image: &deerpunk_engine_common::wad::CompressedImage,
+    ) -> MeshTexture {
+        let pool = &mut self.textures[role as usize];
+        match pool.upload_compressed(
+            &self.gpu.device,
+            &self.gpu.queue,
+            image.format,
+            image.width,
+            image.height,
+            &image.levels,
+        ) {
+            Ok(slot) => {
+                self.asset_meta.insert(
+                    slot.0 as u64,
+                    AssetEntry {
+                        id: slot.0 as u64,
+                        kind: AssetKind::Texture2d,
+                        name: format!(
+                            "{role:?} {} texture slot {:#x}",
+                            image.format.name(),
+                            slot.0
+                        ),
+                        size: image.payload_bytes() as u64,
+                        width: Some(image.width),
+                        height: Some(image.height),
+                        layers: Some(1),
+                        verts: None,
+                        indices: None,
+                    },
+                );
+                slot
+            }
+            Err(err) => {
+                // Bounded degradation: the draw stays valid with the default texture.
+                log::error!(
+                    "[renderer] {role:?} {} texture {}x{} not uploaded: {err}; drawing with the default texture",
+                    image.format.name(),
+                    image.width,
+                    image.height
                 );
                 MeshTexture::WHITE
             }
@@ -127,6 +183,10 @@ impl Renderer {
             wgpu::BindGroupEntry {
                 binding: TEXTURE_SET_SAMPLER_BINDING,
                 resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: TEXTURE_SET_FILTERED_SAMPLER_BINDING,
+                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
             },
         ];
         self.texture_set_bg = Some(

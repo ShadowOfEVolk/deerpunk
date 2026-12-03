@@ -25,6 +25,8 @@ struct LogRing {
     head: usize,
     /// Occupied slots (≤ LOG_RING_CAP).
     count: usize,
+    /// Lines ever pushed: line `n` lives in slot `n % LOG_RING_CAP`.
+    total: u64,
 }
 
 impl LogRing {
@@ -34,6 +36,7 @@ impl LogRing {
             lens: [0u16; LOG_RING_CAP],
             head: 0,
             count: 0,
+            total: 0,
         }
     }
 
@@ -46,6 +49,7 @@ impl LogRing {
         }
         self.lens[slot] = n as u16;
         self.head = (self.head + 1) % LOG_RING_CAP;
+        self.total += 1;
         if self.count < LOG_RING_CAP {
             self.count += 1;
         }
@@ -85,6 +89,26 @@ pub fn push_line_bytes(bytes: &[u8]) {
             .unwrap_or(0);
         ring.push(&bytes[..end]);
     }
+}
+
+/// Number of lines pushed so far — the mark to hand to [`lines_since`].
+pub fn mark() -> u64 {
+    LOG_RING.lock().map(|ring| ring.total).unwrap_or(0)
+}
+
+/// Call `f` with every line pushed after `mark`, oldest first; lines the
+/// ring overwrote since are skipped. Returns the current mark. Callback must
+/// not log.
+pub fn lines_since(mark: u64, mut f: impl FnMut(&[u8])) -> u64 {
+    let Ok(ring) = LOG_RING.lock() else {
+        return mark;
+    };
+    let first_stored = ring.total.saturating_sub(ring.count as u64);
+    for line in mark.max(first_stored)..ring.total {
+        let idx = (line % LOG_RING_CAP as u64) as usize;
+        f(&ring.lines[idx][..ring.lens[idx] as usize]);
+    }
+    ring.total
 }
 
 struct Logger {
@@ -386,4 +410,29 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     (y as i32, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mark returns exactly the lines pushed after it, and nothing once
+    /// the ring overwrote them.
+    #[test]
+    fn lines_since_returns_only_new_lines() {
+        let before = mark();
+        push_line_bytes(b"older\n");
+        let mark = mark();
+        assert!(mark > before);
+        push_line_bytes(b"first");
+        push_line_bytes(b"second\n");
+
+        let mut seen = Vec::new();
+        let end = lines_since(mark, |line| {
+            seen.push(String::from_utf8_lossy(line).into_owned())
+        });
+        assert_eq!(seen, ["first", "second"]);
+        assert_eq!(end, mark + 2);
+        assert_eq!(lines_since(end, |_| panic!("nothing new")), end);
+    }
 }

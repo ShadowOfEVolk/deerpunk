@@ -18,6 +18,7 @@ mod demo_console;
 mod engine_methoddb;
 pub mod fs;
 pub mod gameinfo;
+mod hooks;
 pub mod inspector;
 mod mesh_components;
 mod mesh_upload;
@@ -30,6 +31,8 @@ mod physics_trace;
 pub mod schedule;
 #[cfg(any(feature = "client", feature = "full"))]
 mod screenshot;
+#[cfg(any(feature = "client", feature = "full"))]
+pub mod script;
 mod server_ctx;
 mod server_thread;
 mod spawn_prefab;
@@ -78,6 +81,7 @@ pub mod lan {
 pub mod user_messages;
 pub use deerpunk_engine_common::network::{HostCommand, NetLoopback};
 pub use deerpunk_engine_ffi::ResolverFn;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -180,6 +184,26 @@ pub struct Host {
     server_enabled_flag: Arc<std::sync::atomic::AtomicBool>,
     /// Server-world inspector snapshots (published by the sim thread).
     server_inspector_share: Arc<inspector::ServerInspectShare>,
+    /// `--headless` (`DEERPUNK_HEADLESS=1`): hidden window; frames render only
+    /// through the inspector's `frame.step`, and paused state survives a
+    /// vanished tool (no auto-resume).
+    headless: bool,
+    /// Set by `frame.step`, cleared by `frame.resume`: the loop renders only
+    /// inspector-stepped frames.
+    frames_paused: bool,
+    /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — the
+    /// moment script statements may start (client gamelib + configs are up).
+    game_configs_executed: bool,
+    /// Armed script mode (`--script` / `--script-file`); cleared when the
+    /// script finishes. Frames keep running and the script advances at frame
+    /// boundaries (`script::script_step`), ending the loop when done.
+    #[cfg(any(feature = "client", feature = "full"))]
+    script: Option<script::ScriptRunner>,
+    /// Terminal outcome of the armed script (`Ok` = all statements ran;
+    /// `Err` carries the printed `script: FAILED …` line). The process exit
+    /// code derives from it after the loop ends.
+    #[cfg(any(feature = "client", feature = "full"))]
+    script_result: Option<Result<(), String>>,
 }
 
 #[cfg(any(feature = "client", feature = "full"))]
@@ -250,6 +274,9 @@ impl Host {
         deerpunk_engine_renderer::profile_ensure_started();
         #[cfg(any(feature = "client", feature = "full"))]
         let client_engine = Some(ClientEngine::new(&resources));
+        // Set by the `--headless` CLI flag (see `main.rs`): hidden window,
+        // frames only via the inspector's `frame.step`.
+        let headless = std::env::var_os("DEERPUNK_HEADLESS").is_some();
         let loopback = Arc::new(NetLoopback::new());
         Self {
             #[cfg(any(feature = "client", feature = "full"))]
@@ -270,6 +297,13 @@ impl Host {
             next_client_sound_id: 1,
             server_enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
+            headless,
+            frames_paused: headless,
+            game_configs_executed: false,
+            #[cfg(any(feature = "client", feature = "full"))]
+            script: None,
+            #[cfg(any(feature = "client", feature = "full"))]
+            script_result: None,
         }
     }
 
@@ -296,8 +330,27 @@ impl Host {
     /// Main-thread half of the server gamelib startup: exec `{gamename}.rc`
     /// and start the inspector WS (after `server_init` registered cvars/ums).
     pub(crate) fn finish_server_dll_startup(&mut self) {
+        self.game_configs_executed = true;
         self.exec_game_rc();
         self.start_inspector();
+    }
+
+    /// Arm script mode: `statements` run at frame boundaries once
+    /// `gamedir.rc` has executed; when the script finishes (or fails), the
+    /// frame loop stops and the process exits (see `take_script_result`).
+    /// `shot` paths are resolved relative to `shot_base` (the launch cwd).
+    #[cfg(any(feature = "client", feature = "full"))]
+    pub fn start_script(&mut self, statements: Vec<script::Statement>, shot_base: &Path) {
+        log::info!("[script] armed: {} statement(s)", statements.len());
+        self.script = Some(script::ScriptRunner::new(statements, shot_base));
+    }
+
+    /// Terminal outcome of the armed script; `None` without script mode (or
+    /// if the engine is still running). `Some(Err)` carries the printed
+    /// failure line — a non-zero process exit code.
+    #[cfg(any(feature = "client", feature = "full"))]
+    pub fn take_script_result(&mut self) -> Option<Result<(), String>> {
+        self.script_result.take()
     }
 
     /// Listen host: queue a world load on the sim thread (thread defers it
@@ -370,6 +423,7 @@ impl Host {
         self.cvar.ensure_initialized();
         self.cmd.initialize();
         binds::Binds::register_commands(&mut self.cmd);
+        hooks::register_commands(&mut self.cmd);
         move_state::register_commands(&mut self.cmd);
         net_console::register_commands(&mut self.cmd);
         crate::particles_net::register_commands(&mut self.cmd);
@@ -742,7 +796,7 @@ impl Host {
             log::info!("[ui] cmd: {line}");
             self.cmd.add_command(line);
         }
-        self.cmd.frame();
+        self.cmd.tick();
     }
 
     #[cfg(not(any(feature = "client", feature = "full")))]
@@ -790,12 +844,15 @@ impl Host {
     }
 
     pub fn frame(&mut self, delta_time: f32) {
+        // The console's frame clock, exactly once per game frame. stdin and
+        // UI commands are serviced at the top of the loop, every iteration
+        // (paused or not); draining them here as well ran that pass twice a
+        // frame.
+        self.cmd.advance_frame();
         {
             let _g = system_profiler::scope("frame.logic");
             let _g = system_profiler::scope("host.cmd");
             self.rebind_cmd_refs();
-            stdin_cmd::drain(&self.cmd);
-            self.drain_ui_commands();
             self.drain_server_to_host();
             self.time_secs += delta_time.max(0.0);
             #[cfg(any(feature = "client", feature = "full"))]
@@ -1123,7 +1180,7 @@ impl Host {
             ));
             let zero_cmds = p.scene_candidates.saturating_sub(p.scene_visible);
             lines.push(format!(
-                "scene total→visible {}/{} (zero cmds {zero_cmds}) hiz-occluded {} (GPU cull, 1 frame lag)",
+                "scene total→visible {}/{} (zero cmds {zero_cmds}) hiz-occluded {} (same-frame GPU cull; counters 1 frame behind)",
                 p.scene_visible, p.scene_candidates, p.scene_occluded
             ));
             lines.push(format!(
@@ -1158,14 +1215,15 @@ impl Host {
             let (layers, classes) = renderer.texture_array_stats();
             lines.push(format!("tex arrays: {layers} layers/{classes} classes"));
             for bin in &m.shader_bins {
-                let path = if bin.shader_id == deerpunk_engine_renderer::gpu_scene::SHADER_TERRAIN_SPLAT {
-                    "internal://terrain_splat".to_string()
-                } else {
-                    registry
-                        .path_for_id(bin.shader_id)
-                        .unwrap_or("?")
-                        .to_string()
-                };
+                let path =
+                    if bin.shader_id == deerpunk_engine_renderer::gpu_scene::SHADER_TERRAIN_SPLAT {
+                        "internal://terrain_splat".to_string()
+                    } else {
+                        registry
+                            .path_for_id(bin.shader_id)
+                            .unwrap_or("?")
+                            .to_string()
+                    };
                 lines.push(format!(
                     "  id={} draws={} tris~{}  {}",
                     bin.shader_id, bin.draws, bin.tris, path
@@ -1477,11 +1535,29 @@ impl Host {
 
         self.client_engine.as_mut().unwrap().init_extractor();
 
+        // Script mode (`--script` / `--script-file`): the loop runs unpaused
+        // with manual stepping — frames render offscreen (no swapchain
+        // acquire/present, works with the hidden window) while the script
+        // advances at frame boundaries and stops the loop when it finishes.
+        if self.script.is_some() {
+            self.frames_paused = false;
+            if let Some(client) = self.client_engine.as_mut() {
+                client.renderer_mut().set_manual_stepping(true);
+            }
+        }
+
         let mut last_time = std::time::Instant::now();
         loop {
             system_profiler::begin_frame();
             let now = std::time::Instant::now();
-            let dt = now.duration_since(last_time).as_secs_f32();
+            // Script frames tick at the fixed stepped dt (same contract as
+            // inspector `frame.step`): a slow encode must not fast-forward
+            // the sim.
+            let dt = if self.script.is_some() {
+                1.0 / 60.0
+            } else {
+                now.duration_since(last_time).as_secs_f32()
+            };
             last_time = now;
 
             {
@@ -1520,14 +1596,48 @@ impl Host {
                 }
             }
 
+            // Control requests (`cmd.execute` / `frame.step` / `frame.resume`)
+            // need the whole `Host` mutable — executed between frames here.
+            self.run_inspector_jobs();
+
+            // Script mode advances at this same frame boundary; a finished
+            // script (done or failed) stops the loop and exits the process.
+            if script::script_step(self) {
+                system_profiler::end_frame();
+                break;
+            }
+
+            if self.frames_paused {
+                // Paused iterations do not run `frame()`: keep what it does
+                // between frames going — sim-thread messages (the DLL-started
+                // handshake that starts the inspector, console proxies) and
+                // the inspector poll for replies and snapshots.
+                if !self.headless && !self.inspector.has_clients() {
+                    // The tool that stepped has vanished — do not leave the
+                    // game frozen (`--headless` stays paused on purpose).
+                    self.resume_frames();
+                } else {
+                    self.rebind_cmd_refs();
+                    self.drain_server_to_host();
+                    self.poll_server_inspector();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    system_profiler::end_frame();
+                    continue;
+                }
+            }
+
             let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
             if let Some(client) = self.client_engine.as_mut() {
                 client.set_render_pipeline(render_pipeline);
             }
-            let skip_gpu = self
-                .client_engine
-                .as_ref()
-                .is_some_and(|client| client.should_skip_gpu());
+            // Script frames render offscreen like inspector-stepped frames —
+            // the hidden window must not skip GPU there (screenshots ride on
+            // the captures).
+            let skip_gpu = self.script.is_none()
+                && self
+                    .client_engine
+                    .as_ref()
+                    .is_some_and(|client| client.should_skip_gpu());
             if skip_gpu {
                 let _g = system_profiler::scope("frame.occluded");
                 if let Some(client) = self.client_engine.as_mut() {
@@ -1543,165 +1653,395 @@ impl Host {
                 continue;
             }
 
-            // Wait for the pipelined submit only after the game frame: while
-            // console/net/sim run, the submit thread performs queue.submit
-            // instead of the main thread blocking on it at the top of the
-            // loop. Everything below (render cvars, extract, encode) needs
-            // the previous frame submitted and presented first.
-            if render_pipeline >= 1 {
-                {
-                    let _g = system_profiler::scope("frame.render_wait");
-                    if let Some(client) = self.client_engine.as_mut() {
-                        client.pipelined_submit_wait();
-                    }
-                }
-                if let Some(client) = self.client_engine.as_mut() {
-                    let _g = system_profiler::scope("frame.render_profile");
-                    let profile = client.renderer().frame_profile();
-                    deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
-                    system_profiler::ingest_render_profile(profile);
-                }
-            }
-
-            {
-                let _g = system_profiler::scope("frame.render_setup");
-                let client = self.client_engine.as_mut().unwrap();
-                deerpunk_engine_client::render_sync::apply_renderer_cvars(&self.cvar, client);
-                client.advance_time(dt);
-            }
-            {
-                let _g = system_profiler::scope("host.sound_origins");
-                self.sync_server_sound_origins();
-            }
-            {
-                let _g = system_profiler::scope("client.pre_render");
-                if let Some(ref dll) = self.client_engine.as_mut().unwrap().dll {
-                    unsafe {
-                        dll.pre_render(dt);
-                    }
-                }
-            }
-            if self.cvar.get_usize_or("cl_predict", 1) != 0 {
-                let smooth = self.cvar.get_f32_or("cl_smoothtime", 0.12);
-                let nosmooth = self.cvar.get_usize_or("cl_nosmooth", 0) != 0;
-                let view_smooth = self.cvar.get_f32_or("cl_viewsmooth", 18.0);
-                {
-                    let _g = system_profiler::scope("client.local_sim");
-                    if let Some(client) = self.client_engine.as_mut() {
-                        client
-                            .local_sim
-                            .tick_display(dt, smooth, nosmooth, view_smooth);
-                    }
-                }
-                if let Some(ent) = self.local_client_entity() {
-                    let _g = system_profiler::scope("client.stamp_simorg");
-                    self.client_engine
-                        .as_mut()
-                        .unwrap()
-                        .stamp_simorg_on_entity(ent);
-                }
-                // Jank diagnosis: simorg feet vs camera-display position
-                // (matches ohmyblock's `[mvdbg]` line; toggle `cl_move_debug 1`).
-                if self.cvar.get_usize_or("cl_move_debug", 0) != 0 {
-                    if let Some(client) = self.client_engine.as_ref() {
-                        let sim = &client.local_sim;
-                        println!(
-                            "[mvdbg-cam] dt {dt:.4} feet {:.3} {:.3} {:.3} display {:.3} {:.3} {:.3}",
-                            sim.feet.x,
-                            sim.feet.y,
-                            sim.feet.z,
-                            sim.display.x,
-                            sim.display.y,
-                            sim.display.z,
-                        );
-                    }
-                }
-            }
-
-            let view_ent = self.client_engine.as_mut().unwrap().rep.view_entity();
-            let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
-            let scene = {
-                let _g = system_profiler::scope("frame.extract");
-                let extract_start = std::time::Instant::now();
-                let client = self.client_engine.as_mut().unwrap();
-                let registry = &mut self.mesh_registry;
-                let scene =
-                    client.extract_scene_view(registry, &self.resources, view_ent, draw_world);
-                let extract_ms = extract_start.elapsed().as_secs_f32() * 1000.0;
-                self.client_engine
-                    .as_mut()
-                    .unwrap()
-                    .renderer_mut()
-                    .note_extract_ms(extract_ms);
-                scene
-            };
-            if let Some(client) = self.client_engine.as_mut() {
-                let _g = system_profiler::scope("frame.prepare");
-                client.world.run_stage("renderer.prepare", dt);
-            }
-
-            {
-                let _g = system_profiler::scope("frame.debug_draw");
-                if let Some(client) = self.client_engine.as_ref() {
-                    let null_phys = deerpunk_engine_common::physics::NullPhysics;
-                    let mut draw = deerpunk_engine_client::render_sync::build_debug_draw(
-                        &self.cvar,
-                        &client.world,
-                        &client.world,
-                        &null_phys,
-                        &self.mesh_registry,
-                    );
-                    if let Some(client) = self.client_engine.as_mut() {
-                        draw.primitives.extend(client.take_game_debug().primitives);
-                        *client.debug_draw() = draw;
-                    }
-                }
-            }
-
-            let host_ptr = self as *mut Self as *mut std::ffi::c_void;
-            let rendered = {
-                let _g = system_profiler::scope("frame.render");
-                let ui_fps = self.cvar.get_f32_or("r_ui_fps", 30.0) as i32;
-                self.client_engine.as_mut().unwrap().set_ui_fps(ui_fps);
-                self.client_engine.as_mut().unwrap().tick_inner(
-                    Some(&scene),
-                    Some(host_frame_ui_trampoline),
-                    host_ptr,
-                    dt,
-                    false,
-                )
-            };
-            if render_pipeline == 0 {
-                if let Some(client) = self.client_engine.as_ref() {
-                    let _g = system_profiler::scope("frame.render_profile");
-                    let profile = client.renderer().frame_profile();
-                    deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
-                    system_profiler::ingest_render_profile(profile);
-                }
-            }
-            // One-shot `screenshot` capture: take + write when the readback lands.
-            #[cfg(any(feature = "client", feature = "full"))]
-            if let Some(client) = self.client_engine.as_mut() {
-                crate::screenshot::frame_tick(client.renderer_mut(), &self.fs);
-            }
-            {
-                let _g = system_profiler::scope("host.input_reset");
-                self.client_engine
-                    .as_mut()
-                    .unwrap()
-                    .input
-                    .reset_mouse_delta();
-            }
-            system_profiler::end_frame();
+            let rendered = self.render_frame(dt, render_pipeline);
 
             if !rendered || self.cmd.quit_requested() {
                 break;
             }
         }
 
+        // A script still armed when the loop ends: the engine stopped first
+        // (window closed or render stopped). An explicit `quit` stays a
+        // success; anything else fails the script.
+        if self.script_result.is_none() && self.script.take().is_some() {
+            self.script_result = Some(if self.cmd.quit_requested() {
+                Ok(())
+            } else {
+                Err("script: FAILED — engine stopped before the script finished".to_string())
+            });
+        }
+
         self.shutdown();
         #[cfg(feature = "tracy")]
         deerpunk_engine_renderer::tracy_shutdown();
+    }
+
+    /// Render half of one loop iteration, from the pipelined-submit wait down
+    /// to `system_profiler::end_frame` (the game frame itself ran in
+    /// [`Self::frame`]). Returns whether the frame rendered (`tick_inner`
+    /// reports the window going away).
+    ///
+    /// Manual stepping ([`Self::run_step_job`]) calls this directly: with
+    /// `set_manual_stepping` the renderer never acquires or presents the
+    /// swapchain, so the same path renders offscreen.
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn render_frame(&mut self, dt: f32, render_pipeline: usize) -> bool {
+        // Wait for the pipelined submit only after the game frame: while
+        // console/net/sim run, the submit thread performs queue.submit
+        // instead of the main thread blocking on it at the top of the
+        // loop. Everything below (render cvars, extract, encode) needs
+        // the previous frame submitted and presented first.
+        if render_pipeline >= 1 {
+            {
+                let _g = system_profiler::scope("frame.render_wait");
+                if let Some(client) = self.client_engine.as_mut() {
+                    client.pipelined_submit_wait();
+                }
+            }
+            if let Some(client) = self.client_engine.as_mut() {
+                let _g = system_profiler::scope("frame.render_profile");
+                let profile = client.renderer().frame_profile();
+                deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
+                system_profiler::ingest_render_profile(profile);
+            }
+        }
+
+        {
+            let _g = system_profiler::scope("frame.render_setup");
+            let client = self.client_engine.as_mut().unwrap();
+            deerpunk_engine_client::render_sync::apply_renderer_cvars(&self.cvar, client);
+            client.advance_time(dt);
+        }
+        {
+            let _g = system_profiler::scope("host.sound_origins");
+            self.sync_server_sound_origins();
+        }
+        {
+            let _g = system_profiler::scope("client.pre_render");
+            if let Some(ref dll) = self.client_engine.as_mut().unwrap().dll {
+                unsafe {
+                    dll.pre_render(dt);
+                }
+            }
+        }
+        if self.cvar.get_usize_or("cl_predict", 1) != 0 {
+            let smooth = self.cvar.get_f32_or("cl_smoothtime", 0.12);
+            let nosmooth = self.cvar.get_usize_or("cl_nosmooth", 0) != 0;
+            let view_smooth = self.cvar.get_f32_or("cl_viewsmooth", 18.0);
+            {
+                let _g = system_profiler::scope("client.local_sim");
+                if let Some(client) = self.client_engine.as_mut() {
+                    client
+                        .local_sim
+                        .tick_display(dt, smooth, nosmooth, view_smooth);
+                }
+            }
+            if let Some(ent) = self.local_client_entity() {
+                let _g = system_profiler::scope("client.stamp_simorg");
+                self.client_engine
+                    .as_mut()
+                    .unwrap()
+                    .stamp_simorg_on_entity(ent);
+            }
+            // Jank diagnosis: simorg feet vs camera-display position
+            // (matches ohmyblock's `[mvdbg]` line; toggle `cl_move_debug 1`).
+            if self.cvar.get_usize_or("cl_move_debug", 0) != 0 {
+                if let Some(client) = self.client_engine.as_ref() {
+                    let sim = &client.local_sim;
+                    println!(
+                        "[mvdbg-cam] dt {dt:.4} feet {:.3} {:.3} {:.3} display {:.3} {:.3} {:.3}",
+                        sim.feet.x,
+                        sim.feet.y,
+                        sim.feet.z,
+                        sim.display.x,
+                        sim.display.y,
+                        sim.display.z,
+                    );
+                }
+            }
+        }
+
+        let view_ent = self.client_engine.as_mut().unwrap().rep.view_entity();
+        let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
+        let scene = {
+            let _g = system_profiler::scope("frame.extract");
+            let extract_start = std::time::Instant::now();
+            let client = self.client_engine.as_mut().unwrap();
+            let registry = &mut self.mesh_registry;
+            let scene = client.extract_scene_view(registry, &self.resources, view_ent, draw_world);
+            let extract_ms = extract_start.elapsed().as_secs_f32() * 1000.0;
+            self.client_engine
+                .as_mut()
+                .unwrap()
+                .renderer_mut()
+                .note_extract_ms(extract_ms);
+            scene
+        };
+        if let Some(client) = self.client_engine.as_mut() {
+            let _g = system_profiler::scope("frame.prepare");
+            client.world.run_stage("renderer.prepare", dt);
+        }
+
+        {
+            let _g = system_profiler::scope("frame.debug_draw");
+            if let Some(client) = self.client_engine.as_ref() {
+                let null_phys = deerpunk_engine_common::physics::NullPhysics;
+                let mut draw = deerpunk_engine_client::render_sync::build_debug_draw(
+                    &self.cvar,
+                    &client.world,
+                    &client.world,
+                    &null_phys,
+                    &self.mesh_registry,
+                );
+                if let Some(client) = self.client_engine.as_mut() {
+                    draw.primitives.extend(client.take_game_debug().primitives);
+                    *client.debug_draw() = draw;
+                }
+            }
+        }
+
+        let host_ptr = self as *mut Self as *mut std::ffi::c_void;
+        let rendered = {
+            let _g = system_profiler::scope("frame.render");
+            let ui_fps = self.cvar.get_f32_or("r_ui_fps", 30.0) as i32;
+            self.client_engine.as_mut().unwrap().set_ui_fps(ui_fps);
+            self.client_engine.as_mut().unwrap().tick_inner(
+                Some(&scene),
+                Some(host_frame_ui_trampoline),
+                host_ptr,
+                dt,
+                false,
+            )
+        };
+        if render_pipeline == 0 {
+            if let Some(client) = self.client_engine.as_ref() {
+                let _g = system_profiler::scope("frame.render_profile");
+                let profile = client.renderer().frame_profile();
+                deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
+                system_profiler::ingest_render_profile(profile);
+            }
+        }
+        // One-shot `screenshot` capture: take + write when the readback lands.
+        #[cfg(any(feature = "client", feature = "full"))]
+        if let Some(client) = self.client_engine.as_mut() {
+            crate::screenshot::frame_tick(client.renderer_mut(), &self.fs);
+        }
+        {
+            let _g = system_profiler::scope("host.input_reset");
+            self.client_engine
+                .as_mut()
+                .unwrap()
+                .input
+                .reset_mouse_delta();
+        }
+        system_profiler::end_frame();
+
+        rendered
+    }
+
+    /// Drain queued inspector control jobs to the end (a job may queue more:
+    /// a step's `frame()` polls the inspector).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn run_inspector_jobs(&mut self) {
+        while let Some(job) = self.inspector.take_job() {
+            match &job.kind {
+                inspector::InspectorJobKind::Cmd { line } => {
+                    self.run_cmd_job(&job, line.clone());
+                }
+                inspector::InspectorJobKind::Step { frames, capture } => {
+                    self.run_step_job(&job, *frames, capture.clone());
+                }
+                inspector::InspectorJobKind::Resume => self.run_resume_job(&job),
+            }
+        }
+    }
+
+    /// `cmd.execute { line }`: run one console command line; the reply's
+    /// `output` holds every log line it appended (newest 256 when more).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn run_cmd_job(&mut self, job: &inspector::InspectorJob, line: String) {
+        // Commands reach the host through raw pointers into `Host` fields
+        // (same rebind as the top of `frame`).
+        self.rebind_cmd_refs();
+        let mark = deerpunk_engine_common::logger::mark();
+        self.cmd.execute_command(&line);
+        const CMD_JOB_OUTPUT_LINES: usize = 256;
+        let mut output: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        deerpunk_engine_common::logger::lines_since(mark, |raw| {
+            if output.len() == CMD_JOB_OUTPUT_LINES {
+                output.pop_front();
+            }
+            output.push_back(String::from_utf8_lossy(raw).into_owned());
+        });
+        self.inspector.reply(
+            job,
+            serde_json::json!({
+                "line": line,
+                "output": output.into_iter().collect::<Vec<_>>(),
+            }),
+        );
+    }
+
+    /// `frame.step { frames, capture }`: pause the loop, render `frames`
+    /// offscreen frames at a fixed dt = 1/60 (stepped frames render even when
+    /// the window would skip GPU — that is the point), optionally capture the
+    /// last one as `screenshots/<name>.png`. The loop stays paused until
+    /// `frame.resume` (or auto-resume once the tool disconnects).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn run_step_job(
+        &mut self,
+        job: &inspector::InspectorJob,
+        frames: u32,
+        capture: Option<inspector::CaptureParams>,
+    ) {
+        if self.client_engine.is_none() {
+            self.inspector.reply_err(
+                job,
+                deerpunk_inspector_protocol::ERR_INTERNAL,
+                "no client engine",
+            );
+            return;
+        }
+        self.frames_paused = true;
+        let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
+        if let Some(client) = self.client_engine.as_mut() {
+            client.set_render_pipeline(render_pipeline);
+            client.renderer_mut().set_manual_stepping(true);
+        }
+
+        // Fixed dt: a slow encode must not fast-forward the sim.
+        let dt = 1.0 / 60.0;
+        // The capture rides the last stepped frame: queue it before that
+        // frame renders. `capture_request` refuses when a capture is already
+        // in flight or there is no surface — drain + retry once.
+        let mut capture_error: Option<String> = None;
+        let capture_requested = capture.is_some() && frames > 0;
+        for step in 0..frames {
+            if capture_requested && step + 1 == frames {
+                let cap = capture.as_ref().expect("capture requested above");
+                let mut queued = self.queue_step_capture(cap);
+                if !queued {
+                    self.drain_step_capture();
+                    queued = self.queue_step_capture(cap);
+                }
+                if !queued {
+                    capture_error = Some("capture refused (renderer busy or no surface)".into());
+                }
+            }
+            self.frame(dt);
+            self.render_frame(dt, render_pipeline);
+        }
+
+        // With the pipelined submit the capture copy rides the deferred
+        // submit; flush it before settling the readback.
+        if capture_requested && render_pipeline >= 1 {
+            if let Some(client) = self.client_engine.as_mut() {
+                client.pipelined_submit_wait();
+            }
+        }
+
+        let mut result = serde_json::json!({
+            "frames": frames,
+            "paused": true,
+            "capture": serde_json::Value::Null,
+        });
+        if capture_requested {
+            let cap = capture.as_ref().expect("capture requested above");
+            match self.settle_step_capture() {
+                Some((rgba, width, height)) => {
+                    // Same naming as the console `screenshot` command.
+                    let name = crate::screenshot::screenshot_name(
+                        cap.name.as_deref(),
+                        crate::screenshot::unix_now(),
+                    );
+                    match crate::screenshot::capture_png(
+                        &self.fs,
+                        &name,
+                        &rgba,
+                        width,
+                        height,
+                        cap.max_width,
+                    ) {
+                        Ok((png, path)) => {
+                            let path = std::path::absolute(&path).unwrap_or(path);
+                            let mut value = serde_json::json!({
+                                "width": png.width,
+                                "height": png.height,
+                                "path": path.display().to_string(),
+                            });
+                            if cap.inline {
+                                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                                value["png"] =
+                                    serde_json::Value::String(STANDARD.encode(png.bytes));
+                            }
+                            result["capture"] = value;
+                        }
+                        Err(e) => {
+                            result["error"] = serde_json::Value::String(e);
+                        }
+                    }
+                }
+                None => {
+                    result["error"] = serde_json::Value::String(
+                        capture_error.unwrap_or_else(|| "capture did not land".to_string()),
+                    );
+                }
+            }
+        }
+        self.inspector.reply(job, result);
+    }
+
+    /// Queue the `frame.step` capture (`ui` → post-UI copy, menu + HUD in).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn queue_step_capture(&mut self, cap: &inspector::CaptureParams) -> bool {
+        let Some(client) = self.client_engine.as_mut() else {
+            return false;
+        };
+        crate::screenshot::queue_frame_capture(client.renderer_mut(), cap.ui)
+    }
+
+    /// Settle + consume a stale in-flight capture so a fresh request can be
+    /// queued.
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn drain_step_capture(&mut self) {
+        let Some(client) = self.client_engine.as_mut() else {
+            return;
+        };
+        crate::screenshot::drain_frame_capture(client.renderer_mut());
+    }
+
+    /// Settle the readback and hand out the captured frame (tightly packed
+    /// RGBA8 + dims); `None` when the readback did not land.
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn settle_step_capture(&mut self) -> Option<(Vec<u8>, u32, u32)> {
+        let client = self.client_engine.as_mut()?;
+        crate::screenshot::settle_frame_capture(client.renderer_mut())
+    }
+
+    /// `frame.resume { }`: back to the normal frame loop.
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn run_resume_job(&mut self, job: &inspector::InspectorJob) {
+        if self.client_engine.is_none() {
+            self.inspector.reply_err(
+                job,
+                deerpunk_inspector_protocol::ERR_INTERNAL,
+                "no client engine",
+            );
+            return;
+        }
+        self.resume_frames();
+        self.inspector
+            .reply(job, serde_json::json!({ "paused": false }));
+    }
+
+    /// Clear the paused state (`frame.resume` job, or auto-resume after the
+    /// stepping tool vanished).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn resume_frames(&mut self) {
+        self.frames_paused = false;
+        if let Some(client) = self.client_engine.as_mut() {
+            client.renderer_mut().set_manual_stepping(false);
+        }
     }
 
     /// Persist configs and tear down DLLs. Safe to call once at exit.

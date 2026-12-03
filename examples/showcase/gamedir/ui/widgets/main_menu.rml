@@ -1,0 +1,49 @@
+<rml>
+<head>
+	<title>deerpunk showcase</title>
+	<link type="text/rcss" href="../styles/main_menu.rcss"/>
+	<script type="text/lua" src="../scripts/main_menu.lua"/>
+</head>
+<body
+	onload="TestMenu.init(document)"
+	onshow="TestMenu.on_show(document)"
+>
+	<!-- Left-aligned, vertically centered column. The footer is a sibling so it
+	     can pin to the screen edges independent of the panel. -->
+	<div id="root" class="shell">
+		<div id="header">
+			<div id="overline">DEERPUNK · RENDER SHOWCASE</div>
+			<h1 id="menu-title">Test scenes</h1>
+			<p id="subtitle">Pick a scene to load. Esc returns here.</p>
+		</div>
+		<p id="status"/>
+		<div id="test-list"/>
+		<!-- Hidden until TestMenu.begin_load swaps it in for the list. -->
+		<div id="loading">
+			<div id="load-name"/>
+			<div id="load-file"/>
+			<div id="load-track">
+				<div id="load-fill"/>
+			</div>
+			<div id="load-row">
+				<span id="load-stage"/>
+				<span id="load-pct"/>
+			</div>
+		</div>
+	</div>
+	<div id="footer">
+		<div id="hints">
+			<span class="key">W A S D</span><span class="hint-label">Fly</span>
+			<span class="hint-dot">·</span>
+			<span class="key">Mouse</span><span class="hint-label">Look</span>
+			<span class="hint-dot">·</span>
+			<span class="key">Shift</span><span class="hint-label">Fast</span>
+			<span class="hint-dot">·</span>
+			<span class="key">Q</span><span class="hint-label">/</span><span class="key">E</span><span class="hint-label">Down / Up</span>
+			<span class="hint-dot">·</span>
+			<span class="key">Esc</span><span class="hint-label">Menu</span>
+		</div>
+		<button id="quit-btn" onclick="cmd('quit')">Quit</button>
+	</div>
+</body>
+</rml>
