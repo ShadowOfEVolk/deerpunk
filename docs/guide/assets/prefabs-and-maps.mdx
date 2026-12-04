@@ -1,3 +1,7 @@
+---
+description: "The prefab JSON format in prefabs/, its spawn API and component appliers, and how maps build on them while leaving the level format to the game."
+---
+
 # Prefabs and maps
 
 A prefab is a JSON file in `prefabs/` that lists components and their field values; spawning it creates an entity and applies each entry through a chain of appliers. Maps are the level format — and here the engine stops at the plumbing: it defines the prefab format, the spawn API and the appliers for its own components, while the map format itself and everything game-specific belong to the game library.
