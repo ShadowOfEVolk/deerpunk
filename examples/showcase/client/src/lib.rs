@@ -1,5 +1,5 @@
 //! deerpunk showcase client — renderer test scene menu, glTF scene loading,
-//! free camera, fixed sun lighting.
+//! free camera, time-of-day sun/sky.
 //!
 //! Shape follows the ohmyblock client gamelib (`crates/client`): the host
 //! loads this cdylib and calls `client_init` / `client_frame` /
@@ -27,7 +27,10 @@ use deerpunk_engine_gltf::{
 use deerpunk_engine_sdk::{install_engine, install_gamelib_logger, EngineApi, EntityId};
 use glam::{Quat, Vec3};
 
-use crate::flycam::{FlyCam, MoveAxes};
+use crate::flycam::{
+    FlyCam, MoveAxes, Smoothing, CVAR_LOOK_SMOOTHING, CVAR_MOVE_SMOOTHING, LOOK_SMOOTHING,
+    MOVE_SMOOTHING,
+};
 use crate::scenes::TestScene;
 
 /// RmlUi document under `gamedir/ui/widgets/<name>.rml`.
@@ -38,11 +41,294 @@ const SHOWCASE_MAP: &str = "showcase";
 /// USB HID scancode for Q — the SDK has no `KEY_Q` constant.
 const KEY_Q: u32 = 20;
 
-/// Fixed midday sun (direction toward the sun, intensity in w) + cool ambient
-/// fill. The Bistro carries no lights of its own.
-const SUN_DIR: [f32; 4] = [0.55, 0.3, 0.78, 1.0];
-const AMBIENT: [f32; 4] = [0.25, 0.28, 0.33, 0.0];
+/// The `day` preset's sun: direction toward the sun, irradiance in w — `PI`
+/// puts a white lambertian facing it at 1.0 before tone mapping (see
+/// `shaders/inc/pbr_lighting.wgsl`). Anchors the time-of-day model
+/// ([`TOD_KEYS`]), so the default look stays exactly this. The Bistro carries
+/// no lights of its own.
+const SUN_DIR: [f32; 4] = [0.55, 0.3, 0.78, std::f32::consts::PI];
+/// Sky dome horizon haze (linear rgb) with the sun-side glow in w; also the
+/// horizon end of the hemispheric sky ambient. `day`-preset anchor.
+const HORIZON: [f32; 4] = [0.22, 0.26, 0.33, 0.35];
+/// Sky dome zenith (linear rgb): the other end of the sky ambient.
+/// `day`-preset anchor.
+const ZENITH: [f32; 3] = [0.08, 0.19, 0.43];
 
+/// Sun elevation at the `day` preset hour, as `z` = sin of elevation, read
+/// from [`SUN_DIR`] so the arc peaks exactly at the fixed look.
+const DAY_Z: f32 = SUN_DIR[2];
+
+/// Time-of-day sun path. The sun rises at [`TOD_SUNRISE`], sets at
+/// [`TOD_SUNSET`], and the arc passes through [`DAY_Z`] exactly at the `day`
+/// preset hour; colors key on the sun's z ([`TOD_KEYS`]), so presets and
+/// arbitrary hours share one table. Below the horizon the sun's slot carries
+/// moonlight (mirrored azimuth, usable elevation, the table's night colors),
+/// which keeps the `night` preset's shadows readable. The engine's direct sun
+/// term is scalar white (`set_scene_lighting` w), so warmth is carried by the
+/// horizon/zenith colors, not by the light itself.
+const TOD_SUNRISE: f32 = 6.0;
+const TOD_SUNSET: f32 = 19.0;
+/// Hour the arc peaks at — the `day` preset, i.e. the old fixed look. Also
+/// the default of the archived `cl_tod_hour` cvar ([`CVAR_TOD_HOUR`]).
+const TOD_DAY_HOUR: f32 = 13.0;
+/// Time of day in hours, archived to `configs/config.cfg`: `tod`, the
+/// fastpanel slider and the console all read/write this one cvar, and the
+/// last value relaunches with the scene.
+const CVAR_TOD_HOUR: &str = "cl_tod_hour";
+/// Azimuth drift per hour: shadows sweep across the street as the day runs,
+/// without ever aligning with it (the camera looks along the street).
+const TOD_AZ_RATE: f32 = 11.0_f32.to_radians();
+/// Moonlight irradiance: a 160th of the day's `PI`, so a moonlit white wall
+/// sits near 1/160 — dark enough that the lamps (a quarter of daylight, see
+/// `with_emissive_scale`) own the night once eye adaptation has opened up.
+/// How deep below the horizon the sun must sink for the moon to reach full
+/// strength follows.
+const TOD_MOON_IRR: f32 = std::f32::consts::PI / 160.0;
+const TOD_MOON_FADE_Z: f32 = 0.208; // sin 12°
+/// Moon elevation window (sin 25°..45°): high enough that the sky shader
+/// renders its disc white, not warm.
+const TOD_MOON_MIN_Z: f32 = 0.423;
+const TOD_MOON_MAX_Z: f32 = 0.707;
+
+/// One elevation key of the [`TOD_KEYS`] look table (`z` = sin of the sun's
+/// elevation; keys ascend by it).
+#[derive(Clone, Copy)]
+struct TodKey {
+    z: f32,
+    /// Direct light irradiance (`sun_dir.w`; scalar white by engine API).
+    irradiance: f32,
+    /// Horizon haze (linear rgb) + sun-side glow in w.
+    horizon: [f32; 4],
+    /// Zenith color (linear rgb).
+    zenith: [f32; 3],
+    /// Sky palette day factor: 1 = day dome, 0 = night dome (stars, moon).
+    day_k: f32,
+}
+
+/// The whole time-of-day look, keyed by sun elevation (degrees in the
+/// comments). Interpolated linearly; clamped at both ends. Tuning lives here.
+const TOD_KEYS: [TodKey; 7] = [
+    // −12°: full night — moonlight only, cool dome, stars.
+    TodKey {
+        z: -0.208,
+        irradiance: TOD_MOON_IRR,
+        horizon: [0.0035, 0.005, 0.011, 0.002],
+        zenith: [0.0012, 0.0022, 0.006],
+        day_k: 0.0,
+    },
+    // −6°: late dusk, moon fading in, last glow at the horizon.
+    TodKey {
+        z: -0.105,
+        irradiance: 0.05,
+        horizon: [0.018, 0.018, 0.032, 0.04],
+        zenith: [0.005, 0.009, 0.022],
+        day_k: 0.05,
+    },
+    // 0°: horizon fire, direct light already grazing.
+    TodKey {
+        z: 0.0,
+        irradiance: 0.38,
+        horizon: [0.80, 0.36, 0.16, 1.10],
+        zenith: [0.10, 0.13, 0.30],
+        day_k: 0.20,
+    },
+    // +4°: the `sunset` preset — warm rim light, long shadows.
+    TodKey {
+        z: 0.070,
+        irradiance: 0.95,
+        horizon: [0.92, 0.46, 0.20, 1.25],
+        zenith: [0.13, 0.17, 0.35],
+        day_k: 0.42,
+    },
+    // +10°: golden hour.
+    TodKey {
+        z: 0.174,
+        irradiance: 1.55,
+        horizon: [0.60, 0.44, 0.30, 0.75],
+        zenith: [0.12, 0.21, 0.43],
+        day_k: 0.80,
+    },
+    // +22°: working morning/evening light, near-neutral.
+    TodKey {
+        z: 0.375,
+        irradiance: 2.30,
+        horizon: [0.34, 0.36, 0.37, 0.50],
+        zenith: [0.10, 0.20, 0.43],
+        day_k: 0.97,
+    },
+    // The `day` anchor: today's fixed look, verbatim consts.
+    TodKey {
+        z: DAY_Z,
+        irradiance: SUN_DIR[3],
+        horizon: HORIZON,
+        zenith: ZENITH,
+        day_k: 1.0,
+    },
+];
+
+/// Console/menu presets: token → hour (the `sunset` hour keeps the disc a
+/// little above the horizon so the street keeps rim light).
+const TOD_PRESETS: [(&str, f32); 6] = [
+    ("dawn", 6.5),
+    ("morning", 8.5),
+    ("day", TOD_DAY_HOUR),
+    ("evening", 17.5),
+    ("sunset", 18.75),
+    ("night", 1.0),
+];
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+    ]
+}
+
+fn lerp4(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+        lerp(a[3], b[3], t),
+    ]
+}
+
+/// Sun z (sin of elevation) at `hour`: a half-sine from sunrise to sunset,
+/// normalized to pass through [`DAY_Z`] exactly at [`TOD_DAY_HOUR`].
+fn sun_z(hour: f32) -> f32 {
+    let day_len = TOD_SUNSET - TOD_SUNRISE;
+    let arg = std::f32::consts::PI * (hour - TOD_SUNRISE) / day_len;
+    DAY_Z * arg.sin() / (std::f32::consts::PI * (TOD_DAY_HOUR - TOD_SUNRISE) / day_len).sin()
+}
+
+/// Sun azimuth (radians) at `hour`, drifting [`TOD_AZ_RATE`] per hour from
+/// the azimuth read off [`SUN_DIR`].
+fn sun_azimuth(hour: f32) -> f32 {
+    let day_az = SUN_DIR[1].atan2(SUN_DIR[0]);
+    day_az + (hour - TOD_DAY_HOUR) * TOD_AZ_RATE
+}
+
+/// Look table entry for sun elevation `z`: exact at the ends, linear between
+/// keys (keys ascend by z, so a z inside the table always brackets).
+fn tod_key(z: f32) -> TodKey {
+    if z <= TOD_KEYS[0].z {
+        return TOD_KEYS[0];
+    }
+    if z >= TOD_KEYS[TOD_KEYS.len() - 1].z {
+        return TOD_KEYS[TOD_KEYS.len() - 1];
+    }
+    TOD_KEYS
+        .windows(2)
+        .find_map(|pair| {
+            let (a, b) = (pair[0], pair[1]);
+            if z > b.z {
+                return None;
+            }
+            let t = (z - a.z) / (b.z - a.z);
+            Some(TodKey {
+                z,
+                irradiance: lerp(a.irradiance, b.irradiance, t),
+                horizon: lerp4(a.horizon, b.horizon, t),
+                zenith: lerp3(a.zenith, b.zenith, t),
+                day_k: lerp(a.day_k, b.day_k, t),
+            })
+        })
+        .unwrap_or(TOD_KEYS[TOD_KEYS.len() - 1])
+}
+
+/// Lighting for `hour`: direction toward the light (the sun above the
+/// horizon, the mirrored moon below), horizon haze + glow, zenith and day_k.
+/// xyz is unit by construction; w is the scalar irradiance — moonlight fades
+/// in as the sun sinks, so the direction flip at sunset carries no pop.
+fn tod_light(hour: f32) -> ([f32; 4], [f32; 4], [f32; 3], f32) {
+    let z = sun_z(hour);
+    let key = tod_key(z);
+    let mut irradiance = key.irradiance;
+    let dir = if z >= 0.0 {
+        let horiz = (1.0 - z * z).sqrt();
+        let az = sun_azimuth(hour);
+        [az.cos() * horiz, az.sin() * horiz, z]
+    } else {
+        let mz = (-z).clamp(TOD_MOON_MIN_Z, TOD_MOON_MAX_Z);
+        let horiz = (1.0 - mz * mz).sqrt();
+        let az = sun_azimuth(hour) + std::f32::consts::PI;
+        irradiance *= smoothstep(0.0, -TOD_MOON_FADE_Z, z);
+        [az.cos() * horiz, az.sin() * horiz, mz]
+    };
+    (
+        [dir[0], dir[1], dir[2], irradiance],
+        key.horizon,
+        key.zenith,
+        key.day_k,
+    )
+}
+
+/// `13:00 · day` for the menu label and the console echo, plus the active
+/// preset token ("" = custom hour, no button highlighted).
+fn tod_label(hour: f32) -> (String, &'static str) {
+    let mut h = hour.floor() as i32;
+    let mut m = ((hour - hour.floor()) * 60.0).round() as i32;
+    if m >= 60 {
+        h = (h + 1) % 24;
+        m = 0;
+    }
+    let preset = TOD_PRESETS
+        .iter()
+        .find(|(_, ph)| (*ph - hour).abs() < 0.005)
+        .map(|(name, _)| *name);
+    let label = match preset {
+        Some(name) => format!("{h:02}:{m:02} · {name}"),
+        None => format!("{h:02}:{m:02} · custom"),
+    };
+    (label, preset.unwrap_or(""))
+}
+
+/// Uniform hour in [0, 24) from wall-clock sub-second nanos (a dev command;
+/// no better entropy needed).
+fn random_hour() -> f32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    (nanos as f32 / 1_000_000_000.0) * 24.0
+}
+
+/// `21` / `21.5` / `21:30` → hour in [0, 24), wrapped.
+fn parse_hour_arg(arg: &str) -> Option<f32> {
+    let hour = if let Some((h, m)) = arg.split_once(':') {
+        let minutes: f32 = m.parse().ok()?;
+        if !(0.0..60.0).contains(&minutes) {
+            return None;
+        }
+        h.parse::<f32>().ok()? + minutes / 60.0
+    } else {
+        arg.parse().ok()?
+    };
+    Some(hour.rem_euclid(24.0))
+}
+
+/// The frame's time of day, read fresh from `cl_tod_hour` so the console and
+/// the fastpanel slider take effect on the next frame: out-of-range hours
+/// wrap into [0, 24) (like the `tod +/-` arithmetic) and a non-numeric or
+/// non-finite value falls back to the `day` default.
+fn read_tod_hour(api: &EngineApi) -> f32 {
+    let raw = api.cvar.get_f32_or(CVAR_TOD_HOUR, TOD_DAY_HOUR);
+    if raw.is_finite() {
+        raw.rem_euclid(24.0)
+    } else {
+        TOD_DAY_HOUR
+    }
+}
 
 const DEFAULT_FOV_Y: f32 = 75.0_f32.to_radians();
 
@@ -213,6 +499,21 @@ fn push_tests(api: &EngineApi) {
     );
 }
 
+/// Push the time-of-day label + active preset into the menu Lua model
+/// (`TestMenu.set_tod`); buffered there like the rest of the menu state, so
+/// it lands even while the menu is hidden.
+fn push_tod(api: &EngineApi, hour: f32) {
+    let (label, active) = tod_label(hour);
+    run_lua(
+        api,
+        format!(
+            "if TestMenu then TestMenu.set_tod({}, {}) end",
+            lua_str(&label),
+            lua_str(active)
+        ),
+    );
+}
+
 /// Menu visibility ↔ relative mouse. The fly camera owns the mouse only while
 /// the menu is hidden.
 fn sync_mlook(api: &EngineApi, menu_visible: bool) {
@@ -300,7 +601,17 @@ fn open_pending_load(api: &EngineApi, st: &mut ClientState) {
     };
     // Bistro ships `Textures/*.ktx2` next to its PNGs (`prepare_bistro.py`):
     // ASTC blocks go straight into the texture arrays, no PNG decode.
-    let opts = GltfLoadOptions::new().with_prefer_ktx2(true);
+    // Emissive factors are authored for a tonemapped look: unscaled, the lamp
+    // glass outshines daylight. A quarter of a sunlit white surface keeps the
+    // lamps unremarkable by day and, with the dark night of the time-of-day
+    // table, makes them the brightest thing in it.
+    let mut opts = GltfLoadOptions::new()
+        .with_prefer_ktx2(true)
+        .with_emissive_scale(0.25)
+        .with_scale(entry.root_scale);
+    if let Some(anim_dir) = entry.animations_dir {
+        opts = opts.with_animations_dir(anim_dir);
+    }
     match SceneLoad::open(Path::new(entry.dir), entry.file, &opts) {
         Ok(load) => {
             st.load = Some(ActiveLoad {
@@ -450,6 +761,53 @@ extern "C" fn cmd_cam(
     }
 }
 
+/// Console `tod [preset|random|+|-|HH[:MM]]` — time of day for the sun/sky
+/// model; menu buttons run `cmd('tod <token>')`. Bare `tod` prints the time.
+/// The hour lives in the `cl_tod_hour` cvar, so this writes the new value
+/// back and anything else that touches the cvar (console, fastpanel slider)
+/// drives the same sun/sky.
+extern "C" fn cmd_tod(
+    argc: i32,
+    argv_ptrs: *const *const u8,
+    argv_lens: *const usize,
+    _user: *mut c_void,
+) {
+    let arg = cmd_arg_at(argc, argv_ptrs, argv_lens, 0)
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty());
+    with_state(|st| {
+        let Some(api) = st.api else {
+            return;
+        };
+        let hour = read_tod_hour(api);
+        let Some(arg) = arg else {
+            let (label, _) = tod_label(hour);
+            log::info!("[showcase-cl] tod {label}");
+            return;
+        };
+        let new_hour = match arg.as_str() {
+            "+" | "+1" | "+hour" => Some((hour + 1.0).rem_euclid(24.0)),
+            "-" | "-1" | "-hour" => Some((hour - 1.0).rem_euclid(24.0)),
+            "random" => Some(random_hour()),
+            _ => TOD_PRESETS
+                .iter()
+                .find(|(name, _)| *name == arg.as_str())
+                .map(|(_, hour)| *hour)
+                .or_else(|| parse_hour_arg(&arg)),
+        };
+        let Some(hour) = new_hour else {
+            log::info!(
+                "[showcase-cl] usage: tod [dawn|morning|day|evening|sunset|night|random|+|-|HH[:MM]]"
+            );
+            return;
+        };
+        let _ = api.cvar.set(CVAR_TOD_HOUR, &hour.to_string());
+        let (label, _) = tod_label(hour);
+        log::info!("[showcase-cl] tod {label}");
+        push_tod(api, hour);
+    });
+}
+
 /// Extract one UTF-8 argv slot from the engine cmd callback.
 fn cmd_arg_at(
     argc: i32,
@@ -471,6 +829,184 @@ fn cmd_arg_at(
     }
 }
 
+/// Component id of `AnimationPlayer` in the client world (idempotent name
+/// registration — the glTF loader registers the same name at scene load).
+fn anim_player_id(api: &EngineApi) -> Option<u64> {
+    api.client_world
+        .register_component(
+            "AnimationPlayer",
+            std::mem::size_of::<AnimationPlayer>(),
+            std::mem::align_of::<AnimationPlayer>(),
+        )
+        .ok()
+}
+
+/// Apply `f` to the `AnimationPlayer` of every player entity (the fox, and
+/// anything else a scene attached a player to). Returns the entity count.
+fn for_each_animation_player(api: &EngineApi, id: u64, f: impl Fn(&mut AnimationPlayer)) -> usize {
+    let entities = api.client_world.query(&[id], &[]);
+    for entity in &entities {
+        if let Some(mut player) = api.client_world.get::<AnimationPlayer>(*entity, id) {
+            f(&mut player);
+            api.client_world.set(*entity, id, player);
+        }
+    }
+    entities.len()
+}
+
+/// Resolve a clip argument (index or clip name) against a player's clips.
+fn anim_clip_index(api: &EngineApi, player: &AnimationPlayer, arg: &str) -> Option<usize> {
+    if let Ok(index) = arg.parse::<usize>() {
+        return (index < player.clip_count as usize).then_some(index);
+    }
+    let handles: Vec<u32> = player.clips[..player.clip_count as usize].to_vec();
+    let index = api.anim.clip_find(&handles, arg);
+    (index >= 0).then(|| index as usize)
+}
+
+/// Console `anim` — skeletal animation playback on the loaded scene's
+/// `AnimationPlayer` entities (the fox):
+///
+/// - `anim` — print each player's state and the engine's resource pools;
+/// - `anim <clip>` — switch to a clip (name like `run` or an index), no fade;
+/// - `anim pause` / `anim play` — hold / resume (a held palette stays put);
+/// - `anim speed <x>` — playback rate multiplier;
+/// - `anim at <clip> <seconds>` — seek to a clip time and hold that pose;
+/// - `anim fade <clip> <seconds>` — crossfade to a clip over the duration
+///   (the outgoing clip runs on, the incoming one starts from its first frame).
+extern "C" fn cmd_anim(
+    argc: i32,
+    argv_ptrs: *const *const u8,
+    argv_lens: *const usize,
+    _user: *mut c_void,
+) {
+    let args: Vec<String> = (0..argc as usize)
+        .filter_map(|i| cmd_arg_at(argc, argv_ptrs, argv_lens, i))
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .collect();
+    with_state(|st| {
+        let Some(api) = st.api else {
+            return;
+        };
+        let Some(id) = anim_player_id(api) else {
+            return;
+        };
+        let matched = for_each_animation_player(api, id, |player| {
+            match args.first().map(String::as_str) {
+                None | Some("stats") => {}
+                Some("pause") => player.playing = 0,
+                Some("play") => player.playing = 1,
+                Some("speed") => {
+                    if let Some(x) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
+                        player.speed = x;
+                    }
+                }
+                Some("at") => {
+                    let Some(arg) = args.get(1) else {
+                        return;
+                    };
+                    if let Some(index) = anim_clip_index(api, player, arg) {
+                        player.clip = index as u8;
+                        player.playing = 0;
+                        player.time = args
+                            .get(2)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(player.time);
+                    }
+                }
+                Some("fade") => {
+                    let (Some(arg), Some(secs)) =
+                        (args.get(1), args.get(2).and_then(|s| s.parse::<f32>().ok()))
+                    else {
+                        return;
+                    };
+                    if let Some(index) = anim_clip_index(api, player, arg) {
+                        if secs <= 0.0 {
+                            player.clip = index as u8;
+                            player.fade_duration = 0.0;
+                            player.fade_weight = 0.0;
+                            player.playing = 1;
+                            return;
+                        }
+                        player.fade_from_clip = player.clip;
+                        player.fade_from_time = player.time;
+                        player.clip = index as u8;
+                        player.time = 0.0;
+                        player.fade_weight = 0.0;
+                        player.fade_duration = secs;
+                        player.playing = 1;
+                    }
+                }
+                Some(clip) => {
+                    // Bare clip name/index: instant switch, keep playing.
+                    if let Some(index) = anim_clip_index(api, player, clip) {
+                        player.clip = index as u8;
+                        player.fade_duration = 0.0;
+                        player.fade_weight = 0.0;
+                    }
+                }
+            }
+        });
+        if matched == 0 {
+            log::info!(
+                "[showcase-cl] anim: no AnimationPlayer in the client world (load `test fox`)"
+            );
+            return;
+        }
+        match args.first().map(String::as_str) {
+            None | Some("stats") => {
+                // `anim` / `anim stats`: the players' state + engine pools.
+                if let Some(player) = api
+                    .client_world
+                    .query(&[id], &[])
+                    .first()
+                    .and_then(|e| api.client_world.get::<AnimationPlayer>(*e, id))
+                {
+                    log::info!(
+                        "[showcase-cl] player: clip {} / {} time {:.2} s speed {} playing {} fade {:.2}/{}",
+                        player.clip,
+                        player.clip_count,
+                        player.time,
+                        player.speed,
+                        player.playing,
+                        player.fade_weight,
+                        player.fade_duration,
+                    );
+                }
+                let total = api.anim.stats();
+                log::info!("[showcase-cl] engine anim resources live: {total}");
+            }
+            Some("pause") => log::info!("[showcase-cl] anim: paused ({matched} player(s))"),
+            Some("play") => log::info!("[showcase-cl] anim: playing ({matched} player(s))"),
+            Some("speed") => {
+                if let Some(x) = args.get(1).and_then(|s| s.parse::<f32>().ok()) {
+                    log::info!("[showcase-cl] anim: speed {x}");
+                } else {
+                    log::info!("[showcase-cl] usage: anim speed <multiplier>");
+                }
+            }
+            Some("at") => {
+                let (clip, secs) = (
+                    args.get(1).cloned().unwrap_or_default(),
+                    args.get(2).cloned().unwrap_or_default(),
+                );
+                log::info!("[showcase-cl] anim: seek '{clip}' '{secs}' ({matched} player(s))");
+            }
+            Some("fade") => {
+                let (clip, secs) = (
+                    args.get(1).cloned().unwrap_or_default(),
+                    args.get(2).cloned().unwrap_or_default(),
+                );
+                log::info!(
+                    "[showcase-cl] anim: fade '{clip}' over '{secs}' s ({matched} player(s))"
+                );
+            }
+            Some(clip) => log::info!("[showcase-cl] anim: clip '{clip}' ({matched} player(s))"),
+        }
+    });
+}
+
 fn register_cmds(api: &EngineApi) {
     let _ = api.cmd.register("test", cmd_test, std::ptr::null_mut());
     let _ = api
@@ -480,7 +1016,24 @@ fn register_cmds(api: &EngineApi) {
         .cmd
         .register("togglemenu", cmd_toggle_menu, std::ptr::null_mut());
     let _ = api.cmd.register("cam", cmd_cam, std::ptr::null_mut());
+    let _ = api.cmd.register("tod", cmd_tod, std::ptr::null_mut());
     let _ = api.cmd.register("anim", cmd_anim, std::ptr::null_mut());
+}
+
+/// Declare the client cvars with their defaults and the ARCHIVE save flag
+/// (`configs/config.cfg`); a value that already exists (saved config,
+/// command line) is left alone — only the flags are added. Runs from
+/// `client_init`, before the rc file execs the configs, so a saved value
+/// overrides these defaults.
+fn register_cvars(api: &EngineApi) {
+    let archive = deerpunk_engine_api::cvar::ARCHIVE;
+    for (name, default) in [
+        (CVAR_LOOK_SMOOTHING, LOOK_SMOOTHING),
+        (CVAR_MOVE_SMOOTHING, MOVE_SMOOTHING),
+        (CVAR_TOD_HOUR, TOD_DAY_HOUR),
+    ] {
+        let _ = api.cvar.register(name, &default.to_string(), archive);
+    }
 }
 
 /// Register engine component types by name in the client world and spawn the
@@ -547,7 +1100,9 @@ pub extern "C" fn client_init(data: ClientInitData) {
     let api = install_engine(data.ctx, data.resolver);
     let _ = install_gamelib_logger(api);
     register_cmds(api);
+    register_cvars(api);
     let _ = api.ui.load(MENU_DOC);
+    let _ = api.renderer.set_procedural_sky(true);
     STATE.with(|cell| cell.borrow_mut().api = Some(api));
     log::info!("[showcase-cl] init OK");
 }
@@ -564,6 +1119,7 @@ pub extern "C" fn client_frame(delta_time: f32) {
             st.menu_pending = false;
             let _ = api.ui.show(MENU_DOC);
             push_tests(api);
+            push_tod(api, read_tod_hour(api));
             sync_mlook(api, st.menu_visible);
         }
 
@@ -610,14 +1166,18 @@ pub extern "C" fn client_frame(delta_time: f32) {
                 up: key(KEY_E as u32) - key(KEY_Q) + wheel,
                 fast: api.input.is_key_down(KEY_LSHIFT as u32),
             };
-            st.cam.advance(&axes, delta_time);
+            let smoothing = Smoothing::from_values(
+                api.cvar.get_f32_or(CVAR_LOOK_SMOOTHING, LOOK_SMOOTHING),
+                api.cvar.get_f32_or(CVAR_MOVE_SMOOTHING, MOVE_SMOOTHING),
+            );
+            st.cam.advance(&axes, smoothing, delta_time);
         }
     });
 }
 
-/// light in sync, open and advance the staged load, re-assert the fixed sun.
 /// Host calls this right before scene extract: keep the camera entity in
 /// sync, open and advance the staged load, push the current hour's
+/// sun/sky.
 #[no_mangle]
 pub extern "C" fn client_pre_render(_delta_time: f32) {
     with_state(|st| {
@@ -628,18 +1188,13 @@ pub extern "C" fn client_pre_render(_delta_time: f32) {
         open_pending_load(api, st);
         drive_load(api, st);
         write_camera(api, st);
-        if st.light_entity != 0 && st.transform_id != 0 {
-            api.client_world.set(
-                st.light_entity,
-                st.transform_id,
-                TransformComponent {
-                    position: Vec3::from(st.cam.position),
-                    rotation: Quat::IDENTITY,
-                    scale: Vec3::ONE,
-                },
-            );
-        }
-        let _ = api.renderer.set_scene_lighting(&SUN_DIR, &AMBIENT);
+        // Time-of-day sun/sky: the renderer keeps no state for these between
+        // frames, so the current hour's look is pushed every frame — read
+        // fresh from `cl_tod_hour` so console / fastpanel changes apply at
+        // once.
+        let (sun, horizon, zenith, day_k) = tod_light(read_tod_hour(api));
+        let _ = api.renderer.set_scene_lighting(&sun, &horizon);
+        let _ = api.renderer.set_sky_palette(day_k, &zenith);
     });
 }
 

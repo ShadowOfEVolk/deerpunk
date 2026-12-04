@@ -5,6 +5,7 @@
 --   set_progress(fraction, label) -- 0..1 fill + stage label, e.g. "Textures 214 / 405"
 --   end_load(ok, error_text)      -- back to the list; error_text goes to the status line on failure
 --   set_status(text)              -- one-line status under the header ("" clears)
+--   set_tod(label, active_token)  -- time-of-day label ("13:00 · day") + preset whose button is active ("" = none)
 --
 -- Each row runs the engine console command `test <name>` (same Lua → console
 -- pattern as the ohmyblock main menu). set_tests may arrive before a document
@@ -20,6 +21,11 @@ TestMenu._load_file = ""
 TestMenu._progress = 0.0
 TestMenu._stage = ""
 TestMenu._status = nil
+TestMenu._tod_label = ""
+TestMenu._tod_active = ""
+
+-- Preset buttons of the time-of-day block, by element id suffix.
+local TOD_PRESET_IDS = { "dawn", "morning", "day", "evening", "sunset", "night" }
 
 -- Escape text for safe embedding into RML text nodes and attribute values.
 local function escape_rml(s)
@@ -125,6 +131,20 @@ local function apply_status(document)
 	end
 end
 
+-- Push the buffered time-of-day label and active preset into the tod block.
+local function apply_tod(document)
+	local label = document:GetElementById("tod-label")
+	if label then
+		label.inner_rml = escape_rml(TestMenu._tod_label)
+	end
+	for _, token in ipairs(TOD_PRESET_IDS) do
+		local btn = document:GetElementById("tod-" .. token)
+		if btn then
+			btn:SetClass("active", token == TestMenu._tod_active)
+		end
+	end
+end
+
 -- Re-apply the whole buffered state to a (possibly fresh) document DOM.
 local function apply_state(document)
 	local list = document:GetElementById("test-list")
@@ -147,6 +167,7 @@ local function apply_state(document)
 		render_list(document)
 	end
 	apply_status(document)
+	apply_tod(document)
 end
 
 function TestMenu.set_tests(rows)
@@ -210,6 +231,14 @@ function TestMenu.set_status(text)
 	TestMenu._status = tostring(text or "")
 	if TestMenu._document then
 		apply_status(TestMenu._document)
+	end
+end
+
+function TestMenu.set_tod(label, active_token)
+	TestMenu._tod_label = tostring(label or "")
+	TestMenu._tod_active = tostring(active_token or "")
+	if TestMenu._document then
+		apply_tod(TestMenu._document)
 	end
 end
 
