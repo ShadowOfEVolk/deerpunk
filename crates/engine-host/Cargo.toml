@@ -13,7 +13,7 @@ deerpunk-engine-api = { path = "../engine-api" }
 deerpunk-engine-ffi = { path = "../engine-ffi" }
 deerpunk-engine-server = { path = "../engine-server" }
 deerpunk-engine-client = { path = "../engine-client", optional = true }
-deerpunk-engine-renderer = { path = "../engine-renderer", optional = true }
+deerpunk-engine-renderer = { path = "../engine-renderer" }
 deerpunk-engine-client-fmod = { path = "../engine-client-fmod", optional = true }
 deerpunk-engine-client-kira = { path = "../engine-client-kira", optional = true }
 deerpunk-ui = { path = "../engine-ui", optional = true }
@@ -41,7 +41,6 @@ audio-kira = ["deerpunk-engine-client-kira"]
 client = [
     "deerpunk-engine-client",
     "deerpunk-ui",
-    "deerpunk-engine-renderer",
 ]
 # FMOD backend (opt-in, requires the FMOD SDK); kira is the default.
 full = ["client", "audio-fmod"]

@@ -1,6 +1,10 @@
 //! Puffin profiler: scopes in-process, stream frames over TCP (`puffin_http`).
+//!
+//! Compiled behind `cfg(profiler_recorder)` (`build.rs`: debug builds by
+//! default, `--features puffin` forces it in release). The viewer HTTP
+//! server is only a transport — its absence never turns zones off.
 
-#[cfg(feature = "puffin")]
+#[cfg(profiler_recorder)]
 mod imp {
     use std::sync::Once;
 
@@ -10,6 +14,9 @@ mod imp {
     pub fn ensure_started() {
         START.call_once(|| {
             puffin::set_scopes_on(true);
+            // One sink for the capture contract, registered before any frame
+            // exists so every scope's first appearance is seen.
+            crate::profile_capture::register_sink();
             let listen = std::env::var("PUFFIN_LISTEN")
                 .unwrap_or_else(|_| format!("0.0.0.0:{}", puffin_http::DEFAULT_PORT));
             match puffin_http::Server::new(&listen) {
@@ -23,11 +30,17 @@ mod imp {
                     log::error!("Puffin: failed to start HTTP server on {listen}: {err}");
                 }
             }
+            let source = if std::option_env!("CARGO_FEATURE_PUFFIN").is_some() {
+                "--features puffin"
+            } else {
+                "debug default"
+            };
+            log::info!("[profile] recorder: puffin ({source})");
         });
     }
 
     pub fn active() -> bool {
-        puffin::are_scopes_on() && SERVER.get().is_some()
+        puffin::are_scopes_on()
     }
 
     /// Call once per host frame (before scoped work).
@@ -39,22 +52,29 @@ mod imp {
 }
 
 pub fn puffin_ensure_started() {
-    #[cfg(feature = "puffin")]
+    #[cfg(profiler_recorder)]
     imp::ensure_started();
+    #[cfg(not(profiler_recorder))]
+    NONE_LOG.call_once(|| {
+        log::info!("[profile] recorder: none (release build without --features puffin)");
+    });
 }
 
+#[cfg(not(profiler_recorder))]
+static NONE_LOG: std::sync::Once = std::sync::Once::new();
+
 pub fn puffin_active() -> bool {
-    #[cfg(feature = "puffin")]
+    #[cfg(profiler_recorder)]
     {
-        return imp::active();
+        imp::active()
     }
-    #[cfg(not(feature = "puffin"))]
+    #[cfg(not(profiler_recorder))]
     {
         false
     }
 }
 
 pub fn puffin_begin_frame() {
-    #[cfg(feature = "puffin")]
+    #[cfg(profiler_recorder)]
     imp::begin_frame();
 }

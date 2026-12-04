@@ -336,9 +336,15 @@ RmlUi cycle, independent of the main UI throttle.
 | Namespace | Methods |
 |-----------|---------|
 | `v1:cmd` | `register`, `execute` |
-| `v1:cvar` | `set`, `get_f32` |
+| `v1:cvar` | `set`, `get_f32`, `register` |
 
 Console and config files (`autoexec.cfg`, `config.cfg`) run through the command system at init.
+
+`cvar.register(name, default, flags)` declares a gamelib cvar: an unknown name is created
+with `default`, a known name keeps its value, and `flags` (`cvar::ARCHIVE` →
+`config.cfg`, `cvar::RENDERINFO` → `video.cfg`) are added either way — the only way a
+gamelib cvar gets persisted; cvars created through `cvar.set` alone stay session state.
+Declare once at init, before the rc file execs the configs.
 
 ---
 

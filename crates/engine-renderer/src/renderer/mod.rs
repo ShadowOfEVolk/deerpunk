@@ -804,6 +804,10 @@ pub struct Renderer {
 
     host_ui: Option<crate::host_ui::HostUi>,
     host_ui_format: Option<wgpu::TextureFormat>,
+    /// Console font size the current [`Self::host_ui`] was baked for
+    /// ([`crate::host_ui::console_font_px`] of the frame size); a change
+    /// recreates the host UI with a re-baked atlas.
+    host_ui_font_px: Option<f32>,
     pending_ui_input: crate::host_ui::UiFrameInput,
 
     // Mesh slab allocator + cache (Arc ptr → O(1); content hash fallback)
@@ -1828,6 +1832,7 @@ impl Renderer {
 
             host_ui: None,
             host_ui_format: None,
+            host_ui_font_px: None,
             pending_ui_input: crate::host_ui::UiFrameInput::default(),
 
             mesh_pool,
@@ -2279,13 +2284,16 @@ impl Renderer {
             .as_ref()
             .map(|c| c.format)
             .unwrap_or(TEX_FORMAT);
-        if self.host_ui_format != Some(format) {
+        let font_px = crate::host_ui::console_font_px(width, height);
+        if self.host_ui_format != Some(format) || self.host_ui_font_px != Some(font_px) {
             self.host_ui = Some(crate::host_ui::HostUi::new(
                 &self.gpu.device,
                 &self.gpu.queue,
                 format,
+                font_px,
             ));
             self.host_ui_format = Some(format);
+            self.host_ui_font_px = Some(font_px);
         }
         if let Some(ui) = self.host_ui.as_mut() {
             let input = std::mem::take(&mut self.pending_ui_input);

@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::cmd_completion::{
     filter_name_prefix, split_for_completion, suggest_cvar_assignment, suggest_cvar_names_at_arg,
@@ -13,7 +13,9 @@ use crate::fs::FileSystem;
 
 use deerpunk_engine_macro as methoddb;
 
-const CMD_MAX_BUFFER: usize = 256;
+/// Nesting limit for `exec`: the lines of an exec'd file run at the point of
+/// the `exec`, so a file that execs itself would otherwise recurse without end.
+const MAX_EXEC_DEPTH: u32 = 16;
 
 /// Alias expansions allowed per executed line — recursion guard (`alias a "b"`,
 /// `alias b "a"` must log an error instead of hanging the console).
@@ -22,6 +24,15 @@ const ALIAS_MAX_EXPANSIONS: u32 = 16;
 pub struct CommandExecutionContext<'a> {
     pub cmd: &'a CmdSystem,
     pub args: Vec<&'a str>,
+}
+
+/// What the `quit` command decided: exit with this code, or reject the
+/// input with the usage line and keep running. Returned so tests can pin
+/// the decision — the usage line itself goes to the log.
+#[derive(Debug, PartialEq, Eq)]
+enum QuitDecision {
+    Exit(u8),
+    Usage,
 }
 
 type CommandCallback = Box<dyn Fn(CommandExecutionContext) + Send + Sync>;
@@ -100,9 +111,12 @@ fn invoke_dll_cmd(dll: &DllCmd, args: &[&str]) {
     (dll.callback)(argc, ptrs.as_ptr(), lens.as_ptr(), dll.user);
 }
 
-/// Console command queue: FIFO, capped at [`CMD_MAX_BUFFER`] lines. On
-/// overflow the oldest line is dropped (same policy as the previous ring
-/// buffer).
+/// Console command queue: FIFO, unbounded. A `wait` (or a pending capture)
+/// puts the rest of its line back at the front, so the queue holds whole
+/// command chains — a headless check easily queues several hundred
+/// statements. An older 256-line ring dropped the tail of such a chain
+/// silently, `quit` included; runaway producers are bounded where they
+/// originate (alias expansions, `exec` depth, armed hooks each have a limit).
 pub struct CmdBuffer {
     commands: VecDeque<String>,
 }
@@ -110,24 +124,17 @@ pub struct CmdBuffer {
 impl CmdBuffer {
     pub fn new() -> Self {
         Self {
-            commands: VecDeque::with_capacity(CMD_MAX_BUFFER),
+            commands: VecDeque::new(),
         }
     }
 
     fn push_back(&mut self, line: String) {
-        if self.commands.len() >= CMD_MAX_BUFFER {
-            self.commands.pop_front();
-        }
         self.commands.push_back(line);
     }
 
     /// Requeue at the front (the `wait` builtin putting the rest of its line
-    /// back ahead of the queued commands). Overflow drops the newest queued
-    /// line: the front must keep the statement the sequence resumes with.
+    /// back ahead of the queued commands).
     fn push_front(&mut self, line: String) {
-        if self.commands.len() >= CMD_MAX_BUFFER {
-            self.commands.pop_back();
-        }
         self.commands.push_front(line);
     }
 }
@@ -141,8 +148,14 @@ pub struct CmdSystem {
     /// Game frames the buffer stays frozen (`wait` builtin); counts down in
     /// [`CmdSystem::advance_frame`].
     wait_frames_left: Cell<u32>,
+    /// A one-shot capture (`screenshot` / `shot` / `shot_ui`) is pending:
+    /// like `wait`, the rest of the line and the queue stay frozen — until
+    /// the host reports the capture gone ([`CmdSystem::set_capture_hold`]).
+    capture_hold: Cell<bool>,
     /// Alias expansions left for the line being executed (recursion guard).
     alias_expansions: Cell<u32>,
+    /// `exec` nesting depth (recursion guard, see [`MAX_EXEC_DEPTH`]).
+    exec_depth: Cell<u32>,
     cvar: *const CvarSystem,
     fs: *const FileSystem,
     /// Process argv (`+map foo` …), consumed once by `stuffcmds`.
@@ -150,6 +163,9 @@ pub struct CmdSystem {
     stuffcmds_done: Cell<bool>,
     /// Set by built-in `quit` (main loop polls [`Self::quit_requested`]).
     quit_requested: AtomicBool,
+    /// Exit code stored by `quit [code]` (0 without an argument); `Host`
+    /// hands it to the process after the loop ends.
+    quit_exit_code: AtomicU8,
     /// In-process client (console `s_play` and similar); same thread as host.
     #[cfg(any(feature = "client", feature = "full"))]
     client_engine: *mut deerpunk_engine_client::client_engine::ClientEngine,
@@ -175,10 +191,13 @@ impl CmdSystem {
             fs: std::ptr::null(),
             aliases: RefCell::new(HashMap::new()),
             wait_frames_left: Cell::new(0),
+            capture_hold: Cell::new(false),
             alias_expansions: Cell::new(0),
+            exec_depth: Cell::new(0),
             cmdline: Vec::new(),
             stuffcmds_done: Cell::new(false),
             quit_requested: AtomicBool::new(false),
+            quit_exit_code: AtomicU8::new(0),
             #[cfg(any(feature = "client", feature = "full"))]
             client_engine: std::ptr::null_mut(),
             #[cfg(any(feature = "client", feature = "full"))]
@@ -223,11 +242,47 @@ impl CmdSystem {
     }
 
     pub fn request_quit(&self) {
+        self.request_quit_with_code(0);
+    }
+
+    /// Quit and exit the process with `code` (`quit <code>`); the code lives
+    /// next to the flag so `Host` can apply it after the loop ends.
+    pub fn request_quit_with_code(&self, code: u8) {
+        self.quit_exit_code.store(code, Ordering::SeqCst);
         self.quit_requested.store(true, Ordering::SeqCst);
     }
 
     pub fn quit_requested(&self) -> bool {
         self.quit_requested.load(Ordering::SeqCst)
+    }
+
+    /// Exit code stored by the `quit [code]` command (0 unless a code was
+    /// given and accepted).
+    pub fn quit_exit_code(&self) -> u8 {
+        self.quit_exit_code.load(Ordering::SeqCst)
+    }
+
+    /// Whether the console still has work to iterate (`--headless` keeps
+    /// rendering full frames while this holds): queued command lines, a
+    /// running `wait`, or a pending capture holding the stream.
+    pub fn has_pending_work(&self) -> bool {
+        !self.buffer.borrow().commands.is_empty()
+            || self.wait_frames_left.get() > 0
+            || self.capture_hold.get()
+    }
+
+    /// A capture was queued: freeze the rest of the line and the queue, like
+    /// `wait` — the captured frame is the next rendered one, so nothing
+    /// queued behind may change the scene before the file is written.
+    pub(crate) fn hold_for_capture(&self) {
+        self.capture_hold.set(true);
+    }
+
+    /// Host sync, once per loop iteration: the hold lasts exactly as long as
+    /// a capture is pending (until the file is written or the capture is
+    /// dropped).
+    pub fn set_capture_hold(&self, held: bool) {
+        self.capture_hold.set(held);
     }
 
     pub fn set_refs(&mut self, cvar: &CvarSystem, fs: &FileSystem) {
@@ -245,6 +300,12 @@ impl CmdSystem {
         unsafe { &*self.cvar }
     }
 
+    /// Cvar table for command handlers that read or flip cvars
+    /// (e.g. `fp_toggle` on the command-pin panel's `fp_show`).
+    pub fn cvar_sys(&self) -> &CvarSystem {
+        self.cvar()
+    }
+
     fn fs(&self) -> &FileSystem {
         unsafe { &*self.fs }
     }
@@ -257,7 +318,7 @@ impl CmdSystem {
         self.register_toggle_smart_command();
         self.register_stuffcmds_command();
         self.register_alias_commands();
-        self.register(CommandRegistration::new("quit").execute(|ctx| ctx.cmd.request_quit()));
+        self.register_quit_command();
         #[cfg(any(feature = "client", feature = "full"))]
         self.register_s_play_command();
         #[cfg(any(feature = "client", feature = "full"))]
@@ -302,6 +363,32 @@ impl CmdSystem {
                 client.audio_play_2d(&event, vol, &[], 0);
             }
         }));
+    }
+
+    /// `quit` exits with 0, `quit <code>` with that code (an integer from
+    /// 0 to 255). Anything else prints usage and keeps the engine running.
+    fn register_quit_command(&mut self) {
+        self.register(CommandRegistration::new("quit").execute(|ctx| {
+            ctx.cmd.quit_command(ctx.args);
+        }));
+    }
+
+    fn quit_command(&self, args: Vec<&str>) -> QuitDecision {
+        let decision = match args.as_slice() {
+            [] => QuitDecision::Exit(0),
+            [code] => match code.parse::<u8>() {
+                Ok(code) => QuitDecision::Exit(code),
+                Err(_) => QuitDecision::Usage,
+            },
+            _ => QuitDecision::Usage,
+        };
+        match decision {
+            QuitDecision::Exit(code) => self.request_quit_with_code(code),
+            QuitDecision::Usage => {
+                log::warn!("[quit] usage: quit [code] — code is an integer from 0 to 255")
+            }
+        }
+        decision
     }
 
     /// Quake/Xash: apply `+command args` from the process command line.
@@ -491,6 +578,11 @@ impl CmdSystem {
     }
 
     /// Run each non-comment line as a console command (binds, cvars, etc.).
+    ///
+    /// The lines go in front of what is already queued, so a file exec'd from
+    /// a script runs at that point and the lines queued behind its `exec` —
+    /// the overrides that follow `exec configs/video.cfg` in `gamedir.rc` —
+    /// still run last.
     pub fn exec_script_file(&self, path: &str) {
         let resolved = if !self.fs.is_null() {
             self.fs().resolve_path(path)
@@ -505,14 +597,26 @@ impl CmdSystem {
                 return;
             }
         };
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
-                continue;
+        if self.exec_depth.get() >= MAX_EXEC_DEPTH {
+            log::warn!(
+                "[cmd] exec {path} skipped: nested deeper than {MAX_EXEC_DEPTH} (a file exec'ing itself?)"
+            );
+            return;
+        }
+        self.exec_depth.set(self.exec_depth.get() + 1);
+        {
+            let mut buffer = self.buffer.borrow_mut();
+            // Reversed, so pushing each line at the front keeps the file order.
+            for line in content.lines().rev() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+                    continue;
+                }
+                buffer.push_front(line.to_string());
             }
-            self.add_command(line.to_string());
         }
         self.process_buffer();
+        self.exec_depth.set(self.exec_depth.get() - 1);
     }
 
     pub fn register(&mut self, reg: CommandRegistration) {
@@ -563,6 +667,7 @@ impl CmdSystem {
         // Aliases are session-only: never carried across sessions.
         self.aliases.replace(HashMap::new());
         self.wait_frames_left.set(0);
+        self.capture_hold.set(false);
     }
 
     /// One game frame of the console clock, once per `Host::frame`: counts
@@ -595,9 +700,10 @@ impl CmdSystem {
         // enqueued while they run wait for the next call (unchanged behavior).
         let budget = self.buffer.borrow().commands.len();
         for _ in 0..budget {
-            // A `wait` froze the buffer: everything behind it stays queued
-            // until `frame` ticks the countdown to zero.
-            if self.wait_frames_left.get() > 0 {
+            // A `wait` or a pending capture froze the buffer: everything
+            // behind it stays queued until the frame clock ticks the
+            // countdown to zero / the host reports the capture gone.
+            if self.wait_frames_left.get() > 0 || self.capture_hold.get() {
                 return;
             }
             let command = self.buffer.borrow_mut().commands.pop_front();
@@ -644,10 +750,19 @@ impl CmdSystem {
     /// caller's rest too — GoldSrc semantics); `wait` requeues everything
     /// still pending (rest of the line + buffered lines) and stops until
     /// [`CmdSystem::advance_frame`] has ticked the requested number of game frames.
+    /// A command that queues a capture ([`CmdSystem::hold_for_capture`]) freezes
+    /// the rest the same way, until the host reports the capture gone.
     fn run_statements(&self, statements: Vec<String>) {
         let mut queue: VecDeque<String> = statements.into_iter().collect();
         self.alias_expansions.set(ALIAS_MAX_EXPANSIONS);
-        while let Some(statement) = queue.pop_front() {
+        while !queue.is_empty() {
+            if self.capture_hold.get() {
+                self.requeue_rest(&queue);
+                return;
+            }
+            let Some(statement) = queue.pop_front() else {
+                break;
+            };
             let statement = statement.trim();
             if statement.is_empty() {
                 continue;
@@ -689,6 +804,15 @@ impl CmdSystem {
         }
     }
 
+    /// Put the statements still pending from the current line ahead of the
+    /// buffered commands (line order kept).
+    fn requeue_rest(&self, rest: &VecDeque<String>) {
+        let mut buffer = self.buffer.borrow_mut();
+        for stmt in rest.iter().rev() {
+            buffer.push_front(stmt.clone());
+        }
+    }
+
     /// The `wait` statement: requeue the rest of the current line ahead of
     /// the buffered commands and freeze the buffer for N game frames
     /// ([`CmdSystem::advance_frame`] counts down). Returns `false` when there is
@@ -708,12 +832,7 @@ impl CmdSystem {
         if !pending_behind {
             return false;
         }
-        {
-            let mut buffer = self.buffer.borrow_mut();
-            for stmt in rest.iter().rev() {
-                buffer.push_front(stmt.clone());
-            }
-        }
+        self.requeue_rest(rest);
         self.wait_frames_left.set(frames);
         true
     }
@@ -1028,6 +1147,77 @@ mod tests {
         assert_eq!(*log.lock().unwrap(), vec!["x"]);
     }
 
+    /// `snap` stands in for `shot` / `screenshot`: it queues nothing, only
+    /// raises the capture hold the real commands raise once queued.
+    fn register_snap(cmd: &mut CmdSystem, log: &Arc<Mutex<Vec<String>>>) {
+        let log = Arc::clone(log);
+        cmd.register(CommandRegistration::new("snap").execute(move |ctx| {
+            log.lock().unwrap().push("snap".to_string());
+            ctx.cmd.hold_for_capture();
+        }));
+    }
+
+    #[test]
+    fn capture_hold_freezes_rest_of_line_and_queue() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        register_snap(&mut cmd, &log);
+        cmd.add_command("mark queued".to_string());
+        cmd.execute_command("mark first; snap; mark second");
+        assert_eq!(*log.lock().unwrap(), vec!["first", "snap"]);
+        // Frames tick, the hold stays: nothing behind the capture runs, and
+        // the hold alone is console work.
+        run_frame(&mut cmd);
+        run_frame(&mut cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["first", "snap"]);
+        assert!(cmd.has_pending_work());
+        // The host reports the file written: the rest resumes in order.
+        cmd.set_capture_hold(false);
+        cmd.process_buffer();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["first", "snap", "second", "queued"]
+        );
+        assert!(!cmd.has_pending_work());
+    }
+
+    #[test]
+    fn capture_hold_requeues_a_whole_line() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.set_capture_hold(true);
+        cmd.execute_command("mark a; mark b");
+        assert!(log.lock().unwrap().is_empty());
+        assert!(cmd.has_pending_work(), "a held line is console work");
+        cmd.set_capture_hold(false);
+        cmd.process_buffer();
+        assert_eq!(*log.lock().unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn long_chains_are_never_truncated() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        // A headless check queues hundreds of statements behind a `wait`;
+        // the old 256-line ring dropped the tail of such a chain silently.
+        let mut line = String::from("mark first; wait");
+        for i in 0..600 {
+            line.push_str(&format!("; mark s{i}"));
+        }
+        line.push_str("; mark last");
+        cmd.execute_command(&line);
+        assert_eq!(*log.lock().unwrap(), vec!["first"]);
+        run_frame(&mut cmd);
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 602);
+        assert_eq!(log[1], "s0");
+        assert_eq!(log[600], "s599");
+        assert_eq!(log[601], "last");
+    }
+
     #[test]
     fn alias_body_shares_callers_wait_window() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1124,5 +1314,97 @@ mod tests {
             collect_plus_commands(args(&["+map", "c1a0", "+1", "ignored"]).into_iter()),
             vec!["map c1a0 +1 ignored".to_string()]
         );
+    }
+
+    #[test]
+    fn exec_runs_the_file_at_the_point_of_the_exec() {
+        // The lines queued behind an `exec` (the overrides that follow
+        // `exec configs/video.cfg` in `gamedir.rc`) must run after the file.
+        let dir = std::env::temp_dir().join(format!("deerpunk_cmd_exec_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inner = dir.join("inner.cfg");
+        std::fs::write(&inner, "mark inner 1\n// comment\nmark inner 2\n").unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.register_exec_command();
+        cmd.add_command(format!("exec {}", inner.display()));
+        cmd.add_command("mark after".to_string());
+        cmd.process_buffer();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(*log.lock().unwrap(), vec!["inner 1", "inner 2", "after"]);
+    }
+
+    #[test]
+    fn exec_of_a_file_that_execs_itself_stops() {
+        let dir = std::env::temp_dir().join(format!("deerpunk_cmd_loop_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop.cfg");
+        std::fs::write(&path, format!("exec {}\n", path.display())).unwrap();
+        let mut cmd = test_cmd();
+        cmd.register_exec_command();
+        cmd.add_command(format!("exec {}", path.display()));
+        // Returns instead of recursing until the stack overflows.
+        cmd.process_buffer();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quit_without_argument_exits_with_zero() {
+        let mut cmd = test_cmd();
+        cmd.register_quit_command();
+        cmd.execute_command("quit");
+        assert!(cmd.quit_requested());
+        assert_eq!(cmd.quit_exit_code(), 0);
+    }
+
+    #[test]
+    fn quit_stores_the_requested_exit_code() {
+        let mut cmd = test_cmd();
+        cmd.register_quit_command();
+        cmd.execute_command("quit 3");
+        assert!(cmd.quit_requested());
+        assert_eq!(cmd.quit_exit_code(), 3);
+    }
+
+    #[test]
+    fn quit_rejects_bad_input_and_keeps_running() {
+        let mut cmd = test_cmd();
+        cmd.register_quit_command();
+        for args in [vec!["abc"], vec!["300"], vec!["1", "2"]] {
+            assert_eq!(
+                cmd.quit_command(args.clone()),
+                QuitDecision::Usage,
+                "`quit {:?}` (non-number, out of 0-255 range, or two arguments) prints usage",
+                args
+            );
+            assert!(!cmd.quit_requested(), "`quit {:?}` must not quit", args);
+            assert_eq!(cmd.quit_exit_code(), 0);
+        }
+        // The same through the real tokenizer.
+        cmd.execute_command("quit abc");
+        assert!(!cmd.quit_requested());
+    }
+
+    #[test]
+    fn pending_work_tracks_buffer_and_wait() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        // Empty buffer without a `wait` and without hooks: no work.
+        assert!(!cmd.has_pending_work());
+        // Queued lines are work.
+        cmd.add_command("mark queued".to_string());
+        assert!(cmd.has_pending_work());
+        cmd.process_buffer();
+        assert!(!cmd.has_pending_work());
+        // A running `wait` is work even with an empty buffer.
+        cmd.execute_command("wait 2; mark later");
+        assert!(cmd.has_pending_work());
+        run_frame(&mut cmd);
+        assert!(cmd.has_pending_work());
+        run_frame(&mut cmd);
+        assert!(!cmd.has_pending_work(), "wait expired after 2 frames");
+        assert_eq!(*log.lock().unwrap(), vec!["queued", "later"]);
     }
 }

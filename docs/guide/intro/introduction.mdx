@@ -151,9 +151,9 @@ game code around it in [lifecycle](../gamelib/lifecycle.mdx).
   </Card>
   <Card title="Tools are first-class">
     `--headless` hides the window and pauses the loop; the inspector speaks JSON-RPC over
-    WebSocket; `--script` runs a whole check in one process and exits. Studio and its MCP
-    server build on the same protocol, so agents and CI drive the engine the same way a
-    human does.
+    WebSocket; a headless cfg — hooks, waits, `shot`, `quit <code>` — turns a check into one
+    invocation with an exit code. Studio and its MCP server build on the same protocol, so
+    agents and CI drive the engine the same way a human does.
   </Card>
 </CardGrid>
 

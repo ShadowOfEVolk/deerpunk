@@ -30,7 +30,7 @@ struct HostUiCmd {
 }
 
 unsafe extern "C" {
-    fn host_ui_create() -> *mut HostUiOpaque;
+    fn host_ui_create(console_font_px: f32) -> *mut HostUiOpaque;
     fn host_ui_atlas_end(ui: *mut HostUiOpaque);
     fn host_ui_atlas_pixels(ui: *mut HostUiOpaque, w: *mut i32, h: *mut i32) -> *const u8;
     fn host_ui_destroy(ui: *mut HostUiOpaque);
@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn host_ui_group_end(ui: *mut HostUiOpaque, id: *const i8, follow_tail: i32);
     fn host_ui_selectable(ui: *mut HostUiOpaque, label: *const i8, selected: i32) -> i32;
     fn host_ui_edit_focus(ui: *mut HostUiOpaque);
+    fn host_ui_edit_set_cursor(ui: *mut HostUiOpaque, pos: i32);
     fn host_ui_edit(ui: *mut HostUiOpaque, buf: *mut i8, cap: i32) -> i32;
     fn host_ui_edit_committed() -> i32;
     fn host_ui_bar(ui: *mut HostUiOpaque, n: i32, x0: *const f32, x1: *const f32, rgba: *const u8);
@@ -166,8 +167,15 @@ pub struct HostUi {
 unsafe impl Send for HostUi {}
 
 impl HostUi {
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let ui = unsafe { host_ui_create() };
+    /// `console_font_px` is the screen-scaled console font size (see
+    /// [`console_font_px`]); the rest of the host UI keeps the 13 px base font.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        console_font_px: f32,
+    ) -> Self {
+        let ui = unsafe { host_ui_create(console_font_px) };
         assert!(!ui.is_null(), "nuklear context");
         let (pixels, w, h) = unsafe {
             let mut w = 0;
@@ -621,6 +629,107 @@ pub fn group_end(id: &str, follow_tail: bool) {
     unsafe { host_ui_group_end(ui, t.as_ptr().cast(), if follow_tail { 1 } else { 0 }) };
 }
 
+/// Current scroll offset of a named group, `(x, y)`. Call while only the
+/// outer window is open (not inside the group itself).
+pub fn group_scroll(id: &str) -> (u32, u32) {
+    let ui = current();
+    if ui.is_null() {
+        return (0, 0);
+    }
+    let mut x = 0u32;
+    let mut y = 0u32;
+    let t = cstr(id);
+    unsafe { host_ui_group_scroll_get(ui, t.as_ptr().cast(), &mut x, &mut y) };
+    (x, y)
+}
+
+/// Set a named group's scroll offset; nuklear clamps it to the content at
+/// panel end. Call while only the outer window is open.
+pub fn group_scroll_set(id: &str, x: u32, y: u32) {
+    let ui = current();
+    if ui.is_null() {
+        return;
+    }
+    let t = cstr(id);
+    unsafe { host_ui_group_scroll_set(ui, t.as_ptr().cast(), x, y) };
+}
+
+/// Height (px) of the screen-scaled console font — the basis for every
+/// console row height.
+pub fn console_font_height() -> f32 {
+    let ui = current();
+    if ui.is_null() {
+        return 13.0;
+    }
+    unsafe { host_ui_console_font_height(ui) }
+}
+
+/// Advance width of `text` in the console font, for wrap layout.
+pub fn console_text_width(text: &str) -> f32 {
+    let ui = current();
+    if ui.is_null() {
+        return 0.0;
+    }
+    let t = cstr(text);
+    unsafe { host_ui_console_text_width(ui, t.as_ptr().cast()) }
+}
+
+/// Reserve one widget row of the given height in the current layout.
+pub fn row_height(h: f32) {
+    let ui = current();
+    if ui.is_null() {
+        return;
+    }
+    unsafe { host_ui_layout_dynamic(ui, h, 1) };
+}
+
+/// Label row with an explicit row height (console text rows).
+pub fn label_colored_h(text: &str, rgba: [f32; 4], h: f32) {
+    row_height(h);
+    label_colored(text, rgba);
+}
+
+/// Wrapped label within a row the caller sized for its line count.
+pub fn label_wrap_colored(text: &str, rgba: [f32; 4]) {
+    let ui = current();
+    if ui.is_null() {
+        return;
+    }
+    let t = cstr(text);
+    unsafe { host_ui_label_wrap(ui, t.as_ptr().cast(), rgba[0], rgba[1], rgba[2], rgba[3]) };
+}
+
+/// Suggestion row with an explicit row height; true when clicked.
+pub fn selectable_h(label_text: &str, selected: bool, h: f32) -> bool {
+    row_height(h);
+    let ui = current();
+    if ui.is_null() {
+        return false;
+    }
+    let t = cstr(label_text);
+    unsafe { host_ui_selectable(ui, t.as_ptr().cast(), if selected { 1 } else { 0 }) != 0 }
+}
+
+/// `] <input>` row: prompt label plus edit field of the given height; true on
+/// Enter (edit commit flags include `NK_EDIT_COMMITED`).
+pub fn prompt_edit(prompt: &str, buf: &mut [u8], h: f32) -> bool {
+    let ui = current();
+    if ui.is_null() || buf.is_empty() {
+        return false;
+    }
+    let t = cstr(prompt);
+    let flags = unsafe {
+        host_ui_prompt_edit(
+            ui,
+            t.as_ptr().cast(),
+            buf.as_mut_ptr().cast(),
+            buf.len() as i32,
+            h,
+        ) & host_ui_edit_committed()
+    };
+    flags != 0
+}
+
 pub fn selectable(label_text: &str, selected: bool) -> bool {
     let ui = current();
     if ui.is_null() {
@@ -633,10 +742,62 @@ pub fn selectable(label_text: &str, selected: bool) -> bool {
     }
 }
 
+/// Checkbox row; returns true when the user toggled it this frame.
+pub fn checkbox(label_text: &str, active: &mut bool) -> bool {
+    let ui = current();
+    if ui.is_null() {
+        return false;
+    }
+    let t = cstr(label_text);
+    let mut a = *active as i32;
+    let changed = unsafe { host_ui_checkbox(ui, t.as_ptr().cast(), &mut a) != 0 };
+    *active = a != 0;
+    changed
+}
+
+/// Full-width button row; true while the user is clicking it this frame.
+pub fn button(label_text: &str) -> bool {
+    let ui = current();
+    if ui.is_null() {
+        return false;
+    }
+    let t = cstr(label_text);
+    unsafe { host_ui_button_label(ui, t.as_ptr().cast()) != 0 }
+}
+
+/// Slider row; `Some(new)` only on frames where the user moved it.
+pub fn slider_float(value: f32, min: f32, max: f32, step: f32) -> Option<f32> {
+    let ui = current();
+    if ui.is_null() {
+        return None;
+    }
+    let moved = unsafe { host_ui_slide_float(ui, min, value, max, step) };
+    (moved != value).then_some(moved)
+}
+
+/// `< value >` selector row; -1 / +1 when a side button was clicked, else 0.
+pub fn enum_row(value: &str, h: f32) -> i32 {
+    let ui = current();
+    if ui.is_null() {
+        return 0;
+    }
+    let t = cstr(value);
+    unsafe { host_ui_enum_row(ui, t.as_ptr().cast(), h) }
+}
+
 pub fn edit_focus() {
     let ui = current();
     if !ui.is_null() {
         unsafe { host_ui_edit_focus(ui) };
+    }
+}
+
+/// Park the edit caret at a byte offset (see the console's programmatic text
+/// replacement). Call while the window is open, before the edit widget.
+pub fn edit_set_cursor(pos: usize) {
+    let ui = current();
+    if !ui.is_null() {
+        unsafe { host_ui_edit_set_cursor(ui, pos as i32) };
     }
 }
 
@@ -720,4 +881,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 pub fn screen() -> [f32; 2] {
     SCREEN.with(|s| s.get())
+}
+
+/// Console font size rule: integer multiples of the 13 px ProggyClean design
+/// size (a pixel font — fractional sizes would blur), driven by the shorter
+/// screen side with one 13 px step per full 720 px, clamped to 1..4 steps
+/// (13..52 px): 720p → 13, 1440p → 26, 4K → 39.
+pub fn console_font_px(screen_w: f32, screen_h: f32) -> f32 {
+    let shorter = screen_w.min(screen_h).max(1.0);
+    let steps = (shorter / 720.0).round().clamp(1.0, 4.0);
+    13.0 * steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::console_font_px;
+
+    #[test]
+    fn console_font_scales_with_screen() {
+        assert_eq!(console_font_px(1280.0, 720.0), 13.0);
+        assert_eq!(console_font_px(2560.0, 1440.0), 26.0);
+        assert_eq!(console_font_px(3840.0, 2160.0), 39.0);
+        // Clamped at both ends; portrait uses the shorter side.
+        assert_eq!(console_font_px(500.0, 300.0), 13.0);
+        assert_eq!(console_font_px(7680.0, 4320.0), 52.0);
+        assert_eq!(console_font_px(720.0, 1280.0), 13.0);
+    }
 }

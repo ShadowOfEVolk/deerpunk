@@ -15,7 +15,7 @@ use crate::mesh_vertex_pack::VertexStrideMismatch;
 
 macro_rules! render_scope {
     ($label:literal) => {
-        #[cfg(any(feature = "tracy", feature = "puffin"))]
+        #[cfg(any(feature = "tracy", profiler_recorder))]
         let _render_profile =
             crate::profile_active().then(|| crate::gamelib_profile::zone_scope($label));
     };

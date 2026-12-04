@@ -9,6 +9,9 @@
 __pycache__/
 # Written by the engine at run time.
 /gamedir/configs/*.cfg
+# Shipped with the showcase: its settings and the fastpanel contents.
+!/gamedir/configs/autoexec.cfg
+!/gamedir/configs/fp_renderer.cfg
 /gamedir/logs/
 /gamedir/screenshots/
 /gamedir/netcode.key

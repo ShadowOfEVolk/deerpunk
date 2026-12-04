@@ -18,6 +18,21 @@ impl crate::Host {
         0
     }
 
+    /// Gamelib cvar declaration (`api.cvar.register`): create with default +
+    /// save flags (`ARCHIVE`, `RENDERINFO`) or add the flags to a name a
+    /// config already created; the value is kept either way.
+    #[methoddb::bind(name = "register")]
+    pub fn api_cvar_register(&self, name: &str, default: &str, flags: u32) -> i32 {
+        if name.is_empty() {
+            return -1;
+        }
+        if self.cvar.register(name, default, flags) {
+            0
+        } else {
+            -1
+        }
+    }
+
     #[methoddb::bind(name = "get_f32")]
     pub fn api_cvar_get_f32(&self, name: &str, out: &mut f32) -> i32 {
         if name.is_empty() {

@@ -91,10 +91,9 @@ FMOD_SDK_DIR=/path/to/FMOD\ Studio\ API\ Linux \
 
 <Aside>
 `--no-default-features` alone does not produce a usable binary: the executable's run loop is
-compiled only under the `client` and `full` feature sets, and the `--script` flags are
-rejected without them. Build `full-kira` or `full`. There is no dedicated-server executable
-today either — the `dedicated-server` feature exists on `engine-host`, but nothing wires it
-into the binary.
+compiled only under the `client` and `full` feature sets. Build `full-kira` or `full`. There is
+no dedicated-server executable today either — the `dedicated-server` feature exists on
+`engine-host`, but nothing wires it into the binary.
 </Aside>
 
 ## Running the binary
@@ -116,9 +115,8 @@ finds the bundled SDL2 beside the executable.
 | `--gamedir <path>` | Game content directory; the process also `chdir`s into it. |
 | `--svlib <path>` | Server game library (cdylib). |
 | `--cllib <path>` | Client game library (cdylib). |
-| `--headless` | Hidden window, frame loop paused; frames run only on request. |
+| `--headless` | Hidden window, frame loop paused; frames run while the console has work (queued lines, a `wait`, hooks) or on request. |
 | `--inspector-host` / `--inspector-port` | Override the `sv_inspector_host` / `sv_inspector_port` cvars for this launch. |
-| `--script "<statements>"` / `--script-file <path>` | Run a check in one process and exit; implies `--headless`. |
 | `+<command> args` | Quake-style startup command, replayed by `stuffcmds` after config exec. |
 
 Every path argument has an environment fallback, and every fallback ends in a heuristic —
@@ -166,13 +164,12 @@ The full command and cvar catalogue lives in the
 ## Headless mode and logs
 
 `--headless` sets `DEERPUNK_HEADLESS=1`: the SDL window is created hidden and the frame loop
-starts paused. Frames advance only when a tool asks — the inspector's `frame.step` over
-WebSocket (default `127.0.0.1:9000`) renders offscreen and can return the frame as a PNG, so
-screenshot checks work with the window hidden, minimized or behind a locked screen. Script
-mode (`--script` / `--script-file`) implies headless and drives frames itself at a fixed dt
-of 1/60; statements like `wait_log`, `shot` and plain console lines make a self-contained
-check that exits non-zero on failure. [headless-and-scripts](../tooling/headless-and-scripts.mdx)
-documents both in full.
+starts paused. While the console has work — queued command lines, a running `wait`, armed
+hooks — the loop iterates full frames (fixed dt of 1/60, rendered offscreen, GPU never
+skipped), so a cfg file with `hook log`, `shot` and `quit <code>` is a complete check that
+exits non-zero on failure. With no work the loop stays paused; the inspector's `frame.step`
+over WebSocket (default `127.0.0.1:9000`) renders frames on demand either way.
+[Headless mode and checks](../tooling/headless-and-scripts.mdx) documents the whole route.
 
 Logs go to `logs/latest.log` inside the gamedir — the directory the process changes into at
 startup — at Info level, mirrored to stdout. The engine writes `configs/config.cfg`

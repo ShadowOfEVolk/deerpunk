@@ -4,7 +4,7 @@ description: "Every console command and cvar the engine registers, with persiste
 
 # Console reference
 
-Every command and cvar the engine itself registers — the surface you reach from the in-game console (`~`), the Studio console input line, `cmd.execute` over the inspector, or a `--script` statement. Games add their own commands on top; those are documented by the game, not here.
+Every command and cvar the engine itself registers — the surface you reach from the in-game console (`~`), the Studio console input line, `cmd.execute` over the inspector, or a cfg file run with `exec`. Games add their own commands on top; those are documented by the game, not here.
 
 Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `configs/config.cfg`, and RENDERINFO cvars are saved to `configs/video.cfg`. Unmarked cvars reset each launch unless something sets them. Quake-style `+command args` sequences on the process command line are captured at startup and replayed by `stuffcmds` after the configs execute.
 
@@ -14,7 +14,8 @@ Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `c
 
 | Command | Effect |
 |---|---|
-| `exec <file>` | Runs each non-comment line of a cfg file as a console command; the path resolves through the engine's filesystem (gamedir-relative). |
+| `exec <file>` | Runs each non-comment line of a cfg file as a console command; the path resolves through the engine's filesystem — absolute paths pass through as-is, relative paths are gamedir-relative. |
+| `wait [frames]` | Freezes the command buffer for N game frames (default 1); the rest of the line and everything queued behind it runs when the countdown ends. With nothing pending it is a no-op; `wait 0` is a no-op. |
 | `echo <text>` | Prints the text to the console and the log. |
 | `toggle <cvar>` | Flips a cvar between `0` and `1`. |
 | `toggle_smart <min> <max> <cvar>` | Cycles an integer cvar through `[min, max]`, wrapping to `min`; a missing or out-of-range value snaps to `min`. |
@@ -22,7 +23,7 @@ Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `c
 | `alias <name> "<body>"` | Defines a console macro; refuses names that collide with real commands. Aliases do not survive the session. |
 | `unalias <name>`, `unaliasall` | Removes one or all aliases. |
 | `stuffcmds` | Replays the `+command` sequences from the process command line; runs at most once, intended at the end of `gamedir.rc`. |
-| `quit` | Requests shutdown. |
+| `quit [code]` | Requests shutdown; the process exits with `code` (an integer from 0 to 255, default 0). Anything else — a non-number, an out-of-range value, extra arguments — prints usage and keeps the engine running. |
 
 ### Client and rendering
 
@@ -31,7 +32,7 @@ Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `c
 | `bind <key> <command>` | Binds a key. `unbind <key>` and `unbindall` remove bindings. |
 | `reload_shaders` | Reloads `{gamedir}/shaders`; the dither mode comes from `r_dither`. |
 | `screenshot [name]` | Writes the next rendered frame to `screenshots/<name>.png` under the gamedir (UTC-timestamp name when omitted). |
-| `shot <file.png>`, `shot_ui <file.png>` | Capture to an explicit file — absolute, or relative to the launch cwd; `shot_ui` includes HUD and UI. Same capture path as the script statements and `frame.step`. |
+| `shot <file.png>`, `shot_ui <file.png>` | Capture the next rendered frame to an explicit file — absolute, or relative to the launch cwd; `shot_ui` includes HUD and UI. Same capture path as `frame.step`. Commands queued behind a capture (`screenshot` too) run only after the file is written, so nothing changes the scene before the capture. |
 
 ### Networking
 
@@ -61,11 +62,30 @@ Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `c
 
 | Command | Effect |
 |---|---|
-| `hook log "<substring>" "<command>" [-once]` | Runs a command when a log line contains the substring; without `-once` it refires on every match. |
+| `hook log "<substring>" "<command>" [-once] [-timeout <frames> "<command on timeout>"]` | Runs a command when a log line contains the substring; without `-once` it refires on every match. With `-timeout`, a budget of `<frames>` game frames (the same clock `hook after` runs on) bounds the wait: the budget running out removes the hook and queues the timeout command instead. `-once -timeout` is "one command if the line arrived within the budget, another if it did not". |
 | `hook after <frames> "<command>"` | Runs a command once after N frames. |
 | `hook list`, `unhook <id>` , `unhook all` | Inspect and remove hooks. |
+| `profile <frames> [file]` | Captures the next `<frames>` host frames (1..=100000) and writes a text report (`profile-report v1`). Holds the console stream until the file is written, like `shot`. See [Text profile capture](../advanced/debugging.mdx#text-profile-capture). |
+| `profile start [max_frames]`, `profile stop [file]` | Open-ended capture (default cap 3600 frames, oldest dropped); `stop` writes the report. |
+| `profile top [N]`, `profile status`, `profile cancel` | Print the `N` largest scopes of the current/last capture (default 20); one-line capture state; drop a capture without writing. |
 | `particles_test <effect> [count]` | Client-side burst of a catalog effect 2.5 units in front of the camera. |
 | `sv_particles_test <effect> [count]` | Server-side burst emitted through the replication path at the world origin. |
+
+### Fastpanel
+
+The fastpanel is a Nuklear debug overlay (same host UI as the `~` console) that lists chosen cvars as checkboxes / enum selectors / sliders and chosen console commands as buttons. It has no state of its own — a config file builds it: `fp_clear`, then a list of `fp_add …` (see `examples/showcase/gamedir/configs/fp_renderer.cfg`, exec'd from `gamedir.rc`). Values are read from the cvar system every frame and written back through it on change, so `archive` / RENDERINFO semantics belong to the cvars, not the panel. While shown, pointer events inside the panel's rect (clicks, wheel) go to the fastpanel; everything outside keeps flowing to the game UI, and a press swallowed by the panel never reaches the game UI as a lone release. Like the console it is not part of `shot` captures; verify it in a real window or via the `[fastpanel]` log lines headless.
+
+| Command | Effect |
+|---|---|
+| `fp_clear` | Removes every panel item. |
+| `fp_add cvar <name>` | Adds a checkbox; only when the cvar's static default is `0` or `1`, otherwise refused. |
+| `fp_add cvar <name> enum <v1,v2,…> [label]` | Adds a `< value >` selector cycling through the listed values (wrapping; a current value outside the list snaps on the first click). |
+| `fp_add cvar <name> range <min> <max> <step> [label]` | Adds a slider over `[min, max]` with the given step. |
+| `fp_add cmd "<command>" [label]` | Adds a button that runs the command line (queued like the console); label defaults to the command text. Quote the command when it contains spaces. |
+| `fp_add title "<text>"` | Adds a non-interactive header row. |
+| `fp_toggle` | Flips `fp_show`. |
+
+Anything invalid — unknown cvar, unknown kind token, empty enum list, inverted range, too many tokens — is refused with a `[fp] refused: …` log line and nothing is added; every accepted `fp_add` logs `[fp] added …`.
 
 ## Cvars by system
 
@@ -78,6 +98,9 @@ Two persistence flags matter in the tables: cvars marked ARCHIVE are saved to `c
 | `net_show` | `0` | Net infobox: 0 off, 1 role+rtt+throughput, 2 +loss+players. RENDERINFO. | `engine-client/cvars.rs` |
 | `cl_render_thread` | `0` | 0 = sync submit/present on the main thread, 1 = encode on main and submit on the `deerpunk-submit` worker; present stays on the main thread. RENDERINFO. | `engine-host/lib.rs` |
 | `cl_console_show` | `0` | Shows the in-game Nuklear console; toggled with `~`. | `engine-client/console.rs` |
+| `cl_console_prefill` | *(empty)* | Dev helper: seeds the in-game console input with this text every time the console opens — for screenshots and tests (`cl_console_prefill "r_"` before a `shot_ui` exercises the suggestion block). No effect in normal play. | `engine-client/console.rs` |
+| `fp_show` | `0` | Shows the fastpanel (items via `fp_clear` / `fp_add`). ARCHIVE. | `engine-client/fastpanel.rs` |
+| `fp_pos` | `rt` | fastpanel anchor: `lt\|ct\|rt\|lb\|cb\|rb`. ARCHIVE. | `engine-client/fastpanel.rs` |
 | `cl_cmdrate` | `30` | Max UserCmd sends per second from the client (0 = every frame). ARCHIVE. | `engine-host/engine_methoddb.rs` |
 | `cl_predict` | `1` | Client-side prediction on/off (read with a fallback; no static definition). | `engine-host/client_sync.rs` |
 | `cl_interp` | `0.1` | Snapshot interpolation delay in seconds; 0 applies remote poses directly. ARCHIVE. | `engine-host/net_tick.rs` |
@@ -102,12 +125,25 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `r_drawui` | `1` | Run and draw RmlUi. |
 | `r_drawentities` | `0` | Client-entity debug draw: 1 bboxes, 2 eye lines, 3 both, 4 mesh AABBs. |
 | `r_occlusion` | `1` | HiZ occlusion after the depth prepass; 0 keeps the prepass but culls nothing (for A/B checks). |
+| `r_gbuffer` | `1` | Geometry prepass: the primary camera's prepass also renders world normals (with normal maps) and albedo into two G-buffer targets the screen-space passes read; 0 = depth-only prepass, the A/B cost baseline. |
+| `r_gbuffer_debug` | `0` | G-buffer debug view in the tonemap slot: 1 shows the normal target, 2 the albedo target. |
 | `r_show_light_sources` | `0` | Screen-facing billboard at every scene point light: bright fill in the light's color (warm yellow when the color is empty) with a dark ring, drawn after tone mapping without depth test (sources behind walls stay visible). |
+| `r_ao` | `0` | Screen-space ambient occlusion (`ambient_occlusion` pass, primary camera): Bevy's Visibility Bitmask AO between the depth prepass and the mesh pass, read by shaders that include `internal://shaders/inc/ao.wgsl` (group 2 / binding 4). |
+| `r_ao_radius` | `0.7285` | Ambient occlusion radius in world units; the object thickness scales with it. |
+| `r_render_scale` | `1` | 3D scene render scale as a fraction of the output size (clamped 0.25..1 when used; 0.5 = half width and height). Scene targets (HDR, depth, HiZ) render scaled, the tonemap upscales to the surface, UI/HUD stay native. Applies from the next frame. |
+| `r_shadows` | `0` | Cascaded sun shadow map (PCSS-filtered). 0 renders exactly as before; 1 adds the `sun_shadow` pass (primary camera only). Static, skinned and terrain families cast; gamedir shaders receive shadows where they include `internal://shaders/inc/shadow.wgsl`. |
+| `r_shadow_size` | `1024` | Sun shadow map resolution per cascade, texels (clamped 256..8192). Applied when the map is (re)created — `r_shadow_size` changes rebuild it live. |
+| `r_shadow_cascades` | `3` | Sun shadow cascades (1..4): nested ortho maps around the camera, radii geometric between `r_shadow_near` and `r_shadow_range`. |
+| `r_shadow_near` | `15` | Radius (world units) of the innermost cascade — the highest-detail ring around the camera. |
+| `r_shadow_range` | `180` | Radius (world units) of the outermost cascade; nothing shadows beyond it. World-unit scale lives here and in `r_shadow_near` — content at another scale resizes the shadowed volume through these cvars. |
+| `r_shadow_softness` | `0.53` | Sun angular diameter in degrees for the PCSS penumbra (0.53 = the real sun; larger = softer). |
+| `r_shadow_schedule` | `1` | Per-cascade shadow update scheduling (0/1). 1 = a cascade re-renders only when its sun frame, camera frame or casters changed, with staggered refresh intervals (near cascade every frame, farther ones every 2/4/8 frames) as a safety net; changes still take effect in the same frame they happen, so the only cost of 1 is a bounded worst case on scenes whose changes the renderer cannot attribute. 0 = every cascade every frame. |
 | `r_transparent_sort` | `cpu` | `cpu` = CPU depth sort of the scene mirror, `gpu` = compute bitonic sort. |
-| `r_exposure` | `1` | Tonemap exposure; -1 = auto-exposure. |
+| `r_exposure` | `1` | Tonemap exposure; `<0` = auto-exposure (eye adaptation, `r_exposure_compensation` EV offset). |
+| `r_exposure_compensation` | `0` | Auto-exposure compensation in EV; 0 = 18% grey maps to exposure 1 (auto mode only). |
 | `r_tonemap` | `-1` | -1 passthrough (GoldSrc-style raw), 0 ACES, 1 Reinhard, 2 Hable. |
 | `r_aa` | `1` | Screen-space FXAA in the tonemap pass. |
-| `r_bloom` | `1` | HDR bloom. `r_bloom_threshold` `0.7`, `r_bloom_intensity` `1`, `r_bloom_downscale` `2` tune it. |
+| `r_bloom` | `1` | Progressive HDR bloom: prefilter → mip chain → additive tent upsample, composited in the tonemap pass. `r_bloom_threshold` `1.0` (post-exposure soft-knee threshold), `r_bloom_knee` `0.5` (knee half-width, fraction of threshold), `r_bloom_intensity` `0.05` (scattered fraction), `r_bloom_mips` `6` (levels 1..8), `r_bloom_downscale` `2` (mip 0 = scene/downscale), `r_bloom_clamp` `16` (firefly clamp, post-exposure luminance) tune it. |
 | `r_grain` | `1` | Film grain. `r_grain_strength` `0.025`, `r_grain_downscale` `3` tune it. |
 | `r_godrays` | `1` | Screen-space sun shafts. `r_godray_intensity` `0.58`, `r_godray_decay` `0.94`, `r_godray_density` `0.92` tune them. |
 | `r_cloud_speed` | `0.04` | Procedural cloud wind speed (shader time scale). |
@@ -148,10 +184,30 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `sv_inspector_host` | `127.0.0.1` | Bind address of the inspector WebSocket (`0.0.0.0` serves the LAN); `--inspector-host` overrides it for one run. | `engine-host/lib.rs` `start_inspector` |
 | `sv_inspector_port` | `9000` | Inspector WebSocket port; `0` disables the inspector. ARCHIVE — but `--inspector-port` overrides it for one run without touching the saved value. | `engine-host/lib.rs` `start_inspector` |
 
+## The in-game console
+
+`~` toggles the console overlay (`cl_console_show`), Esc or `~` closes it while it is open. It is a Source-style drop-down: the log on top (level-colored, wrapped, scrollable, following the tail until you scroll up), the autocomplete suggestions in their own block under the log, and the `] <input>` line at the bottom. The console font scales with the screen — an integer multiple of the 13 px ProggyClean design size, one step per full 720 px of the shorter screen side, clamped to 1..4 steps (13 px at 720p, 26 px at 1440p, 39 px at 4K) — so the pixel font stays crisp at every size.
+
+| Key | Effect |
+|---|---|
+| `~` | Toggle the console (open or close). |
+| `Esc` | Close the console. |
+| `Enter` | Submit the input line (through the normal command buffer). |
+| `Up` / `Down` | Walk the command history (128 entries, most recent last). |
+| `Tab` / `Shift+Tab` | Cycle completions forward / backward; the active row is highlighted. |
+| `PageUp` / `PageDown` | Scroll the log by a page; paging back to the bottom resumes tail-following. |
+| Mouse wheel | Scroll the log or the suggestion block under the cursor. |
+| Click a suggestion | Pick that completion. |
+| `Ctrl+L` | Clear the log ring. |
+
+Submitting still goes through `cmd_add` + `cmd_process` — the console is a view over the same command system as `exec` and the Studio console.
+
 ## Where it lives in the source
 
 - `crates/engine-host/cmd.rs` — the command registrations: core, `s_play`, `reload_shaders`, aliases, toggles.
-- `crates/engine-host/binds.rs`, `net_console.rs`, `demo_console.rs`, `screenshot.rs`, `hooks.rs`, `particles_net.rs` — the rest of the command tables above.
+- `crates/engine-client/console.rs` — the in-game console: layout arithmetic, key handling, `cl_console_show` / `cl_console_prefill`; `crates/engine-renderer/src/host_ui.rs` + `host_ui_bind.c` — the host UI widgets, console style and the screen-scaled console font it draws with.
+- `crates/engine-host/fastpanel.rs` — the `fp_*` command registrations; `crates/engine-client/fastpanel.rs` — the fastpanel state, `fp_add` parsing and the Nuklear draw.
+- `crates/engine-host/binds.rs`, `net_console.rs`, `demo_console.rs`, `screenshot.rs`, `hooks.rs`, `particles_net.rs`, `profile.rs` — the rest of the command tables above.
 - `crates/engine-common/cvar_def.rs` — the `cvar_def!` macro and the ARCHIVE/RENDERINFO flags.
 - `crates/engine-client/cvars.rs`, `crates/engine-renderer/src/cvars.rs`, `crates/engine-host/net_tick.rs`, `crates/engine-server/lan_advertiser.rs` — the static cvar tables.
 

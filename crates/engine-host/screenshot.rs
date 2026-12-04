@@ -4,24 +4,28 @@
 //! ([`Renderer::capture_request`]); the host frame loop polls
 //! [`Renderer::capture_take`] until the one-frame readback lands, then writes
 //! `screenshots/<name>.png` under the gamedir. A lost capture is dropped with
-//! a warning after [`CAPTURE_TIMEOUT`] so nothing can hang. Same
-//! command → frame-loop hand-off pattern as `demo_console`.
+//! a warning after [`CAPTURE_FRAME_BUDGET`] rendered frames so nothing can
+//! hang. The commands queued behind a capture wait until its file is written
+//! ([`CmdSystem::hold_for_capture`]). Same command → frame-loop hand-off
+//! pattern as `demo_console`.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deerpunk_engine_renderer::Renderer;
 
 use crate::cmd::{CmdSystem, CommandRegistration};
 use crate::fs::FileSystem;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Output directory under the gamedir.
 const SCREENSHOT_DIR: &str = "screenshots";
-/// Readback normally lands after 1–2 frames; anything longer is a lost
-/// capture. Also bounds script `shot` statements.
-pub(crate) const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Rendered frames a queued capture may take to land. The readback normally
+/// lands after 1–2 frames; counted in frames, not seconds, so a heavily
+/// loaded machine (slow frames) does not lose captures.
+pub(crate) const CAPTURE_FRAME_BUDGET: u32 = 600;
 
 /// One `screenshot` request waiting for the renderer readback.
 struct PendingCapture {
@@ -31,11 +35,22 @@ struct PendingCapture {
     /// `screenshots/<name>.png` under the gamedir like the `screenshot`
     /// command.
     file: Option<PathBuf>,
-    /// Wall clock after which the request is dropped with a warning.
-    deadline: Instant,
+    /// Rendered frames left for the readback to land ([`CAPTURE_FRAME_BUDGET`]);
+    /// one is spent per `frame_tick` without a landed frame.
+    frames_left: u32,
 }
 
 static PENDING: Mutex<Option<PendingCapture>> = Mutex::new(None);
+
+/// Whether a one-shot capture is queued and waiting for its readback. The
+/// host loop flushes it before honoring `quit`, so `shot <file>; quit` still
+/// writes the file (the capture lands on the next rendered frame).
+pub(crate) fn has_pending_capture() -> bool {
+    PENDING
+        .lock()
+        .map(|pending| pending.is_some())
+        .unwrap_or(false)
+}
 
 pub fn register_commands(cmd: &mut CmdSystem) {
     cmd.register(CommandRegistration::new("screenshot").execute(|ctx| {
@@ -48,8 +63,9 @@ pub fn register_commands(cmd: &mut CmdSystem) {
             *PENDING.lock().unwrap() = Some(PendingCapture {
                 name: name.clone(),
                 file: None,
-                deadline: Instant::now() + CAPTURE_TIMEOUT,
+                frames_left: CAPTURE_FRAME_BUDGET,
             });
+            ctx.cmd.hold_for_capture();
             log::info!("[screenshot] queued screenshots/{name}.png");
             return;
         }
@@ -67,8 +83,8 @@ pub fn register_commands(cmd: &mut CmdSystem) {
 }
 
 /// `shot "<file.png>"` / `shot_ui "<file.png>"` — capture the next rendered
-/// frame to an explicit file, without / with HUD and UI. Same capture paths
-/// as the inspector `frame.step` and script `shot` statements.
+/// frame to an explicit file, without / with HUD and UI. Same capture path
+/// as the inspector `frame.step` capture.
 fn register_file_shot_command(cmd: &mut CmdSystem, name: &'static str, ui: bool) {
     cmd.register(CommandRegistration::new(name).execute(move |ctx| {
         let Some(path) = ctx.args.first() else {
@@ -83,8 +99,8 @@ fn register_file_shot_command(cmd: &mut CmdSystem, name: &'static str, ui: bool)
         let renderer = client.renderer_mut();
         let mut queued = queue_frame_capture(renderer, ui);
         if !queued {
-            // Same retry as script `shot`: settle + consume a stale capture,
-            // then queue again.
+            // Same retry as inspector `frame.step`: settle + consume a stale
+            // capture, then queue again.
             drain_frame_capture(renderer);
             queued = queue_frame_capture(renderer, ui);
         }
@@ -103,10 +119,29 @@ fn register_file_shot_command(cmd: &mut CmdSystem, name: &'static str, ui: bool)
         *PENDING.lock().unwrap() = Some(PendingCapture {
             name: name.to_string(),
             file: Some(path_buf),
-            deadline: Instant::now() + CAPTURE_TIMEOUT,
+            frames_left: CAPTURE_FRAME_BUDGET,
         });
+        ctx.cmd.hold_for_capture();
         log::info!("[{name}] queued next frame → {path}");
     }));
+}
+
+/// What `frame_tick` does with a queued capture whose readback has not landed
+/// on the latest rendered frame.
+#[derive(Debug, PartialEq, Eq)]
+enum CapturePoll {
+    /// Keep the capture; frames left of its budget.
+    Wait(u32),
+    /// Budget spent: drop the request.
+    Drop,
+}
+
+fn poll_pending(frames_left: u32) -> CapturePoll {
+    if frames_left > 1 {
+        CapturePoll::Wait(frames_left - 1)
+    } else {
+        CapturePoll::Drop
+    }
 }
 
 /// Frame-loop poll: take the captured frame when the readback lands and
@@ -117,7 +152,11 @@ pub(crate) fn frame_tick(renderer: &mut Renderer, fs: &FileSystem) {
     let Some(pending) = guard.as_ref() else {
         return;
     };
-    let (name, file, deadline) = (pending.name.clone(), pending.file.clone(), pending.deadline);
+    let (name, file, frames_left) = (
+        pending.name.clone(),
+        pending.file.clone(),
+        pending.frames_left,
+    );
 
     // First call probes the size: `-1` keeps the frame and reports the dims.
     let mut width = 0u32;
@@ -134,15 +173,22 @@ pub(crate) fn frame_tick(renderer: &mut Renderer, fs: &FileSystem) {
             _ => rgba.resize(width as usize * height as usize * 4, 0),
         }
     }
-    // A frame that landed is written even past the deadline — a slow frame
+    // A frame that landed is written even past the budget — a slow frame
     // loop is not a lost capture. Only a readback that never lands is dropped.
     if !taken {
-        if Instant::now() < deadline {
-            return;
+        match poll_pending(frames_left) {
+            CapturePoll::Wait(left) => {
+                guard.as_mut().unwrap().frames_left = left;
+                return;
+            }
+            CapturePoll::Drop => {
+                log::warn!(
+                    "[screenshot] no captured frame within {CAPTURE_FRAME_BUDGET} frames — dropped screenshots/{name}.png"
+                );
+                *guard = None;
+                return;
+            }
         }
-        log::warn!("[screenshot] timed out — no captured frame for screenshots/{name}.png");
-        *guard = None;
-        return;
     }
 
     let outcome = match &file {
@@ -170,8 +216,8 @@ pub(crate) fn frame_tick(renderer: &mut Renderer, fs: &FileSystem) {
 }
 
 /// Queue a one-frame capture on the renderer (`ui` → post-UI copy, menu and
-/// HUD in). Shared by the console `screenshot` flow, inspector `frame.step`
-/// and script `shot`. `false` = refused (capture already in flight or no
+/// HUD in). Shared by the console `screenshot` flow and the inspector
+/// `frame.step` capture. `false` = refused (capture already in flight or no
 /// surface).
 pub(crate) fn queue_frame_capture(renderer: &mut Renderer, ui: bool) -> bool {
     if ui {
@@ -215,8 +261,9 @@ pub(crate) fn settle_frame_capture(renderer: &mut Renderer) -> Option<(Vec<u8>, 
     }
 }
 
-/// Encode + write an RGBA8 frame as PNG to an explicit file path (script
-/// `shot`); the parent directory must already exist.
+/// Encode + write an RGBA8 frame as PNG to an explicit file path (the
+/// console `shot` / `shot_ui` output file); the parent directory must
+/// already exist.
 pub(crate) fn write_png_file(
     path: &Path,
     rgba: &[u8],
@@ -424,5 +471,16 @@ mod tests {
         // Byte count mismatch is named, not silent.
         let err = encode_png(&rgba[..8], width, height, 0).unwrap_err();
         assert!(err.contains("64x48"), "error must name the dims: {err}");
+    }
+
+    #[test]
+    fn capture_budget_counts_down_in_frames_then_drops() {
+        assert_eq!(
+            poll_pending(CAPTURE_FRAME_BUDGET),
+            CapturePoll::Wait(CAPTURE_FRAME_BUDGET - 1)
+        );
+        assert_eq!(poll_pending(2), CapturePoll::Wait(1));
+        assert_eq!(poll_pending(1), CapturePoll::Drop);
+        assert_eq!(poll_pending(0), CapturePoll::Drop);
     }
 }

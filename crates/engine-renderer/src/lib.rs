@@ -20,6 +20,7 @@ pub mod mesh_allocator;
 pub mod mesh_gpu_pool;
 mod mesh_vertex_pack;
 pub mod postfx;
+pub mod profile_capture;
 pub mod puffin_lifecycle;
 pub mod render_graph;
 pub mod render_profile;
@@ -33,6 +34,10 @@ pub mod ui_pass;
 pub mod upload_log;
 
 pub use puffin_lifecycle::{puffin_active, puffin_begin_frame, puffin_ensure_started};
+pub use profile_capture::{
+    ProfileFrame, ProfileNode, ProfileThread, profile_capture_available, profile_capture_cancel,
+    profile_capture_len, profile_capture_snapshot, profile_capture_start, profile_capture_take,
+};
 pub use tracy_lifecycle::{tracy_active, tracy_ensure_started, tracy_shutdown};
 
 /// Whether host-side instrumentation is active (Tracy or Puffin).
@@ -41,9 +46,9 @@ pub fn profile_active() -> bool {
     let tracy = tracy_active();
     #[cfg(not(feature = "tracy"))]
     let tracy = false;
-    #[cfg(feature = "puffin")]
+    #[cfg(profiler_recorder)]
     let puffin = puffin_active();
-    #[cfg(not(feature = "puffin"))]
+    #[cfg(not(profiler_recorder))]
     let puffin = false;
     tracy || puffin
 }
@@ -51,14 +56,15 @@ pub fn profile_active() -> bool {
 pub fn profile_ensure_started() {
     #[cfg(feature = "tracy")]
     tracy_ensure_started();
-    #[cfg(feature = "puffin")]
+    // Unconditional: the gate lives inside — release builds without
+    // `--features puffin` log their absent recorder here.
     puffin_ensure_started();
 }
 
 pub fn profile_begin_frame() {
     #[cfg(feature = "tracy")]
     gamelib_profile::frame_mark();
-    #[cfg(feature = "puffin")]
+    #[cfg(profiler_recorder)]
     puffin_begin_frame();
 }
 
@@ -72,14 +78,16 @@ pub use font::{
 pub use frustum::Frustum;
 pub use gpu::Gpu;
 pub use gpu_scene::{
-    family_kind, family_key, DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu,
+    family_key, family_kind, DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu,
     SceneMetaGpu, SceneRecord, SceneSlot, SlotAllocator, FAMILY_KIND_SHIFT, FAMILY_SKINNED,
     FAMILY_STATIC, FAMILY_TERRAIN, SCENE_FLAG_HIDDEN, SCENE_FLAG_SKINNED, SCENE_FLAG_TRANSPARENT,
     SHADER_TERRAIN_SPLAT,
 };
 pub use material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 pub use mesh_alloc_debug::{BufferView, MeshAllocReport, SideView};
-pub use mesh_allocator::{MeshBufferPool, MeshHandle, SlabMeshAllocator, MESH_INDEX_SIZE, MESH_VERTEX_SIZE};
+pub use mesh_allocator::{
+    MeshBufferPool, MeshHandle, SlabMeshAllocator, MESH_INDEX_SIZE, MESH_VERTEX_SIZE,
+};
 pub use mesh_gpu_pool::MeshGpuPool;
 pub use render_profile::{
     FrameDrawAccum, FrameSpeedsHud, GraphNodeTiming, MeshEncodeStats, MeshShaderBin,

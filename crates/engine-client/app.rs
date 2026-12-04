@@ -43,6 +43,27 @@ pub struct App {
     pending_resize: Option<(u32, u32)>,
 }
 
+/// Headless capture helper: `DEERPUNK_WINDOW_SIZE=<points>x<points>` overrides
+/// the initial window size so offscreen captures can pick the drawable
+/// resolution (physical surface = points × display scale, e.g. 640x360 →
+/// 1280x720 at 2x). Logged, not silent, when the value does not parse.
+fn headless_window_size(default_w: u32, default_h: u32) -> (u32, u32) {
+    let Some(spec) = std::env::var_os("DEERPUNK_WINDOW_SIZE") else {
+        return (default_w, default_h);
+    };
+    let spec = spec.to_string_lossy();
+    let parsed = spec
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
+    match parsed {
+        Some((w, h)) if w > 0 && h > 0 => (w, h),
+        _ => {
+            log::warn!("[app] DEERPUNK_WINDOW_SIZE: expected <points>x<points>, got {spec:?}");
+            (default_w, default_h)
+        }
+    }
+}
+
 impl App {
     pub fn new(title: &str, width: u32, height: u32) -> Self {
         let sdl = sdl2::init().expect("SDL2 init failed");
@@ -54,11 +75,17 @@ impl App {
 
         // macOS + wgpu/Metal: need SDL_WINDOW_METAL + SDL_Metal_CreateView (see WindowBuilder::metal_view).
         // If `SDL_Metal_CreateView` returns NULL (e.g. Homebrew `sdl2-compat` shim), raw_window_handle panics.
-        let mut wb = video.window(title, width, height);
         // `--headless` (`DEERPUNK_HEADLESS=1`): hidden window — the surface
         // stays valid, frames render offscreen via the inspector's
         // `frame.step` (the swapchain is never acquired or presented).
-        if std::env::var_os("DEERPUNK_HEADLESS").is_some() {
+        let headless = std::env::var_os("DEERPUNK_HEADLESS").is_some();
+        let (width, height) = if headless {
+            headless_window_size(width, height)
+        } else {
+            (width, height)
+        };
+        let mut wb = video.window(title, width, height);
+        if headless {
             wb.hidden();
         }
         wb.resizable();

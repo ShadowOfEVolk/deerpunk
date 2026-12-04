@@ -80,7 +80,7 @@ export const SIDEBAR = [
     items: [
       { slug: 'guide/tooling/studio', label: 'Studio' },
       { slug: 'guide/tooling/inspector-and-mcp', label: 'Inspector and MCP' },
-      { slug: 'guide/tooling/headless-and-scripts', label: 'Headless mode and scripts' },
+      { slug: 'guide/tooling/headless-and-scripts', label: 'Headless mode and checks' },
       { slug: 'guide/tooling/console-reference', label: 'Console reference' },
     ],
   },

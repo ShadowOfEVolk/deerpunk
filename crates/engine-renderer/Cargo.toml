@@ -20,16 +20,21 @@ tracy-client = { version = "0.19", optional = true, default-features = false, fe
     "manual-lifetime",
     "ondemand",
 ] }
-puffin = { version = "0.20", optional = true }
-puffin_http = { version = "0.17", optional = true }
+# Profiling recorder. Non-optional: the recorder gate is a `build.rs` cfg
+# (`profiler_recorder`, on for debug builds or the `puffin` feature), so
+# release builds compile none of it and link none of it.
+puffin = "0.20"
+puffin_http = "0.17"
 
 [[bench]]
 name = "chunk_vis"
 harness = false
 
 [features]
+# Force the profiler recorder in release builds (debug builds have it by
+# default, see `build.rs`).
+puffin = []
 tracy = ["dep:tracy-client"]
-puffin = ["dep:puffin", "dep:puffin_http"]
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

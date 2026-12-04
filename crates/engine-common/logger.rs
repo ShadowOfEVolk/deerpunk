@@ -1,6 +1,6 @@
 use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use std::fs::{self, File, OpenOptions};
-use std::io::{stderr, stdout, IsTerminal, Write};
+use std::io::{IsTerminal, Write, stderr, stdout};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,6 +75,15 @@ static LOG_RING: Mutex<LogRing> = Mutex::new(LogRing::new());
 pub fn for_each_line(f: impl FnMut(&[u8])) {
     if let Ok(ring) = LOG_RING.lock() {
         ring.for_each(f);
+    }
+}
+
+/// Drop every buffered line (in-game console Ctrl+L).
+pub fn clear() {
+    if let Ok(mut ring) = LOG_RING.lock() {
+        ring.head = 0;
+        ring.count = 0;
+        ring.total = 0;
     }
 }
 

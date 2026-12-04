@@ -13,6 +13,24 @@ pub const KEY_GRAVE: VirtualKey = 53;
 pub const KEY_RETURN: VirtualKey = 40;
 pub const KEY_BACKSPACE: VirtualKey = 42;
 pub const KEY_ESCAPE: VirtualKey = 41;
+/// USB HID: Tab, Delete, arrows, Home/End, PageUp/PageDown.
+pub const KEY_TAB: VirtualKey = 43;
+pub const KEY_DELETE: VirtualKey = 76;
+pub const KEY_HOME: VirtualKey = 74;
+pub const KEY_END: VirtualKey = 77;
+pub const KEY_PAGE_UP: VirtualKey = 75;
+pub const KEY_PAGE_DOWN: VirtualKey = 78;
+pub const KEY_LEFT: VirtualKey = 80;
+pub const KEY_RIGHT: VirtualKey = 79;
+pub const KEY_UP: VirtualKey = 82;
+pub const KEY_DOWN: VirtualKey = 81;
+/// USB HID: left/right Ctrl and Shift (`is_down` polls both sides).
+pub const KEY_LCTRL: VirtualKey = 224;
+pub const KEY_RCTRL: VirtualKey = 228;
+pub const KEY_LSHIFT: VirtualKey = 225;
+pub const KEY_RSHIFT: VirtualKey = 229;
+/// USB HID: the letter keys used as chord modifiers (Ctrl+L clears a view).
+pub const KEY_L: VirtualKey = 15;
 
 /// Bind / `is_down` tokens outside the USB HID keymap (Quake-style `MOUSE1`, …).
 pub const VK_MOUSE1: VirtualKey = 0xF000;

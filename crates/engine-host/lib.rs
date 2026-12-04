@@ -16,6 +16,8 @@ pub mod cvar;
 #[cfg(any(feature = "client", feature = "full"))]
 mod demo_console;
 mod engine_methoddb;
+#[cfg(any(feature = "client", feature = "full"))]
+mod fastpanel;
 pub mod fs;
 pub mod gameinfo;
 mod hooks;
@@ -28,11 +30,11 @@ mod net_tick;
 mod particles_net;
 mod particles_spawn;
 mod physics_trace;
+mod profile;
 pub mod schedule;
 #[cfg(any(feature = "client", feature = "full"))]
 mod screenshot;
 #[cfg(any(feature = "client", feature = "full"))]
-pub mod script;
 mod server_ctx;
 mod server_thread;
 pub mod stdin_cmd;
@@ -80,7 +82,6 @@ pub mod lan {
 pub mod user_messages;
 pub use deerpunk_engine_common::network::{HostCommand, NetLoopback};
 pub use deerpunk_engine_ffi::ResolverFn;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -190,19 +191,13 @@ pub struct Host {
     /// Set by `frame.step`, cleared by `frame.resume`: the loop renders only
     /// inspector-stepped frames.
     frames_paused: bool,
-    /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — the
-    /// moment script statements may start (client gamelib + configs are up).
+    /// Set by `frame.step`, cleared by `frame.resume` (and auto-resume): the
+    /// pause is held by a tool, so console work must not lift it —
+    /// `frame.step { frames: 10 }` keeps meaning exactly ten frames.
+    frames_stepped_by_tool: bool,
+    /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — client
+    /// gamelib and configs are up (gamelib commands and `stuffcmds` work).
     game_configs_executed: bool,
-    /// Armed script mode (`--script` / `--script-file`); cleared when the
-    /// script finishes. Frames keep running and the script advances at frame
-    /// boundaries (`script::script_step`), ending the loop when done.
-    #[cfg(any(feature = "client", feature = "full"))]
-    script: Option<script::ScriptRunner>,
-    /// Terminal outcome of the armed script (`Ok` = all statements ran;
-    /// `Err` carries the printed `script: FAILED …` line). The process exit
-    /// code derives from it after the loop ends.
-    #[cfg(any(feature = "client", feature = "full"))]
-    script_result: Option<Result<(), String>>,
 }
 
 #[cfg(any(feature = "client", feature = "full"))]
@@ -230,6 +225,30 @@ impl Host {
 }
 
 impl Host {
+    /// Exit code stored by the console `quit [code]` command; the binary
+    /// applies it after [`Self::run`] when it is non-zero (every other exit
+    /// path — window closed, plain `quit` — stays 0).
+    pub fn quit_exit_code(&self) -> u8 {
+        self.cmd.quit_exit_code()
+    }
+
+    /// Console work that keeps `--headless` iterating frames: queued command
+    /// lines, a running `wait`, or at least one armed hook.
+    fn console_has_work(&self) -> bool {
+        self.cmd.has_pending_work() || hooks::global().has_armed_hooks()
+    }
+
+    /// `--headless` frames driven by console work instead of a tool: full
+    /// frames at fixed dt = 1/60, rendered offscreen (manual stepping), GPU
+    /// never skipped so `shot` captures a rendered frame. A pause held by a
+    /// tool (`frame.step`) wins over console work.
+    fn headless_console_stepping(&self) -> bool {
+        self.headless
+            && self.frames_paused
+            && !self.frames_stepped_by_tool
+            && self.console_has_work()
+    }
+
     fn client_net_active(&self) -> bool {
         #[cfg(any(feature = "client", feature = "full"))]
         {
@@ -269,7 +288,8 @@ impl Host {
         resources.register_loader(Box::new(deerpunk_engine_common::resource::ShaderLoader {
             root: shader_root,
         }));
-        #[cfg(any(feature = "tracy", feature = "puffin"))]
+        // Unconditional: release builds without `--features puffin` log
+        // their absent recorder here; the gate lives in the renderer.
         deerpunk_engine_renderer::profile_ensure_started();
         #[cfg(any(feature = "client", feature = "full"))]
         let client_engine = Some(ClientEngine::new(&resources));
@@ -298,11 +318,8 @@ impl Host {
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
             headless,
             frames_paused: headless,
+            frames_stepped_by_tool: false,
             game_configs_executed: false,
-            #[cfg(any(feature = "client", feature = "full"))]
-            script: None,
-            #[cfg(any(feature = "client", feature = "full"))]
-            script_result: None,
         }
     }
 
@@ -332,24 +349,6 @@ impl Host {
         self.game_configs_executed = true;
         self.exec_game_rc();
         self.start_inspector();
-    }
-
-    /// Arm script mode: `statements` run at frame boundaries once
-    /// `gamedir.rc` has executed; when the script finishes (or fails), the
-    /// frame loop stops and the process exits (see `take_script_result`).
-    /// `shot` paths are resolved relative to `shot_base` (the launch cwd).
-    #[cfg(any(feature = "client", feature = "full"))]
-    pub fn start_script(&mut self, statements: Vec<script::Statement>, shot_base: &Path) {
-        log::info!("[script] armed: {} statement(s)", statements.len());
-        self.script = Some(script::ScriptRunner::new(statements, shot_base));
-    }
-
-    /// Terminal outcome of the armed script; `None` without script mode (or
-    /// if the engine is still running). `Some(Err)` carries the printed
-    /// failure line — a non-zero process exit code.
-    #[cfg(any(feature = "client", feature = "full"))]
-    pub fn take_script_result(&mut self) -> Option<Result<(), String>> {
-        self.script_result.take()
     }
 
     /// Listen host: queue a world load on the sim thread (thread defers it
@@ -426,10 +425,13 @@ impl Host {
         move_state::register_commands(&mut self.cmd);
         net_console::register_commands(&mut self.cmd);
         crate::particles_net::register_commands(&mut self.cmd);
+        profile::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]
         demo_console::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]
         screenshot::register_commands(&mut self.cmd);
+        #[cfg(any(feature = "client", feature = "full"))]
+        fastpanel::register_commands(&mut self.cmd);
         self.cmd.set_cmdline(std::env::args().collect());
         self.gameinfo = gameinfo::GameInfo::from_gamedir(gamedir.as_ref());
         self.cvar
@@ -971,6 +973,7 @@ impl Host {
             return;
         };
         client.console.tick_draw(&self.cvar, &self.cmd, &self.cvar);
+        client.fastpanel.tick_draw(&self.cvar, &self.cmd);
         let (view_yaw, view_pitch) = view.map(|v| (v.yaw, v.pitch)).unwrap_or((0.0, 0.0));
         deerpunk_engine_client::infobox::tick(
             show_fps,
@@ -1531,25 +1534,14 @@ impl Host {
 
         self.client_engine.as_mut().unwrap().init_extractor();
 
-        // Script mode (`--script` / `--script-file`): the loop runs unpaused
-        // with manual stepping — frames render offscreen (no swapchain
-        // acquire/present, works with the hidden window) while the script
-        // advances at frame boundaries and stops the loop when it finishes.
-        if self.script.is_some() {
-            self.frames_paused = false;
-            if let Some(client) = self.client_engine.as_mut() {
-                client.renderer_mut().set_manual_stepping(true);
-            }
-        }
-
         let mut last_time = std::time::Instant::now();
         loop {
             system_profiler::begin_frame();
             let now = std::time::Instant::now();
-            // Script frames tick at the fixed stepped dt (same contract as
-            // inspector `frame.step`): a slow encode must not fast-forward
-            // the sim.
-            let dt = if self.script.is_some() {
+            // Console-driven `--headless` frames tick at the fixed stepped
+            // dt (same contract as inspector `frame.step`): a slow encode
+            // must not fast-forward the sim.
+            let dt = if self.headless_console_stepping() {
                 1.0 / 60.0
             } else {
                 now.duration_since(last_time).as_secs_f32()
@@ -1580,6 +1572,11 @@ impl Host {
             }
 
             if self.cmd.quit_requested() {
+                // `shot <file>; quit` must still write the file: the console
+                // `shot` captures the NEXT rendered frame, so keep rendering
+                // until the pending readback lands (or is dropped by its
+                // timeout) before exiting.
+                self.flush_pending_capture();
                 system_profiler::end_frame();
                 break;
             }
@@ -1596,40 +1593,49 @@ impl Host {
             // need the whole `Host` mutable — executed between frames here.
             self.run_inspector_jobs();
 
-            // Script mode advances at this same frame boundary; a finished
-            // script (done or failed) stops the loop and exits the process.
-            if script::script_step(self) {
-                system_profiler::end_frame();
-                break;
-            }
-
             if self.frames_paused {
-                // Paused iterations do not run `frame()`: keep what it does
-                // between frames going — sim-thread messages (the DLL-started
-                // handshake that starts the inspector, console proxies) and
-                // the inspector poll for replies and snapshots.
-                if !self.headless && !self.inspector.has_clients() {
-                    // The tool that stepped has vanished — do not leave the
-                    // game frozen (`--headless` stays paused on purpose).
-                    self.resume_frames();
-                } else {
-                    self.rebind_cmd_refs();
-                    self.drain_server_to_host();
-                    self.poll_server_inspector();
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    system_profiler::end_frame();
-                    continue;
+                // A vanished tool no longer holds the pause (`--headless`
+                // itself stays paused, but console work may drive frames).
+                if self.headless && !self.inspector.has_clients() {
+                    self.frames_stepped_by_tool = false;
+                }
+                // Console work keeps `--headless` iterating full frames.
+                if !self.headless_console_stepping() {
+                    // Paused iterations do not run `frame()`: keep what it
+                    // does between frames going — sim-thread messages (the
+                    // DLL-started handshake that starts the inspector,
+                    // console proxies) and the inspector poll for replies
+                    // and snapshots.
+                    if !self.headless && !self.inspector.has_clients() {
+                        // The tool that stepped has vanished — do not leave
+                        // the game frozen (`--headless` stays paused on
+                        // purpose).
+                        self.resume_frames();
+                    } else {
+                        self.rebind_cmd_refs();
+                        self.drain_server_to_host();
+                        self.poll_server_inspector();
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        system_profiler::end_frame();
+                        continue;
+                    }
                 }
             }
 
+            let console_stepping = self.headless_console_stepping();
             let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
             if let Some(client) = self.client_engine.as_mut() {
                 client.set_render_pipeline(render_pipeline);
+                // Console-driven `--headless` frames render offscreen like
+                // inspector-stepped frames.
+                if console_stepping {
+                    client.renderer_mut().set_manual_stepping(true);
+                }
             }
-            // Script frames render offscreen like inspector-stepped frames —
-            // the hidden window must not skip GPU there (screenshots ride on
-            // the captures).
-            let skip_gpu = self.script.is_none()
+            // Console-driven `--headless` frames render offscreen like
+            // inspector-stepped frames — the hidden window must not skip GPU
+            // there (screenshots ride on the captures).
+            let skip_gpu = !console_stepping
                 && self
                     .client_engine
                     .as_ref()
@@ -1652,24 +1658,44 @@ impl Host {
             let rendered = self.render_frame(dt, render_pipeline);
 
             if !rendered || self.cmd.quit_requested() {
+                if self.cmd.quit_requested() {
+                    self.flush_pending_capture();
+                }
                 break;
             }
-        }
-
-        // A script still armed when the loop ends: the engine stopped first
-        // (window closed or render stopped). An explicit `quit` stays a
-        // success; anything else fails the script.
-        if self.script_result.is_none() && self.script.take().is_some() {
-            self.script_result = Some(if self.cmd.quit_requested() {
-                Ok(())
-            } else {
-                Err("script: FAILED — engine stopped before the script finished".to_string())
-            });
         }
 
         self.shutdown();
         #[cfg(feature = "tracy")]
         deerpunk_engine_renderer::tracy_shutdown();
+    }
+
+    /// Render frames until a pending one-shot screenshot readback lands
+    /// (`shot <file>; quit` must still write the file — the capture rides
+    /// the next rendered frame). Frames run at the fixed stepped dt, offscreen
+    /// in `--headless`. `false` = no pending capture (nothing rendered).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn flush_pending_capture(&mut self) -> bool {
+        let mut flushed = false;
+        while crate::screenshot::has_pending_capture() {
+            system_profiler::begin_frame();
+            if let Some(client) = self.client_engine.as_mut() {
+                // The hidden `--headless` window must not present; a windowed
+                // run renders to its (still alive) window.
+                client.renderer_mut().set_manual_stepping(self.headless);
+            }
+            // Fixed dt: a slow encode must not fast-forward the sim.
+            self.frame(1.0 / 60.0);
+            let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
+            let rendered = self.render_frame(1.0 / 60.0, render_pipeline);
+            if !rendered {
+                // The window/render loop is gone; frame_tick drops the
+                // capture with a warning instead.
+                break;
+            }
+            flushed = true;
+        }
+        flushed
     }
 
     /// Render half of one loop iteration, from the pipelined-submit wait down
@@ -1899,6 +1925,9 @@ impl Host {
             return;
         }
         self.frames_paused = true;
+        // The pause now belongs to the tool: console work must not lift it
+        // (in `--headless` or anywhere else) until `frame.resume`.
+        self.frames_stepped_by_tool = true;
         let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
         if let Some(client) = self.client_engine.as_mut() {
             client.set_render_pipeline(render_pipeline);
@@ -2035,6 +2064,7 @@ impl Host {
     #[cfg(any(feature = "client", feature = "full"))]
     fn resume_frames(&mut self) {
         self.frames_paused = false;
+        self.frames_stepped_by_tool = false;
         if let Some(client) = self.client_engine.as_mut() {
             client.renderer_mut().set_manual_stepping(false);
         }

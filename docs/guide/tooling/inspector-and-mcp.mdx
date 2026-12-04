@@ -115,7 +115,7 @@ The WebSocket server starts during host startup, after configs execute. Two cvar
 | `sv_inspector_host` | `127.0.0.1` | Bind address. Set `0.0.0.0` to serve the LAN. |
 | `sv_inspector_port` | `9000` | Listen port; `0` disables the inspector. |
 
-Both have `--inspector-host` / `--inspector-port` command-line equivalents, which are queued as overrides and forced in when the server starts — beating values from `config.cfg`, so a one-off `--inspector-port 9555` does not permanently move the port. The protocol wire format is specified in the `engine-inspector-protocol` crate docs; the server lives in `engine-host/inspector/`.
+Both have `--inspector-host` / `--inspector-port` command-line equivalents. The command line takes precedence when the server starts — it never writes the cvars, so it beats values from `config.cfg` and a one-off `--inspector-port 9555` does not permanently move the port. The protocol wire format is specified in the `engine-inspector-protocol` crate docs; the server lives in `engine-host/inspector/`.
 
 ## deerpunk-mcp
 

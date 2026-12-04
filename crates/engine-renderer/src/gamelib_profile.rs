@@ -86,7 +86,7 @@ mod tracy_imp {
     }
 }
 
-#[cfg(feature = "puffin")]
+#[cfg(profiler_recorder)]
 mod puffin_imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -149,7 +149,7 @@ mod puffin_imp {
     pub fn message(_text: &str) {}
 }
 
-#[cfg(not(any(feature = "tracy", feature = "puffin")))]
+#[cfg(not(any(feature = "tracy", profiler_recorder)))]
 mod noop_imp {
     pub struct ZoneScope;
 
@@ -165,11 +165,11 @@ mod noop_imp {
 #[cfg(feature = "tracy")]
 pub use tracy_imp::*;
 
-#[cfg(feature = "puffin")]
+#[cfg(profiler_recorder)]
 pub use puffin_imp::*;
 
-#[cfg(not(any(feature = "tracy", feature = "puffin")))]
+#[cfg(not(any(feature = "tracy", profiler_recorder)))]
 pub use noop_imp::*;
 
-#[cfg(any(feature = "tracy", feature = "puffin"))]
+#[cfg(any(feature = "tracy", profiler_recorder))]
 pub use self::ZoneScope;

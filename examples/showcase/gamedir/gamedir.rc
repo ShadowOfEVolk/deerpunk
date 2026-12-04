@@ -1,11 +1,13 @@
-// deerpunk showcase startup (after gamelibs load).
+// deerpunk showcase startup (after gamelibs load): bootstrap only.
 //
 // The engine's default startup for a gamedir without an rc file is
 // `configs/video.cfg` + `configs/config.cfg` (written by the engine) +
-// `stuffcmds`; this adds the renderer HUD — the showcase exists to be read
-// off `r_speeds`, so it is on by default. Drop to `r_speeds 0` in game for a
-// clean screenshot; this line turns it back on at the next launch.
+// `stuffcmds`. This file only chains the configs and the command line; the
+// showcase's own settings live in `configs/autoexec.cfg`, the fastpanel
+// contents in `configs/fp_renderer.cfg`. Order matters: the archives first,
+// then the settings that must hold on every launch, then the command line.
 exec configs/video.cfg
 exec configs/config.cfg
-r_speeds 3
+exec configs/autoexec.cfg
+exec configs/fp_renderer.cfg
 stuffcmds

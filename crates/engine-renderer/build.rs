@@ -31,6 +31,17 @@ fn embed_proggy_clean_inc(ttf_path: &Path, out_path: &Path) {
 }
 
 fn main() {
+    // Profiler recorder gate: on for debug builds by default, forced by the
+    // `puffin` feature (also in release). All profiling code compiles behind
+    // `cfg(profiler_recorder)`; release builds without the feature compile
+    // and link none of it.
+    println!("cargo:rustc-check-cfg=cfg(profiler_recorder)");
+    let forced = std::env::var("CARGO_FEATURE_PUFFIN").is_ok();
+    let debug_profile = std::env::var("PROFILE").as_deref() == Ok("debug");
+    if forced || debug_profile {
+        println!("cargo:rustc-cfg=profiler_recorder");
+    }
+
     let ttf = Path::new("assets/internal/fonts/ProggyClean.ttf");
     let inc = Path::new("src/host_ui_proggyclean.inc");
     embed_proggy_clean_inc(ttf, inc);

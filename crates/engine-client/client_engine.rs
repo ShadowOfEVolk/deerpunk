@@ -132,8 +132,14 @@ pub struct ClientEngine {
     fallback_mesh: Arc<Mesh>,
     /// In-game `~` console — keyboard routed to Nuklear before render.
     console_open: bool,
+    /// fastpanel visible — pointer events inside its rect go to Nuklear.
+    fastpanel_open: bool,
+    /// A press the fastpanel swallowed; its release must not reach RmlUi alone.
+    fastpanel_owns_press: bool,
     pub dll: Option<ClientDll>,
     pub console: Console,
+    /// `fp_*` fastpanel overlay, built from configs.
+    pub fastpanel: crate::fastpanel::Fastpanel,
     pub rep: ClientPrefabReplication,
     /// Until `SVC::InitDone` (listen channel or UDP).
     pub join_phase: ClientSessionPhase,
@@ -223,8 +229,11 @@ impl ClientEngine {
             particle_dt: 0.0,
             fallback_mesh,
             console_open: false,
+            fastpanel_open: false,
+            fastpanel_owns_press: false,
             dll: None,
             console: Console::new(),
+            fastpanel: crate::fastpanel::Fastpanel::default(),
             rep: ClientPrefabReplication::new(),
             join_phase: ClientSessionPhase::Idle,
             lan_browser: LanBrowser::default(),
@@ -385,6 +394,10 @@ impl ClientEngine {
 
     pub fn set_console_open(&mut self, open: bool) {
         self.console_open = open;
+    }
+
+    pub fn set_fastpanel_open(&mut self, open: bool) {
+        self.fastpanel_open = open;
     }
 
     /// Game-owned mesh (not `Mesh3D`): keep the registry slot and the GPU upload.
@@ -1566,16 +1579,39 @@ impl ClientEngine {
     }
 
     fn latch_ui_input(&mut self, wheel: f32) {
+        // While the fastpanel is shown, only pointer events inside its rect
+        // are swallowed; everything outside flows to RmlUi exactly as with
+        // the panel closed. Keyboard stays with the game.
+        let (mx, my) = self.input.mouse_position();
+        let inside = crate::fastpanel::Fastpanel::swallows_pointer(
+            self.fastpanel_open,
+            self.fastpanel.last_rect(),
+            mx,
+            my,
+        );
         if self.input.mouse_button_pressed(0) {
-            self.ui_latch.clicks.push(true);
+            self.fastpanel_owns_press = inside;
+            if !inside {
+                self.ui_latch.clicks.push(true);
+            }
         }
         if self.input.mouse_button_released(0) {
-            self.ui_latch.clicks.push(false);
+            // A press the panel swallowed must not reach RmlUi later as a
+            // lone release (stuck press/hover state).
+            if !self.fastpanel_owns_press {
+                self.ui_latch.clicks.push(false);
+            }
+            self.fastpanel_owns_press = false;
         }
         if self.console_open {
             return;
         }
-        self.ui_latch.wheel += wheel;
+        if !inside {
+            self.ui_latch.wheel += wheel;
+        }
+        if self.fastpanel_open {
+            return;
+        }
         self.ui_latch.keys.extend(self.input.drain_ui_keys());
         let mut buf = [0u8; 128];
         let n = self.input.take_text(&mut buf);
@@ -1689,6 +1725,14 @@ impl ClientEngine {
         {
             let (mx, my) = self.input.mouse_position();
             let b = self.input.mouse_buttons();
+            // Same decision as the RmlUi latch: the fastpanel consumes the
+            // wheel only where its rect is; Nuklear gets it exclusively there.
+            let panel_has_pointer = crate::fastpanel::Fastpanel::swallows_pointer(
+                self.fastpanel_open,
+                self.fastpanel.last_rect(),
+                mx,
+                my,
+            );
             let mut text = String::new();
             let mut keys = Vec::new();
             if self.console_open {
@@ -1710,11 +1754,11 @@ impl ClientEngine {
                 }
                 keys.push((
                     deerpunk_engine_renderer::host_ui::UiKey::ctrl(),
-                    self.input.is_down(224) || self.input.is_down(228),
+                    self.input.is_down(KEY_LCTRL) || self.input.is_down(KEY_RCTRL),
                 ));
                 keys.push((
                     deerpunk_engine_renderer::host_ui::UiKey::shift(),
-                    self.input.is_down(225) || self.input.is_down(229),
+                    self.input.is_down(KEY_LSHIFT) || self.input.is_down(KEY_RSHIFT),
                 ));
                 self.input.clear_keys();
             }

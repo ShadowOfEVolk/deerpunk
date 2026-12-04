@@ -91,6 +91,7 @@ let _ = api.cvar.set("sv_cheats", "1"); // set or create
 | `get_f32_or` | `fn(name: &str, default: f32) -> f32` | The everyday read. |
 | `get_i32_or` | `fn(name: &str, default: i32) -> i32` | Reads as f32, casts; the usual form for `bool`/int cvars. |
 | `set` | `fn(name: &str, value: &str) -> bool` | Console `name value` semantics: **creates** the cvar when missing. |
+| `register` | `fn(name: &str, default: &str, flags: u32) -> bool` | Declares the cvar at init: creates it with `default` when missing, keeps the value when it exists, and adds `flags` — [`cvar::ARCHIVE`](#where-values-persist) / `cvar::RENDERINFO` choose the save file. |
 
 The host stores cvar values as strings; the getters parse to `f32`. A cvar that was never
 created does not exist — which is why every read in real code goes through the `_or`
@@ -103,23 +104,26 @@ the new value on its next frame.
 ## Creating defaults at init
 
 A cvar that only ever reads `get_f32_or` is invisible to the console: `r_foo` with no
-arguments prints "Unknown command", and tab completion does not offer it. Games create their
-cvars once at init:
+arguments prints "Unknown command", and tab completion does not offer it. Games declare
+their cvars once at init:
 
 ```rust
 // from a catalog
-if api.cvar.get_f32(&entry.name).is_some() {
-    continue; // exists — keep the user's or config's value
-}
-let _ = api.cvar.set(&entry.name, default); // create with the documented default
+let flags = if entry.archived {
+    deerpunk_engine_api::cvar::ARCHIVE
+} else {
+    0
+};
+api.cvar.register(&entry.name, entry.default, flags);
 ```
 
-(`ohmyblock/crates/client/src/cvars.rs` — `register_catalog_cvars`, called from
-`client_init`.)
+No `if exists` guard is needed: `register` creates the cvar when missing and only adds
+flags when the name already exists (a config or `+command` line may have set it), so
+declaring on every `client_init` is safe and never overwrites the user's value.
 
-The distinction matters because of startup order: `client_init` and `server_init` run
-**before** the rc file execs `configs/config.cfg`, so a default created at init is still
-overridden by the user's saved value — the desired order.
+The startup order makes this work: `client_init` and `server_init` run **before** the rc
+file execs `configs/config.cfg`, so a default declared at init is still overridden by the
+user's saved value — the desired order.
 
 ## The cvar catalog file
 
@@ -148,9 +152,12 @@ The engine persists cvars into two files under `{gamedir}/configs/`, chosen by a
 | `configs/autoexec.cfg` | — | the user | Never overwritten by the engine. |
 
 Built-in cvars declare their profile with the host-side `cvar_def!` inventory macro
-(`deerpunk_engine_common::cvar_def!("cl_cmdrate", "30", "…", ARCHIVE)`); a game cannot flag
-its own cvars this way — values a game creates are session state unless the game persists
-them itself. The rc file (`{gamename}.rc`, exec'd after both gamelibs initialize) execs
+(`deerpunk_engine_common::cvar_def!("cl_cmdrate", "30", "…", ARCHIVE)`); a game flags its
+own cvars with `api.cvar.register(name, default, deerpunk_engine_api::cvar::ARCHIVE)` at
+init (`RENDERINFO` selects `video.cfg` the same way). Values that exist only through
+`cvar.set` stay session state — the console's set-or-create path never adds flags, so a
+console typo cannot leak into `config.cfg`. The rc file (`{gamename}.rc`, exec'd after
+both gamelibs initialize) execs
 `configs/video.cfg`, `configs/config.cfg` and `configs/autoexec.cfg` in that order, so saved
 values beat init-time defaults.
 

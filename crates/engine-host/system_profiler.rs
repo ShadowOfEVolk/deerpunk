@@ -17,6 +17,10 @@ struct PhaseWindow {
 struct ProfilerState {
     /// Accumulator for the current ~1s window.
     phases: HashMap<&'static str, PhaseWindow>,
+    /// Per-frame phase values, fed only while a `profile` capture runs (the
+    /// capture needs the frame-by-frame numbers the window drops). Idle
+    /// frames skip this map entirely.
+    frame_phases: HashMap<&'static str, u64>,
     frame_count: u32,
     frame_wall_sum_us: u64,
     frame_wall_last_us: u64,
@@ -31,6 +35,7 @@ impl ProfilerState {
     fn new() -> Self {
         Self {
             phases: HashMap::new(),
+            frame_phases: HashMap::new(),
             frame_count: 0,
             frame_wall_sum_us: 0,
             frame_wall_last_us: 0,
@@ -78,12 +83,17 @@ fn record_phase(state: &mut ProfilerState, name: &'static str, elapsed: Duration
     });
     slot.sum_us += micros;
     slot.last_us = micros;
+    // Frame-by-frame values only while a capture runs (relaxed flag; the
+    // capture holds them for the report, the window keeps only sums).
+    if crate::profile::capture_active() {
+        *state.frame_phases.entry(name).or_insert(0) += micros;
+    }
 }
 
 /// Mark start of a full host frame (wall-clock), including render.
 pub fn begin_frame() {
     FRAME_START.set(Some(Instant::now()));
-    #[cfg(any(feature = "tracy", feature = "puffin"))]
+    // No-op unless a recorder is compiled in (`profiler_recorder` / tracy).
     deerpunk_engine_renderer::profile_begin_frame();
 }
 
@@ -129,7 +139,7 @@ pub struct Scope {
 
 impl Scope {
     pub fn new(name: &'static str) -> Self {
-        #[cfg(any(feature = "tracy", feature = "puffin"))]
+        // No-op unless a recorder is compiled in (`profiler_recorder` / tracy).
         deerpunk_engine_renderer::gamelib_profile::zone_begin(name);
         Self {
             name,
@@ -141,7 +151,6 @@ impl Scope {
 impl Drop for Scope {
     fn drop(&mut self) {
         record(self.name, self.start.elapsed());
-        #[cfg(any(feature = "tracy", feature = "puffin"))]
         deerpunk_engine_renderer::gamelib_profile::zone_end();
     }
 }
@@ -287,6 +296,34 @@ pub fn end_frame() {
         state.frame_count = state.frame_count.saturating_add(1);
         state.frame_wall_sum_us += frame_us;
         state.frame_wall_last_us = frame_us;
+
+        if crate::profile::capture_active() {
+            // The capture takes this frame's numbers (they are not kept
+            // anywhere else); graph node ms are the GPU pass table.
+            #[cfg(any(feature = "client", feature = "full"))]
+            let gpu_passes = state
+                .last_render
+                .as_ref()
+                .map(|profile| {
+                    profile
+                        .graph_nodes
+                        .iter()
+                        .filter(|node| !node.skipped)
+                        .map(|node| (node.name.clone(), node.ms))
+                        .collect()
+                })
+                .unwrap_or_default();
+            #[cfg(not(any(feature = "client", feature = "full")))]
+            let gpu_passes = Vec::new();
+            let phases = state.frame_phases.drain().collect();
+            crate::profile::on_host_frame(crate::profile::HostFrameSample {
+                wall_us: frame_us,
+                phases,
+                gpu_passes,
+            });
+        } else {
+            state.frame_phases.clear();
+        }
 
         if state.period_start.elapsed() >= Duration::from_secs(1) {
             state.published = build_snapshot(state);

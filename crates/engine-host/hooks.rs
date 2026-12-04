@@ -2,11 +2,18 @@
 //! sequences as ordinary console commands.
 //!
 //! Two kinds:
-//! - `hook log "<substring>" "<command>" [-once]` runs `<command>` whenever an
-//!   engine log line contains `<substring>`. Without `-once` the hook stays
-//!   armed: a persistent hook whose fired command itself logs a matching line
-//!   re-fires every frame. The hook table's own log lines never trigger it.
+//! - `hook log "<substring>" "<command>" [-once] [-timeout <frames> "<command on timeout>"]`
+//!   runs `<command>` whenever an engine log line contains `<substring>`.
+//!   Without `-once` the hook stays armed: a persistent hook whose fired
+//!   command itself logs a matching line re-fires every frame. The hook
+//!   table's own log lines never trigger it.
 //! - `hook after <frames> "<command>"` fires once after N game frames.
+//!
+//! With `-timeout`, the log hook stands for at most `<frames>` game frames
+//! (the same clock `hook after` runs on). If the budget runs out without a
+//! match, the hook is removed and `<command on timeout>` is queued — so
+//! `-once -timeout` is "wait for the line at most N frames: one command if
+//! it arrived, another if it did not".
 //!
 //! Fired commands go through the normal command buffer, so `;` statements,
 //! `wait` and aliases inside them behave as usual. One shared log cursor is
@@ -29,15 +36,31 @@ use crate::cmd::{CmdSystem, CommandRegistration};
 /// hook table talking about itself.
 const OWN_LOG_TAG: &str = "[hook] ";
 
-/// Maximum simultaneously armed hooks (a runaway script must not grow the
-/// table without bound).
+/// Maximum simultaneously armed hooks (a runaway hook chain must not grow
+/// the table without bound).
 const MAX_HOOKS: usize = 64;
+
+/// `-timeout` budget of a log hook.
+#[derive(Debug)]
+struct LogTimeout {
+    /// Armed budget as given on the command line (printed on timeout).
+    frames: u32,
+    /// Countdown, one game frame per [`HookSystem::advance_frame`] — the
+    /// same clock `hook after` runs on.
+    frames_left: u32,
+    /// Queued when the budget runs out while the hook is still armed.
+    command: String,
+}
 
 #[derive(Debug)]
 enum HookKind {
     /// Fire on every new log line containing the substring; `once` removes
     /// the hook after its first firing.
-    Log { substring: String, once: bool },
+    Log {
+        substring: String,
+        once: bool,
+        timeout: Option<LogTimeout>,
+    },
     /// One shot; counts game frames down in [`HookSystem::advance_frame`].
     After { frames_left: u32 },
 }
@@ -52,12 +75,19 @@ impl Hook {
     /// One `hook list` row.
     fn describe(&self, id: u64) -> String {
         match &self.kind {
-            HookKind::Log { substring, once } => {
-                format!(
-                    "#{id} log \"{substring}\" → \"{}\"{}",
-                    self.command,
-                    if *once { " (once)" } else { "" }
-                )
+            HookKind::Log {
+                substring,
+                once,
+                timeout,
+            } => {
+                let once = if *once { " (once)" } else { "" };
+                match timeout {
+                    Some(t) => format!(
+                        "#{id} log \"{substring}\" → \"{}\"{once} [timeout {} → \"{}\"]",
+                        self.command, t.frames_left, t.command
+                    ),
+                    None => format!("#{id} log \"{substring}\" → \"{}\"{once}", self.command),
+                }
             }
             HookKind::After { frames_left } => {
                 format!("#{id} after {frames_left} → \"{}\"", self.command)
@@ -97,11 +127,39 @@ impl HookSystem {
     }
 
     /// Arms a log hook; `None` = refused (bad arguments or table full).
-    pub fn register_log_hook(&self, substring: String, command: String, once: bool) -> Option<u64> {
+    /// `timeout` is `(frames, command on timeout)`.
+    pub fn register_log_hook(
+        &self,
+        substring: String,
+        command: String,
+        once: bool,
+        timeout: Option<(u32, String)>,
+    ) -> Option<u64> {
         if substring.is_empty() || command.is_empty() {
             return None;
         }
-        self.register(HookKind::Log { substring, once }, command)
+        let timeout = timeout.map(|(frames, timeout_command)| LogTimeout {
+            frames,
+            frames_left: frames,
+            command: timeout_command,
+        });
+        self.register(
+            HookKind::Log {
+                substring,
+                once,
+                timeout,
+            },
+            command,
+        )
+    }
+
+    /// Whether at least one hook is armed (`--headless` keeps rendering
+    /// frames while hooks stand).
+    pub fn has_armed_hooks(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| !state.hooks.is_empty())
+            .unwrap_or(false)
     }
 
     /// Arms a one-shot `after` hook; `None` = refused (`frames` must be ≥ 1).
@@ -170,7 +228,12 @@ impl HookSystem {
                 return;
             }
             for (id, hook) in &state.hooks {
-                if let HookKind::Log { substring, once } = &hook.kind {
+                if let HookKind::Log {
+                    substring,
+                    once,
+                    timeout: _,
+                } = &hook.kind
+                {
                     if line.contains(substring.as_str()) && !fired_once.contains(id) {
                         if *once {
                             fired_once.push(*id);
@@ -183,23 +246,64 @@ impl HookSystem {
         for id in fired_once {
             state.hooks.remove(&id);
         }
+        // Give up on log hooks whose timeout budget ran out — after the
+        // scan, so a matching line logged in the same frame still fires the
+        // hook: the timeout command is the "no match within the budget"
+        // branch, not a race winner. (A persistent hook that fired this scan
+        // and is also expired runs both commands, fired one first.)
+        let mut expired: Vec<(u64, u32, String, String)> = Vec::new();
+        for (id, hook) in &state.hooks {
+            if let HookKind::Log {
+                substring,
+                once: _,
+                timeout:
+                    Some(LogTimeout {
+                        frames,
+                        frames_left: 0,
+                        command,
+                    }),
+            } = &hook.kind
+            {
+                expired.push((*id, *frames, substring.clone(), command.clone()));
+            }
+        }
+        for (id, _, _, _) in &expired {
+            state.hooks.remove(id);
+        }
         drop(state);
         self.fire(cmd, fired);
+        for (id, frames, substring, timeout_command) in expired {
+            log::info!(
+                "{OWN_LOG_TAG}#{id} timed out after {frames} frames waiting for \"{substring}\""
+            );
+            cmd.add_command(timeout_command);
+        }
     }
 
-    /// One game frame: count the `after` hooks down and enqueue the commands
-    /// of those that ran out.
+    /// One game frame: count the `after` hooks and the log-hook timeout
+    /// budgets down; enqueue the commands of the `after` hooks that ran out.
+    /// Expired log hooks are retired by [`HookSystem::tick`] (after its log
+    /// scan, so a same-frame match still wins).
     pub fn advance_frame(&self, cmd: &CmdSystem) {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         let mut due = Vec::new();
         for (id, hook) in state.hooks.iter_mut() {
-            if let HookKind::After { frames_left } = &mut hook.kind {
-                *frames_left = frames_left.saturating_sub(1);
-                if *frames_left == 0 {
-                    due.push(*id);
+            match &mut hook.kind {
+                HookKind::After { frames_left } => {
+                    *frames_left = frames_left.saturating_sub(1);
+                    if *frames_left == 0 {
+                        due.push(*id);
+                    }
                 }
+                HookKind::Log {
+                    timeout: Some(LogTimeout { frames_left, .. }),
+                    ..
+                } => {
+                    *frames_left = frames_left.saturating_sub(1);
+                }
+                HookKind::Log { timeout: None, .. } => {}
             }
         }
         let fired: Vec<(u64, String)> = due
@@ -225,30 +329,60 @@ struct HookLogSpec {
     substring: String,
     command: String,
     once: bool,
+    /// `(frames, command on timeout)`.
+    timeout: Option<(u32, String)>,
 }
 
-/// Parse `hook log` args (after the subcommand word). `-once` is accepted
-/// before or after the command token. Errors carry the usage message.
+/// Usage line for `hook log` (parse errors carry it verbatim).
+const HOOK_LOG_USAGE: &str =
+    "[hook] Usage: hook log \"<substring>\" \"<command>\" [-once] [-timeout <frames> \"<command>\"]";
+
+/// Parse `hook log` args (after the subcommand word):
+/// `"<substring>" "<command>" [-once] [-timeout <frames> "<command on timeout>"]`.
+/// `-once` is accepted before or after the command token; `-timeout`
+/// consumes the next two tokens. An unknown flag, a missing value, a
+/// repeated flag or a budget below 1 is an error carrying the usage message.
 fn parse_hook_log_args(args: &[&str]) -> Result<HookLogSpec, &'static str> {
-    const USAGE: &str = "[hook] Usage: hook log \"<substring>\" \"<command>\" [-once]";
-    match args {
-        [substring, flag, command] if *flag == "-once" => Ok(HookLogSpec {
-            substring: (*substring).to_string(),
-            command: (*command).to_string(),
-            once: true,
-        }),
-        [substring, command, flag] if *flag == "-once" => Ok(HookLogSpec {
-            substring: (*substring).to_string(),
-            command: (*command).to_string(),
-            once: true,
-        }),
-        [substring, command] => Ok(HookLogSpec {
-            substring: (*substring).to_string(),
-            command: (*command).to_string(),
-            once: false,
-        }),
-        _ => Err(USAGE),
+    const USAGE: &str = HOOK_LOG_USAGE;
+    let (substring, command, once, rest) = match args {
+        [substring, "-once", command, rest @ ..] => (*substring, *command, true, rest),
+        [substring, command, rest @ ..] => (*substring, *command, false, rest),
+        _ => return Err(USAGE),
+    };
+    let mut spec = HookLogSpec {
+        substring: substring.to_string(),
+        command: command.to_string(),
+        once,
+        timeout: None,
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            "-once" => {
+                if spec.once {
+                    return Err(USAGE);
+                }
+                spec.once = true;
+                i += 1;
+            }
+            "-timeout" => {
+                if spec.timeout.is_some() {
+                    return Err(USAGE);
+                }
+                let frames = match rest.get(i + 1).and_then(|f| f.parse::<u32>().ok()) {
+                    Some(frames) if frames >= 1 => frames,
+                    _ => return Err(USAGE),
+                };
+                let Some(timeout_command) = rest.get(i + 2) else {
+                    return Err(USAGE);
+                };
+                spec.timeout = Some((frames, (*timeout_command).to_string()));
+                i += 3;
+            }
+            _ => return Err(USAGE),
+        }
     }
+    Ok(spec)
 }
 
 /// Parse `hook after` args (after the subcommand word).
@@ -281,8 +415,8 @@ fn hook_cmd(ctx: crate::cmd::CommandExecutionContext<'_>) {
         }
         _ => {
             log::info!(
-                "[hook] Usage: hook log \"<substring>\" \"<command>\" [-once] | hook after <frames> \
-                 \"<command>\" | hook list"
+                "[hook] Usage: hook log \"<substring>\" \"<command>\" [-once] [-timeout <frames> \
+                 \"<command>\"] | hook after <frames> \"<command>\" | hook list"
             );
         }
     }
@@ -291,9 +425,12 @@ fn hook_cmd(ctx: crate::cmd::CommandExecutionContext<'_>) {
 fn hook_log_cmd(args: &[&str]) {
     match parse_hook_log_args(args) {
         Ok(spec) => {
-            let Some(id) =
-                global().register_log_hook(spec.substring.clone(), spec.command.clone(), spec.once)
-            else {
+            let Some(id) = global().register_log_hook(
+                spec.substring.clone(),
+                spec.command.clone(),
+                spec.once,
+                spec.timeout.clone(),
+            ) else {
                 if global().describe_all().len() >= MAX_HOOKS {
                     log::error!("[hook] hook table full ({MAX_HOOKS})");
                 } else {
@@ -301,10 +438,11 @@ fn hook_log_cmd(args: &[&str]) {
                 }
                 return;
             };
-            log::info!(
-                "{OWN_LOG_TAG}#{id} armed: log hook{}",
-                if spec.once { " (once)" } else { "" }
-            );
+            let mut armed = format!("log hook{}", if spec.once { " (once)" } else { "" });
+            if let Some((frames, _)) = spec.timeout {
+                armed.push_str(&format!(" [timeout {frames}]"));
+            }
+            log::info!("{OWN_LOG_TAG}#{id} armed: {armed}");
         }
         Err(usage) => log::info!("{usage}"),
     }
@@ -386,7 +524,7 @@ mod tests {
         let (mut cmd, log) = test_cmd_with_mark();
         let hooks = HookSystem::new(logger::mark());
         hooks
-            .register_log_hook("HOOKTEST_OWN".into(), "mark hit".into(), true)
+            .register_log_hook("HOOKTEST_OWN".into(), "mark hit".into(), true, None)
             .expect("valid hook arguments");
         // What `hook list` prints: the hook's own command quotes the substring.
         logger::push_line_bytes(b"[hook] #1 log \"HOOKTEST_OWN\" -> \"mark HOOKTEST_OWN done\"");
@@ -404,7 +542,7 @@ mod tests {
         let (mut cmd, log) = test_cmd_with_mark();
         let hooks = HookSystem::new(logger::mark());
         let id = hooks
-            .register_log_hook("HOOKTEST_ONCE_MARKER".into(), "mark hit".into(), true)
+            .register_log_hook("HOOKTEST_ONCE_MARKER".into(), "mark hit".into(), true, None)
             .expect("valid hook arguments");
         logger::push_line_bytes(b"something HOOKTEST_ONCE_MARKER happened");
         tick_and_process(&hooks, &cmd);
@@ -421,7 +559,7 @@ mod tests {
         let (mut cmd, log) = test_cmd_with_mark();
         let hooks = HookSystem::new(logger::mark());
         hooks
-            .register_log_hook("HOOKTEST_PERSIST".into(), "mark hit".into(), false)
+            .register_log_hook("HOOKTEST_PERSIST".into(), "mark hit".into(), false, None)
             .expect("valid hook arguments");
         logger::push_line_bytes(b"HOOKTEST_PERSIST one");
         tick_and_process(&hooks, &cmd);
@@ -471,7 +609,12 @@ mod tests {
         ));
         let hooks = HookSystem::new(logger::mark());
         hooks
-            .register_log_hook("HOOKTEST_LOOP_MARKER".into(), "hooknoise".into(), false)
+            .register_log_hook(
+                "HOOKTEST_LOOP_MARKER".into(),
+                "hooknoise".into(),
+                false,
+                None,
+            )
             .expect("valid hook arguments");
         logger::push_line_bytes(b"HOOKTEST_LOOP_MARKER start");
         // Round 1: scan fires the hook, process_buffer runs the fired
@@ -491,14 +634,26 @@ mod tests {
     fn registration_validates_arguments() {
         let hooks = HookSystem::new(logger::mark());
         assert!(hooks
-            .register_log_hook(String::new(), "echo x".into(), false)
+            .register_log_hook(String::new(), "echo x".into(), false, None)
             .is_none());
         assert!(hooks
-            .register_log_hook("s".into(), String::new(), false)
+            .register_log_hook("s".into(), String::new(), false, None)
             .is_none());
         assert!(hooks.register_after_hook(0, "echo x".into()).is_none());
         assert!(hooks.register_after_hook(1, String::new()).is_none());
         assert!(hooks.register_after_hook(1, "echo x".into()).is_some());
+    }
+
+    #[test]
+    fn armed_hook_counts_as_work() {
+        let hooks = HookSystem::new(logger::mark());
+        assert!(!hooks.has_armed_hooks());
+        hooks
+            .register_log_hook("HOOKTEST_WORK_MARKER".into(), "echo x".into(), false, None)
+            .expect("valid hook arguments");
+        assert!(hooks.has_armed_hooks());
+        hooks.unhook_all();
+        assert!(!hooks.has_armed_hooks());
     }
 
     #[test]
@@ -509,6 +664,7 @@ mod tests {
                 substring: "sub str".into(),
                 command: "echo a; echo b".into(),
                 once: true,
+                timeout: None,
             })
         );
         assert_eq!(
@@ -517,6 +673,7 @@ mod tests {
                 substring: "sub str".into(),
                 command: "echo a; echo b".into(),
                 once: true,
+                timeout: None,
             })
         );
         assert_eq!(
@@ -525,6 +682,7 @@ mod tests {
                 substring: "sub".into(),
                 command: "cmd".into(),
                 once: false,
+                timeout: None,
             })
         );
         assert!(parse_hook_log_args(&["sub", "cmd", "-bogus"]).is_err());
@@ -537,5 +695,161 @@ mod tests {
         assert!(parse_hook_after_args(&["x", "echo hi"]).is_err());
         assert!(parse_hook_after_args(&["30"]).is_err());
         assert!(parse_hook_after_args(&[]).is_err());
+    }
+
+    #[test]
+    fn parse_hook_log_timeout_arguments() {
+        let spec = |substring: &str,
+                    command: &str,
+                    once: bool,
+                    timeout: Option<(u32, String)>|
+         -> Result<HookLogSpec, &'static str> {
+            Ok(HookLogSpec {
+                substring: substring.into(),
+                command: command.into(),
+                once,
+                timeout,
+            })
+        };
+        // `-timeout` takes the next two tokens (frames, command).
+        assert_eq!(
+            parse_hook_log_args(&["sub", "cmd", "-timeout", "6000", "quit 1"]),
+            spec("sub", "cmd", false, Some((6000, "quit 1".into())))
+        );
+        // Combined with `-once`, in either flag order.
+        assert_eq!(
+            parse_hook_log_args(&["sub", "-once", "cmd", "-timeout", "10", "alt"]),
+            spec("sub", "cmd", true, Some((10, "alt".into())))
+        );
+        assert_eq!(
+            parse_hook_log_args(&["sub", "cmd", "-timeout", "10", "alt", "-once"]),
+            spec("sub", "cmd", true, Some((10, "alt".into())))
+        );
+        // Errors: budget below 1, non-numeric budget, unknown flag, missing
+        // values, repeated flags — all carry the exact usage line.
+        for bad in [
+            &["sub", "cmd", "-timeout", "0", "alt"][..],
+            &["sub", "cmd", "-timeout", "x", "alt"][..],
+            &["sub", "cmd", "-timeout", "-5", "alt"][..],
+            &["sub", "cmd", "-timeout", "5"][..],
+            &["sub", "cmd", "-timeout"][..],
+            &["sub", "cmd", "-once", "-once"][..],
+            &["sub", "cmd", "-timeout", "5", "a", "-timeout", "6", "b"][..],
+        ] {
+            assert_eq!(
+                parse_hook_log_args(bad),
+                Err(HOOK_LOG_USAGE),
+                "expected usage for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn log_hook_timeout_fires_command_after_n_frames() {
+        let (mut cmd, log) = test_cmd_with_mark();
+        let hooks = HookSystem::new(logger::mark());
+        hooks
+            .register_log_hook(
+                "HOOKTEST_TIMEOUT_SUB".into(),
+                "mark hit".into(),
+                true,
+                Some((3, "mark gave up".into())),
+            )
+            .expect("valid hook arguments");
+        for _ in 0..2 {
+            frame_and_process(&hooks, &cmd);
+        }
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "no match yet and the budget is not spent"
+        );
+        // The third frame without a match: the timeout command runs and the
+        // hook is gone (the `[hook] #1 timed out …` log line is checked in
+        // the runtime acceptance — the `log` facade is inert in unit tests).
+        frame_and_process(&hooks, &cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["gave up"]);
+        assert!(hooks.describe_all().is_empty());
+        // The removed hook does not fire on a late line either.
+        logger::push_line_bytes(b"HOOKTEST_TIMEOUT_SUB too late");
+        tick_and_process(&hooks, &cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["gave up"]);
+    }
+
+    #[test]
+    fn fired_once_hook_never_runs_the_timeout_command() {
+        let (mut cmd, log) = test_cmd_with_mark();
+        let hooks = HookSystem::new(logger::mark());
+        hooks
+            .register_log_hook(
+                "HOOKTEST_ONCE_T_SUB".into(),
+                "mark hit".into(),
+                true,
+                Some((2, "mark gave up".into())),
+            )
+            .expect("valid hook arguments");
+        logger::push_line_bytes(b"HOOKTEST_ONCE_T_SUB arrived in time");
+        tick_and_process(&hooks, &cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["hit"]);
+        // The once-hook removed itself at the firing: frames passing without
+        // a match must not queue the timeout command.
+        for _ in 0..4 {
+            frame_and_process(&hooks, &cmd);
+        }
+        assert_eq!(*log.lock().unwrap(), vec!["hit"]);
+    }
+
+    #[test]
+    fn persistent_hook_fires_until_budget_then_times_out() {
+        let (mut cmd, log) = test_cmd_with_mark();
+        let hooks = HookSystem::new(logger::mark());
+        hooks
+            .register_log_hook(
+                "HOOKTEST_BUDGET_SUB".into(),
+                "mark hit".into(),
+                false,
+                Some((3, "mark gave up".into())),
+            )
+            .expect("valid hook arguments");
+        logger::push_line_bytes(b"HOOKTEST_BUDGET_SUB one");
+        frame_and_process(&hooks, &cmd);
+        logger::push_line_bytes(b"HOOKTEST_BUDGET_SUB two");
+        frame_and_process(&hooks, &cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["hit", "hit"]);
+        // A frame without a match spends the rest of the budget; the hook is
+        // removed and the timeout command runs.
+        logger::push_line_bytes(b"unrelated");
+        frame_and_process(&hooks, &cmd);
+        assert_eq!(*log.lock().unwrap(), vec!["hit", "hit", "gave up"]);
+        assert!(hooks.describe_all().is_empty());
+    }
+
+    #[test]
+    fn hook_list_shows_remaining_frames_and_timeout_command() {
+        let hooks = HookSystem::new(logger::mark());
+        let (mut cmd, _log) = test_cmd_with_mark();
+        hooks
+            .register_log_hook(
+                "HOOKTEST_LIST_SUB".into(),
+                "mark hit".into(),
+                true,
+                Some((5, "mark gave up".into())),
+            )
+            .expect("valid hook arguments");
+        assert_eq!(
+            hooks.describe_all(),
+            vec![
+                "#1 log \"HOOKTEST_LIST_SUB\" → \"mark hit\" (once) [timeout 5 → \"mark gave up\"]"
+                    .to_string()
+            ]
+        );
+        frame_and_process(&hooks, &cmd);
+        frame_and_process(&hooks, &cmd);
+        assert_eq!(
+            hooks.describe_all(),
+            vec![
+                "#1 log \"HOOKTEST_LIST_SUB\" → \"mark hit\" (once) [timeout 3 → \"mark gave up\"]"
+                    .to_string()
+            ]
+        );
     }
 }

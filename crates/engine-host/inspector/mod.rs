@@ -5,8 +5,9 @@
 //! builds → later poll replies, 2s cap, latest-wins). `cliententities` reads
 //! the client world synchronously — same thread.
 
-// Not ARCHIVE: one-off `--inspector-port` CLI overrides must not permanently
-// redirect the inspector port in the user's saved config.
+// ARCHIVE. `--inspector-port` / `--inspector-host` never write this cvar
+// (`Host::set_cli_inspector` wins at start), so a one-off flag does not
+// move the saved port.
 deerpunk_engine_common::cvar_def!(
     "sv_inspector_port",
     "9000",

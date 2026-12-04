@@ -11,11 +11,20 @@ fn resolve(r: Resolver, name: &str) -> *const () {
 
 type GetF32Fn = extern "C" fn(*mut u8, *const u8, usize, *mut f32) -> i32;
 type SetFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32;
+type RegisterFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, u32) -> i32;
+
+/// Saved to `configs/config.cfg` on shutdown (the engine's `ARCHIVE`, see
+/// `deerpunk_engine_common::cvar_def`). Pass to [`CvarApi::register`].
+pub const ARCHIVE: u32 = 1;
+/// Saved to `configs/video.cfg` on shutdown (the engine's `RENDERINFO`). Pass
+/// to [`CvarApi::register`].
+pub const RENDERINFO: u32 = 2;
 
 pub struct CvarApi {
     ctx: *mut u8,
     get_f32_fn: GetF32Fn,
     set_fn: SetFn,
+    register_fn: RegisterFn,
 }
 
 unsafe impl Send for CvarApi {}
@@ -27,6 +36,7 @@ impl CvarApi {
             ctx,
             get_f32_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:get_f32")) },
             set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:set")) },
+            register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:register")) },
         }
     }
 
@@ -54,5 +64,18 @@ impl CvarApi {
         let n = name.as_bytes();
         let v = value.as_bytes();
         (self.set_fn)(self.ctx, n.as_ptr(), n.len(), v.as_ptr(), v.len()) == 0
+    }
+
+    /// Declare a cvar with its default and save flags: an unknown name is
+    /// created with `default`, a known name keeps its value (a config may
+    /// already have set it) — either way `flags` are added. Declare once at
+    /// init (before the rc file execs the configs), then read/write the cvar
+    /// with the ordinary getters and [`CvarApi::set`]. `flags` combines the
+    /// [`ARCHIVE`] / [`RENDERINFO`] constants (values created through
+    /// [`CvarApi::set`] alone stay session state and are never saved).
+    pub fn register(&self, name: &str, default: &str, flags: u32) -> bool {
+        let n = name.as_bytes();
+        let d = default.as_bytes();
+        (self.register_fn)(self.ctx, n.as_ptr(), n.len(), d.as_ptr(), d.len(), flags) == 0
     }
 }

@@ -19,7 +19,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use deerpunk_engine_api::input::{KEY_A, KEY_D, KEY_E, KEY_ESCAPE, KEY_LSHIFT, KEY_S, KEY_W};
-use deerpunk_engine_common::components::{CameraComponent, PointLight, TransformComponent};
 use deerpunk_engine_common::components::{AnimationPlayer, CameraComponent, TransformComponent};
 use deerpunk_engine_ffi::ClientInitData;
 use deerpunk_engine_gltf::{
@@ -44,13 +43,6 @@ const KEY_Q: u32 = 20;
 const SUN_DIR: [f32; 4] = [0.55, 0.3, 0.78, 1.0];
 const AMBIENT: [f32; 4] = [0.25, 0.28, 0.33, 0.0];
 
-/// Camera-attached fill light: mild, so the sun stays dominant.
-const FILL_LIGHT: PointLight = PointLight {
-    color: [1.0, 0.95, 0.88],
-    intensity: 0.6,
-    range: 30.0,
-    _pad: [0.0; 3],
-};
 
 const DEFAULT_FOV_Y: f32 = 75.0_f32.to_radians();
 
@@ -77,9 +69,7 @@ struct ClientState {
     /// Client-world component ids (resolved before the first spawn).
     transform_id: u64,
     camera_id: u64,
-    light_id: u64,
     cam_entity: EntityId,
-    light_entity: EntityId,
     cam: FlyCam,
     menu_visible: bool,
     /// Show the menu on the first frame (UI/RmlUi is ready by then, not during `client_init`).
@@ -106,9 +96,7 @@ impl Default for ClientState {
             api: None,
             transform_id: 0,
             camera_id: 0,
-            light_id: 0,
             cam_entity: 0,
-            light_entity: 0,
             cam: FlyCam::new([0.0, 0.0, 1.7], 0.0, 0.0),
             menu_visible: true,
             menu_pending: true,
@@ -496,7 +484,7 @@ fn register_cmds(api: &EngineApi) {
 }
 
 /// Register engine component types by name in the client world and spawn the
-/// camera + camera-attached fill light entities.
+/// camera entity.
 fn ensure_view_entities(api: &EngineApi, st: &mut ClientState) {
     if st.cam_entity != 0 {
         return;
@@ -515,11 +503,6 @@ fn ensure_view_entities(api: &EngineApi, st: &mut ClientState) {
         "CameraComponent",
         std::mem::size_of::<CameraComponent>(),
         std::mem::align_of::<CameraComponent>(),
-    );
-    st.light_id = register(
-        "PointLight",
-        std::mem::size_of::<PointLight>(),
-        std::mem::align_of::<PointLight>(),
     );
 
     let cam = w.spawn();
@@ -541,19 +524,6 @@ fn ensure_view_entities(api: &EngineApi, st: &mut ClientState) {
         },
     );
     st.cam_entity = cam;
-
-    let light = w.spawn();
-    w.set(
-        light,
-        st.transform_id,
-        TransformComponent {
-            position: Vec3::from(st.cam.position),
-            rotation: Quat::IDENTITY,
-            scale: Vec3::ONE,
-        },
-    );
-    w.set(light, st.light_id, FILL_LIGHT);
-    st.light_entity = light;
 }
 
 /// Write the fly camera pose into the client-world camera entity.
@@ -645,8 +615,9 @@ pub extern "C" fn client_frame(delta_time: f32) {
     });
 }
 
-/// Host calls this right before scene extract: keep the camera and the fill
 /// light in sync, open and advance the staged load, re-assert the fixed sun.
+/// Host calls this right before scene extract: keep the camera entity in
+/// sync, open and advance the staged load, push the current hour's
 #[no_mangle]
 pub extern "C" fn client_pre_render(_delta_time: f32) {
     with_state(|st| {
@@ -678,7 +649,6 @@ pub extern "C" fn client_pre_render(_delta_time: f32) {
 pub extern "C" fn client_scene_flushed() {
     with_state(|st| {
         st.cam_entity = 0;
-        st.light_entity = 0;
         st.join_started = false;
         st.flushed = true;
         // An active staged load dies with the scene: the engine already

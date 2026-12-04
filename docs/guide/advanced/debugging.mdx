@@ -6,7 +6,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 # Debugging and profiling
 
-The engine ships its own diagnostics: a fixed-capacity log ring, a panic hook that dumps the world, a GoldSrc-style `r_speeds` HUD, an inspector collection of live performance facts, and a headless script mode that turns a bug into a one-command reproduction. This page explains each tool, what question it answers, and where its output lands on disk.
+The engine ships its own diagnostics: a fixed-capacity log ring, a panic hook that dumps the world, a GoldSrc-style `r_speeds` HUD, an inspector collection of live performance facts, and a headless mode that turns a bug into a one-command reproduction. This page explains each tool, what question it answers, and where its output lands on disk.
 
 ## Pick the tool by symptom
 
@@ -14,7 +14,7 @@ Broken behavior starts at the log; wrong runtime values live in the inspector; s
 
 | Symptom | First stop | Then |
 |---|---|---|
-| Crash or error spam | Log ring + `{gamedir}/logs/latest.log`; a panic writes `crash_world_dump.txt` | Reproduce with `--script` — `wait_log`, `shot`, exit code 1 on fail |
+| Crash or error spam | Log ring + `{gamedir}/logs/latest.log`; a panic writes `crash_world_dump.txt` | Reproduce with a headless cfg — `hook log`, `shot`, `quit <code>` |
 | Wrong values | Studio inspector — facts, entities, systems on `:9000` | MCP reads the same; agents query `facts.list` |
 | Slow frame | `r_speeds 1`–`4` HUD — graph nodes, draws, cull, VRAM | tracy / puffin + `scene_bench` — CPU zones, sampled facts, CSV |
 
@@ -26,7 +26,7 @@ The logger feeds three sinks with the same lines:
 
 - **The console** — Warn and Error go to stderr, the rest to stdout, with ANSI colors when the stream is a TTY (`DEERPUNK_LOG_COLOR=auto|always|never`).
 - **The file** — `{gamedir}/logs/latest.log`, plain format. On startup an existing `latest.log` is rotated to `YYYY-MM-DD_HH-MM-SS.log` named after the old file's creation time, so a crash leaves the previous run's log intact.
-- **The ring** — 512 lines of up to 256 bytes each (~128 KiB, fixed capacity, no heap allocation per line). The ring is what the in-game console reads and what `wait_log` scans.
+- **The ring** — 512 lines of up to 256 bytes each (~128 KiB, fixed capacity, no heap allocation per line). The ring is what the in-game console reads and what `hook log` scans.
 
 The console and file level is set once at startup (`Info` in `src/main.rs`); `log::set_max_level(Trace)` stays open above it. Symphonia (the OGG decoder behind Kira) is chatty at Info and suppressed unless `DEERPUNK_LOG_SYMPHONIA=1`.
 
@@ -93,33 +93,80 @@ mesh and transparent-sort counters in [Draw submission](../rendering/draw-submis
 
 Three paths produce PNGs, all through the same renderer readback:
 
-- Console `screenshot [name]` ([`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs)) queues a capture; the host frame loop writes `screenshots/<name>.png` under the gamedir when the readback lands one or two frames later. A capture that has not landed within 2 s is dropped with a warning.
-- Headless scripts use `shot` and `shot_ui` — the same readback, taken before or after the UI passes.
+- Console `screenshot [name]` ([`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs)) queues a capture; the host frame loop writes `screenshots/<name>.png` under the gamedir when the readback lands one or two rendered frames later. A capture that has not landed within 600 rendered frames is dropped with a warning.
+- Console `shot <file.png>` / `shot_ui <file.png>` — the same readback to an explicit file, taken before or after the UI passes.
 - The inspector method `frame.step { frames, capture }` runs manual frames offscreen and returns the frame as an image; this is the path MCP and Studio use, and the only one that works with no visible window.
 
 <Aside kind="caution">
-Script `shot` paths resolve against the directory the process was **launched from**, not the gamedir — the engine `chdir`s into the gamedir first so the capture cannot land in it. Pass absolute paths in scripts.
+`shot` file paths resolve against the directory the process was **launched from**, not the gamedir — the engine `chdir`s into the gamedir first so the capture cannot land in it. Pass absolute paths in checks.
 </Aside>
 
-## Headless scripts for reproductions
+## A headless reproduction
 
-`--script "<statements>"` or `--script-file <path>` runs a whole check in one process: the script implies `--headless`, renders offscreen at a fixed dt of 1/60, and exits with a machine-readable status — `0` when every statement finished, `1` when one failed (the `script: FAILED at …` line names the statement and reason), `2` for boot failures before the loop. `wait_log` consumes the ring from a mark, so a later `wait_log` never rescans old lines but still sees anything logged while earlier statements ran. That makes a reproduction a one-liner in CI:
+`--headless` plus a cfg file turns a bug into a one-command reproduction: while the console has work the loop renders full frames at a fixed dt of 1/60, and `hook log … -timeout` makes the verdict machine-readable — `quit 0` when the line arrived, `quit 1` when the budget ran out. `exec` accepts absolute paths, so the check file can live next to the CI script:
 
 ```sh
-deerpunk --gamedir mygame --script "+map start; wait_frames 120; \
-  wait_log \"world in play\"; shot_ui /tmp/start.png"
+# /tmp/repro.cfg:
+//   hook log "world in play" "shot_ui /tmp/start.png; quit 0" -once -timeout 600 "quit 1"
+//   +map start
+deerpunk --headless +exec /tmp/repro.cfg --gamedir mygame \
+  --cllib /abs/path/libclient_amd64.dylib --svlib /abs/path/libshowcase_amd64.dylib
 ```
 
-The full statement reference and more examples live in [Headless and scripts](../tooling/headless-and-scripts.mdx).
+The full console route and more examples live in [Headless mode and checks](../tooling/headless-and-scripts.mdx).
 
 ## Tracy and puffin
 
-Two optional profilers compile in as cargo features (`tracy`, `puffin` on the workspace root; both propagate to `engine-host` and `engine-renderer`). Zone instrumentation is always compiled where it matters — render passes carry a `render_scope!("render/mesh")`-style label, host phases are wrapped the same way — but the zone macros collapse to nothing unless a profiler is active.
+Zone instrumentation is always compiled where it matters — render passes carry a `render_scope!("render/mesh")`-style label, host phases are wrapped the same way — but the zone macros collapse to nothing unless a profiler is active. Which recorder is behind them is a build-time gate (`cfg(profiler_recorder)`, set by `engine-renderer/build.rs`): **debug builds have the puffin recorder on by default**; release builds compile none of it, and `--features puffin` on the workspace root forces it back in (it also propagates to `engine-host` and `engine-renderer`). The startup log states the choice: `[profile] recorder: puffin (debug default)`, `puffin (--features puffin)`, or `none (release build without --features puffin)`.
 
-- **Tracy** ([`tracy_lifecycle.rs`](../../../crates/engine-renderer/src/tracy_lifecycle.rs)) starts its client explicitly at host boot and shuts it down after render teardown, so captures flush cleanly on exit.
-- **Puffin** ([`puffin_lifecycle.rs`](../../../crates/engine-renderer/src/puffin_lifecycle.rs)) serves scopes over TCP with `puffin_http` on `PUFFIN_LISTEN` (default `0.0.0.0:8585`) and logs `Puffin: serving on … — run: puffin_viewer --url 127.0.0.1:8585` at startup. `PUFFIN_VIEWER_URL` overrides the advertised address.
+- **Tracy** ([`tracy_lifecycle.rs`](../../../crates/engine-renderer/src/tracy_lifecycle.rs)) is still feature-gated (`tracy` on the workspace root). It starts its client explicitly at host boot and shuts it down after render teardown, so captures flush cleanly on exit.
+- **Puffin** ([`puffin_lifecycle.rs`](../../../crates/engine-renderer/src/puffin_lifecycle.rs)) serves scopes over TCP with `puffin_http` on `PUFFIN_LISTEN` (default `0.0.0.0:8585`) and logs `Puffin: serving on … — run: puffin_viewer --url 127.0.0.1:8585` at startup. `PUFFIN_VIEWER_URL` overrides the advertised address. The server is only a transport: if the port is taken, zones and console captures keep working — the log says so and profiling continues without the viewer.
 
-Gamelib code profiles itself through the host's collector, not its own: the `v1:profile` methods (`zone_begin`, `zone_end`, `frame_mark`) open zones with the file tag `gamelib` inside the host process, so DLL scopes land in the same timeline as engine zones. Studio has a built-in puffin viewer — a center-tab flame graph that auto-connects to the game's puffin server at `127.0.0.1:8585`, with frame history, a scope stats table, and substring filtering — so `--features puffin` plus Studio shows every zone without an external `puffin_viewer`.
+Gamelib code profiles itself through the host's collector, not its own: the `v1:profile` methods (`zone_begin`, `zone_end`, `frame_mark`) open zones with the file tag `gamelib` inside the host process, so DLL scopes land in the same timeline as engine zones. Studio has a built-in puffin viewer — a center-tab flame graph that auto-connects to the game's puffin server at `127.0.0.1:8585`, with frame history, a scope stats table, and substring filtering — so a puffin-enabled build plus Studio shows every zone without an external `puffin_viewer`.
+
+### Text profile capture
+
+The `profile` command family turns the same zones into a **deterministic text report** — for agents and headless runs, where no flame-graph viewer is attached. It reads the puffin recorder when the build has one (`source puffin`) and falls back to the always-on host collector otherwise (`source host`).
+
+| Command | Effect |
+|---|---|
+| `profile <frames> [file]` | Capture the next `<frames>` host frames, then write the report. Holds the console stream until the file is written, so `profile 60 /tmp/p.txt; shot /tmp/s.png; quit 0` produces the report before the screenshot. |
+| `profile start [max_frames]` | Open-ended capture (default cap 3600 frames, oldest dropped); frames keep rendering. |
+| `profile stop [file]` | End the capture and write the report. |
+| `profile top [N]` | Print the `N` (default 20) largest scopes of the current or last capture, one log line each, `[scopes]` columns. |
+| `profile status` | One line: idle / capturing / recorder state. |
+| `profile cancel` | Drop the capture, write nothing. |
+
+`file` is absolute or relative to the launch cwd; the default is `<gamedir>/profiles/<UTC timestamp>.txt`. The report is line-oriented and stable (`profile-report v1` — the header names the grammar version; column order never changes without a bump):
+
+```text
+profile-report v1
+source puffin                  # or `host` (no recorder in this build)
+frames 120                     # host frames captured
+profiler_frames 120            # recorder frames (source puffin only)
+frame_index 4520..4639         # recorder frame index range (source puffin only)
+frame_ms avg 16.420 min 12.300 p50 15.900 p90 18.200 p99 21.000 max 25.100
+
+[scopes]                       # every scope seen, aggregated, sorted by avg total desc
+# avg_total_ms avg_self_ms calls_per_frame p50_total_ms p95_total_ms max_total_ms pct_frame name
+...
+[tree p50]                     # full scope tree of the frame closest to the p50 duration
+thread main
+...
+[tree max]                     # same shape, slowest captured frame (spike analysis)
+
+[host]                         # always-on host collector over the capture's frames
+# avg_ms p50_ms max_ms pct_frame phase
+...
+# avg_ms p50_ms max_ms pct_frame gpu_pass   # render-graph GPU timings
+...
+[frames_ms]                    # host wall ms per frame, capture order, 12 per line
+...
+
+```
+
+Definitions: total = `end − start`; self = total − Σ direct children, clamped at 0; calls_per_frame = occurrences ÷ frames; percentiles by nearest rank; `pct_frame` = avg total ÷ avg frame wall. A section whose data source is absent is replaced by one `# [<section>] unavailable: <reason>` line — a `source host` report has no `[scopes]`/`[tree …]` sections. `frames` and `profiler_frames` are counted separately on purpose: the recorder seals a puffin frame one host frame later, so the two counts can differ by one.
+
 
 ## The performance harness under `scripts/perf`
 
@@ -142,15 +189,15 @@ Three patterns the column table separates: work that grows with the loaded world
 - [`crates/engine-renderer/src/renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) — graph execution and the `r_speeds` graph listing
 - [`crates/engine-host/inspector/facts.rs`](../../../crates/engine-host/inspector/facts.rs) — the `facts` rows
 - [`crates/engine-host/system_profiler.rs`](../../../crates/engine-host/system_profiler.rs) — per-phase ~1 s profiler windows (`systems` collection)
-- [`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs) — the `screenshot` command
-- [`crates/engine-host/script.rs`](../../../crates/engine-host/script.rs) — script parsing and the frame-boundary runner
+- [`crates/engine-host/screenshot.rs`](../../../crates/engine-host/screenshot.rs) — the `screenshot` / `shot` capture queue
+- [`crates/engine-host/hooks.rs`](../../../crates/engine-host/hooks.rs) — `hook log` / `hook after` and the timeout budgets
 - [`crates/engine-renderer/src/gamelib_profile.rs`](../../../crates/engine-renderer/src/gamelib_profile.rs) — gamelib zone collection
-- [`src/main.rs`](../../../src/main.rs) — `--headless`/`--script` flags and exit codes
+- [`src/main.rs`](../../../src/main.rs) — `--headless` flag and exit codes
 
 ## Related pages
 
 - [Inspector and MCP](../tooling/inspector-and-mcp.mdx) — connecting Studio or an agent to the collections above
-- [Headless and scripts](../tooling/headless-and-scripts.mdx) — the script statement reference
+- [Headless mode and checks](../tooling/headless-and-scripts.mdx) — the headless check route, end to end
 - [Console reference](../tooling/console-reference.mdx) — every cvar and command mentioned here
 - [Frame pipeline](../rendering/frame-pipeline.mdx) — what the graph-node timings measure
 - [Extending the engine](./extending.mdx) — adding your own zones and cvars

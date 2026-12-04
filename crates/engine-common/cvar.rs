@@ -8,14 +8,6 @@ pub struct CvarSystem {
     init_once: Once,
     values: RwLock<HashMap<String, String>>,
     flags: RwLock<HashMap<String, u32>>,
-    /// Queued CLI overrides; applied by [`CvarSystem::apply_overrides`] after
-    /// configs exec so they win over values restored from `config.cfg`.
-    overrides: RwLock<HashMap<String, String>>,
-    /// Values a CLI override replaced (`name → pre-override value`; `None`
-    /// when the override created the cvar). Session-scoped: archive writes
-    /// (`dump_flagged`) emit the pre-override value so a CLI flag never leaks
-    /// into `config.cfg` / `video.cfg`.
-    applied_overrides: RwLock<HashMap<String, Option<String>>>,
 }
 
 impl CvarSystem {
@@ -24,8 +16,6 @@ impl CvarSystem {
             init_once: Once::new(),
             values: RwLock::new(HashMap::new()),
             flags: RwLock::new(HashMap::new()),
-            overrides: RwLock::new(HashMap::new()),
-            applied_overrides: RwLock::new(HashMap::new()),
         }
     }
 
@@ -46,14 +36,6 @@ impl CvarSystem {
     pub fn shutdown(&self) {
         self.values.write().expect("cvars write lock").clear();
         self.flags.write().expect("cvars flags lock").clear();
-        self.overrides
-            .write()
-            .expect("cvars overrides lock")
-            .clear();
-        self.applied_overrides
-            .write()
-            .expect("cvars applied overrides lock")
-            .clear();
     }
 
     pub fn set(&self, name: &str, value: &str) -> bool {
@@ -75,58 +57,28 @@ impl CvarSystem {
         flags.entry(name.to_string()).or_insert(0);
     }
 
-    /// Queue a value that must win over config files (e.g. from CLI args).
-    /// Applied later by [`CvarSystem::apply_overrides`].
-    pub fn queue_override(&self, name: &str, value: &str) {
-        self.overrides
+    /// Declare a cvar from code (gamelib `register`): an unknown name is
+    /// created with `default` and `flags`; a known name keeps its current
+    /// value (a config may already have set it) and gets `flags` OR-ed in.
+    /// Returns whether the cvar exists afterwards. Unlike the console's
+    /// `set_or_create`, values created here carry real flags — this is the
+    /// only gamelib-facing way to get a cvar into `config.cfg`.
+    pub fn register(&self, name: &str, default: &str, flags: u32) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        self.values
             .write()
-            .expect("cvars overrides lock")
-            .insert(name.to_string(), value.to_string());
-    }
-
-    /// Re-apply queued overrides. Call after configs / stuffcmds exec'd and
-    /// just before consumers read the cvar (e.g. starting the inspector).
-    ///
-    /// The replaced value is remembered for the session: archive dumps emit
-    /// it instead of the override, so `--inspector-port`-style flags never
-    /// end up in `config.cfg` / `video.cfg`.
-    pub fn apply_overrides(&self) {
-        let pending = {
-            let mut guard = self.overrides.write().expect("cvars overrides lock");
-            std::mem::take(&mut *guard)
-        };
-        if pending.is_empty() {
-            return;
-        }
-        {
-            let mut values = self.values.write().expect("cvars write lock");
-            let mut applied = self
-                .applied_overrides
-                .write()
-                .expect("cvars applied overrides lock");
-            for (name, value) in pending {
-                // First override of this cvar wins the recorded pre-value; a
-                // second queued override of the same name replaces the
-                // runtime value but keeps the original archive value.
-                applied
-                    .entry(name.clone())
-                    .or_insert_with(|| values.get(&name).cloned());
-                values.insert(name, value);
-            }
-        }
-        // Flags matter for archiving; a cvar the override created gets none.
-        let names: Vec<String> = {
-            self.applied_overrides
-                .read()
-                .expect("cvars applied overrides lock")
-                .keys()
-                .cloned()
-                .collect()
-        };
-        let mut flags = self.flags.write().expect("cvars flags lock");
-        for name in names {
-            flags.entry(name).or_insert(0);
-        }
+            .expect("cvars write lock")
+            .entry(name.to_string())
+            .or_insert_with(|| default.to_string());
+        *self
+            .flags
+            .write()
+            .expect("cvars flags lock")
+            .entry(name.to_string())
+            .or_insert(0) |= flags;
+        true
     }
 
     pub fn flags_of(&self, name: &str) -> u32 {
@@ -229,28 +181,14 @@ impl CvarSystem {
         list
     }
 
-    /// Cvars carrying `mask` in their flags, sorted by name. A cvar whose
-    /// current value came from a CLI override ([`Self::apply_overrides`])
-    /// reports its pre-override value instead — the archive keeps what the
-    /// user had, not what this session's command line forced. Cvars an
-    /// override created are omitted entirely.
+    /// Cvars carrying `mask` in their flags, sorted by name.
     pub fn dump_flagged(&self, mask: u32) -> Vec<(String, String)> {
         let values = self.values.read().expect("cvars read lock");
         let flags = self.flags.read().expect("cvars flags lock");
-        let applied = self
-            .applied_overrides
-            .read()
-            .expect("cvars applied overrides lock");
         let mut list: Vec<_> = values
             .iter()
             .filter(|(name, _)| flags.get(*name).copied().unwrap_or(0) & mask != 0)
-            .filter_map(|(name, value)| match applied.get(name) {
-                // The override created the cvar — nothing to archive.
-                Some(None) => None,
-                // Archive the value the override replaced.
-                Some(pre) => pre.clone().map(|pre| (name.clone(), pre)),
-                None => Some((name.clone(), value.clone())),
-            })
+            .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
         list.sort_by(|a, b| a.0.cmp(&b.0));
         list
@@ -277,35 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn override_wins_at_runtime_but_archives_the_previous_value() {
-        let cvar = CvarSystem::new();
-        cvar.set_or_create("sv_test_port", "9000");
-        flagged(&cvar, "sv_test_port");
-
-        cvar.queue_override("sv_test_port", "9555");
-        cvar.apply_overrides();
-
-        // Runtime reads the override…
-        assert_eq!(cvar.get_string("sv_test_port").as_deref(), Some("9555"));
-        // …while the archive keeps the value the session replaced.
-        assert_eq!(
-            cvar.dump_flagged(ARCHIVE),
-            vec![("sv_test_port".to_string(), "9000".to_string())]
-        );
-    }
-
-    #[test]
-    fn cvars_created_by_an_override_are_not_archived() {
-        let cvar = CvarSystem::new();
-        cvar.queue_override("sv_test_made_up", "1");
-        cvar.apply_overrides();
-
-        assert_eq!(cvar.get_string("sv_test_made_up").as_deref(), Some("1"));
-        assert!(cvar.dump_flagged(ARCHIVE).is_empty());
-    }
-
-    #[test]
-    fn archive_dump_without_overrides_is_unchanged() {
+    fn archive_dump_lists_flagged_cvars() {
         let cvar = CvarSystem::new();
         cvar.set_or_create("sv_test_plain", "7");
         flagged(&cvar, "sv_test_plain");
@@ -314,5 +224,46 @@ mod tests {
             cvar.dump_flagged(ARCHIVE),
             vec![("sv_test_plain".to_string(), "7".to_string())]
         );
+    }
+
+    #[test]
+    fn register_creates_unknown_cvar_with_flags() {
+        let cvar = CvarSystem::new();
+        assert!(cvar.register("gl_test_new", "5", ARCHIVE));
+
+        assert_eq!(cvar.get_string("gl_test_new").as_deref(), Some("5"));
+        assert_eq!(cvar.flags_of("gl_test_new"), ARCHIVE);
+        assert_eq!(
+            cvar.dump_flagged(ARCHIVE),
+            vec![("gl_test_new".to_string(), "5".to_string())]
+        );
+    }
+
+    #[test]
+    fn register_keeps_existing_value() {
+        let cvar = CvarSystem::new();
+        cvar.set_or_create("gl_test_set", "0.2");
+        assert!(cvar.register("gl_test_set", "1.0", ARCHIVE));
+
+        // The saved config's value wins over the declared default.
+        assert_eq!(cvar.get_string("gl_test_set").as_deref(), Some("0.2"));
+        assert_eq!(cvar.flags_of("gl_test_set"), ARCHIVE);
+    }
+
+    #[test]
+    fn register_ors_flags_into_known_cvar() {
+        let cvar = CvarSystem::new();
+        assert!(cvar.register("gl_test_flags", "1", ARCHIVE));
+        assert!(cvar.register("gl_test_flags", "1", RENDERINFO));
+
+        assert_eq!(cvar.flags_of("gl_test_flags"), ARCHIVE | RENDERINFO);
+        assert_eq!(cvar.get_string("gl_test_flags").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn register_rejects_empty_name() {
+        let cvar = CvarSystem::new();
+        assert!(!cvar.register("", "1", ARCHIVE));
+        assert!(!cvar.contains(""));
     }
 }

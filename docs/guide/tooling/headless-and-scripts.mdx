@@ -1,110 +1,102 @@
 ---
-description: "The two displayless launch modes — --headless, which drives frames from the inspector, and --script, which runs statements and exits with a status code."
+description: "Headless mode: the engine runs without a window, keeps rendering frames while the console has work, and a cfg file turns a check into one invocation with an exit code."
 ---
 
 import { Aside, Steps } from '@astrojs/starlight/components';
 
-# Headless mode and scripts
+# Headless mode and checks
 
-Two launch modes run the engine without a visible window: `--headless` starts the frame loop paused, and frames advance only when a tool asks via the inspector; `--script` (or `--script-file`) runs a whole list of statements — waits, console commands, screenshots — in one process invocation and exits with a status code. Both exist so CI jobs and agents can exercise the real renderer without a display.
+`--headless` runs the engine without a visible window. The frame loop starts paused and keeps running as long as the console has work — so a cfg file with a few console commands is a complete check: one process invocation, real frames rendered on the GPU, screenshots on disk, and an exit code a CI job can gate on.
 
-Script mode needs a client build (`--features full` or `full-kira`); the flags are rejected otherwise. It implies `--headless`.
+Headless needs a client build (`--features full` or `full-kira`) — the same build the windowed game uses.
 
 ## The offscreen path
 
-The window is created but never shown, and stepped frames render without touching the swapchain — which is why a headless frame works with the window hidden, minimized or behind a locked screen.
+The window is created but never shown, and frames render without touching the swapchain — which is why a headless frame works with the window hidden, minimized or behind a locked screen.
 
-`--headless` sets the environment variable `DEERPUNK_HEADLESS` before the engine boots; that variable — not the flag — is what the subsystems read, so exporting `DEERPUNK_HEADLESS=1` yourself has the same effect. The SDL window is created with the hidden flag (the GPU surface stays valid), and the host starts with the frame loop paused: iterations keep the sim-thread handshake and the inspector poll alive, but no frame runs. In plain `--headless` the pause never lifts on its own — frames advance only through the inspector's `frame.step`, as described in [Inspector and MCP](inspector-and-mcp.mdx).
+`--headless` sets the environment variable `DEERPUNK_HEADLESS` before the engine boots; that variable — not the flag — is what the subsystems read, so exporting `DEERPUNK_HEADLESS=1` yourself has the same effect. The SDL window is created with the hidden flag (the GPU surface stays valid), and the host starts with the frame loop paused: iterations keep the sim-thread handshake and the inspector poll alive, but no frame runs.
 
-## Script mode
+## Frames while the console has work
 
-`--script` takes the statements as one argument, `--script-file <path>` reads them from a file; the two are mutually exclusive. The loop runs unpaused with manual stepping: frames render offscreen at a fixed dt of 1/60, as fast as the GPU allows. Statements execute in order, and each one may hold across many frame boundaries — a `wait_log` that is waiting for a map load simply keeps rendering frames until the line shows up. The script arms at startup and begins once `gamedir.rc` has executed and the client gamelib is loaded, so gamelib-registered console commands work immediately.
+The pause lifts — and falls back — automatically, by one rule: **while the console has work, the loop iterates full frames; when the work is gone, it goes back to paused.** Work is any of:
 
-```sh
-deerpunk --headless --script "<statements separated by ;>" \
-  --gamedir … --cllib … --svlib …
-```
+- queued command lines (a cfg file run with `exec` / `+exec`, commands queued by a hook or an alias);
+- a running `wait [frames]` (the buffer stays frozen until the countdown ends);
+- at least one armed hook (`hook log …`, `hook after …`).
 
-Progress prints one line per statement to stdout, then a final timing line:
+While it lasts, every iteration is a full frame exactly like an inspector-stepped one: `frame` + render at a fixed dt of 1/60, offscreen (no swapchain acquire/present), GPU never skipped — screenshots capture a rendered frame. The process never exits by itself: the check ends with an explicit `quit` or `quit <code>`, and a timeout hook catches a check that never sees its line.
+
+Two pauses outrank console work:
+
+- A pause held by a tool: `frame.step` renders exactly the frames it was asked for and keeps the loop paused until `frame.resume`, even while the console has work — `frame.step { frames: 10 }` stays exactly ten frames.
+- Plain `--headless` without any console work stays paused indefinitely (no auto-resume when a tool disappears).
+
+<Aside type="note">
+The inspector still runs in headless mode. Pass `--inspector-port` and you can attach Studio or an agent while a check runs — `console_cmd`, `frame.step` and `log_tail` work against the same process.
+</Aside>
+
+## A headless check
+
+A check is a cfg file: ordinary console commands, one per line, `//` comments allowed. The typical shape arms the hook first (so the line that says "loaded" cannot be missed), then starts the work:
 
 ```text
-script: cmd "test bistro"
-script: wait_log "test 'bistro' loaded" 42 frames
-script: shot /tmp/bistro.png 1280x720
-script: done in 3.41s
+// check.cfg — load the scene, wait for its log line, capture, quit.
+hook log "test 'bistro' loaded" "shot /tmp/bistro.png; quit" -once -timeout 6000 "quit 1"
+test bistro
 ```
 
-### Statements
+```sh
+deerpunk --headless +exec /tmp/check.cfg \
+  --gamedir examples/showcase/gamedir \
+  --cllib /abs/path/libclient_amd64.dylib \
+  --svlib /abs/path/libshowcase_amd64.dylib
+echo $?   # 0 = passed, 1 = the log line did not appear within 6000 frames
+```
 
-| Statement | Effect | Fails when |
-|---|---|---|
-| `wait_frames N` | Runs `N` frames. | Never (a non-number argument is a parse error). |
-| `wait_log "substring" [budget]` | Runs frames until a log line contains the substring (scanned from the log ring). Quotes are optional for a single token. | No matching line within `budget` frames. |
-| `shot file.png` | Captures the next rendered frame at native resolution, without UI, and writes the PNG. | The capture readback does not land within 2 s. |
-| `shot_ui file.png` | Same, but the post-UI copy — menu and HUD included. | Same as `shot`. |
-| anything else | A console command line, executed verbatim (`map test`, `r_occlusion 0`, `test bistro`). | The engine logs `Unknown command:` — a nonexistent command fails the script. |
+`+exec` runs once the game's `gamedir.rc` has executed (`stuffcmds`), so gamelib-registered commands work immediately. `exec` resolves paths through the engine filesystem: absolute paths pass through as-is (the file may live anywhere, including outside the gamedir), relative paths are gamedir-relative. `--cllib` / `--svlib` need absolute paths — the engine has already `chdir`ed into the gamedir when they resolve.
 
-### Syntax
+### How the pieces compose
 
-- `;` separates statements, outside double quotes.
-- `//` comments out the rest of a line, outside quotes.
-- Double quotes group one token; an explicit `""` stays one empty token. Unterminated quotes are a parse error.
-- Capture paths may be absolute or relative to the directory the process was launched from — the engine has `chdir`ed into the gamedir, so relative paths are not gamedir-relative.
-- `wait_log`'s budget must be a bare number; the default is 6000 frames. Script frames run as fast as the GPU allows, so the budget bounds a stuck wait, not wall time — a healthy 1000-frame wait can finish in well under a second.
+- `hook log "<substring>" "<command>" [-once] [-timeout <frames> "<command on timeout>"]` waits for a log line without blocking: the line arrives → `<command>` runs; the budget runs out first → the hook is removed, the timeout is logged, and `<command on timeout>` runs instead. With `-once` that is "do one thing if the line came, another if it did not" — the direct replacement for a bounded log wait.
+- `wait [frames]` (default 1) freezes the rest of the sequence for N game frames; with nothing pending it is a no-op.
+- `shot <file.png>` / `shot_ui <file.png>` queue a capture; commands queued behind them run only after the file is written (a capture lands after a few rendered frames, with a budget of 600 rendered frames before it is dropped).
+- `quit [code]` ends the process; `quit <code>` sets the exit code (an integer from 0 to 255).
 
-### Budgets, quit, and exit codes
+Argument order in `hook log` is fixed as shown, and a hook's command string cannot contain nested double quotes. Chain stages with `wait <frames>` inside one command (fixed dt makes frame counts deterministic) or with a second top-level `hook log`.
 
-The default budget is 6000 frames (`DEFAULT_WAIT_BUDGET_FRAMES`), which is roughly 100 s of sim time at 60 fps; the same budget bounds the startup gate that waits for `gamedir.rc` to execute. A budget run out, an unknown command, a failed capture, or the engine stopping before the last statement finishes all fail the script. `quit` is implicit after the last statement; an explicit `quit` console command also succeeds.
+### A multi-stage check
+
+```text
+// menu first, then the loaded scene, then a debug view
+wait 3
+shot /tmp/menu.png
+test bistro
+hook log "test 'bistro' loaded" "cam -6 2 28 20 -55; wait 20; shot /tmp/f00.png; \
+  wait 1; shot /tmp/f01.png; r_shadow_debug 2; wait 3; shot /tmp/d01.png; quit 0" \
+  -once -timeout 6000 "quit 1"
+```
+
+(`\` line continuations are for readability here; keep each command on one line in a real cfg.)
+
+The verdict is explicit by design: an unknown console command no longer fails anything — the engine logs `Unknown command:` and moves on. `quit <code>` or a hook timeout decides pass/fail.
 
 | Exit code | Meaning |
 |---|---|
-| `0` | Every statement finished. |
-| `1` | A statement failed — stdout carries `script: FAILED at <statement>: <reason>`. |
-| `2` | Parse error (`--script` text, unreadable `--script-file`, empty script, both flags given) — exits before the engine starts. |
-
-<Aside type="note">
-The inspector still runs in script mode. Pass `--inspector-port` and you can attach Studio or an agent to a running script to watch what it is doing — the README's showcase example does exactly this.
-</Aside>
-
-## Examples
-
-Load a scene and capture three frames:
-
-```sh
-deerpunk --headless --inspector-port 9555 \
-  --script "wait_frames 3; shot /tmp/menu.png; test bistro; \
-            wait_log \"test 'bistro' loaded\"; wait_frames 10; shot /tmp/bistro.png" \
-  --gamedir examples/showcase/gamedir \
-  --cllib examples/showcase/gamedir/dlls/client/client_amd64.dylib \
-  --svlib examples/showcase/gamedir/dlls/server/showcase_amd64.dylib
-```
-
-## A scripted CI check
-
-<Steps>
-  1. Build once: the engine binary (`cargo build --features full-kira`) and the game libraries. Script mode renders on the GPU, so the CI machine needs a working wgpu backend — on a headless Linux runner that means a software or lavapipe adapter, not a display.
-  2. Write the script file, `;`-separated with `//` comments. Load the map, wait for its log line, exercise the feature, capture evidence:
-     ```text
-     // smoke.ci — map load and one screenshot
-     wait_log "loaded"
-     wait_frames 30
-     shot_ui build/menu.png
-     ```
-  3. Run it with the same flags the game launches with, plus `--script-file` and `--headless`. Capture paths relative to the CI workspace work because the engine has not chdir'd yet when you launch it — the script resolves them against the launch directory.
-  4. Let the exit code gate the job: `0` passes, `1` fails with the `script: FAILED at …` line already on stdout, `2` means the script itself was broken — treat that as a config error, not a game failure.
-</Steps>
+| `0` | The check reached `quit` (or `quit 0`). |
+| `1`–`255` | Whatever the check decided — the hook timeout's `quit 1` is the conventional failure. |
+| — | No explicit exit: the engine keeps running (paused once the work is gone). |
 
 ## Where it lives in the source
 
-- `src/main.rs` — argument parsing, `DEERPUNK_HEADLESS` export, script load (exit code 2 paths), final exit code.
-- `crates/engine-host/script.rs` — the statement parser (`split_statements`, `tokenize_statement`, `parse_script`), the frame-boundary `ScriptRunner`, budgets.
-- `crates/engine-host/lib.rs` — `Host::run`: the paused loop, manual stepping, `run_step_job` (shared with the inspector).
-- `crates/engine-host/screenshot.rs` — the capture queue, `CAPTURE_TIMEOUT`, PNG write.
-- `crates/engine-client/app.rs` — the hidden-window creation reading `DEERPUNK_HEADLESS`.
+- `src/main.rs` — argument parsing, `DEERPUNK_HEADLESS` export, the final exit code (`quit <code>`).
+- `crates/engine-host/cmd.rs` — the command buffer, `wait`, `exec`, `quit [code]`, the pending-work check.
+- `crates/engine-host/hooks.rs` — `hook log` / `hook after` with the timeout budgets.
+- `crates/engine-host/lib.rs` — `Host::run`: the paused loop, console-driven frames, `run_step_job` (shared with the inspector).
+- `crates/engine-host/screenshot.rs` — the capture queue and the frame-budgeted PNG write.
 
 ## Related pages
 
-- [Inspector and MCP](inspector-and-mcp.mdx) — the `frame.step` path script captures reuse.
+- [Inspector and MCP](inspector-and-mcp.mdx) — `frame.step` / `cmd.execute` drive the same loop from a tool.
 - [Studio](studio.mdx) — the interactive way to do the same things.
-- [Console reference](console-reference.mdx) — what a bare statement line can invoke.
-- [Debugging](../advanced/debugging.mdx) — attaching to a live run when a script misbehaves.
+- [Console reference](console-reference.mdx) — every command a check cfg can invoke.
+- [Debugging](../advanced/debugging.mdx) — attaching to a live run when a check misbehaves.

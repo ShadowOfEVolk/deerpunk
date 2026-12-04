@@ -1545,6 +1545,20 @@ impl ServerThreadCtx {
         0
     }
 
+    /// Gamelib cvar declaration (`api.cvar.register`); mirrors the main-host
+    /// bind — both resolver tables must offer the same `v1:cvar` methods.
+    #[methoddb::bind(name = "register")]
+    pub fn api_cvar_register(&self, name: &str, default: &str, flags: u32) -> i32 {
+        if name.is_empty() {
+            return -1;
+        }
+        if self.cvar.register(name, default, flags) {
+            0
+        } else {
+            -1
+        }
+    }
+
     #[methoddb::bind(name = "get_f32")]
     pub fn api_cvar_get_f32(&self, name: &str, out: &mut f32) -> i32 {
         if name.is_empty() {
