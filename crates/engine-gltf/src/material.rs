@@ -18,7 +18,8 @@ use std::collections::HashMap;
 pub(crate) enum ShaderKind {
     /// `alphaMode: OPAQUE` → [`GltfLoadOptions::opaque_shader`].
     Opaque,
-    /// MASK → [`GltfLoadOptions::alpha_shader`] + `ALPHA_MASK` define.
+    /// MASK → [`GltfLoadOptions::cutout_shader`]: an opaque-pass cut-out
+    /// (depth write, alpha test at the fixed 0.5 cutoff).
     Mask,
     /// BLEND → [`GltfLoadOptions::alpha_shader`], pass does straight alpha
     /// blending (`BlendState::ALPHA_BLENDING` on the mesh transparent pass).
@@ -35,8 +36,6 @@ pub(crate) struct MaterialBuild {
     pub base_color: [f32; 4],
     pub metallic_factor: f32,
     pub roughness_factor: f32,
-    /// glTF `alphaCutoff` (only honored at the fixed 0.5 — see crate docs).
-    pub alpha_cutoff: f32,
     /// glTF emissive factor × `KHR_materials_emissive_strength`.
     pub emission: [f32; 3],
     /// Store keys (`img3`, `nrm7`, `orm2`) — resolved against the scene
@@ -44,6 +43,11 @@ pub(crate) struct MaterialBuild {
     pub albedo_key: Option<String>,
     pub normal_key: Option<String>,
     pub orm_key: Option<String>,
+    pub emissive_key: Option<String>,
+    /// glTF `doubleSided`: the OPAQUE and MASK shaders load with the
+    /// `DOUBLE_SIDED` define (their `#@shader cull=none` variant); BLEND
+    /// runs on the cull-free transparent pass and needs no define.
+    pub double_sided: bool,
     /// Human-readable per-material notes (feature drops, approximations).
     pub notes: Vec<String>,
 }
@@ -158,6 +162,12 @@ pub(crate) fn props_json(build: &MaterialBuild, scene_prefix: &str) -> Vec<u8> {
             PropertyValueSer::Texture(format!("{scene_prefix}{k}")),
         ));
     }
+    if let Some(k) = &build.emissive_key {
+        props.push((
+            "_EmissionMap".into(),
+            PropertyValueSer::Texture(format!("{scene_prefix}{k}")),
+        ));
+    }
     if build.emission != [0.0; 3] {
         let [r, g, b] = build.emission;
         props.push(("_Emission".into(), PropertyValueSer::Color([r, g, b, 1.0])));
@@ -165,21 +175,51 @@ pub(crate) fn props_json(build: &MaterialBuild, scene_prefix: &str) -> Vec<u8> {
     serde_json::to_vec(&props).expect("material props serialize")
 }
 
+/// Shader + comma-joined defines for one material variant. `skinned = false`
+/// picks the per-alpha-mode shader as before; `skinned = true` renders
+/// through `opts.skinned_shader` with the alpha mode carried as defines
+/// (`ALPHA_CUTOFF` for MASK — the same fixed 0.5 test the cut-out shader
+/// applies). `doubleSided` maps to the skinned shader's `cull=none` variant
+/// for every alpha mode: even BLEND runs through this opaque-pass shader, so
+/// it would cull backfaces without the define.
+pub(crate) fn material_shader(
+    build: &MaterialBuild,
+    opts: &GltfLoadOptions,
+    skinned: bool,
+) -> (String, String) {
+    let shader = if skinned {
+        opts.skinned_shader.clone()
+    } else {
+        match build.kind {
+            ShaderKind::Opaque => opts.opaque_shader.clone(),
+            ShaderKind::Mask => opts.cutout_shader.clone(),
+            ShaderKind::Blend => opts.alpha_shader.clone(),
+        }
+    };
+    let mut defines: Vec<&'static str> = Vec::new();
+    if skinned && build.kind == ShaderKind::Mask {
+        defines.push("ALPHA_CUTOFF");
+    }
+    if build.double_sided && (skinned || build.kind != ShaderKind::Blend) {
+        defines.push("DOUBLE_SIDED");
+    }
+    (shader, defines.join(","))
+}
+
 /// Create the engine material. Returns the `MaterialHandle` value
-/// (0 = engine refused).
+/// (0 = engine refused). `skinned` selects the skinned-shader variant (see
+/// [`material_shader`]); the props JSON is identical for both variants of a
+/// glTF material.
 pub(crate) fn create_material(
     api: &EngineApi,
     build: &MaterialBuild,
     opts: &GltfLoadOptions,
     scene_prefix: &str,
+    skinned: bool,
 ) -> u32 {
-    let (shader, defines) = match build.kind {
-        ShaderKind::Opaque => (opts.opaque_shader.as_str(), ""),
-        ShaderKind::Mask => (opts.alpha_shader.as_str(), "ALPHA_MASK"),
-        ShaderKind::Blend => (opts.alpha_shader.as_str(), ""),
-    };
+    let (shader, defines) = material_shader(build, opts, skinned);
     let json = props_json(build, scene_prefix);
-    api.materials.create(shader, defines, &json)
+    api.materials.create(&shader, &defines, &json)
 }
 
 /// ORM passthrough: when the occlusion texture and the metallicRoughness
@@ -317,6 +357,52 @@ impl Default for OrmComposer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::GltfLoadOptions;
+
+    /// Skinned routing picks `skinned_shader` and carries the alpha mode as
+    /// defines; static routing keeps the per-alpha-mode shaders and the
+    /// existing DOUBLE_SIDED rule.
+    #[test]
+    fn material_shader_routing() {
+        let opts = GltfLoadOptions::new();
+        let build = |kind, double_sided| MaterialBuild {
+            kind,
+            name: "m".to_owned(),
+            base_color: [1.0; 4],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            emission: [0.0; 3],
+            albedo_key: None,
+            normal_key: None,
+            orm_key: None,
+            emissive_key: None,
+            double_sided,
+            notes: Vec::new(),
+        };
+        // Opaque static: mesh.wgsl, no defines.
+        let (shader, defines) = material_shader(&build(ShaderKind::Opaque, false), &opts, false);
+        assert_eq!(shader, "file://shaders/mesh.wgsl");
+        assert_eq!(defines, "");
+        // Opaque skinned: the skinned shader, still no defines.
+        let (shader, defines) = material_shader(&build(ShaderKind::Opaque, false), &opts, true);
+        assert_eq!(shader, "file://shaders/gltf_pbr_skinned.wgsl");
+        assert_eq!(defines, "");
+        // MASK skinned: cut-out semantics as the ALPHA_CUTOFF define.
+        let (shader, defines) = material_shader(&build(ShaderKind::Mask, false), &opts, true);
+        assert_eq!(shader, "file://shaders/gltf_pbr_skinned.wgsl");
+        assert_eq!(defines, "ALPHA_CUTOFF");
+        // Double-sided skinned BLEND: cull-free variant on the opaque pass.
+        let (shader, defines) = material_shader(&build(ShaderKind::Blend, true), &opts, true);
+        assert_eq!(shader, "file://shaders/gltf_pbr_skinned.wgsl");
+        assert_eq!(defines, "DOUBLE_SIDED");
+        // Static double-sided BLEND stays define-free (transparent pass
+        // never culls).
+        let (_, defines) = material_shader(&build(ShaderKind::Blend, true), &opts, false);
+        assert_eq!(defines, "");
+        // Static double-sided OPAQUE keeps the DOUBLE_SIDED define.
+        let (_, defines) = material_shader(&build(ShaderKind::Opaque, true), &opts, false);
+        assert_eq!(defines, "DOUBLE_SIDED");
+    }
 
     fn img(w: u32, h: u32, fill: impl Fn(u32, u32) -> [u8; 4]) -> (Vec<u8>, u32, u32) {
         let mut px = Vec::with_capacity((w * h * 4) as usize);
@@ -416,11 +502,12 @@ mod tests {
             base_color: [1.0, 0.5, 0.25, 1.0],
             metallic_factor: 0.0,
             roughness_factor: 1.0,
-            alpha_cutoff: 0.5,
             emission,
             albedo_key,
             normal_key: Some("nrm1".into()),
             orm_key: None,
+            emissive_key: None,
+            double_sided: false,
             notes: Vec::new(),
         }
     }
@@ -482,5 +569,31 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    /// An `emissiveTexture` becomes a `_EmissionMap` prop with the prefixed
+    /// store URI; without one the prop is omitted (shader default).
+    #[test]
+    fn emissive_texture_prop_serialized() {
+        let mut b = build(ShaderKind::Opaque, [0.0; 3], None);
+        b.emissive_key = Some("emi7".into());
+        let props = parse_props(&props_json(&b, "gltf://s/x.gltf/"));
+        assert_eq!(
+            props.last(),
+            Some(&(
+                "_EmissionMap".into(),
+                PropertyValueSer::Texture("gltf://s/x.gltf/emi7".into())
+            )),
+            "emissive texture serializes with the scene prefix"
+        );
+
+        let props = parse_props(&props_json(
+            &build(ShaderKind::Opaque, [0.0; 3], None),
+            "gltf://s/x.gltf/",
+        ));
+        assert!(
+            props.iter().all(|(name, _)| name != "_EmissionMap"),
+            "no emissive texture, no prop"
+        );
     }
 }

@@ -738,6 +738,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "deerpunk-engine-animation"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "glam 0.33.3",
+]
+
+[[package]]
 name = "deerpunk-engine-api"
 version = "0.1.0"
 dependencies = [
@@ -752,6 +760,7 @@ name = "deerpunk-engine-client"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "deerpunk-engine-animation",
  "deerpunk-engine-common",
  "deerpunk-engine-ffi",
  "deerpunk-engine-particles",

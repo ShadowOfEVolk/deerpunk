@@ -32,6 +32,7 @@ pub mod usercmd_channel;
 
 pub use client_dll::{ClientDll, ClientInitData};
 pub use deerpunk_engine_server::ClientNet;
+pub mod animation;
 pub mod bone_buffer_pool;
 pub mod draw_material_resolve;
 pub mod gamelib_ui;

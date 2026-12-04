@@ -1,3 +1,4 @@
+pub mod animation_player;
 pub mod bone_buffer;
 pub mod cam_pass;
 pub mod camera;
@@ -24,6 +25,7 @@ pub mod terrain_splat;
 pub mod transform;
 pub mod ui_document;
 pub mod world_transform;
+pub use animation_player::{AnimLoopMode, AnimationPlayer, ANIM_MAX_CLIPS};
 pub use bone_buffer::BoneBufferComponent;
 pub use camera::{CameraComponent, ColorLoad, DepthAttachment, DepthLoad, DepthTargetId};
 pub use entity_name::{EntityName, ENTITY_NAME_MAX};

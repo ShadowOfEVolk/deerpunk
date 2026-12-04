@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use deerpunk_engine_api::input::{KEY_A, KEY_D, KEY_E, KEY_ESCAPE, KEY_LSHIFT, KEY_S, KEY_W};
 use deerpunk_engine_common::components::{CameraComponent, PointLight, TransformComponent};
+use deerpunk_engine_common::components::{AnimationPlayer, CameraComponent, TransformComponent};
 use deerpunk_engine_ffi::ClientInitData;
 use deerpunk_engine_gltf::{
     unload_scene, GltfError, GltfLoadOptions, GltfScene, LoadProgress, LoadStage, SceneLoad,
@@ -491,6 +492,7 @@ fn register_cmds(api: &EngineApi) {
         .cmd
         .register("togglemenu", cmd_toggle_menu, std::ptr::null_mut());
     let _ = api.cmd.register("cam", cmd_cam, std::ptr::null_mut());
+    let _ = api.cmd.register("anim", cmd_anim, std::ptr::null_mut());
 }
 
 /// Register engine component types by name in the client world and spawn the

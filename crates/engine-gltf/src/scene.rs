@@ -12,7 +12,7 @@ use crate::options::GltfLoadOptions;
 use crate::textures::{
     clamp_size, flip_normal_green, image_data_to_rgba, ImageSource, SharedImage,
 };
-use crate::vertex::{pack_primitive, PackedPrimitive};
+use crate::vertex::{pack_primitive, pack_skinned_primitive, PackedPrimitive};
 use deerpunk_engine_common::texture_image::{CompressedFormat, TextureImage};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -32,6 +32,30 @@ pub(crate) const LIGHT_INTENSITY_SCALE: f32 = 0.001;
 /// (world units, already scaled by [`GltfLoadOptions::scale`]).
 pub(crate) const LIGHT_DEFAULT_RANGE: f32 = 25.0;
 
+/// One glTF skin: the joint list (node indices, palette row order) and the
+/// optional explicit skeleton root. The inverse-bind matrices are read here
+/// (validated against the joint count); the bind-pose palette and, with
+/// [`GltfLoadOptions::animations_dir`] set, the animation player consume
+/// them in the engine stages.
+pub(crate) struct ParsedSkin {
+    /// Node indices of the joints, in palette-row order (`JOINTS_0` values
+    /// index this list).
+    pub joints: Vec<usize>,
+    /// Explicit skeleton root node (`None` → implicit, unused in this
+    /// stage).
+    pub skeleton: Option<usize>,
+    /// One column-major `Mat4` per joint (glTF `inverseBindMatrices`
+    /// order); empty when the file has none — the bind pose then equals the
+    /// node TRS and no `AnimationPlayer` can be attached.
+    pub inverse_binds: Vec<glam::Mat4>,
+}
+
+/// Renderer bone-palette capacity (`MAX_GPU_BONES` in
+/// `engine-renderer/src/bone_gpu.rs`, mirrored by the client pool's
+/// `MAX_BONES`). A bigger skin cannot render correctly through the identity
+/// palette and is refused instead of silently truncating.
+pub(crate) const MAX_SKIN_JOINTS: usize = 128;
+
 /// One glTF node → one entity (mesh on the first primitive, extra primitives
 /// on child entities created at spawn time).
 pub(crate) struct ParsedNode {
@@ -43,6 +67,10 @@ pub(crate) struct ParsedNode {
     pub scale: [f32; 3],
     /// Indices into [`ParsedScene::primitives`].
     pub primitives: Vec<usize>,
+    /// Index into [`ParsedScene::skins`] when the node carries a `skin`;
+    /// its primitives then pack skinned vertices and spawn as
+    /// `SkinnedMesh3D` entities.
+    pub skin: Option<usize>,
     pub light: Option<ParsedLight>,
 }
 
@@ -57,6 +85,9 @@ pub(crate) struct ParsedLight {
 pub(crate) struct ParsedPrimitive {
     pub packed: PackedPrimitive,
     pub material: Option<usize>,
+    /// The primitive carries `JOINTS_0` / `WEIGHTS_0`: skinned vertex
+    /// layout, routed to the skinned shader, spawned as `SkinnedMesh3D`.
+    pub skinned: bool,
 }
 
 /// Distinct texture classes per role, for the engine array-class budget: a
@@ -67,6 +98,7 @@ pub(crate) struct SizeSets {
     albedo: BTreeSet<(u32, u32, u32)>,
     normal: BTreeSet<(u32, u32, u32)>,
     orm: BTreeSet<(u32, u32, u32)>,
+    emissive: BTreeSet<(u32, u32, u32)>,
 }
 
 /// Class-format tag of [`SizeSets`] entries: 0 = RGBA8, otherwise the
@@ -96,6 +128,7 @@ impl SizeSets {
         let set = match role {
             "albedo" => &mut self.albedo,
             "normal" => &mut self.normal,
+            "emissive" => &mut self.emissive,
             _ => &mut self.orm,
         };
         let class = (class_tag(format), dims.0, dims.1);
@@ -123,6 +156,16 @@ pub(crate) struct ParsedScene {
     pub nodes: Vec<ParsedNode>,
     pub primitives: Vec<ParsedPrimitive>,
     pub materials: Vec<MaterialBuild>,
+    /// Per material index: any primitive using it is skinned (the Materials
+    /// engine stage builds the skinned-shader variant for those).
+    pub material_skinned: Vec<bool>,
+    pub skins: Vec<ParsedSkin>,
+    /// `animations` entries the file carries — names in file order, for the
+    /// `animations_dir` clip files (`<Name>.ozz`). Unnamed animations are
+    /// skipped (there is no file name to map to).
+    pub animations: usize,
+    /// Names of the named animations, in file order.
+    pub animation_names: Vec<String>,
     /// `(store key, payload)` — keys are `img{i}` / `nrm{i}` / `orm{i}`
     /// (passthrough) / `ormc{k}` (composed).
     pub images: Vec<(String, SharedImage)>,
@@ -151,8 +194,13 @@ pub(crate) struct ParseState {
     orm_next: u32,
     sizes: SizeSets,
     materials: Vec<MaterialBuild>,
+    /// Parallel to `materials`: pushed `false` per parsed material, flipped
+    /// by `parse_primitive` when a skinned primitive references it.
+    material_skinned: Vec<bool>,
     primitives: Vec<ParsedPrimitive>,
     nodes: Vec<ParsedNode>,
+    skins: Vec<ParsedSkin>,
+    animation_names: Vec<String>,
 }
 
 /// Incremental glTF document parser: one work item per call, in a fixed
@@ -319,7 +367,9 @@ impl ParsedPrimitive {
             &mut self.packed,
             PackedPrimitive {
                 vertex_bytes: Vec::new(),
+                vertex_size: 0,
                 indices: Vec::new(),
+                max_joint: 0,
                 bounds_min: [0.0; 3],
                 bounds_max: [0.0; 3],
             },
@@ -342,38 +392,20 @@ impl<'a> SceneParser<'a> {
         let pbr = mat.pbr_metallic_roughness();
         let mut notes: Vec<String> = Vec::new();
 
-        let mut kind = match mat.alpha_mode() {
+        let kind = match mat.alpha_mode() {
             gltf::material::AlphaMode::Opaque => ShaderKind::Opaque,
             gltf::material::AlphaMode::Mask => ShaderKind::Mask,
             gltf::material::AlphaMode::Blend => ShaderKind::Blend,
         };
-        // The engine has no two-sided flag on the opaque pipeline (the mesh
-        // pass culls back faces; only the transparent pass disables culling).
-        if mat.double_sided() && kind == ShaderKind::Opaque {
-            kind = ShaderKind::Blend;
-            notes.push(
-                "doubleSided: rendered on the transparent pass (no two-sided opaque \
-                 material flag)"
-                    .to_owned(),
-            );
-        }
         let cutoff = mat.alpha_cutoff().unwrap_or(0.5);
         if kind == ShaderKind::Mask && (cutoff - 0.5).abs() > 1e-4 {
             notes.push(format!(
-                "alphaCutoff {cutoff} dropped; the alpha shader discards at a fixed 0.5"
+                "alphaCutoff {cutoff} dropped; the cut-out shader discards at a fixed 0.5"
             ));
         }
 
-        let mut emission = mat.emissive_factor();
-        if let Some(s) = mat.emissive_strength() {
-            emission = [emission[0] * s, emission[1] * s, emission[2] * s];
-        }
-        if mat.emissive_texture().is_some() {
-            notes.push(
-                "emissiveTexture dropped (engine materials carry emission as a color only)"
-                    .to_owned(),
-            );
-        }
+        let strength = mat.emissive_strength().unwrap_or(1.0) * self.opts.emissive_scale;
+        let emission: [f32; 3] = mat.emissive_factor().map(|e| e * strength);
         if mat.unlit() {
             notes.push("KHR_materials_unlit: rendered as regular PBR".to_owned());
         }
@@ -416,6 +448,17 @@ impl<'a> SceneParser<'a> {
                 texture_source_index(&nt.texture())
             })
             .map(|idx| self.publish_image(idx, "normal", "nrm", self.opts.flip_normal_green))
+            .transpose()?;
+        let emissive = mat
+            .emissive_texture()
+            .map(|et| {
+                self.publish_image(
+                    texture_source_index(&et.texture()),
+                    "emissive",
+                    "emi",
+                    false,
+                )
+            })
             .transpose()?;
 
         // ORM: metallicRoughness (G/B) + occlusion (R) compose on the CPU.
@@ -479,18 +522,23 @@ impl<'a> SceneParser<'a> {
         if let Some(dims) = orm_dims {
             self.state.sizes.insert("orm", orm_format, dims)?;
         }
+        if let Some((_, dims, format)) = emissive {
+            self.state.sizes.insert("emissive", format, dims)?;
+        }
 
+        self.state.material_skinned.push(false);
         self.state.materials.push(MaterialBuild {
             kind,
             name,
             base_color: pbr.base_color_factor(),
             metallic_factor,
             roughness_factor,
-            alpha_cutoff: cutoff,
             emission,
             albedo_key: albedo.map(|(k, ..)| k),
             normal_key: normal.map(|(k, ..)| k),
             orm_key,
+            emissive_key: emissive.map(|(k, ..)| k),
+            double_sided: mat.double_sided(),
             notes,
         });
         Ok(())
@@ -562,10 +610,68 @@ impl<'a> SceneParser<'a> {
             }
             None => None,
         };
+
+        // JOINTS_0 / WEIGHTS_0 make the primitive skinned: packed in the
+        // 64-byte layout and routed to the skinned shader. The spec requires
+        // them together; a half-skinned primitive is malformed.
+        let joints = reader
+            .read_joints(0)
+            .map(|r| r.into_u16().collect::<Vec<[u16; 4]>>())
+            .map(|j| {
+                j.into_iter()
+                    .map(|q| [q[0] as u32, q[1] as u32, q[2] as u32, q[3] as u32])
+                    .collect::<Vec<[u32; 4]>>()
+            });
+        let weights = reader
+            .read_weights(0)
+            .map(|r| r.into_f32().collect::<Vec<[f32; 4]>>());
+        let skinned = joints.is_some() || weights.is_some();
+        if let Some(j) = &joints {
+            if j.len() != vertex_count {
+                return Err(GltfError::Decode(format!(
+                    "mesh {mesh_i} primitive {prim_i}: JOINTS_0 count {} != \
+                     POSITION count {vertex_count}",
+                    j.len()
+                )));
+            }
+        }
+        if let Some(w) = &weights {
+            if w.len() != vertex_count {
+                return Err(GltfError::Decode(format!(
+                    "mesh {mesh_i} primitive {prim_i}: WEIGHTS_0 count {} != \
+                     POSITION count {vertex_count}",
+                    w.len()
+                )));
+            }
+        }
+        let packed = match (joints, weights) {
+            (Some(joints), Some(weights)) => {
+                pack_skinned_primitive(positions, normals, uvs, joints, weights, indices)
+            }
+            (Some(_), None) => {
+                return Err(GltfError::Decode(format!(
+                    "mesh {mesh_i} primitive {prim_i}: JOINTS_0 without WEIGHTS_0 \
+                     (the spec requires both for skinned primitives)"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(GltfError::Decode(format!(
+                    "mesh {mesh_i} primitive {prim_i}: WEIGHTS_0 without JOINTS_0 \
+                     (the spec requires both for skinned primitives)"
+                )));
+            }
+            (None, None) => pack_primitive(positions, normals, uvs, indices),
+        };
         let material = prim.material().index();
+        if skinned {
+            if let Some(mi) = material {
+                self.state.material_skinned[mi] = true;
+            }
+        }
         self.state.primitives.push(ParsedPrimitive {
-            packed: pack_primitive(positions, normals, uvs, indices),
+            packed,
             material,
+            skinned,
         });
         Ok(())
     }
@@ -574,6 +680,69 @@ impl<'a> SceneParser<'a> {
     /// children) and complete the parse.
     pub(crate) fn parse_nodes(&mut self) -> Result<(), GltfError> {
         let doc: &gltf::Document = self.doc;
+        let buffers: &[gltf::buffer::Data] = self.buffers;
+
+        // Skins first: the node walk references them by index. Joint values
+        // in `JOINTS_0` index the skin's joint list, so their count bounds
+        // every palette lookup; anything beyond the renderer's palette size
+        // cannot render and is refused outright.
+        for (si, skin) in doc.skins().enumerate() {
+            let joints: Vec<usize> = skin.joints().map(|n| n.index()).collect();
+            if joints.len() > MAX_SKIN_JOINTS {
+                return Err(GltfError::EngineLimit(format!(
+                    "skin {si} ({}) has {} joints; the renderer bone palette holds \
+                     at most {MAX_SKIN_JOINTS} (engine-renderer/src/bone_gpu.rs)",
+                    skin.name().unwrap_or("?"),
+                    joints.len()
+                )));
+            }
+            let inverse_binds = match skin.inverse_bind_matrices() {
+                Some(ibm) => {
+                    let count = ibm.count();
+                    if count != joints.len() {
+                        return Err(GltfError::Decode(format!(
+                            "skin {si} ({}) has {} inverseBindMatrices for {} joints",
+                            skin.name().unwrap_or("?"),
+                            count,
+                            joints.len()
+                        )));
+                    }
+                    // glTF stores column-major mat4s — exactly glam's
+                    // `from_cols_array` memory order.
+                    let reader =
+                        skin.reader(|buffer| buffers.get(buffer.index()).map(|b| b.0.as_slice()));
+                    match reader.read_inverse_bind_matrices() {
+                        Some(mats) => mats.map(|m| glam::Mat4::from_cols_array_2d(&m)).collect(),
+                        None => {
+                            return Err(GltfError::Decode(format!(
+                                "skin {si} ({}) inverseBindMatrices accessor is unreadable",
+                                skin.name().unwrap_or("?")
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    self.state.warnings.push(format!(
+                        "skin {si} ({}) has no inverseBindMatrices; assuming the file's \
+                         bind pose equals the joint node transforms",
+                        skin.name().unwrap_or("?")
+                    ));
+                    Vec::new()
+                }
+            };
+            self.state.skins.push(ParsedSkin {
+                joints,
+                skeleton: skin.skeleton().map(|n| n.index()),
+                inverse_binds,
+            });
+        }
+
+        // Clip names for the `animations_dir` archive files; unnamed
+        // animations cannot map to a `<Name>.ozz` file and are skipped.
+        self.state.animation_names = doc
+            .animations()
+            .filter_map(|animation| animation.name().map(str::to_owned))
+            .collect();
 
         // Primitive index lookup: mesh index → (base offset, count). The
         // primitive work items laid `primitives` out in exactly this order.
@@ -639,6 +808,37 @@ impl<'a> SceneParser<'a> {
                         .collect::<Vec<usize>>()
                 })
                 .unwrap_or_default();
+            let skin = node.skin().map(|s| s.index());
+            // A skinned mesh under a skin whose joint list cannot address
+            // its JOINTS_0 values renders wrong (wgpu clamps out-of-range
+            // lookups to the palette edge) — report it instead of silently
+            // deforming. And JOINTS_0 without any skin cannot render at all:
+            // the skin decides the palette, refusing beats garbage.
+            if let Some(si) = skin {
+                let joint_count = self.state.skins[si].joints.len() as u32;
+                for &pi in &node_prims {
+                    let packed = &self.state.primitives[pi].packed;
+                    if packed.max_joint >= joint_count {
+                        self.state.warnings.push(format!(
+                            "node {} uses skin {si} with {joint_count} joints, but \
+                             primitive {pi} packs joint indices up to {} (clamped at \
+                             the palette edge on the GPU)",
+                            node.index(),
+                            packed.max_joint
+                        ));
+                    }
+                }
+            } else if node_prims
+                .iter()
+                .any(|&pi| self.state.primitives[pi].skinned)
+            {
+                return Err(GltfError::Decode(format!(
+                    "node {} ({}) carries a mesh with JOINTS_0 / WEIGHTS_0 but no skin; \
+                     a skinned mesh without a skin cannot be bound",
+                    node.index(),
+                    node.name().unwrap_or("?")
+                )));
+            }
             let parsed_idx = self.state.nodes.len();
             self.state.nodes.push(ParsedNode {
                 parent,
@@ -646,6 +846,7 @@ impl<'a> SceneParser<'a> {
                 rotation,
                 scale,
                 primitives: node_prims,
+                skin,
                 light,
             });
             for child in node.children() {
@@ -660,9 +861,13 @@ impl<'a> SceneParser<'a> {
     pub(crate) fn finish(&mut self) -> ParsedScene {
         let state = std::mem::take(self.state);
         ParsedScene {
+            animations: self.doc.animations().count(),
+            animation_names: state.animation_names,
             nodes: state.nodes,
             primitives: state.primitives,
             materials: state.materials,
+            material_skinned: state.material_skinned,
+            skins: state.skins,
             images: state.publish,
             warnings: state.warnings,
         }
@@ -802,6 +1007,236 @@ mod tests {
     fn push_vec3(buf: &mut Vec<u8>, v: [f32; 3]) {
         for f in v {
             buf.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+
+    /// A skinned `.glb` (triangle with JOINTS_0 u16 / WEIGHTS_0 f32, one
+    /// 2-joint skin with inverseBindMatrices) parses into the skinned
+    /// layout, the skin table and the skinned material routing — no GPU.
+    #[test]
+    fn skinned_glb_parses() {
+        let mut bin = Vec::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            push_vec3(&mut bin, p); // 0: positions
+        }
+        for _ in 0..3 {
+            push_vec3(&mut bin, [0.0, 0.0, 1.0]); // 36: normals
+        }
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+            for f in uv {
+                bin.extend_from_slice(&f.to_le_bytes()); // 72: uvs
+            }
+        }
+        for j in [[0u16, 0, 1, 1], [1, 1, 0, 0], [0, 1, 1, 0]] {
+            for v in j {
+                bin.extend_from_slice(&v.to_le_bytes()); // 96: JOINTS_0 u16
+            }
+        }
+        for w in [
+            [2.0f32, 0.0, 0.0, 0.0],
+            [0.5, 0.25, 0.25, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+        ] {
+            for f in w {
+                bin.extend_from_slice(&f.to_le_bytes()); // 120: WEIGHTS_0
+            }
+        }
+        for i in 0u16..3 {
+            bin.extend_from_slice(&i.to_le_bytes()); // 168: indices
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0); // pad to the MAT4 alignment (176)
+        }
+        assert_eq!(bin.len(), 176);
+        for _ in 0..2 {
+            // 176: two identity inverse bind matrices (column-major).
+            for f in [
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2]}],
+            "nodes": [
+                {"mesh": 0, "skin": 0, "name": "fox"},
+                {"name": "j0", "translation": [1.0, 0.0, 0.0]},
+                {"name": "j1", "translation": [2.0, 0.0, 0.0]}
+            ],
+            "skins": [{
+                "name": "fox_skin", "joints": [1, 2], "skeleton": 1,
+                "inverseBindMatrices": 5
+            }],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                               "JOINTS_0": 3, "WEIGHTS_0": 4},
+                "indices": 6, "material": 0
+            }]}],
+            "materials": [{"name": "fur"}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 6, "componentType": 5126, "count": 2, "type": "MAT4"},
+                {"bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 96, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 120, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 168, "byteLength": 6},
+                {"buffer": 0, "byteOffset": 176, "byteLength": 128}
+            ],
+            "buffers": [{"byteLength": 304}]
+        }"#;
+        let glb = build_glb(json, &bin);
+        let (document, buffers, mut images) = gltf::import_slice(&glb).expect("import");
+        assert!(images.is_empty());
+        let parsed =
+            parse_all(&document, &buffers, &mut images, &GltfLoadOptions::new()).expect("parse");
+
+        // Skin table: joint node list, explicit skeleton root, IBM matrices.
+        assert_eq!(parsed.skins.len(), 1);
+        let skin = &parsed.skins[0];
+        assert_eq!(skin.joints, [1, 2]);
+        assert_eq!(skin.skeleton, Some(1));
+        assert_eq!(skin.inverse_binds.len(), 2);
+        assert!(
+            skin.inverse_binds
+                .iter()
+                .all(|m| m.abs_diff_eq(glam::Mat4::IDENTITY, 1e-6)),
+            "the file's two column-major identity MAT4s must round-trip: {:?}",
+            skin.inverse_binds
+        );
+
+        // The mesh node carries its skin. The walk pops scene roots in
+        // reverse order, so parsed.nodes[2] is glTF node 0 (the mesh node).
+        assert_eq!(parsed.nodes.len(), 3);
+        assert_eq!(parsed.nodes[2].skin, Some(0));
+        assert_eq!(parsed.nodes[0].skin, None);
+
+        // The primitive packs skinned: 64-byte stride, joints round-trip,
+        // weights normalized to sum 1.
+        assert_eq!(parsed.primitives.len(), 1);
+        let prim = &parsed.primitives[0];
+        assert!(prim.skinned);
+        assert_eq!(
+            prim.packed.vertex_size,
+            crate::vertex::SKINNED_VERTEX_STRIDE as u32
+        );
+        assert_eq!(prim.packed.indices, [0u32, 1, 2]);
+        assert_eq!(prim.packed.max_joint, 1);
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        for v in prim
+            .packed
+            .vertex_bytes
+            .as_chunks::<{ crate::vertex::SKINNED_VERTEX_STRIDE }>()
+            .0
+        {
+            joints.push([
+                u32::from_le_bytes(v[32..36].try_into().unwrap()),
+                u32::from_le_bytes(v[36..40].try_into().unwrap()),
+                u32::from_le_bytes(v[40..44].try_into().unwrap()),
+                u32::from_le_bytes(v[44..48].try_into().unwrap()),
+            ]);
+            weights.push([
+                f32::from_le_bytes(v[48..52].try_into().unwrap()),
+                f32::from_le_bytes(v[52..56].try_into().unwrap()),
+                f32::from_le_bytes(v[56..60].try_into().unwrap()),
+                f32::from_le_bytes(v[60..64].try_into().unwrap()),
+            ]);
+        }
+        assert_eq!(joints, [[0, 0, 1, 1], [1, 1, 0, 0], [0, 1, 1, 0]]);
+        assert_eq!(
+            weights,
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.5, 0.25, 0.25, 0.0],
+                [1.0, 0.0, 0.0, 0.0]
+            ]
+        );
+
+        // The referenced material routes skinned; animations are counted.
+        assert_eq!(parsed.material_skinned, [true]);
+        assert_eq!(parsed.animations, 0);
+    }
+
+    /// JOINTS_0 under a node without a skin is refused: the skin decides the
+    /// palette, and a skinned mesh without one cannot be bound.
+    #[test]
+    fn skinned_mesh_without_skin_fails() {
+        let mut bin = Vec::new();
+        for p in [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            push_vec3(&mut bin, p);
+        }
+        for _ in 0..3 {
+            push_vec3(&mut bin, [0.0, 0.0, 1.0]);
+        }
+        for uv in [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]] {
+            for f in uv {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for j in [[0u16; 4]; 3] {
+            for v in j {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for w in [[1.0f32, 0.0, 0.0, 0.0]; 3] {
+            for f in w {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        for i in 0u16..3 {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"mesh": 0, "name": "headless"}],
+            "meshes": [{"primitives": [{
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2,
+                               "JOINTS_0": 3, "WEIGHTS_0": 4},
+                "indices": 5, "material": 0
+            }]}],
+            "materials": [{"name": "m"}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                 "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5123, "count": 3, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 5, "componentType": 5123, "count": 3, "type": "SCALAR"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 96, "byteLength": 24},
+                {"buffer": 0, "byteOffset": 120, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 168, "byteLength": 6}
+            ],
+            "buffers": [{"byteLength": 174}]
+        }"#;
+        let glb = build_glb(json, &bin);
+        let (document, buffers, mut images) = gltf::import_slice(&glb).expect("import");
+        let err = match parse_all(&document, &buffers, &mut images, &GltfLoadOptions::new()) {
+            Err(e) => e,
+            Ok(_) => panic!("JOINTS_0 without a skin must be refused"),
+        };
+        match err {
+            GltfError::Decode(msg) => assert!(msg.contains("no skin"), "{msg}"),
+            other => panic!("expected Decode, got {other:?}"),
         }
     }
 

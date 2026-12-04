@@ -1,0 +1,11 @@
+[package]
+name = "deerpunk-engine-animation"
+version = "0.1.0"
+edition = "2021"
+description = "Skeletal animation runtime over the vendored ozz-animation C++ library, exposed through a C ABI wrapper"
+
+[dependencies]
+glam = { version = "0.33", features = ["serde"] }
+
+[build-dependencies]
+cc = "1"

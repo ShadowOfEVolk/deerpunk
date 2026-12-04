@@ -104,6 +104,25 @@ Mesh lifetime is owned by the host **MeshRegistry** and reclaimed by its per-fra
 
 ---
 
+## `v1:anim`
+
+**Source:** `crates/engine-host/engine_methoddb.rs`  
+**Scope:** client
+
+Skeletal animation resources (`.ozz` archives from `tools/ozz_import.sh`). The engine owns skeletons, clips and inverse-bind palettes in generation-checked pools; paths resolve gamedir-relative like asset paths. Playback is component-driven — game libraries write the `AnimationPlayer` component on the skinned entity, there are no playback methods (see [animation](../world/animation.mdx)).
+
+| Method | Purpose |
+|--------|---------|
+| `skeleton_load` / `animation_load` | Load a `.ozz` skeleton / clip archive (path string) → handle, `0` on failure |
+| `bind_set` | Store one skin's inverse-bind matrices (count + column-major floats, 16 per joint; engine copies) → handle |
+| `skeleton_free` / `animation_free` / `bind_free` | Free a handle per kind; stale handles are no-ops |
+| `clip_find` | Index of the clip whose recorded name matches (case-insensitive) among the given handles, `-1` = none |
+| `stats` | Log the live pool counts and return their total (leak diagnostics) |
+
+**Safe wrapper:** `crates/engine-api/src/anim.rs`
+
+---
+
 ## `v1:net`
 
 **Source:** `crates/engine-host/engine_methoddb.rs`  

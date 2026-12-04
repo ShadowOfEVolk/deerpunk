@@ -1,3 +1,4 @@
+pub mod anim;
 pub mod app;
 pub mod audio;
 pub mod bone_buffer;
@@ -66,6 +67,7 @@ pub struct EngineApi {
     pub audio: audio::AudioApi,
     pub materials: materials::MaterialsApi,
     pub bone_buffer: bone_buffer::BoneBufferApi,
+    pub anim: anim::AnimApi,
     pub mesh: mesh::MeshApi,
     pub log: log::LogApi,
     pub profile: profile::ProfileApi,
@@ -113,6 +115,7 @@ impl EngineApi {
             audio: audio::AudioApi::new(ctx, resolver),
             materials: materials::MaterialsApi::new(ctx, resolver),
             bone_buffer: bone_buffer::BoneBufferApi::new(ctx, resolver),
+            anim: anim::AnimApi::new(ctx, resolver),
             mesh: mesh::MeshApi::new(ctx, resolver),
             log: log::LogApi::new(ctx, resolver),
             profile: profile::ProfileApi::new(ctx, resolver),

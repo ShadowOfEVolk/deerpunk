@@ -2,9 +2,10 @@
 //!
 //! Loads `.gltf` (with external `.bin`) and `.glb` files into the client
 //! world: one engine mesh per glTF primitive (`MeshApi::create_packed`,
-//! 32-byte `legacy_basic` stride: position, normal, uv — indices widened to
-//! u32), one material per glTF material, one entity per glTF node
-//! (extra primitives of a node go onto child entities).
+//! 32-byte `legacy_basic` stride: position, normal, uv — or the 64-byte
+//! `legacy_skinned` stride with joints/weights for skinned primitives;
+//! indices widened to u32), one material per glTF material, one entity per
+//! glTF node (extra primitives of a node go onto child entities).
 //!
 //! # Staged loading
 //!
@@ -41,12 +42,17 @@
 //! # Materials
 //!
 //! - OPAQUE → [`GltfLoadOptions::opaque_shader`] (default
-//!   `shaders/mesh.wgsl`); MASK and BLEND →
-//!   [`GltfLoadOptions::alpha_shader`] (default
-//!   `shaders/gltf_pbr_alpha.wgsl`, `pass=mesh_transparent`), MASK loads
-//!   that shader with the `ALPHA_MASK` define (discard below cutoff). The
-//!   alpha shader discards at a fixed 0.5 — other `alphaCutoff` values are
-//!   logged as dropped.
+//!   `shaders/mesh.wgsl`); MASK → [`GltfLoadOptions::cutout_shader`]
+//!   (default `shaders/gltf_pbr_cutout.wgsl`, `pass=mesh_opaque` with the
+//!   alpha test at a fixed 0.5 — other `alphaCutoff` values are logged as
+//!   dropped); BLEND → [`GltfLoadOptions::alpha_shader`] (default
+//!   `shaders/gltf_pbr_alpha.wgsl`, `pass=mesh_transparent`). Cut-outs are
+//!   opaque geometry: they write depth, occlude and are HiZ-occluded like
+//!   every opaque draw — only true transparency sorts back-to-front.
+//!   Primitives with `JOINTS_0` / `WEIGHTS_0` render through
+//!   [`GltfLoadOptions::skinned_shader`] instead (see "Skins"); a glTF
+//!   material used by both static and skinned primitives loads both shader
+//!   variants.
 //! - `pbrMetallicRoughness` (G = roughness, B = metallic) and
 //!   `occlusionTexture` (R) compose into one engine ORM image (R = AO,
 //!   G = roughness, B = metallic) on the CPU; missing channels fall back to
@@ -56,13 +62,14 @@
 //!   cotangent bitangent, which matches OpenGL-style maps — no flip by
 //!   default ([`GltfLoadOptions::flip_normal_green`] for DirectX-style
 //!   files).
-//! - Double-sided OPAQUE materials render on the transparent pass (the only
-//!   one with back-face culling disabled) — the engine has no two-sided
-//!   opaque flag.
-//! - Emissive factor (× `KHR_materials_emissive_strength`) passes through as
-//!   the `_Emission` color on both shaders; `emissiveTexture` is dropped
-//!   (engine materials carry emission as a color only) and logged per
-//!   material.
+//! - `doubleSided` materials load the OPAQUE / MASK shaders with the
+//!   `DOUBLE_SIDED` define (their `#@shader cull=none` variant), so both
+//!   faces render on the opaque pass; BLEND never culls.
+//! - Emissive factor (× `KHR_materials_emissive_strength` ×
+//!   [`GltfLoadOptions::emissive_scale`]) passes through as the `_Emission`
+//!   color on both shaders, and `emissiveTexture` becomes a `_EmissionMap`
+//!   texture prop (the shader multiplies the color with the sampled texel);
+//!   a material with only the factor keeps the white default texel.
 //! - `KHR_materials_transmission` (glass) renders as alpha blend on the
 //!   transparent pass, logged per material.
 //!
@@ -83,8 +90,8 @@
 //! materials reference them by URI — `gltf://<dir/file as given>/<tag>`,
 //! stable per scene **file** — and the engine resolves each URI while the
 //! material is created, uploads it into the right texture-array role
-//! (albedo / normal / ORM) and caches the pixels per URI, like any
-//! `file://` texture. The loader keeps nothing: its store is dropped as
+//! (albedo / normal / ORM / emissive) and caches the pixels per URI, like
+//! any `file://` texture. The loader keeps nothing: its store is dropped as
 //! soon as the materials exist. Re-loading a scene file therefore re-decodes
 //! the glTF but re-uploads nothing (the engine dedups GPU uploads by
 //! `(role, uri)` and materials by content hash); a client scene flush drops
@@ -106,6 +113,39 @@
 //! candela by a documented heuristic, `range` scaled by
 //! [`GltfLoadOptions::scale`]). Directional and spot lights have no engine
 //! component mapping and are reported in the warnings.
+//!
+//! # Animations
+//!
+//! With [`GltfLoadOptions::animations_dir`] set to a directory of ozz
+//! archives (produced by `examples/showcase/tools/ozz_import.sh`, one
+//! `<stem>_skeleton.ozz` and one `<AnimationName>.ozz` per glTF animation),
+//! the loader loads a skeleton, the skin's inverse binds and every named
+//! clip into the engine's animation pools (`v1:anim` MethodDB binds), and
+//! puts a paused [`AnimationPlayer`] on each skinned entity. The engine's
+//! client animation system samples players each frame and writes their bone
+//! palettes — game libraries drive playback by writing the component (see
+//! `docs/guide/world/animation.mdx`). A missing archive fails the load
+//! naming the file; paths resolve gamedir-relative through the engine file
+//! system. Without the option no player is attached and scenes render the
+//! bind pose.
+//!
+//! # Skins
+//!
+//! Primitives carrying `JOINTS_0` / `WEIGHTS_0` pack in the 64-byte skinned
+//! vertex layout (`VertexLayoutSpec::legacy_skinned`) and route to
+//! [`GltfLoadOptions::skinned_shader`]; their node spawns a `SkinnedMesh3D`
+//! whose `bone_buffer` handle shares one identity-initialised bone palette
+//! per skin (sized to the joint count; the client pool's `alloc` writes
+//! identity matrices). The palette matrices
+//! are **model-space skinning matrices** (`pose_global × inverse_bind_global`
+//! per joint, glTF joint-list order), applied to vertex positions before the
+//! node's world transform, column-major — exactly what ohmyblock's
+//! `palette_from_pose` + `mesh_skinned.wgsl` pipeline expects; the identity
+//! palette is therefore the bind pose. With
+//! [`GltfLoadOptions::animations_dir`] set (see "Animations"), a paused
+//! [`AnimationPlayer`] rides the skinned entity and the engine's animation
+//! system writes the palettes per frame; without it the palettes start at
+//! identity and stay there.
 
 mod error;
 mod ktx2;
@@ -119,7 +159,9 @@ pub use error::GltfError;
 pub use options::{default_root_rotation, GltfLoadOptions};
 
 use deerpunk_engine_api::{ComponentId, EngineApi, EntityId};
-use deerpunk_engine_common::components::{Mesh3D, PointLight, TransformComponent};
+use deerpunk_engine_common::components::{
+    AnimationPlayer, Mesh3D, PointLight, SkinnedMesh3D, TransformComponent,
+};
 use deerpunk_engine_common::material::{DrawMaterial, MaterialHandle};
 use deerpunk_engine_common::resource::mesh::Mesh;
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -144,11 +186,36 @@ const SUPPORTED_REQUIRED: &[&str] = &[
 
 /// One loaded glTF scene: the root entity plus every entity the loader
 /// spawned (nodes, per-primitive children). `unload_scene` destroys the
-/// whole subtree.
+/// whole subtree and frees the scene's bone palettes and animation
+/// resources.
 #[derive(Clone)]
 pub struct GltfScene {
     pub root: EntityId,
     pub entities: Vec<EntityId>,
+    /// Host bone-buffer handles, one per parsed skin that a skinned node
+    /// uses (`0` = the skin has no skinned entity). Identity palettes: the
+    /// scene renders its bind pose until an animation runtime writes poses.
+    pub bone_buffers: Vec<u32>,
+    /// Animation resources per skin that loaded one
+    /// ([`GltfLoadOptions::animations_dir`]); freed with the scene.
+    pub animations: Vec<SkinAnimations>,
+}
+
+/// Engine-side animation resources of one skin: the skeleton, its inverse
+/// bind palette and the loaded clips (glTF animation order). Handles free
+/// per kind on scene unload.
+#[derive(Clone, Debug, Default)]
+pub struct SkinAnimations {
+    pub skeleton: u32,
+    pub bind_pose: u32,
+    pub clips: Vec<u32>,
+}
+
+impl SkinAnimations {
+    /// Whether this skin loaded a skeleton (and can carry a player).
+    pub fn is_empty(&self) -> bool {
+        self.skeleton == 0
+    }
 }
 
 /// Clones keep the variant and message; an `Io` clone keeps the error kind
@@ -329,7 +396,18 @@ struct EnginePhase {
     ids: ComponentIds,
     root: EntityId,
     material_handles: Vec<MaterialHandle>,
+    /// Parallel to the parsed materials: the skinned-shader variant of each
+    /// material some skinned primitive uses (`NONE` elsewhere). One glTF
+    /// material can serve both static and skinned primitives, which need
+    /// different shaders — hence two engine materials for the mixed case.
+    skinned_material_handles: Vec<MaterialHandle>,
     meshes: Vec<UploadedMesh>,
+    /// Host bone-buffer handle per parsed skin index (`0` = no skinned
+    /// entity uses it); identity palettes (bind pose).
+    skin_bone_buffers: Vec<u32>,
+    /// Animation resources per parsed skin (empty entries when
+    /// `animations_dir` is unset or the skin has no skinned drawable).
+    skin_animations: Vec<SkinAnimations>,
     /// Entities spawned so far (nodes + per-primitive children), for
     /// rollback on failure / abort.
     spawned: Vec<EntityId>,
@@ -598,16 +676,61 @@ impl SceneLoad {
         }
         let count_of =
             |kind: material::ShaderKind| parsed.materials.iter().filter(|m| m.kind == kind).count();
+        let emissive = parsed
+            .materials
+            .iter()
+            .filter(|m| m.emissive_key.is_some())
+            .count();
         log::info!(
-            "[gltf] {}: {} nodes, {} primitives, {} materials ({} opaque, {} mask, {} blend)",
+            "[gltf] {}: {} nodes, {} primitives, {} materials ({} opaque, {} mask, {} blend), {} emissive textures",
             self.file,
             parsed.nodes.len(),
             parsed.primitives.len(),
             parsed.materials.len(),
             count_of(material::ShaderKind::Opaque),
             count_of(material::ShaderKind::Mask),
-            count_of(material::ShaderKind::Blend)
+            count_of(material::ShaderKind::Blend),
+            emissive
         );
+        if !parsed.skins.is_empty() {
+            let joints: Vec<String> = parsed
+                .skins
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} joints, skeleton node {}, {} inverse binds",
+                        s.joints.len(),
+                        s.skeleton
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "implicit".to_owned()),
+                        s.inverse_binds.len()
+                    )
+                })
+                .collect();
+            let skinned = parsed.primitives.iter().filter(|p| p.skinned).count();
+            let shader_file = self.opts.skinned_shader.rsplit('/').next().unwrap_or("?");
+            log::info!(
+                "[gltf] {}: {} skins ({}), {skinned} skinned primitives on the {} layout",
+                self.file,
+                parsed.skins.len(),
+                joints.join("; "),
+                shader_file
+            );
+        }
+        if parsed.animations > 0 {
+            log::info!(
+                "[gltf] {}: {} animations (not loaded)",
+                self.file,
+                parsed.animations
+            );
+        }
+        let lights = parsed.nodes.iter().filter(|n| n.light.is_some()).count();
+        if lights > 0 {
+            log::info!(
+                "[gltf] {}: {lights} KHR_lights_punctual point lights",
+                self.file
+            );
+        }
         for m in parsed.materials.iter().filter(|m| !m.notes.is_empty()) {
             log::warn!(
                 "[gltf] {}: material '{}': {}",
@@ -716,27 +839,53 @@ impl SceneLoad {
                 let created = {
                     let parsed = self.parsed.as_mut().expect(ENGINE_STAGE_PANIC);
                     let build = &parsed.materials[next];
-                    let handle = material::create_material(api, build, &self.opts, &self.prefix);
+                    let handle =
+                        material::create_material(api, build, &self.opts, &self.prefix, false);
                     if handle == 0 {
                         let shader = match build.kind {
                             material::ShaderKind::Opaque => &self.opts.opaque_shader,
-                            material::ShaderKind::Mask | material::ShaderKind::Blend => {
-                                &self.opts.alpha_shader
-                            }
+                            material::ShaderKind::Mask => &self.opts.cutout_shader,
+                            material::ShaderKind::Blend => &self.opts.alpha_shader,
                         };
                         Err(GltfError::EngineRefused(format!(
                             "material {next} '{}' (engine log has the cause; is `{shader}` \
                              loadable from the gamedir?)",
                             build.name
                         )))
+                    } else if parsed.material_skinned[next] {
+                        // The same glTF material also serves skinned
+                        // primitives: build the skinned-shader variant (the
+                        // static one above serves the static primitives).
+                        if build.kind == material::ShaderKind::Blend {
+                            log::warn!(
+                                "[gltf] {}: material '{}': skinned BLEND renders on the \
+                                 opaque pass (no skinned transparent variant)",
+                                self.file,
+                                build.name
+                            );
+                        }
+                        let skinned =
+                            material::create_material(api, build, &self.opts, &self.prefix, true);
+                        if skinned == 0 {
+                            Err(GltfError::EngineRefused(format!(
+                                "skinned material {next} '{}' (engine log has the cause; \
+                                 is `{}` loadable from the gamedir?)",
+                                build.name, self.opts.skinned_shader
+                            )))
+                        } else {
+                            Ok((handle, skinned))
+                        }
                     } else {
-                        Ok(handle)
+                        Ok((handle, 0))
                     }
                 };
                 match created {
-                    Ok(handle) => {
+                    Ok((handle, skinned)) => {
                         let engine = self.engine.as_mut().expect(ENGINE_STAGE_PANIC);
                         engine.material_handles.push(MaterialHandle(handle));
+                        if skinned != 0 {
+                            engine.skinned_material_handles[next] = MaterialHandle(skinned);
+                        }
                         self.phase = Phase::Materials {
                             setup_done: true,
                             next: next + 1,
@@ -762,9 +911,8 @@ impl SceneLoad {
                 }
                 let uploaded = {
                     let parsed = self.parsed.as_mut().expect(ENGINE_STAGE_PANIC);
-                    let material = parsed.primitives[next].material;
                     let packed = parsed.primitives[next].take_packed();
-                    upload_packed(api, next, packed, material)
+                    upload_packed(api, next, packed)
                 };
                 match uploaded {
                     Ok(mesh) => {
@@ -792,6 +940,12 @@ impl SceneLoad {
                     self.outcome = Outcome::Scene(GltfScene {
                         root: engine.root,
                         entities: engine.spawned,
+                        bone_buffers: engine.skin_bone_buffers,
+                        animations: engine
+                            .skin_animations
+                            .into_iter()
+                            .filter(|skin| !skin.is_empty())
+                            .collect(),
                     });
                     return Ok(());
                 }
@@ -808,22 +962,26 @@ impl SceneLoad {
     }
 
     /// One-time engine preparation before the first material: register the
-    /// `gltf://` loader and components, spawn the root and hand the parsed
-    /// images to the texture store — the blocking loader's setup.
+    /// `gltf://` loader and components, spawn the root, hand the parsed
+    /// images to the texture store and allocate the skins' bone palettes —
+    /// the blocking loader's setup.
     fn materials_setup(&mut self, api: &EngineApi) -> Result<(), GltfError> {
         textures::ensure_loader_registered(api);
-        let (with_lights, images, materials_len, primitives_len, nodes_len) = {
+        let (with_lights, with_skinned, images, materials_len, primitives_len, nodes_len) = {
             let parsed = self.parsed.as_mut().expect(ENGINE_STAGE_PANIC);
             let with_lights = parsed.nodes.iter().any(|n| n.light.is_some());
+            let with_skinned = parsed.nodes.iter().any(|n| n.skin.is_some());
             (
                 with_lights,
+                with_skinned,
                 std::mem::take(&mut parsed.images),
                 parsed.materials.len(),
                 parsed.primitives.len(),
                 parsed.nodes.len(),
             )
         };
-        let ids = register_components(api, with_lights)?;
+        let with_animations = self.opts.animations_dir.is_some() && with_skinned;
+        let ids = register_components(api, with_lights, with_skinned, with_animations)?;
         let root = api.client_world.spawn();
         for (key, image) in images {
             textures::publish(&format!("{}{key}", self.prefix), image);
@@ -839,11 +997,121 @@ impl SceneLoad {
                 scale: Vec3::splat(self.opts.scale),
             },
         );
+        // One bone palette per skin a skinned node actually draws with. The
+        // pool fills it with identity matrices — the bind pose, since an
+        // identity palette applies no transform (see the crate docs for the
+        // palette space convention). Written again (with poses) by the
+        // animation stage later; nothing here animates.
+        let parsed = self.parsed.as_ref().expect(ENGINE_STAGE_PANIC);
+        let mut skin_bone_buffers = vec![0u32; parsed.skins.len()];
+        for node in &parsed.nodes {
+            let Some(si) = node.skin else {
+                continue;
+            };
+            if node.primitives.is_empty() || skin_bone_buffers[si] != 0 {
+                continue;
+            }
+            let handle = api.bone_buffer.alloc(parsed.skins[si].joints.len() as u32);
+            if handle == 0 {
+                api.client_world.destroy(root);
+                return Err(GltfError::EngineRefused(format!(
+                    "bone buffer allocation for skin {si} ({} joints) failed",
+                    parsed.skins[si].joints.len()
+                )));
+            }
+            skin_bone_buffers[si] = handle;
+        }
+        // Animation resources per skin: `<stem>_skeleton.ozz` plus one
+        // `<AnimationName>.ozz` per glTF animation (the ozz importer's
+        // output layout). Handles live in the engine pools and free with
+        // the scene; a missing or corrupt archive fails the load — a
+        // player without its clips is worse than no player.
+        let mut skin_animations = vec![SkinAnimations::default(); parsed.skins.len()];
+        if let Some(anim_dir) = self.opts.animations_dir.as_ref() {
+            let stem = self
+                .file
+                .strip_suffix(".gltf")
+                .or_else(|| self.file.strip_suffix(".glb"))
+                .unwrap_or(&self.file);
+            // Rollback on failure: every skin's resources and the bone
+            // palettes allocated above, then the root entity.
+            macro_rules! bail {
+                ($message:expr) => {
+                    return Err(bail_anim_load(
+                        api,
+                        &skin_animations,
+                        &skin_bone_buffers,
+                        root,
+                        $message,
+                    ));
+                };
+            }
+            for (si, skin) in parsed.skins.iter().enumerate() {
+                if skin_bone_buffers[si] == 0 {
+                    continue;
+                }
+                if skin.inverse_binds.is_empty() {
+                    log::warn!(
+                        "[gltf] {}: skin {si} has no inverseBindMatrices — no animation player",
+                        self.file
+                    );
+                    continue;
+                }
+                let skeleton_path = format!("{}/{}_skeleton.ozz", anim_dir.display(), stem);
+                let skeleton = api.anim.skeleton_load(&skeleton_path);
+                if skeleton == 0 {
+                    bail!(format!(
+                        "animation skeleton archive '{skeleton_path}' failed to load \
+                         (engine log has the cause)"
+                    ));
+                }
+                let bind_pose = api.anim.bind_set(&skin.inverse_binds);
+                if bind_pose == 0 {
+                    api.anim.skeleton_free(skeleton);
+                    bail!(format!("inverse-bind palette upload for skin {si} failed"));
+                }
+                let mut clips = Vec::with_capacity(parsed.animation_names.len());
+                for name in &parsed.animation_names {
+                    let clip_path = format!("{}/{}.ozz", anim_dir.display(), name);
+                    let handle = api.anim.animation_load(&clip_path);
+                    if handle == 0 {
+                        api.anim.bind_free(bind_pose);
+                        api.anim.skeleton_free(skeleton);
+                        for handle in &clips {
+                            api.anim.animation_free(*handle);
+                        }
+                        bail!(format!(
+                            "animation clip archive '{clip_path}' failed to load \
+                             (engine log has the cause)"
+                        ));
+                    }
+                    clips.push(handle);
+                }
+                log::info!(
+                    "[gltf] {}: skin {si}: animation player attached ({} joints, clips: {})",
+                    self.file,
+                    skin.joints.len(),
+                    if parsed.animation_names.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        parsed.animation_names.join(", ")
+                    }
+                );
+                skin_animations[si] = SkinAnimations {
+                    skeleton,
+                    bind_pose,
+                    clips,
+                };
+            }
+        }
         self.engine = Some(EnginePhase {
             ids,
             root,
             material_handles: Vec::with_capacity(materials_len),
+            skinned_material_handles: vec![MaterialHandle::NONE; materials_len],
             meshes: Vec::with_capacity(primitives_len),
+            skin_bone_buffers,
+            skin_animations,
             spawned: Vec::new(),
             node_entities: vec![EntityId::default(); nodes_len],
         });
@@ -910,26 +1178,73 @@ impl SceneLoad {
                 child
             };
             let m = &engine.meshes[prim_i];
-            w.set(
-                target,
-                engine.ids.mesh,
-                Mesh3D::with_handle(m.handle).set_local_bounds(m.bounds_min, m.bounds_max),
-            );
-            let mat = m
-                .material
-                .and_then(|mi| engine.material_handles.get(mi).copied())
-                .unwrap_or(MaterialHandle::NONE);
+            let prim = &parsed.primitives[prim_i];
+            if let (true, Some(skinned_id)) = (prim.skinned, engine.ids.skinned_mesh) {
+                // Skinned draw: the palette is the node's skin's bone buffer
+                // (allocated for every skin a skinned node draws with, so
+                // the handle is valid here). Identity palette = bind pose.
+                let skin_index = node.skin.expect("skinned primitive implies a node skin");
+                let bone_buffer = engine.skin_bone_buffers[skin_index];
+                w.set(
+                    target,
+                    skinned_id,
+                    SkinnedMesh3D::new(m.handle, bone_buffer)
+                        .set_local_bounds(m.bounds_min, m.bounds_max),
+                );
+                // Animation resources for this skin exist only when
+                // `animations_dir` was set and the archives loaded; the
+                // player starts paused on the first clip (bind pose).
+                if let (Some(anim_player_id), Some(skin_anim)) = (
+                    engine.ids.animation_player,
+                    engine
+                        .skin_animations
+                        .get(skin_index)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    w.set(
+                        target,
+                        anim_player_id,
+                        AnimationPlayer::new(
+                            skin_anim.skeleton,
+                            skin_anim.bind_pose,
+                            &skin_anim.clips,
+                        ),
+                    );
+                }
+            } else {
+                w.set(
+                    target,
+                    engine.ids.mesh,
+                    Mesh3D::with_handle(m.handle).set_local_bounds(m.bounds_min, m.bounds_max),
+                );
+            }
+            let mat = if prim.skinned {
+                prim.material
+                    .and_then(|mi| engine.skinned_material_handles.get(mi).copied())
+                    .unwrap_or(MaterialHandle::NONE)
+            } else {
+                prim.material
+                    .and_then(|mi| engine.material_handles.get(mi).copied())
+                    .unwrap_or(MaterialHandle::NONE)
+            };
             w.set(target, engine.ids.draw_mat, DrawMaterial::with_handle(mat));
         }
     }
 
     /// Destroy the partial scene (spawned entities + root) when an engine
-    /// stage fails or the load is aborted. No entity references the uploaded
-    /// meshes yet, so the registry sweep reclaims them; created material
-    /// handles cannot be released and stay in the engine caches until
-    /// process end (same as the blocking loader's rollback).
+    /// stage fails or the load is aborted, and free the allocated bone
+    /// palettes. No entity references the uploaded meshes yet, so the
+    /// registry sweep reclaims them; created material handles cannot be
+    /// released and stay in the engine caches until process end (same as
+    /// the blocking loader's rollback).
     fn destroy_partial(&mut self, api: &EngineApi) {
         if let Some(engine) = self.engine.take() {
+            for skin in &engine.skin_animations {
+                free_skin_animations(api, skin);
+            }
+            for handle in engine.skin_bone_buffers.iter().copied().filter(|h| *h != 0) {
+                api.bone_buffer.free(handle);
+            }
             for entity in engine.spawned.iter().rev() {
                 if api.client_world.is_alive(*entity) {
                     api.client_world.destroy(*entity);
@@ -966,6 +1281,12 @@ pub fn unload_scene(api: &EngineApi, scene: &GltfScene) {
     }
     if api.client_world.is_alive(scene.root) {
         api.client_world.destroy(scene.root);
+    }
+    for handle in scene.bone_buffers.iter().copied().filter(|h| *h != 0) {
+        api.bone_buffer.free(handle);
+    }
+    for skin in &scene.animations {
+        free_skin_animations(api, skin);
     }
 }
 
@@ -1009,7 +1330,9 @@ fn log_used_extensions(raw: &[u8], file: &str) {
     if let Some(used) = json.get("extensionsUsed").and_then(|v| v.as_array()) {
         for name in used.iter().filter_map(|v| v.as_str()) {
             if !SUPPORTED_REQUIRED.contains(&name) {
-                log::warn!("[gltf] {file}: uses optional extension {name} (not implemented; rendering may differ)");
+                log::warn!(
+                    "[gltf] {file}: uses optional extension {name} (not implemented; rendering may differ)"
+                );
             }
         }
     }
@@ -1020,11 +1343,52 @@ fn log_used_extensions(raw: &[u8], file: &str) {
 struct ComponentIds {
     transform: ComponentId,
     mesh: ComponentId,
+    skinned_mesh: Option<ComponentId>,
     draw_mat: ComponentId,
     point_light: Option<ComponentId>,
+    animation_player: Option<ComponentId>,
 }
 
-fn register_components(api: &EngineApi, with_lights: bool) -> Result<ComponentIds, GltfError> {
+/// Rollback for a failed animation setup in [`SceneLoad`]: free every
+/// skin's animation handles and bone palette, destroy the root, and return
+/// the load error.
+fn bail_anim_load(
+    api: &EngineApi,
+    skins: &[SkinAnimations],
+    bone_buffers: &[u32],
+    root: EntityId,
+    message: String,
+) -> GltfError {
+    for skin in skins {
+        free_skin_animations(api, skin);
+    }
+    for handle in bone_buffers.iter().copied().filter(|h| *h != 0) {
+        api.bone_buffer.free(handle);
+    }
+    api.client_world.destroy(root);
+    GltfError::EngineRefused(message)
+}
+
+/// Free one skin's engine-side animation handles (per kind; stale or zero
+/// handles are no-ops on the engine side).
+fn free_skin_animations(api: &EngineApi, skin: &SkinAnimations) {
+    if skin.bind_pose != 0 {
+        api.anim.bind_free(skin.bind_pose);
+    }
+    for handle in &skin.clips {
+        api.anim.animation_free(*handle);
+    }
+    if skin.skeleton != 0 {
+        api.anim.skeleton_free(skin.skeleton);
+    }
+}
+
+fn register_components(
+    api: &EngineApi,
+    with_lights: bool,
+    with_skinned: bool,
+    with_animations: bool,
+) -> Result<ComponentIds, GltfError> {
     let w = &api.client_world;
     let reg = |name: &str, size: usize, align: usize| {
         w.register_component(name, size, align)
@@ -1046,6 +1410,14 @@ fn register_components(api: &EngineApi, with_lights: bool) -> Result<ComponentId
             std::mem::size_of::<DrawMaterial>(),
             std::mem::align_of::<DrawMaterial>(),
         )?,
+        skinned_mesh: with_skinned.then(|| {
+            reg(
+                "SkinnedMesh3D",
+                std::mem::size_of::<SkinnedMesh3D>(),
+                std::mem::align_of::<SkinnedMesh3D>(),
+            )
+            .expect("register SkinnedMesh3D")
+        }),
         point_light: with_lights.then(|| {
             reg(
                 "PointLight",
@@ -1054,15 +1426,24 @@ fn register_components(api: &EngineApi, with_lights: bool) -> Result<ComponentId
             )
             .expect("register PointLight")
         }),
+        animation_player: with_animations.then(|| {
+            reg(
+                "AnimationPlayer",
+                std::mem::size_of::<AnimationPlayer>(),
+                std::mem::align_of::<AnimationPlayer>(),
+            )
+            .expect("register AnimationPlayer")
+        }),
     })
 }
 
-// One uploaded primitive: handle + local bounds + material row.
+// One uploaded primitive: handle + local bounds (the material comes from
+// the parsed primitive at spawn time — static vs skinned pick different
+// material handles).
 struct UploadedMesh {
     handle: MeshHandle,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
-    material: Option<usize>,
 }
 
 /// Move the packed bytes into `Mesh` and hand them to the host (the FFI
@@ -1072,7 +1453,6 @@ fn upload_packed(
     api: &EngineApi,
     index: usize,
     packed: vertex::PackedPrimitive,
-    material: Option<usize>,
 ) -> Result<UploadedMesh, GltfError> {
     if packed.vertex_bytes.is_empty() {
         return Err(GltfError::Decode(format!(
@@ -1081,7 +1461,7 @@ fn upload_packed(
     }
     let mut mesh = Mesh::empty();
     mesh.vertex_bytes = packed.vertex_bytes;
-    mesh.vertex_size = vertex::VERTEX_STRIDE as u32;
+    mesh.vertex_size = packed.vertex_size;
     mesh.indices = packed.indices;
     mesh.bounds_min = packed.bounds_min;
     mesh.bounds_max = packed.bounds_max;
@@ -1095,7 +1475,6 @@ fn upload_packed(
         handle,
         bounds_min: packed.bounds_min,
         bounds_max: packed.bounds_max,
-        material,
     })
 }
 

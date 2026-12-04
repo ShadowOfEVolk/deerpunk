@@ -119,6 +119,11 @@ pub struct ClientEngine {
     pub material_store: MaterialStore,
     mesh_lifecycle: MeshGpuLifecycle,
     pub bone_buffers: BoneBufferPool,
+    /// Skeletal animation resources (skeletons / clips / bind poses) and the
+    /// playback system's bookkeeping; loaded through `v1:anim`, advanced in
+    /// [`Self::tick_world`].
+    pub anim: crate::animation::AnimationResources,
+    anim_state: crate::animation::AnimationSystemState,
     /// Engine particle backend (catalog, effect instances, one shared pool).
     pub particles: crate::particles::ParticleFx,
     /// Frame dt from the last `tick_world` (particles tick inside extract).
@@ -212,6 +217,8 @@ impl ClientEngine {
             material_store,
             mesh_lifecycle,
             bone_buffers,
+            anim: crate::animation::AnimationResources::new(),
+            anim_state: crate::animation::AnimationSystemState::default(),
             particles: crate::particles::ParticleFx::new(),
             particle_dt: 0.0,
             fallback_mesh,
@@ -487,6 +494,16 @@ impl ClientEngine {
         self.sample_net_interp();
         self.particle_dt = dt.max(0.0);
         self.world.simulate(dt.max(0.0));
+        // Skeletal animation after the gamelib tick + ECS simulate: players
+        // set this frame are current, and the palettes are in place before
+        // the render extract uploads them.
+        crate::animation::run_animation_system(
+            &mut self.world,
+            &mut self.anim,
+            &mut self.bone_buffers,
+            &mut self.anim_state,
+            dt.max(0.0),
+        );
         deerpunk_engine_renderer::gamelib_profile::zone_end();
     }
 
@@ -1254,6 +1271,53 @@ impl ClientEngine {
 
     pub fn bone_buffer_write(&mut self, handle: BoneBufferHandle, mats: &[glam::Mat4]) -> bool {
         self.bone_buffers.write(handle, mats)
+    }
+
+    // ── Skeletal animation resources (`v1:anim` binds) ──
+
+    /// Deserializes a `.ozz` skeleton archive. `0` on failure (engine log has the cause).
+    pub fn anim_skeleton_load(&mut self, bytes: &[u8]) -> u32 {
+        self.anim.skeleton_load(bytes)
+    }
+
+    /// Deserializes a `.ozz` clip archive. `0` on failure (engine log has the cause).
+    pub fn anim_animation_load(&mut self, bytes: &[u8]) -> u32 {
+        self.anim.animation_load(bytes)
+    }
+
+    /// Stores one skin's inverse-bind matrices (glTF joint-list order,
+    /// column-major). `0` for an empty set.
+    pub fn anim_bind_set(&mut self, inverse_binds: Vec<glam::Mat4>) -> u32 {
+        self.anim.bind_set(inverse_binds)
+    }
+
+    pub fn anim_skeleton_free(&mut self, handle: u32) {
+        self.anim.skeleton_free(handle);
+    }
+
+    pub fn anim_animation_free(&mut self, handle: u32) {
+        self.anim.animation_free(handle);
+    }
+
+    pub fn anim_bind_free(&mut self, handle: u32) {
+        self.anim.bind_free(handle);
+    }
+
+    /// Index of the clip in `handles` whose name matches (case-insensitive); `-1` = none.
+    pub fn anim_clip_find(&self, handles: &[u32], name: &str) -> i32 {
+        self.anim.clip_find(handles, name)
+    }
+
+    /// `(skeletons, clips, bind_poses)` live counts; also logged for leak diagnostics.
+    pub fn anim_stats(&self) -> (usize, usize, usize) {
+        let counts = self.anim.pool_counts();
+        log::info!(
+            "[anim] pools: skeletons={} clips={} bind_poses={}",
+            counts.0,
+            counts.1,
+            counts.2
+        );
+        counts
     }
 
     /// Matrices of every palette a live skinned scene slot references — the

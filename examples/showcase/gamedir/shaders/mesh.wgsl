@@ -19,7 +19,13 @@ struct LightsUniform {
     lights: array<PointLight, 32>,
 };
 
+// `DOUBLE_SIDED` (glTF `doubleSided` OPAQUE materials): the cull=none
+// variant — both faces rasterize on the opaque pass.
+#ifdef DOUBLE_SIDED
+#@shader pass=mesh_opaque queue=1000 filter=linear cull=none
+#else
 #@shader pass=mesh_opaque queue=1000 filter=linear
+#endif
 #@vertex position float3, normal float3, uv float2
 
 #@prop _BaseColor color [1,1,1,1]
@@ -32,10 +38,13 @@ struct LightsUniform {
 #@prop _BaseMap texture2d white
 #@prop _NormalMap texture2d white
 #@prop _ORMMap texture2d white
+#@prop _EmissionMap texture2d white
 #@prop _Roughness float 0.5
 #include "internal://shaders/inc/texture_set.wgsl"
 
 @group(2) @binding(0) var<uniform> lights_u: LightsUniform;
+
+#include "inc/pbr_lighting.wgsl"
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -49,6 +58,10 @@ struct VsOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) world_pos: vec3<f32>,
     @location(3) @interpolate(flat) draw_slot: u32,
+    /// Positive view depth: the clip `w` (`pos.w` here — the fragment's
+    /// `@builtin(position).w` would be the reciprocal). The cluster lookup
+    /// needs it (`cluster_of` in `pbr_lighting.wgsl`).
+    @location(4) view_depth: f32,
 };
 
 #include "inc/mesh_clip.wgsl"
@@ -59,6 +72,7 @@ fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
     let world_pos = mu.model * vec4(in.position, 1.0);
     var out: VsOut;
     out.pos = mesh_clip_from_world(mu.view_proj, world_pos.xyz, mu.camera_pos);
+    out.view_depth = out.pos.w;
     out.uv = in.uv;
     out.world_normal = normalize((mu.model * vec4(in.normal, 0.0)).xyz);
     out.world_pos = world_pos.xyz;
@@ -66,125 +80,37 @@ fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
     return out;
 }
 
-const PI: f32 = 3.14159265359;
-const INV_PI: f32 = 0.31830988618;
-
-fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
-    let a = roughness * roughness;
-    let a2 = a * a;
-    let d = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d);
-}
-
-fn geometry_schlick_ggx(n_dot_v: f32, roughness: f32) -> f32 {
-    let r = roughness + 1.0;
-    let k = (r * r) * 0.125;
-    return n_dot_v / (n_dot_v * (1.0 - k) + k);
-}
-
-fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
-    return geometry_schlick_ggx(n_dot_v, roughness) * geometry_schlick_ggx(n_dot_l, roughness);
-}
-
-fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-
-fn half_lambert(n_dot_l: f32) -> f32 {
-    let w = n_dot_l * 0.5 + 0.5;
-    return w * w * 0.92 + 0.08;
-}
+#ifdef DEERPUNK_GBUFFER
+// Geometry-prepass variant (r_gbuffer 1): world normal with the normal map
+// applied, linear base colour, roughness/metallic — no lighting. The alpha
+// is cut-out semantics only; this pass draws the opaque stream.
+#include "internal://shaders/inc/gbuffer.wgsl"
+#endif
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let mu = mesh_mu_slot(in.draw_slot);
-    let mat = materials[mu.material_data.x];
-
-    // Albedo (texture set: one sample, reused for alpha below)
+#ifdef DEERPUNK_GBUFFER
+fn fs_main(in: VsOut) -> GbufferOut {
+    let mat = materials[mesh_uniform_slots[in.draw_slot].material_data.x];
     let albedo_tex = sample_albedo(mat.albedo_idx, in.uv);
-    let albedo = mat.color.rgb * albedo_tex.rgb;
-
-    // Normal mapping via screen-space derivatives
-    let n = normalize(in.world_normal);
-    let dp1 = dpdx(in.world_pos);
-    let dp2 = dpdy(in.world_pos);
-    let duv1 = dpdx(in.uv);
-    let duv2 = dpdy(in.uv);
-    let t = normalize(dp1 * duv2.y - dp2 * duv1.y);
-    let b = -normalize(dp1 * duv2.x - dp2 * duv1.x);
-    let tbn = mat3x3<f32>(t, b, n);
-
-    let normal_map = sample_normal(mat.normal_idx, in.uv).rgb * 2.0 - 1.0;
-    let normal = normalize(tbn * normal_map);
-
-    // ORM: R=AO, G=Roughness, B=Metallic
     let orm = sample_orm(mat.orm_idx, in.uv);
-    let ao = orm.r;
-    let roughness = clamp(orm.g, 0.04, 1.0);
-    let metallic = clamp(orm.b, 0.0, 1.0);
-
-    // Fallback from uniform params if ORM not provided (white texture = 1,1,1)
-    let metallic_final = mix(mat.params.x, metallic, step(0.01, abs(orm.r + orm.g + orm.b - 3.0)));
-    let roughness_final = mix(mat.params.y, roughness, step(0.01, abs(orm.r + orm.g + orm.b - 3.0)));
-
-    let v = normalize(mu.camera_pos - in.world_pos);
-    let n_dot_v = max(dot(normal, v), 0.0);
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic_final);
-    let ambient = lights_u.ambient.rgb * albedo * ao * 1.15 + albedo * 0.04;
-
-    // Directional sun (fill)
-    var Lo = vec3<f32>(0.0);
-    {
-        let l = normalize(lights_u.sun_dir.xyz);
-        let h = normalize(v + l);
-        let ndl = dot(normal, l);
-        let n_dot_l = max(ndl, 0.0);
-        let n_dot_h = max(dot(normal, h), 0.0);
-        let v_dot_h = max(dot(v, h), 0.0);
-        let ndf = distribution_ggx(n_dot_h, roughness_final);
-        let g = geometry_smith(n_dot_v, n_dot_l, roughness_final);
-        let f = fresnel_schlick(v_dot_h, f0);
-        let specular = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
-        let kD = (1.0 - f) * (1.0 - metallic_final);
-        let diffuse = kD * albedo * INV_PI;
-        let light = vec3<f32>(lights_u.sun_dir.w);
-        Lo += diffuse * light * half_lambert(ndl) + specular * light * n_dot_l * 0.42;
-    }
-
-    // Forward point lights
-    let n_lights = min(lights_u.count, 32u);
-    for (var i = 0u; i < n_lights; i++) {
-        let pl = lights_u.lights[i];
-        let to_light = pl.position - in.world_pos;
-        let dist = length(to_light);
-        if (dist >= pl.range || dist < 0.001) {
-            continue;
-        }
-        let l = to_light / dist;
-        // Soft windowed falloff (Unreal-style): smooth to black at range.
-        let x = dist / pl.range;
-        let window = max(1.0 - x * x * x * x, 0.0);
-        let atten = window * window;
-        let h = normalize(v + l);
-        let ndl = dot(normal, l);
-        let n_dot_l = max(ndl, 0.0);
-        let n_dot_h = max(dot(normal, h), 0.0);
-        let v_dot_h = max(dot(v, h), 0.0);
-        let ndf = distribution_ggx(n_dot_h, roughness_final);
-        let g = geometry_smith(n_dot_v, n_dot_l, roughness_final);
-        let f = fresnel_schlick(v_dot_h, f0);
-        let specular = (ndf * g * f) / max(4.0 * n_dot_v * n_dot_l, 0.001);
-        let kD = (1.0 - f) * (1.0 - metallic_final);
-        let diffuse = kD * albedo * INV_PI;
-        // Extra 0.35 scale — many overlapping bulb entities otherwise blow out HDR.
-        let light = pl.color * (pl.intensity * 0.35) * atten;
-        Lo += diffuse * light * half_lambert(ndl) + specular * light * n_dot_l * 0.42;
-    }
-
-    let emission = mat.emission.rgb;
-    // Linear HDR — tonemap/gamma only in the HDR tonemap pass.
-    let color = ambient + Lo + emission;
-
-    let a = mat.color.a * albedo_tex.a;
-    return vec4(color, a);
+    let params = surface_params(mat, orm);
+    return gbuffer_out(
+        // The viewer-flipped shading normal, same orientation the lit path
+        // shades with (`gbuffer_surface_normal` in `inc/pbr_lighting.wgsl`).
+        gbuffer_surface_normal(mat, in.uv, in.world_normal, in.world_pos, mesh_view.camera_pos),
+        params.x,
+        surface_albedo(mat, albedo_tex).rgb,
+        params.y,
+    );
 }
+#else
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let mat = materials[mesh_uniform_slots[in.draw_slot].material_data.x];
+    let albedo_tex = sample_albedo(mat.albedo_idx, in.uv);
+    let color = shade_surface(
+        mat, albedo_tex, in.uv, in.world_normal, in.world_pos, mesh_view.camera_pos, in.pos,
+        in.view_depth,
+    );
+    return vec4(color, mat.color.a * albedo_tex.a);
+}
+#endif

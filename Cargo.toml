@@ -21,6 +21,7 @@ members = [
     "crates/sdk-common",
     "crates/sdk-macro",
     "crates/engine-gltf",
+    "crates/engine-animation",
     "examples/showcase/client",
     "examples/showcase/server",
 ]

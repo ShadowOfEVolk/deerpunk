@@ -1930,6 +1930,120 @@ impl crate::Host {
     }
 }
 
+/// Skeletal animation resources. Files resolve through the engine file
+/// system (`self.fs`, like `exec` / asset paths: gamedir-relative, absolute
+/// allowed); the engine owns the loaded skeletons / clips / inverse-bind
+/// palettes and their handles. Playback state is not method-driven — game
+/// libraries write the `AnimationPlayer` component on the skinned entity.
+#[methoddb::namespace(name = "v1:anim", on_host, scope = ["client"])]
+impl crate::Host {
+    /// Load `<path>` (`.ozz` skeleton archive) → handle, `0` on failure.
+    #[methoddb::bind(name = "skeleton_load")]
+    pub fn api_anim_skeleton_load(&mut self, path: &str) -> u32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        match self.fs.read_file(path) {
+            Ok(bytes) => {
+                let handle = ce.anim_skeleton_load(&bytes);
+                if handle == 0 {
+                    log::error!("[anim] skeleton_load '{path}' failed (engine log has the cause)");
+                }
+                handle
+            }
+            Err(e) => {
+                log::error!("[anim] skeleton_load '{path}': {e}");
+                0
+            }
+        }
+    }
+
+    /// Load `<path>` (`.ozz` clip archive) → handle, `0` on failure.
+    #[methoddb::bind(name = "animation_load")]
+    pub fn api_anim_animation_load(&mut self, path: &str) -> u32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        match self.fs.read_file(path) {
+            Ok(bytes) => {
+                let handle = ce.anim_animation_load(&bytes);
+                if handle == 0 {
+                    log::error!("[anim] animation_load '{path}' failed (engine log has the cause)");
+                }
+                handle
+            }
+            Err(e) => {
+                log::error!("[anim] animation_load '{path}': {e}");
+                0
+            }
+        }
+    }
+
+    /// Store one skin's inverse-bind palettes → handle, `0` on failure.
+    /// `matrices_ptr` holds `count` column-major 4×4 matrices (16 floats per
+    /// joint, glTF joint-list order). The engine copies the data.
+    #[methoddb::bind(name = "bind_set")]
+    pub fn api_anim_bind_set(&mut self, count: u32, matrices_ptr: *const f32) -> u32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        if matrices_ptr.is_null() || count == 0 {
+            return 0;
+        }
+        let floats = count as usize * 16;
+        let slice = unsafe { std::slice::from_raw_parts(matrices_ptr, floats) };
+        let mut binds = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            let cols: [f32; 16] = slice[i * 16..(i + 1) * 16].try_into().unwrap_or([0.0; 16]);
+            binds.push(glam::Mat4::from_cols_array(&cols));
+        }
+        ce.anim_bind_set(binds)
+    }
+
+    #[methoddb::bind(name = "skeleton_free")]
+    pub fn api_anim_skeleton_free(&mut self, handle: u32) {
+        if let Some(ce) = self.client_engine.as_mut() {
+            ce.anim_skeleton_free(handle);
+        }
+    }
+
+    #[methoddb::bind(name = "animation_free")]
+    pub fn api_anim_animation_free(&mut self, handle: u32) {
+        if let Some(ce) = self.client_engine.as_mut() {
+            ce.anim_animation_free(handle);
+        }
+    }
+
+    #[methoddb::bind(name = "bind_free")]
+    pub fn api_anim_bind_free(&mut self, handle: u32) {
+        if let Some(ce) = self.client_engine.as_mut() {
+            ce.anim_bind_free(handle);
+        }
+    }
+
+    /// Index of the clip in `handles` whose recorded name matches `name`
+    /// (case-insensitive) → `-1` when none. Stale handles in the slice are
+    /// skipped, not errors.
+    #[methoddb::bind(name = "clip_find")]
+    pub fn api_anim_clip_find(&mut self, handles: &[u64], name: &str) -> i32 {
+        let Some(ce) = self.client_engine.as_ref() else {
+            return -1;
+        };
+        let handles: Vec<u32> = handles.iter().map(|h| *h as u32).collect();
+        ce.anim_clip_find(&handles, name)
+    }
+
+    /// Log the live pool counts and return their sum (leak diagnostics).
+    #[methoddb::bind(name = "stats")]
+    pub fn api_anim_stats(&mut self) -> usize {
+        let Some(ce) = self.client_engine.as_ref() else {
+            return 0;
+        };
+        let (s, c, b) = ce.anim_stats();
+        s + c + b
+    }
+}
+
 // ── Main-host stubs for server-thread binds ──────────────────
 //
 // The sim thread owns the server world/engine now (`ServerThreadCtx`, ctx =
