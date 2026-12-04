@@ -10,6 +10,7 @@ pub mod particle_arena;
 pub mod particles;
 pub mod post;
 pub mod prep;
+pub mod shadow;
 pub mod sky;
 pub mod sprites;
 pub mod surface;

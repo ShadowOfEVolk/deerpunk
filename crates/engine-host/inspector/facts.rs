@@ -422,6 +422,11 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
         "mesh_stats_indirect_commands",
         m.indirect_commands,
     );
+    push_scalar(
+        &mut scalars,
+        "mesh_stats_caster_commands",
+        m.caster_commands,
+    );
     push_scalar(&mut scalars, "mesh_stats_tris_drawn", m.tris_drawn as f64);
     push_scalar(&mut scalars, "mesh_stats_uniforms_ms", m.uniforms_ms);
     push_scalar(

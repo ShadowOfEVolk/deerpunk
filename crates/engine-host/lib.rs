@@ -1203,8 +1203,8 @@ impl Host {
         if level >= 4 {
             let m = &p.mesh_stats;
             lines.push(format!(
-                "mesh: batches={} cmds={} submitted(arena)={}",
-                m.indirect_batches, m.indirect_commands, m.draws_submitted
+                "mesh: batches={} cmds={} submitted(arena)={} casters={}",
+                m.indirect_batches, m.indirect_commands, m.draws_submitted, m.caster_commands
             ));
             let (layers, classes) = renderer.texture_array_stats();
             lines.push(format!("tex arrays: {layers} layers/{classes} classes"));

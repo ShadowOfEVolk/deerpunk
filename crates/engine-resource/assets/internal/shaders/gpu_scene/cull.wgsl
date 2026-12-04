@@ -68,6 +68,16 @@
 // completely — no stale commands survive). The provisional dispatch counts
 // nothing: the re-check does the run's whole accounting.
 //
+// ## Shadow casters (`params.shadow != 0`)
+//
+// The sun shadow pass dispatches once under the light view (`camera_pos` =
+// light eye, so `cardinal_face_visible` reads it as the light would). Every
+// non-empty geo of either stream is a candidate; its command keeps the
+// plan's arena order (`geo.cmd_index` — no transparent sort) and lands at
+// `group_bases[geo_stream]`, so the shadow pass can issue the opaque and
+// transparent group runs as the plan lists them. No HiZ, no provisional
+// mode; the counters accumulate into the shadow arena's own stats.
+//
 // Stats: `stats[0]` counts candidates of this run (non-empty geos matching
 // `params.stream`), `stats[1]` counts drawn commands, `stats[2]` the
 // commands the occlusion test dropped; all accumulate across the dispatches
@@ -138,9 +148,11 @@ struct CullParams {
     /// depth prepass. Visible commands are written but not counted — the
     /// occlusion re-check dispatches the run again and does the accounting.
     recheck: u32,
-    // Uniform address space rounds array strides to 16, so the tail pad is
-    // one scalar, not an array.
-    _pad: u32,
+    /// `1` = shadow-caster dispatch: both streams are candidates, commands
+    /// keep arena order (no transparent sort) and address `group_bases` by
+    /// each geo's own stream. `0` = camera dispatch. (Tail pad to the
+    /// uniform alignment of 16 in the camera mode.)
+    shadow: u32,
 };
 
 @group(0) @binding(0) var<storage, read> scene_meta: array<MeshObjectUniform>;
@@ -335,8 +347,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let obj = scene_meta[geo.slot];
     let transparent = (obj.flags & SCENE_FLAG_TRANSPARENT) != 0u;
-    // Geos of the other stream belong to the other dispatch's run.
-    if (u32(transparent) != params.stream) {
+    // Geos of the other stream belong to the other dispatch's run. Shadow
+    // casters dispatch once for both streams and never filter.
+    if (params.shadow == 0u && u32(transparent) != params.stream) {
         return;
     }
     // The provisional prepass-feed dispatch (`hiz_mips == 0`, `recheck !=
@@ -353,9 +366,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         && aabb_in_frustum(obj.bounds_min, obj.bounds_max)
         && cardinal_face_visible(geo.face, obj.bounds_min, obj.bounds_max);
     // The transparent stream's order comes from the sort (binding 8); the
-    // opaque stream keeps the plan's arena order.
-    let cmd_pos = select(geo.cmd_index, positions[geo_index], params.stream == 1u);
-    let cmd = params.group_base + cmd_pos;
+    // opaque stream keeps the plan's arena order. Shadow casters always use
+    // arena order — the shadow pass issues the groups itself, no sort — and
+    // address the run base by each geo's own stream.
+    var cmd_pos = geo.cmd_index;
+    var base_index = params.stream;
+    if (params.shadow == 0u && params.stream == 1u) {
+        cmd_pos = positions[geo_index];
+    }
+    if (params.shadow != 0u) {
+        base_index = u32(transparent);
+    }
+    let cmd = group_bases[base_index] + cmd_pos;
     let command = DrawIndexedIndirectArgs(
         geo.index_count,
         1u,

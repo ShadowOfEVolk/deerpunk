@@ -17,6 +17,12 @@
 //! 4. The mesh pass draws each group with `multi_draw_indexed_indirect` at
 //!    `CommandGroup::byte_offset`; zero commands are skipped by the GPU.
 //!
+//! The sun shadow caster pass reuses the same machinery with
+//! [`GpuCull::encode_shadow`]: one frustum-only dispatch per cascade under
+//! the light view into dedicated shadow arenas (`shadow_ring_index`), both
+//! streams as candidates, commands in arena order. Camera arenas and their
+//! `r_speeds` readback are untouched.
+//!
 //! The CPU issues exactly the command count the plan knows, so
 //! `MULTI_DRAW_INDIRECT_COUNT` is never needed. Nothing in the arena survives
 //! a frame: every command of a run is rewritten by its dispatch.
@@ -26,8 +32,9 @@ use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
+use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneGeoGpu, SceneMetaGpu};
 use crate::renderer::FRAME_RING_SLOTS;
+use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -39,6 +46,24 @@ pub const CULL_WORKGROUP_SIZE: u32 = 64;
 
 /// Cameras the cull keeps arenas for; a camera beyond this shares slot `0`.
 pub const MAX_CAMERAS: usize = 4;
+/// Arenas of the camera slots (`MAX_CAMERAS * FRAME_RING_SLOTS`); the shadow
+/// caster arenas live above them — one per (ring slot, cascade), never a
+/// camera slot.
+const CAMERA_ARENAS: usize = MAX_CAMERAS * FRAME_RING_SLOTS;
+
+/// Flat shadow-caster arena slot:
+/// [`CAMERA_ARENAS`] `+ (cascade * FRAME_RING_SLOTS + frame_ring)`.
+pub const fn shadow_ring_index(ring: usize, cascade: usize) -> usize {
+    CAMERA_ARENAS + cascade * FRAME_RING_SLOTS + ring
+}
+
+/// Shadow group-0 resource slot (light view uniform buffer / bind group)
+/// matching the flat shadow arena slot `slot`: the same (ring, cascade)
+/// layout minus the camera arenas.
+pub(crate) fn shadow_view_slot_of(slot: usize) -> usize {
+    debug_assert!(slot >= CAMERA_ARENAS, "not a shadow arena slot");
+    slot - CAMERA_ARENAS
+}
 
 /// `0` = opaque stream, `1` = transparent (`SCENE_FLAG_TRANSPARENT`).
 pub const STREAM_OPAQUE: u32 = 0;
@@ -88,8 +113,11 @@ pub struct CullParams {
     /// depth prepass. Visible commands are written but not counted — the
     /// occlusion re-check dispatches the run again and does the accounting.
     pub recheck: u32,
-    /// Tail pad to the uniform alignment of 16.
-    pub _pad: u32,
+    /// `1` = shadow-caster dispatch (see [`GpuCull::encode_shadow`]): both
+    /// streams are candidates, commands keep arena order (no transparent
+    /// sort) and are addressed by each geo's own stream run base. `0` =
+    /// camera dispatch.
+    pub shadow: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<CullParams>() == 112);
@@ -149,7 +177,8 @@ pub struct CommandGroups {
     cmd_indices: Vec<u32>,
     /// `(stream, shader, buffer, family)` → first-touch group index (build scratch).
     keys: HashMap<(u32, u32, u32, u32), u32>,
-    /// Group records in first-touch order, then sorted in place (build scratch).
+    /// Group records in first-touch order; `order` holds their sorted view
+    /// (build scratch).
     scratch: Vec<GroupScratch>,
     /// Sorted order of `scratch` by key (build scratch).
     order: Vec<usize>,
@@ -223,10 +252,17 @@ impl CommandGroups {
         self.order.extend(0..self.scratch.len());
         self.order.sort_unstable_by_key(|&i| self.scratch[i].key);
         // A geo's command index is relative to its stream's run base: the
-        // dispatch writes `arena[run_base + cmd_index]`.
+        // dispatch writes `arena[run_base + cmd_index]`. Both the opaque
+        // command total and the run boundary read the SORTED order
+        // (`self.order`): `scratch` is first-touch, and `take_while` /
+        // `partition_point` over it silently produce wrong runs when a
+        // transparent group is touched first — the shadow pass then
+        // addressed both streams at base 0 and the two runs' commands
+        // collided in the arena (frame-to-frame shadow flicker).
         let opaque_commands: u32 = self
-            .scratch
+            .order
             .iter()
+            .map(|&i| &self.scratch[i])
             .take_while(|group| group.key.0 == STREAM_OPAQUE)
             .map(|group| group.cmd_count)
             .sum();
@@ -253,10 +289,15 @@ impl CommandGroups {
             self.scratch[old].run_offset = run_offset;
             cmd_offset += cmd_count;
         }
-        // Opaque sorts first: the transparent run starts here.
+        // Opaque sorts first: the transparent run starts here. Counted from
+        // the sorted `order` — `scratch` is first-touch and interleaves
+        // streams, so a `partition_point` over it is a binary search on
+        // unsorted data and can land anywhere.
         self.opaque_groups = self
-            .scratch
-            .partition_point(|group| group.key.0 == STREAM_OPAQUE);
+            .order
+            .iter()
+            .take_while(|&&i| self.scratch[i].key.0 == STREAM_OPAQUE)
+            .count();
 
         // Pass 2: command indices in arena order, per group counters. Only a
         // moved index queues its mirror row.
@@ -544,6 +585,7 @@ impl CullPipelines {
 /// The HiZ pyramid binding for a cull dispatch (see
 /// `renderer::features::hiz`): this frame's occluder pyramid, built from the
 /// depth prepass earlier in the same frame.
+#[derive(Clone, Copy)]
 pub struct CullHiz<'a> {
     /// Full-chain `R32Float` view; the shader loads explicit mips.
     pub view: &'a wgpu::TextureView,
@@ -567,6 +609,9 @@ pub struct GpuCull {
     dummy_hiz_view: wgpu::TextureView,
     /// Counters of the most recent completed readback.
     last_stats: Option<(u32, u32, u32)>,
+    /// Same, per shadow cascade (`shadow_ring_index` slots): cascades
+    /// overwrite each other otherwise, and `r_speeds` sums them.
+    last_shadow_stats: [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
 }
 
 /// Flat arena slot: `camera * FRAME_RING_SLOTS + frame_ring`.
@@ -582,7 +627,7 @@ impl GpuCull {
         // but the first write the first slot's buffers (empty draws, zeroed
         // stats readback). `ensure_arena` keeps handing out fresh ids.
         let mut arena_generation = 0u64;
-        let arenas = (0..MAX_CAMERAS * FRAME_RING_SLOTS)
+        let arenas = (0..CAMERA_ARENAS + FRAME_RING_SLOTS * MAX_SHADOW_CASCADES)
             .map(|_| {
                 arena_generation += 1;
                 CullArena {
@@ -646,6 +691,7 @@ impl GpuCull {
             arena_generation,
             dummy_hiz_view: dummy_hiz.create_view(&Default::default()),
             last_stats: None,
+            last_shadow_stats: std::array::from_fn(|_| None),
         }
     }
 
@@ -653,7 +699,10 @@ impl GpuCull {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_scene_cull_arena"),
             size: u64::from(commands) * INDIRECT_CMD_SIZE,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            // COPY_SRC: arena debugging copies the commands out.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }
@@ -719,10 +768,75 @@ impl GpuCull {
         hiz: Option<CullHiz<'_>>,
         param_slot: usize,
     ) {
+        debug_assert_eq!(params.shadow, 0, "camera dispatch must not set shadow mode");
+        let group_base = params.group_base;
+        self.dispatch(
+            encoder,
+            groups,
+            stream,
+            params,
+            scene,
+            ring_index,
+            hiz,
+            param_slot,
+            [group_base, group_base],
+        );
+    }
+
+    /// Shadow-caster dispatch (`params.shadow != 0`): one dispatch over every
+    /// persistent geo — opaque and transparent geos are both candidates —
+    /// writing commands in arena order (the transparent sort is not applied)
+    /// at `bases[geo_stream]`. Runs into the shadow arena at `ring_index`
+    /// ([`shadow_ring_index`]), so the camera arenas' commands and stats are
+    /// untouched; its stats read back separately ([`Self::last_shadow_stats`]).
+    ///
+    /// `bases` are the first command index of each stream run (opaque first).
+    /// No-op when the plan or the scene is empty.
+    pub fn encode_shadow(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        groups: &[CommandGroup],
+        params: &CullParams,
+        scene: &mut GpuScene,
+        ring_index: usize,
+        bases: [u32; 2],
+    ) {
+        let mut params = *params;
+        params.shadow = 1;
+        debug_assert_eq!(params.hiz_mips, 0, "shadow casters run frustum-only");
+        self.dispatch(
+            encoder,
+            groups,
+            STREAM_OPAQUE,
+            &params,
+            scene,
+            ring_index,
+            None,
+            PARAM_SLOT_OPAQUE,
+            bases,
+        );
+    }
+
+    /// Shared body of [`Self::encode`] / [`Self::encode_shadow`]. `bases`
+    /// holds each stream run's first command index; the camera path writes
+    /// only its own stream's entry, the shadow path both.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        groups: &[CommandGroup],
+        stream: u32,
+        params: &CullParams,
+        scene: &mut GpuScene,
+        ring_index: usize,
+        hiz: Option<CullHiz<'_>>,
+        param_slot: usize,
+        bases: [u32; 2],
+    ) {
         assert!(stream <= STREAM_TRANSPARENT, "stream is 0 or 1");
         assert!(
-            ring_index < MAX_CAMERAS * FRAME_RING_SLOTS,
-            "ring_index = camera * FRAME_RING_SLOTS + frame ring"
+            ring_index < CAMERA_ARENAS + FRAME_RING_SLOTS * MAX_SHADOW_CASCADES,
+            "ring_index = camera * FRAME_RING_SLOTS + frame ring (shadow slots follow)"
         );
         assert!(
             param_slot < PARAM_SLOTS,
@@ -755,11 +869,17 @@ impl GpuCull {
             param_slot as u64 * u64::from(arena.params_align),
             bytemuck::bytes_of(params),
         );
-        queue.write_buffer(
-            &arena.group_bases,
-            u64::from(stream) * 4,
-            bytemuck::bytes_of(&params.group_base),
-        );
+        let (group_bases_offset, group_bases_bytes) = if params.shadow != 0 {
+            // Both runs: the shadow dispatch addresses commands by each geo's
+            // own stream base.
+            (0, bytemuck::bytes_of(&bases))
+        } else {
+            (
+                u64::from(stream) * 4,
+                bytemuck::bytes_of(&bases[stream as usize]),
+            )
+        };
+        queue.write_buffer(&arena.group_bases, group_bases_offset, group_bases_bytes);
         queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 3]));
 
         let hiz_generation = hiz.as_ref().map_or(0, |h| h.generation);
@@ -814,11 +934,15 @@ impl GpuCull {
 
     /// Map the stats staging of arenas with a recorded copy and collect what
     /// finished (one-frame delay; call once per frame, after the submit).
+    /// Camera arenas feed [`Self::last_stats`], shadow cascades
+    /// [`Self::last_shadow_stats`] — the two must not clobber each other's
+    /// `r_speeds` numbers.
     pub fn poll_stats(&mut self) {
         let Self {
             device,
             arenas,
             last_stats,
+            last_shadow_stats,
             ..
         } = self;
         let mut mapped = false;
@@ -839,7 +963,7 @@ impl GpuCull {
         if mapped {
             let _ = device.poll(wgpu::PollType::Poll);
         }
-        for arena in arenas.iter_mut() {
+        for (i, arena) in arenas.iter_mut().enumerate() {
             let Some(rx) = arena.map_rx.as_ref() else {
                 continue;
             };
@@ -855,7 +979,12 @@ impl GpuCull {
                     arena.staging.unmap();
                     arena.map_rx = None;
                     arena.copy_pending = false;
-                    *last_stats = Some((words[0], words[1], words[2]));
+                    if let Some(cascade) = i.checked_sub(CAMERA_ARENAS) {
+                        last_shadow_stats[cascade / FRAME_RING_SLOTS] =
+                            Some((words[0], words[1], words[2]));
+                    } else {
+                        *last_stats = Some((words[0], words[1], words[2]));
+                    }
                 }
                 Ok(Err(e)) => {
                     log::error!("[gpu_cull] stats readback failed: {e}");
@@ -878,6 +1007,15 @@ impl GpuCull {
     /// dropped this frame.
     pub fn last_stats(&self) -> Option<(u32, u32, u32)> {
         self.last_stats
+    }
+
+    /// Visible sun-shadow caster commands summed over the cascades
+    /// (`r_speeds`; one frame of readback delay).
+    pub fn last_shadow_visible_total(&self) -> u32 {
+        self.last_shadow_stats
+            .iter()
+            .filter_map(|s| s.map(|(_, visible, _)| visible))
+            .sum()
     }
 }
 
@@ -1033,6 +1171,36 @@ mod tests {
         let dirty_after_first_build = scene.dirty_bytes();
         plan.build(&mut scene);
         assert_eq!(scene.dirty_bytes(), dirty_after_first_build);
+    }
+
+    /// A transparent group touched FIRST (scratch order interleaves the
+    /// streams): the run boundary and the opaque command total must come
+    /// from the sorted order. With them read from the first-touch scratch,
+    /// the transparent run looked empty (base 0) and both streams wrote the
+    /// same arena positions — the shadow-map flicker.
+    #[test]
+    fn transparent_first_touch_keeps_run_boundary_sorted() {
+        let mut scene = GpuScene::new();
+        let c = scene
+            .insert(record(7, SCENE_FLAG_TRANSPARENT, &one_bin()))
+            .unwrap();
+        scene.resolve(c, handle(4, 0, 100));
+        let a = scene.insert(record(7, 0, &two_bins())).unwrap();
+        scene.resolve(a, handle(2, 0, 100));
+        let b = scene.insert(record(7, 0, &one_bin())).unwrap();
+        scene.resolve(b, handle(3, 0, 100));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+
+        // Sorted groups: a (opaque, 2 cmds), b (opaque, 1), c (transparent, 1).
+        assert_eq!(plan.run(STREAM_OPAQUE).len(), 2);
+        assert_eq!(plan.run(STREAM_TRANSPARENT).len(), 1);
+        assert_eq!(plan.run_base(STREAM_OPAQUE), 0);
+        assert_eq!(plan.run_base(STREAM_TRANSPARENT), 3);
+        // Arena order c(1 geo), a(2 geos), b(1 geo): the transparent run
+        // starts at 0, the opaque run fills 0..3.
+        assert_eq!(plan.cmd_indices(), &[0, 0, 1, 2]);
     }
 
     /// A stable scene rebuilds to the same plan and queues no row.

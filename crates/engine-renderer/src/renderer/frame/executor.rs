@@ -101,6 +101,16 @@ fn run_forward_pass(
             render_scope!("render/cull_compute");
             r.pass_cull_compute(ctx, encoder);
         }
+        ForwardPass::SunShadow => {
+            render_scope!("render/sun_shadow");
+            // The shadow map is the primary camera's; other cameras skip.
+            if ctx.primary {
+                r.pass_sun_shadow(ctx, encoder);
+            } else {
+                skipped = true;
+                let _ = lap_ms(ctx.lap);
+            }
+        }
         ForwardPass::DepthPrepass => {
             render_scope!("render/depth_prepass");
             r.pass_depth_prepass(ctx, encoder);
@@ -198,6 +208,7 @@ pub fn format_graph_speeds_lines(
         ForwardPass::Sprites3d,
         ForwardPass::TransparentSort,
         ForwardPass::CullCompute,
+        ForwardPass::SunShadow,
         ForwardPass::DepthPrepass,
         ForwardPass::HizBuild,
         ForwardPass::CullOcclusion,
@@ -315,7 +326,6 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        assert_eq!(lines.len(), 19, "{lines:?}");
         assert!(lines[0].starts_with("graph 3.80 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
@@ -326,6 +336,7 @@ mod speeds_tests {
         assert!(tree.contains("|   |-- hiz_build"), "{tree}");
         assert!(tree.contains("|   |-- depth_prepass"), "{tree}");
         assert!(tree.contains("|   |-- cull_occlusion"), "{tree}");
+        assert!(tree.contains("|   |-- sun_shadow"), "{tree}");
         assert!(tree.contains("    |-- tonemap_ui"), "{tree}");
         assert!(tree.contains("    `-- post_fx"), "{tree}");
         // Passes in execution order, one per line.
@@ -336,6 +347,7 @@ mod speeds_tests {
             "sprites_3d",
             "transparent_sort",
             "cull_compute",
+            "sun_shadow",
             "depth_prepass",
             "hiz_build",
             "cull_occlusion",

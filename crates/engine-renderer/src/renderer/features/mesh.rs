@@ -17,12 +17,9 @@ use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE,
-    PARAM_SLOT_OPAQUE_RECHECK, PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
-    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, MAX_POINT_LIGHTS,
 };
 use crate::shader_registry::ShaderRegistry;
 
@@ -340,11 +337,12 @@ impl Renderer {
             self.encode_group_stream_pass(
                 ctx,
                 encoder,
+                MeshPassFlavour::Color,
                 Some(ctx.hdr_view),
                 &depth_view,
                 opaque_depth_load,
                 "static mesh pass",
-                STREAM_OPAQUE,
+                PassGroups::Stream(STREAM_OPAQUE),
                 arena_slot,
                 &mut shader_bins,
             );
@@ -358,11 +356,12 @@ impl Renderer {
             self.encode_group_stream_pass(
                 ctx,
                 encoder,
+                MeshPassFlavour::Color,
                 Some(ctx.hdr_view),
                 &depth_view,
                 transparent_depth_load,
                 "transparent mesh pass",
-                STREAM_TRANSPARENT,
+                PassGroups::Stream(STREAM_TRANSPARENT),
                 arena_slot,
                 &mut shader_bins,
             );
@@ -476,11 +475,11 @@ impl Renderer {
 
     /// One stream of the scene (opaque or transparent): one render pass, one
     /// `multi_draw_indexed_indirect` per `CommandGroup` — pipeline per
-    /// `(family kind, shader)`, vertex + index buffer per `buffer_id`, the
-    /// family's group 0/1 binds before the call. The commands were written by
-    /// this camera's cull dispatch into the arena at `arena_slot`; the GPU
-    /// zeroes culled commands, so every candidate is issued at the cost of a
-    /// single indirect call per group.
+    /// `(family kind, shader)` (variant per [`MeshPassFlavour`]), vertex +
+    /// index buffer per `buffer_id`, the family's group 0/1 binds before the
+    /// call. The commands come from the cull dispatch that filled
+    /// `arena_slot`; the GPU zeroes culled commands, so every candidate is
+    /// issued at the cost of a single indirect call per group.
     ///
     /// `color == None` encodes the depth-only occlusion prepass: no color
     /// attachments, depth-only pipelines (fragment survives only where it
@@ -490,21 +489,26 @@ impl Renderer {
         &mut self,
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
+        flavour: MeshPassFlavour,
         color: Option<&wgpu::TextureView>,
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
         label: &'static str,
-        stream: u32,
+        groups: PassGroups,
         arena_slot: usize,
         shader_bins: &mut HashMap<ShaderId, (u32, u64)>,
     ) {
+        self.ensure_lights_bind_groups();
         // Copied: the draw loop borrows `self` mutably (pipeline creation),
         // so the plan must not be borrowed across it.
-        let groups: Vec<CommandGroup> = self.cull_groups.run(stream).to_vec();
+        let groups: Vec<CommandGroup> = match groups {
+            PassGroups::Stream(stream) => self.cull_groups.run(stream).to_vec(),
+            PassGroups::All => self.cull_groups.groups().to_vec(),
+        };
         if groups.is_empty() {
             return;
         }
-        let depth_only = color.is_none();
+        let depth_only = flavour != MeshPassFlavour::Color;
 
         if !depth_only {
             ctx.draw_acc.note_pass();
@@ -520,7 +524,14 @@ impl Renderer {
         if !depth_only {
             ctx.draw_acc.note_bind();
         }
-        pass.set_bind_group(2, &self.lights_bgs[ring], &[]);
+        // Caster passes bind the dummy-view twin: the real array is being
+        // written by this very pass (depth write is exclusive with the
+        // RESOURCE usage the receiver binding would force).
+        let lights_bg = match flavour {
+            MeshPassFlavour::SunShadow => &self.lights_caster_bgs[ring],
+            _ => &self.lights_bgs[ring],
+        };
+        pass.set_bind_group(2, lights_bg, &[]);
         crate::bind_log::group(2, "lights");
         if !depth_only {
             ctx.draw_acc.note_bind();
@@ -543,34 +554,36 @@ impl Renderer {
                 let pipe_key = family.pipeline_key(ctx.shaders, group.shader);
                 if last_pipeline != Some(pipe_key) {
                     let pipeline = match family {
-                        FamilyBind::Static => {
-                            if depth_only {
+                        FamilyBind::Static => match flavour {
+                            MeshPassFlavour::Color => self.ensure_shader_mesh_pipeline(
+                                ctx.shaders,
+                                group.shader,
+                                ctx.hdr_format,
+                                false,
+                            ),
+                            MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, false)
-                            } else {
-                                self.ensure_shader_mesh_pipeline(
-                                    ctx.shaders,
-                                    group.shader,
-                                    ctx.hdr_format,
-                                    false,
-                                )
                             }
-                        }
-                        FamilyBind::Skinned(_) => {
-                            if depth_only {
+                            MeshPassFlavour::SunShadow => {
+                                self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, false)
+                            }
+                        },
+                        FamilyBind::Skinned(_) => match flavour {
+                            MeshPassFlavour::Color => self.ensure_shader_mesh_pipeline(
+                                ctx.shaders,
+                                group.shader,
+                                ctx.hdr_format,
+                                true,
+                            ),
+                            MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, true)
-                            } else {
-                                self.ensure_shader_mesh_pipeline(
-                                    ctx.shaders,
-                                    group.shader,
-                                    ctx.hdr_format,
-                                    true,
-                                )
                             }
-                        }
-                        FamilyBind::Terrain(_) => {
-                            if depth_only {
-                                self.ensure_terrain_splat_depth_pipeline()
-                            } else {
+                            MeshPassFlavour::SunShadow => {
+                                self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, true)
+                            }
+                        },
+                        FamilyBind::Terrain(_) => match flavour {
+                            MeshPassFlavour::Color => {
                                 self.ensure_terrain_splat_pipeline(ctx.hdr_format)
                             }
                         }
@@ -588,11 +601,23 @@ impl Renderer {
                     }
                     match family {
                         FamilyBind::Static => {
-                            let globals_bg = self.mesh_globals_bgs[ring]
-                                .as_ref()
-                                .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass");
+                            let globals_bg = match flavour {
+                                MeshPassFlavour::SunShadow => self.shadow_globals_bgs
+                                    [shadow_view_slot_of(arena_slot)]
+                                    .as_ref()
+                                    .expect("shadow group 0 bind group missing — upload_prep must run before the shadow pass"),
+                                _ => self.mesh_globals_bgs[ring]
+                                    .as_ref()
+                                    .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass"),
+                            };
                             pass.set_bind_group(0, globals_bg, &[]);
-                            crate::bind_log::group(0, "scene_globals");
+                            crate::bind_log::group(
+                                0,
+                                match flavour {
+                                    MeshPassFlavour::SunShadow => "shadow_globals",
+                                    _ => "scene_globals",
+                                },
+                            );
                             pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
                             crate::bind_log::group(1, "texture set");
                         }
@@ -600,18 +625,37 @@ impl Renderer {
                             let bone_bg =
                                 &self.skinned_mesh_globals_bgs.get(&palette).expect(
                                     "bone palette missing — upload bone_palettes before draw",
-                                )[ring];
-                            pass.set_bind_group(0, bone_bg, &[]);
-                            crate::bind_log::group(0, "skinned_globals");
+                                )[ring],
+                            };
+                            pass.set_bind_group(0, globals, &[]);
+                            crate::bind_log::group(
+                                0,
+                                match flavour {
+                                    MeshPassFlavour::SunShadow => "skinned_shadow_globals",
+                                    _ => "skinned_globals",
+                                },
+                            );
                             pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
                             crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Terrain(_) => {
-                            let globals_bg = self.mesh_globals_bgs[ring]
-                                .as_ref()
-                                .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass");
+                            let globals_bg = match flavour {
+                                MeshPassFlavour::SunShadow => self.shadow_globals_bgs
+                                    [shadow_view_slot_of(arena_slot)]
+                                    .as_ref()
+                                    .expect("shadow group 0 bind group missing — upload_prep must run before the shadow pass"),
+                                _ => self.mesh_globals_bgs[ring]
+                                    .as_ref()
+                                    .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass"),
+                            };
                             pass.set_bind_group(0, globals_bg, &[]);
-                            crate::bind_log::group(0, "scene_globals");
+                            crate::bind_log::group(
+                                0,
+                                match flavour {
+                                    MeshPassFlavour::SunShadow => "shadow_globals",
+                                    _ => "scene_globals",
+                                },
+                            );
                             let splat_bg = self.ensure_terrain_splat_bg(group.family);
                             pass.set_bind_group(1, &splat_bg, &[]);
                             crate::bind_log::group(1, "terrain splat");
@@ -819,18 +863,25 @@ impl Renderer {
             })
     }
 
-    /// Depth-only variant of the material pipeline for the occlusion
-    /// prepass: same vertex stage, vertex buffer layout and pipeline layout,
-    /// same primitive state, depth write on with `LessEqual`, **no color
+    /// Depth-only variant of the material pipeline (occlusion prepass and
+    /// sun shadow casters): same vertex stage, vertex buffer layout and
+    /// pipeline layout, depth write on with `LessEqual`, **no color
     /// targets**. The fragment stage survives only when the shader
     /// `discard`s (`ShaderDef::fragment_discards`) — cutout texels must not
     /// write depth; wgpu ignores fragment outputs without color targets.
+    ///
+    /// The prepass renders with back-face culling and a small positive bias
+    /// (see below); shadow casters pass `cull_mode: None` (thin two-sided
+    /// geometry must cast from both sides) and zero bias (biasing happens on
+    /// the receiver side).
     pub(in crate::renderer) fn build_depth_mesh_pipeline(
         &self,
         wgsl: &str,
         vertex_layout: &VertexLayoutSpec,
         skinned_vertex: bool,
         fragment_discards: bool,
+        cull_mode: Option<wgpu::Face>,
+        bias: wgpu::DepthBiasState,
     ) -> wgpu::RenderPipeline {
         let shader = self
             .gpu
@@ -872,7 +923,7 @@ impl Renderer {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: Some(wgpu::Face::Back),
+                    cull_mode,
                     polygon_mode: if self.wireframe {
                         wgpu::PolygonMode::Line
                     } else {
@@ -893,12 +944,9 @@ impl Renderer {
                     // rejects coplanar fragments of the main pass (large
                     // near triangles reject in blocks). A tiny positive bias
                     // keeps the prepass conservative — occluder depth reads
-                    // a hair farther, so HiZ culls strictly less.
-                    bias: wgpu::DepthBiasState {
-                        constant: 8,
-                        slope_scale: 8.0,
-                        clamp: 0.0,
-                    },
+                    // a hair farther, so HiZ culls strictly less. Shadow
+                    // casters pass zero: receivers bias instead.
+                    bias,
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,

@@ -1054,6 +1054,14 @@ impl ClientEngine {
         let mut extract_gpu = deerpunk_engine_renderer::SceneExtractGpuStats::default();
 
         self.sweep_dead_scene_slots();
+        // Shadow caster shader variants compile lazily: while `r_shadows` is
+        // on, every loaded variant gets its `DEERPUNK_SHADOW_CASTER` twin
+        // (covering shaders that loaded while it was off); off, nothing
+        // compiles.
+        if self.renderer.shadows_enabled() {
+            let root = resources.base_dir();
+            self.shader_registry.ensure_shadow_variants(&root);
+        }
         self.renderer.bind_mesh_registry(meshes);
         if let Some(ext) = self.extractor.as_ref() {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.sync_world");

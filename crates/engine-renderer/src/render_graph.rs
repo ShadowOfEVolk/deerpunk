@@ -24,6 +24,11 @@ pub enum ForwardPass {
     /// primary camera's opaque run is a provisional dispatch whose commands
     /// feed the depth prepass.
     CullCompute,
+    /// Sun shadow map (primary camera only, `r_shadows 1`): one caster cull
+    /// dispatch + depth-only render pass per cascade into the shadow depth
+    /// array, then the receiver uniform. Skipped when shadows are off, the
+    /// sun is off or the scene has no casters.
+    SunShadow,
     /// Depth-only render of the opaque stream into the camera's depth (the
     /// camera's load semantics move here from the mesh pass). Occluder depth
     /// first, so occlusion is decided before the mesh pass opens.
@@ -56,6 +61,7 @@ impl ForwardPass {
             ForwardPass::Sprites3d => "sprites_3d",
             ForwardPass::TransparentSort => "transparent_sort",
             ForwardPass::CullCompute => "cull_compute",
+            ForwardPass::SunShadow => "sun_shadow",
             ForwardPass::DepthPrepass => "depth_prepass",
             ForwardPass::HizBuild => "hiz_build",
             ForwardPass::CullOcclusion => "cull_occlusion",
@@ -72,13 +78,13 @@ impl ForwardPass {
 /// The forward frame (HDR → … → surface), in execution order. Static: every
 /// pass reads frame state through `FrameCtx`, so there is nothing to build or
 /// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 15] = [
     ForwardPass::UploadPrep,
     ForwardPass::Sky,
     ForwardPass::ClearHdr,
     ForwardPass::Sprites3d,
     ForwardPass::TransparentSort,
     ForwardPass::CullCompute,
+    ForwardPass::SunShadow,
     ForwardPass::DepthPrepass,
     ForwardPass::HizBuild,
     ForwardPass::CullOcclusion,

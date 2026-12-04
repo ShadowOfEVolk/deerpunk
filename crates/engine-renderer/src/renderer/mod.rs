@@ -191,6 +191,24 @@ pub(crate) struct DepthTexture {
     sample_view: wgpu::TextureView,
 }
 
+/// Sun shadow map: one depth array, one layer per cascade (see
+/// `renderer/features/shadow.rs`). Recreated when `r_shadow_size` or the
+/// cascade count changes; the lights bind groups are rebuilt for the new
+/// sample view then (`shadow_map_version`). The texture itself lives in its
+/// views (wgpu keeps it alive while they do).
+pub(crate) struct ShadowMap {
+    /// Whole-array depth view the receivers sample (binding 1 of group 2).
+    sample_view: wgpu::TextureView,
+    /// Per-layer render attachment views, one per cascade.
+    layer_views: Vec<wgpu::TextureView>,
+    pub size: u32,
+    pub layers: u32,
+}
+
+/// Per-(ring slot, cascade) shadow resources: light view uniforms and their
+/// group-0 bind groups.
+const SHADOW_VIEW_SLOTS: usize = FRAME_RING_SLOTS * features::shadow::MAX_SHADOW_CASCADES;
+
 impl DepthTexture {
     fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -579,6 +597,55 @@ pub struct Renderer {
     wireframe: bool,
     lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
     lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS],
+    /// Same layout, binding 1 on the dummy view: the caster passes bind
+    /// group 2 too (the pipeline layout requires it), and binding the real
+    /// shadow array there would conflict with the layer being rendered into
+    /// (depth write is exclusive). Caster shaders never sample it.
+    lights_caster_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS],
+    /// Layout of group 2 (lights + sun shadow receiver bindings); kept for
+    /// the bind-group rebuilds when the shadow map moves.
+    lights_bg_layout: wgpu::BindGroupLayout,
+
+    /// `r_shadows` — sun shadow map on/off (engine default off; gamedirs opt
+    /// in, e.g. the showcase's rc).
+    shadows: bool,
+    /// `r_shadow_size` per cascade, clamped on set.
+    shadow_size: u32,
+    /// `r_shadow_range` — outermost cascade radius, world units.
+    shadow_range: f32,
+    /// `r_shadow_cascades`, clamped 1..4.
+    shadow_cascades: u32,
+    /// `r_shadow_near` — innermost cascade radius, world units.
+    shadow_near: f32,
+    /// `r_shadow_softness` — sun angular diameter in degrees (PCSS).
+    shadow_softness: f32,
+    /// `r_shadow_schedule` — per-cascade update scheduling (see
+    /// `features/shadow.rs`); `false` = every cascade every frame.
+    shadow_schedule: bool,
+    /// Per-cascade update state for the sun shadow pass (`r_shadow_schedule`).
+    shadow_scheduler: features::shadow::ShadowScheduler,
+    /// Depth layers of the sun shadow map (`texture_depth_2d_array`, one per
+    /// cascade), recreated when size or layer count changes.
+    shadow_map: Option<ShadowMap>,
+    /// Bumped whenever the bind-group-visible shadow state changed (enabled
+    /// flag or the depth array); the lights bind groups cache it.
+    shadow_map_version: u64,
+    /// Comparison sampler (LessEqual, linear, clamp-to-edge) receivers
+    /// PCF/PCSS through.
+    shadow_sampler: wgpu::Sampler,
+    /// 1×1 depth-array view bound while shadows are off (never read: the
+    /// receiver uniform's valid flag gates sampling off).
+    shadow_dummy_view: wgpu::TextureView,
+    /// Per-(ring, cascade) light view uniforms of the caster pipelines
+    /// (group 0 / binding 2).
+    shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS],
+    /// Group 0 of static shadow-caster pipelines: scene meta + the cascade's
+    /// light view. Same scene-generation lifetime as `mesh_globals_bgs`.
+    shadow_globals_bgs: [Option<wgpu::BindGroup>; SHADOW_VIEW_SLOTS],
+    /// Same for skinned palettes (palette → per-(ring, cascade) array).
+    skinned_shadow_globals_bgs: HashMap<u32, [wgpu::BindGroup; SHADOW_VIEW_SLOTS]>,
+    /// Receiver uniform per ring slot (all cascades), group 2 / binding 3.
+    shadow_uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
 
     sky: features::sky::Sky,
 
@@ -652,6 +719,13 @@ pub struct Renderer {
     /// overlay camera with its own near plane never corrupts the world depth).
     depth_pool:
         std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthRing>,
+    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
+    /// layer the tonemap slot shows (clamped to `MAX_SHADOW_CASCADES`).
+    shadow_debug: u32,
+    /// The sun shadow pass's per-cascade layer views of this frame for the
+    /// debug view (`None` = no shadow pass ran, the tonemap runs unchanged).
+    /// Cleared in `encode_compose`, set by `pass_sun_shadow`.
+    shadow_debug_views: Option<Vec<wgpu::TextureView>>,
     /// Same-frame occluder depth pyramids + the passes that build them
     /// (primary camera only).
     hiz: crate::renderer::features::hiz::Hiz,
@@ -662,6 +736,10 @@ pub struct Renderer {
     post_chain: crate::postfx::PostFxChain,
     /// Post-chain animation clock (time seconds; frame = floor(time * 30)).
     post_chain_start: std::time::Instant,
+    /// Sun cascade debug view (`r_shadow_debug`, `features/shadow.rs`): the
+    /// fullscreen pass the tonemap slot swaps in to show one cascade's depth
+    /// layer.
+    shadow_debug_view: features::shadow::ShadowDebugView,
 
     shaders: ShaderSources,
 
@@ -690,6 +768,9 @@ pub struct Renderer {
     /// `(shader, skinned vertex)`; fragment stages survive only where they
     /// `discard` (see `Renderer::build_depth_mesh_pipeline`).
     depth_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
+    /// Shadow-caster mesh pipelines (`DEERPUNK_SHADOW_CASTER` variants), same
+    /// keying; built while `r_shadows` is on, one per (shader, skinned).
+    shadow_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
     /// Depth-only terrain splat pipeline (no color target ⇒ no format key).
     terrain_splat_depth_pipeline: Option<wgpu::RenderPipeline>,
     /// `depth_prepass` ran for this camera: the view uniform is uploaded and
@@ -976,17 +1057,26 @@ impl Renderer {
             ..Default::default()
         });
 
+        // Group 2 of every mesh pipeline: lights uniform (binding 0) + the sun
+        // shadow receiver bindings (1 depth array, 2 comparison sampler,
+        // 3 uniform — see `internal://shaders/inc/shadow.wgsl`). Shaders that
+        // never declare the shadow entries are fine: a pipeline layout may
+        // carry entries the module does not use, so gamedir shaders opt in by
+        // including the file and nothing breaks without it.
         let lights_bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("point lights bg layout"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: std::num::NonZeroU64::new(
-                        std::mem::size_of::<LightsUniform>() as u64,
-                    ),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<LightsUniform>() as u64,
+                        ),
+                    },
+                    count: None,
                 },
                 count: None,
             }],
@@ -1003,14 +1093,52 @@ impl Renderer {
             let lights_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("point lights bg {i}")),
                 layout: &lights_bg_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: lights_buf.as_entire_binding(),
-                }],
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lights_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&shadow_dummy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                ],
             });
             lights_bufs.push(lights_buf);
             lights_bgs.push(lights_bg);
         }
+        let lights_caster_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] = std::array::from_fn(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(&format!("point lights caster bg {i}")),
+                layout: &lights_bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lights_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&shadow_dummy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: shadow_uniform_bufs[i].as_entire_binding(),
+                    },
+                ],
+            })
+        });
         let lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
             lights_bufs.try_into().expect("lights ring");
         let lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
@@ -1422,6 +1550,7 @@ impl Renderer {
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
+        let shadow_debug_view = features::shadow::ShadowDebugView::new(device);
         Self {
             gpu,
             frame_meshes: std::ptr::null(),
@@ -1464,6 +1593,24 @@ impl Renderer {
             wireframe: false,
             lights_bufs,
             lights_bgs,
+            lights_caster_bgs,
+            lights_bg_layout,
+            shadows: false,
+            shadow_size: 2048,
+            shadow_range: 180.0,
+            shadow_cascades: 3,
+            shadow_near: 15.0,
+            shadow_softness: 0.53,
+            shadow_schedule: true,
+            shadow_scheduler: features::shadow::ShadowScheduler::new(0),
+            shadow_map: None,
+            shadow_map_version: 0,
+            shadow_sampler,
+            shadow_dummy_view,
+            shadow_view_bufs,
+            shadow_globals_bgs: std::array::from_fn(|_| None),
+            skinned_shadow_globals_bgs: HashMap::new(),
+            shadow_uniform_bufs,
 
             sky,
 
@@ -1515,6 +1662,7 @@ impl Renderer {
             postfx,
             post_chain,
             post_chain_start: std::time::Instant::now(),
+            shadow_debug_view,
 
             shaders,
 
@@ -1531,8 +1679,11 @@ impl Renderer {
             gpu_cull,
             transparent_sort,
             depth_mesh_pipelines: HashMap::new(),
+            shadow_mesh_pipelines: HashMap::new(),
             terrain_splat_depth_pipeline: None,
             depth_prepass_ran: false,
+            shadow_debug: 0,
+            shadow_debug_views: None,
             hiz,
             upload_prepped: false,
             draw_transparent: true,

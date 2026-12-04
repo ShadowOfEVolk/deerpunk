@@ -56,6 +56,9 @@ pub struct MeshEncodeStats {
     pub indirect_batches: u32,
     /// Draw records inside indirect batches (the cull candidates).
     pub indirect_commands: u32,
+    /// Visible sun-shadow caster commands summed over the cascades (one
+    /// frame of readback delay; 0 with `r_shadows 0`).
+    pub caster_commands: u32,
     pub tris_drawn: u64,
     pub shader_bins: Vec<MeshShaderBin>,
     /// CPU inside graph node `mesh` (`r_speeds 3`).

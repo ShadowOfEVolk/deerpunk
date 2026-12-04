@@ -7,9 +7,10 @@ import { Aside } from '@astrojs/starlight/components';
 # Culling
 
 Culling is a GPU compute pass, twice per camera: a frustum dispatch fills the indirect
-command arena, and the primary camera gets a second, occlusion dispatch against a depth
-pyramid built from the same frame's depth prepass. This page explains what each dispatch
-tests, why the verdict is exact, and how to read the counters.
+command arena, and the primary camera gets a second, occlusion dispatch of both
+streams against a depth pyramid built from the same frame's depth prepass. This page
+explains what each dispatch tests, why the verdict is exact, and how to read the
+counters.
 
 ## The frustum test clips what the shaders clip
 
@@ -30,18 +31,29 @@ can lose up to three of them from behind.
 
 The order inside one encode is the point. `cull_compute`'s primary-camera opaque
 dispatch is **provisional**: it writes visible commands with counting disabled so the
-depth prepass has something to draw. `depth_prepass` renders that stream depth-only
-(pipelines are depth-only variants of the material pipelines; the fragment stage
-survives only where the shader `discard`s, so cutout texels never write depth) — the
-camera's depth clear moved here from the mesh pass. A small positive depth bias
-(`constant: 8`, `slope_scale: 8.0`) exists because the depth-only
-vertex paths compile to a slightly different z on Metal — without it the main pass's
-coplanar fragments reject in large-triangle blocks. `hiz_build` downsamples that depth
-into an `R32Float` max pyramid — level 0 copies the depth pixels, each level maxes its
-2×2 block — and `cull_occlusion` re-dispatches the run, rewriting every command
-with the verdict — before the mesh pass opens. No frame of latency anywhere.
+geometry prepass has something to draw. `geometry_prepass` renders that stream into
+the camera's depth (the camera's depth clear
+moved here from the mesh pass). For the primary camera under `r_gbuffer 1` it is a
+geometry pass: the `DEERPUNK_GBUFFER` shader variants write the two G-buffer colour
+targets (world normals + albedo) beside the depth, while shaders without such a
+variant keep exact depth-only behaviour — their targets ride along write-masked off,
+with an empty fragment stage standing in where the depth-only pipeline would have none
+(wgpu requires every pipeline of a pass to declare the pass's attachments). Outside
+that combination the pass is depth-only, with pipelines that are depth-only variants
+of the material pipelines; the fragment stage survives only where the shader
+`discard`s, so cutout texels never write depth — cut-outs are opaque-stream
+geos: glTF MASK materials route to `pass=mesh_opaque` shaders, not the transparent
+pass. A small positive depth bias (`constant: 8`,
+`slope_scale: 8.0`) exists because the depth-only vertex paths compile to a slightly
+different z on Metal — without it the main pass's coplanar fragments reject in
+large-triangle blocks. `hiz_build` downsamples that depth into an `R32Float` max
+pyramid — level 0 copies the depth pixels, each level maxes its 2×2 block — and
+`cull_occlusion` re-dispatches the run, rewriting every command
+with the verdict — before the mesh pass opens. No frame of latency anywhere. The
+pyramid is built from the depth only; the G-buffer targets change nothing about it.
 
-Both the prepass depth and the pyramid live in rings of two. Within a frame the build
+Both the prepass depth and the pyramid live in rings of two (the G-buffer colour
+targets ring with the depth). Within a frame the build
 writes and the cull reads the same ring slot, ordered by the encoder; the second slot
 exists for the pipelined submit, so the next frame's build cannot overwrite a pyramid
 the previous frame's cull is still reading.
@@ -81,6 +93,62 @@ can influence:
   re-check dispatch and the pyramid build — useful for A/B timing.
 - Transparent geos are frustum- and face-tested but never occlusion-tested: they draw
   after opaque regardless.
+
+## Shadow casters (`r_shadows 1`)
+
+The sun shadow pass reuses the same machinery with a third dispatch mode. Per cascade
+(`r_shadow_cascades`, radii geometric between `r_shadow_near` and `r_shadow_range`), it
+dispatches once under the light view — `camera_pos` is the light eye, so the
+cardinal-face test reads it as the light would — into a dedicated command arena above
+the camera arenas (never a camera slot, one per ring slot and cascade). In this mode
+both streams are candidates in one dispatch, the transparent sort does not apply
+(commands keep the plan's arena order), and there is no HiZ. The shadow pass then draws
+the opaque and transparent group runs itself with depth-only caster pipelines (the
+shader's `DEERPUNK_SHADOW_CASTER` variant, `cull: None` so thin two-sided geometry
+casts, fragment kept only where the variant `discard`s — MASK foliage casts cut-outs).
+
+Because the arenas are separate, the shadow dispatch cannot disturb the camera's
+commands or its `r_speeds` readback: the caster counts come back into their own
+statistic (`mesh: … casters=N` at `r_speeds 4`, `mesh_stats_caster_commands` in the
+inspector facts), one frame of readback delay like the camera counters.
+
+### Update scheduling (`r_shadow_schedule`)
+
+Re-rastering a cascade whose inputs did not change produces the same texels, so by
+default (`r_shadow_schedule 1`) the pass renders a cascade only when one of the inputs
+it depends on changed, and skips it otherwise:
+
+- **Sun or camera moved** — the cascade's light frame (`sun_light_frame`, texel-snapped)
+  differs from the one its layer was rastered with. Matrices are compared bit-exact, so
+  sub-texel camera slides that the snap absorbs are not changes. The update happens in
+  the same frame as the change.
+- **A caster inside the cascade changed** — the scene sync diffs rows before marking
+  them, so a quiet scene reports nothing; changed slots' world bounds are tested against
+  the cascade's exact raster volume (the ortho light box), and only cascades a changed
+  caster can reach re-render. A change the renderer cannot attribute to rows (mesh
+  re-uploads) forces every cascade.
+- **A skinned slot is live** — bone palettes deform vertices without touching the scene
+  rows, so the renderer cannot verify them. It treats each skinned slot as a caster
+  anywhere within its bounds grown by the bounds' own diagonal, and those cascades
+  re-render every frame while the slot is live.
+- **Refresh safety net** — with no detectable change, cascade 0 still renders every
+  frame and cascade `c` re-renders every `2^c` frames, phases staggered so at most
+  cascade 0 plus one farther cascade run per frame. Unchanged content rasterizes to the
+  same texels, so a refresh is never visible; the intervals only bound how long a change
+  class the renderer cannot see could linger.
+
+A skipped cascade's cached depth layer keeps serving the receiver uniform unchanged, so
+receivers always sample consistent data. `r_shadow_schedule 0` renders every cascade
+every frame (the pre-schedule behaviour).
+
+Receivers sample the map through `internal://shaders/inc/shadow.wgsl` (group 2, next to
+the lights uniform): per pixel it picks the cascade radially from the camera, blends
+across the outer 15% of each cascade's radius, normal-offsets along the geometric
+normal, applies a slope-scaled depth bias, then runs a blocker search + rotated-disk PCF
+(PCSS; penumbra from `r_shadow_softness`, the sun's angular diameter). Beyond the
+outermost cascade, with the map invalid, or at `n·l <= 0`, the sun counts as unshadowed.
+A gamedir shader opts in by including the file; shaders that do not are simply unshadowed
+(the bind group carries entries they never declare).
 
 ## Reading the counters
 

@@ -125,8 +125,38 @@ impl Renderer {
                     });
                 self.mesh_globals_bgs[i] = Some(bg);
             }
+            // Shadow casters read the same meta rows through their own group
+            // 0: scene meta + the cascade's light view uniform (see
+            // `renderer/features/shadow.rs`).
+            for slot in 0..self.shadow_view_bufs.len() {
+                let meta = self.scene.meta_buffer();
+                let view = &self.shadow_view_bufs[slot];
+                let bg = self
+                    .gpu
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("shadow globals bg"),
+                        layout: &self.mesh_globals_bg_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: meta,
+                                    offset: 0,
+                                    size: None,
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: view.as_entire_binding(),
+                            },
+                        ],
+                    });
+                self.shadow_globals_bgs[slot] = Some(bg);
+            }
             // Skinned bind groups embed the scene meta buffer; rebuild on demand.
             self.skinned_mesh_globals_bgs.clear();
+            self.skinned_shadow_globals_bgs.clear();
             self.mesh_globals_bgs_generation = generation;
         }
     }

@@ -25,6 +25,11 @@ pub struct ShaderDef {
     pub meta: ShaderMeta,
     /// Clean WGSL (no `#@`, `#define` applied) — ready for wgpu::ShaderSource.
     pub wgsl: String,
+    /// Raw WGSL the last compile ran on (the `#@`/`#include` form), kept so
+    /// the shadow-caster variant can be compiled from the same source.
+    pub source: Arc<str>,
+    /// Preprocessor defines the variant was compiled with.
+    pub defines: Vec<String>,
     /// Reflected bind group layout entries (group 0 = material group).
     pub bindings: Vec<BindingEntry>,
     /// Set when the requested WGSL failed and [`ERROR_MESH_WGSL`] was substituted.
@@ -75,6 +80,9 @@ pub struct ShaderRegistry {
     defs: Vec<Arc<ShaderDef>>,
     /// (path, sorted_defines) → ShaderId
     cache: HashMap<(String, String), ShaderId>,
+    /// Base ShaderId → its shadow-caster variant (see
+    /// [`ShaderRegistry::load_shadow_variant`]).
+    shadow_variants: HashMap<ShaderId, ShaderId>,
 }
 
 impl ShaderRegistry {
@@ -82,6 +90,7 @@ impl ShaderRegistry {
         Self {
             defs: Vec::new(),
             cache: HashMap::new(),
+            shadow_variants: HashMap::new(),
         }
     }
 
@@ -111,6 +120,8 @@ impl ShaderRegistry {
                     id,
                     path,
                     meta,
+                    Arc::from(source),
+                    defines.to_vec(),
                     wgsl,
                     bindings,
                     fragment_discards,
@@ -132,6 +143,8 @@ impl ShaderRegistry {
                     id,
                     path,
                     meta,
+                    Arc::from(ERROR_MESH_WGSL),
+                    Vec::new(),
                     wgsl,
                     bindings,
                     fragment_discards,
@@ -196,6 +209,8 @@ impl ShaderRegistry {
                     id,
                     path,
                     meta,
+                    Arc::from(source),
+                    defines.to_vec(),
                     wgsl,
                     bindings,
                     fragment_discards,
@@ -213,6 +228,8 @@ impl ShaderRegistry {
                     id,
                     path,
                     meta,
+                    Arc::from(ERROR_MESH_WGSL),
+                    Vec::new(),
                     wgsl,
                     bindings,
                     fragment_discards,
@@ -294,10 +311,13 @@ fn compile_shader_source(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_shader_def(
     id: ShaderId,
     path: &str,
     meta: ShaderMeta,
+    source: Arc<str>,
+    defines: Vec<String>,
     wgsl: String,
     bindings: Vec<BindingEntry>,
     fragment_discards: bool,
@@ -309,6 +329,8 @@ fn make_shader_def(
         id,
         path: path.to_string(),
         meta,
+        source,
+        defines,
         wgsl,
         bindings,
         compile_error,

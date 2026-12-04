@@ -62,6 +62,12 @@ pub fn family_key(family: u32) -> u32 {
     family & !(3u32 << FAMILY_KIND_SHIFT)
 }
 
+/// Whether a packed family is the skinned kind (bone-palette group 0).
+#[inline]
+fn is_skinned(family: u32) -> bool {
+    family_kind(family) == family_kind(FAMILY_SKINNED)
+}
+
 /// Initial `scene_meta` capacity in slots; doubles when full.
 const META_INITIAL: u32 = 1024;
 /// Initial `scene_geo` capacity in records; doubles when full.
@@ -258,6 +264,11 @@ impl DirtyRanges {
         self.ranges.is_empty()
     }
 
+    /// The merged `[start, end)` ranges, sorted and disjoint.
+    pub fn ranges_snapshot(&self) -> Vec<(u32, u32)> {
+        self.ranges.clone()
+    }
+
     pub fn clear(&mut self) {
         self.ranges.clear();
     }
@@ -296,6 +307,21 @@ struct SceneGpu {
     geo_capacity: u32,
 }
 
+/// Change set accumulated since the last [`GpuScene::consume_sync_changes`]:
+/// what the syncs uploaded that the sun shadow schedule must react to
+/// (`renderer/features/shadow.rs`). Empty on a quiet scene — `scene_sync`
+/// diffs rows before marking them, so unchanged frames accumulate nothing.
+#[derive(Debug, Default)]
+pub struct SyncChanges {
+    /// The scene epoch moved: an insert, remove, transform/material/family/
+    /// hidden update, or a geo re-key. Anything the shadow casters could
+    /// read changed shape, position or membership.
+    pub epoch_changed: bool,
+    /// Dirty `scene_meta` slot ranges `[start, end)`, sorted and disjoint —
+    /// the rows to test per cascade (`bounds_min`/`bounds_max`).
+    pub meta_ranges: Vec<(u32, u32)>,
+}
+
 /// The scene: CPU mirror, dirty tracking and the GPU arrays.
 #[derive(Default)]
 pub struct GpuScene {
@@ -318,6 +344,15 @@ pub struct GpuScene {
     generation: u64,
     gpu: Option<SceneGpu>,
     upload_scratch: Vec<u8>,
+    /// Live skinned slots; the shadow schedule treats these as casters that
+    /// may move without an epoch bump (palette content changes are invisible
+    /// to the scene rows).
+    skinned_live: u32,
+    /// Change set since the last [`Self::consume_sync_changes`].
+    pending_changes: SyncChanges,
+    /// Epoch at the end of the previous [`Self::sync_gpu`]: what changed
+    /// since is what that sync uploads.
+    epoch_at_last_sync: u64,
 }
 
 impl GpuScene {
@@ -502,6 +537,9 @@ impl GpuScene {
         }
 
         self.slots[slot as usize] = Some(self.build_entry(rec, start, count));
+        if is_skinned(rec.family) {
+            self.skinned_live += 1;
+        }
         self.dirty_meta.mark(slot, 1);
         self.dirty_geo.mark(start, count);
         self.epoch += 1;
@@ -567,12 +605,22 @@ impl GpuScene {
     /// plan re-keys the slot's geos on the epoch bump; the row's `aux` payload
     /// follows the family key.
     pub fn update_family(&mut self, slot: SceneSlot, family: u32) -> bool {
-        self.edit_persistent(slot, |entry| {
-            entry.family = family;
-            entry.meta.aux = family_key(family);
-        })
-        .map(|_| self.epoch += 1)
-        .is_some()
+        let was_skinned = self.is_live(slot) && is_skinned(self.entry(slot).family);
+        let changed = self
+            .edit_persistent(slot, |entry| {
+                entry.family = family;
+                entry.meta.aux = family_key(family);
+            })
+            .map(|_| self.epoch += 1)
+            .is_some();
+        if changed {
+            match (is_skinned(family), was_skinned) {
+                (true, false) => self.skinned_live += 1,
+                (false, true) => self.skinned_live -= 1,
+                _ => {}
+            }
+        }
+        changed
     }
 
     /// Hidden slots are never listed as visible, so this moves the cull epoch.
@@ -616,6 +664,9 @@ impl GpuScene {
         let entry = self.slots[slot as usize]
             .take()
             .expect("checked by is_live");
+        if is_skinned(entry.family) {
+            self.skinned_live -= 1;
+        }
         let (start, count) = (entry.meta.face_geo_start, entry.meta.face_geo_count);
         if count > 0 {
             for geo in &mut self.geos[start as usize..(start + count) as usize] {
@@ -624,6 +675,10 @@ impl GpuScene {
             self.free_geo.entry(count).or_default().push(start);
             self.dirty_geo.mark(start, count);
         }
+        // The GPU meta row is zeroed by the upload (the slot is `None`); the
+        // shadow schedule reads dirty meta ranges to attribute changes and
+        // must see the removal.
+        self.dirty_meta.mark(slot, 1);
         self.allocator.free(slot);
         self.epoch += 1;
         true
@@ -637,12 +692,67 @@ impl GpuScene {
         self.allocator = SlotAllocator::default();
         self.dirty_meta.clear();
         self.dirty_geo.clear();
+        self.skinned_live = 0;
         self.epoch += 1;
         self.clear_epoch += 1;
     }
 
+    /// Take the change set accumulated since the last call. The sun shadow
+    /// pass consumes it once per frame — including frames whose map ends up
+    /// invalid, so a skipped frame cannot lose track of caster changes.
+    pub fn consume_sync_changes(&mut self) -> SyncChanges {
+        std::mem::take(&mut self.pending_changes)
+    }
+
+    /// Live skinned slots (`0` on fully static scenes — the common case).
+    /// Their palette content can change every frame without an epoch bump,
+    /// so the shadow schedule cannot verify them and treats them as moving
+    /// casters.
+    pub fn skinned_slot_count(&self) -> u32 {
+        self.skinned_live
+    }
+
+    /// Meta rows of the live skinned slots, for the schedule's bounds tests.
+    pub fn skinned_slot_metas(&self) -> impl Iterator<Item = &SceneMetaGpu> + '_ {
+        self.slots.iter().filter_map(|slot| {
+            let entry = slot.as_ref()?;
+            is_skinned(entry.family).then_some(&entry.meta)
+        })
+    }
+
+    /// Meta rows of `ranges` (dirty `scene_meta` slot ranges from
+    /// [`SyncChanges`]), for the schedule's per-cascade reach tests.
+    pub fn dirty_slot_metas<'a>(
+        &'a self,
+        ranges: &'a [(u32, u32)],
+    ) -> impl Iterator<Item = &'a SceneMetaGpu> + 'a {
+        ranges
+            .iter()
+            .flat_map(|&(start, end)| self.slots[start as usize..end as usize].iter())
+            .filter_map(|slot| slot.as_ref().map(|entry| &entry.meta))
+    }
+
+    /// Whether any dirty `scene_meta` row in `ranges` is dead (removed): its
+    /// bounds are gone, so a consumer that attributes changes by bounds must
+    /// treat the change set as unattributable.
+    pub fn dirty_ranges_touch_dead_slots(&self, ranges: &[(u32, u32)]) -> bool {
+        ranges.iter().any(|&(start, end)| {
+            self.slots[start as usize..end as usize]
+                .iter()
+                .any(|slot| slot.is_none())
+        })
+    }
+
     /// Fill the geos of `slot` from the GPU `handle`. A no-op when they were
     /// already resolved with it, so callers may resolve every frame.
+    ///
+    /// The cull plan (`CommandGroups::build`) assigns each drawable geo its
+    /// `cmd_index` and re-keys groups from the rows' `buffer_id` /
+    /// `batch_key`. Between rebuilds the plan owns those fields, so this
+    /// preserves `cmd_index` across a re-resolve (same shader and index
+    /// counts: same group, same arena order) and bumps the epoch when a
+    /// drawable geo lands in another slab (`buffer_id`), forcing the next
+    /// plan build to re-key the groups the re-upload moved.
     pub fn resolve(&mut self, slot: SceneSlot, handle: GpuMeshHandle) {
         let entry = self.entry_mut(slot);
         if entry.gpu_handle == Some(handle) {
@@ -653,10 +763,15 @@ impl GpuScene {
         let count = entry.meta.face_geo_count as usize;
         let shader_id = entry.shader_id;
 
-        // A zero ↔ non-zero count transition adds or drops a draw: the cull's
-        // slot set moved, so its epoch does too.
+        // A zero ↔ non-zero count transition adds or drops a draw, and a
+        // slab move re-keys the group: either moves the cull's slot set, so
+        // the epoch follows.
         let mut drawable_changed = false;
+        let mut buffer_moved = false;
         for geo in &mut self.geos[start..start + count] {
+            let cmd_index = geo.gpu.cmd_index;
+            let old_buffer_id = geo.gpu.buffer_id;
+            let was_drawable = geo.gpu.index_count != 0;
             let resolved = resolve_geo(
                 geo.first_index,
                 geo.index_count,
@@ -665,11 +780,18 @@ impl GpuScene {
                 handle,
                 slot,
             );
-            drawable_changed |= (geo.gpu.index_count == 0) != (resolved.index_count == 0);
+            drawable_changed |= was_drawable != (resolved.index_count != 0);
+            buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
+            let mut resolved = resolved;
+            resolved.cmd_index = cmd_index;
             geo.gpu = resolved;
         }
+        // Mark both arrays: the geo rows carry the new ranges; the meta mark
+        // tells the shadow schedule a caster's bytes moved even when the
+        // epoch did not (same slab, same counts).
         self.dirty_geo.mark(start as u32, count as u32);
-        if drawable_changed {
+        self.dirty_meta.mark(slot, 1);
+        if drawable_changed || buffer_moved {
             self.epoch += 1;
         }
     }
@@ -721,8 +843,26 @@ impl GpuScene {
                 .map(|geo| geo.gpu);
             Self::write_rows(queue, &gpu.geo, start, rows, &mut self.upload_scratch);
         }
+        // Fold what this sync uploaded into the pending change set: the
+        // shadow schedule consumes it once per frame, even across several
+        // syncs. Meta ranges only matter with an epoch change (the consumer
+        // keys attribution on it), so a quiet scene accumulates nothing.
+        self.fold_sync_changes();
         self.dirty_meta.clear();
         self.dirty_geo.clear();
+    }
+
+    /// Accumulate the dirty ranges of a sync into [`Self::pending_changes`],
+    /// then move the epoch baseline: the epoch moves between syncs (inserts
+    /// and updates), never during one.
+    fn fold_sync_changes(&mut self) {
+        if self.epoch != self.epoch_at_last_sync {
+            self.pending_changes.epoch_changed = true;
+            self.pending_changes
+                .meta_ranges
+                .extend(self.dirty_meta.ranges_snapshot());
+        }
+        self.epoch_at_last_sync = self.epoch;
     }
 
     /// `scene_meta`, bound as `mesh_uniform_slots` (group 0, binding 0). Empty
@@ -769,7 +909,11 @@ impl GpuScene {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: u64::from(rows) * row_size as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // COPY_SRC: debugging code compares the GPU rows against the
+            // CPU mirror by copying them out.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }
@@ -975,6 +1119,59 @@ mod tests {
         assert_eq!(scene.slot_count(), 0);
     }
 
+    /// The change set the shadow schedule consumes accumulates per sync and
+    /// resets on consume: inserts and transform updates report their meta
+    /// ranges, a quiet scene reports nothing.
+    #[test]
+    fn sync_changes_accumulate_until_consumed() {
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(&[])).unwrap();
+        scene.fold_sync_changes();
+        let changes = scene.consume_sync_changes();
+        assert!(changes.epoch_changed);
+        assert_eq!(changes.meta_ranges, vec![(a, a + 1)]);
+
+        // A sync without changes reports nothing (and consumes stay empty).
+        scene.fold_sync_changes();
+        let changes = scene.consume_sync_changes();
+        assert!(!changes.epoch_changed);
+        assert!(changes.meta_ranges.is_empty());
+
+        // A transform update reports its row; consume resets.
+        let moved = Aabb::from_min_max(glam::Vec3::ZERO, glam::Vec3::splat(2.0));
+        assert!(scene.update_transform(a, MODEL, moved));
+        scene.fold_sync_changes();
+        assert!(scene.consume_sync_changes().epoch_changed);
+        assert!(scene.consume_sync_changes().meta_ranges.is_empty());
+    }
+
+    /// Live skinned slots are counted for the shadow schedule's conservative
+    /// rule: inserts add, family moves and removes subtract, `clear` zeroes.
+    #[test]
+    fn skinned_slot_count_tracks_the_family() {
+        let mut scene = GpuScene::new();
+        let skin = scene.insert(skinned_record(&[])).unwrap();
+        let stat = scene.insert(record(&[])).unwrap();
+        assert_eq!(scene.skinned_slot_count(), 1);
+        assert_eq!(scene.skinned_slot_metas().count(), 1);
+
+        // Palette move within the skinned family keeps the count.
+        assert!(scene.update_family(skin, FAMILY_SKINNED | 9));
+        assert_eq!(scene.skinned_slot_count(), 1);
+        // Skinned → static drops it.
+        assert!(scene.update_family(skin, FAMILY_STATIC));
+        assert_eq!(scene.skinned_slot_count(), 0);
+        // Static → skinned raises it.
+        assert!(scene.update_family(stat, FAMILY_SKINNED | 3));
+        assert_eq!(scene.skinned_slot_count(), 1);
+
+        assert!(scene.remove(stat));
+        assert_eq!(scene.skinned_slot_count(), 0);
+        scene.insert(skinned_record(&[])).unwrap();
+        scene.clear();
+        assert_eq!(scene.skinned_slot_count(), 0);
+    }
+
     /// A skinned slot carries its flag and palette (`aux`); a palette change
     /// re-keys the family and queues the row.
     #[test]
@@ -1056,8 +1253,9 @@ mod tests {
         // The second bin asks for 30 of the 6 remaining indices: clamped to the mesh.
         assert_eq!(geos[1].gpu.first_index, 206);
         assert_eq!(geos[1].gpu.index_count, 6);
-        assert_eq!(scene.dirty_bytes(), (0, 2 * 32));
+        assert_eq!(scene.dirty_bytes(), (128, 2 * 32));
         scene.dirty_geo.clear();
+        scene.dirty_meta.clear();
         // Same handle: nothing changed, nothing queued.
         scene.resolve(slot, handle);
         assert_eq!(scene.dirty_bytes(), (0, 0));
@@ -1076,9 +1274,11 @@ mod tests {
         assert!(scene.remove(a));
         // The freed rows carry no command while dead: the GPU cull walks the
         // arena by index and must not draw them against a reused slot id.
-        assert!(scene.persistent_geos()[start as usize..start as usize + 3]
-            .iter()
-            .all(|geo| geo.gpu.index_count == 0 && geo.gpu.slot == 0));
+        assert!(
+            scene.persistent_geos()[start as usize..start as usize + 3]
+                .iter()
+                .all(|geo| geo.gpu.index_count == 0 && geo.gpu.slot == 0)
+        );
         // Three records: takes the freed range instead of growing the arena.
         let c = scene.insert(record(&three_bins())).unwrap();
         assert_eq!(scene.entry(c).meta.face_geo_start, start);
@@ -1167,10 +1367,12 @@ mod tests {
         assert!(scene.update_material(slot, 6, 11, true));
         assert_eq!(scene.entry(slot).shader_id, 11);
         assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
-        assert!(scene
-            .geos(slot)
-            .iter()
-            .all(|geo| geo.gpu.batch_key == 11 && geo.gpu.first_index == 200));
+        assert!(
+            scene
+                .geos(slot)
+                .iter()
+                .all(|geo| geo.gpu.batch_key == 11 && geo.gpu.first_index == 200)
+        );
         assert_eq!(scene.dirty_bytes(), (128, 3 * 32));
         // A third shader, an opaque one: the flag follows it.
         assert!(scene.update_material(slot, 6, 12, false));
@@ -1184,5 +1386,82 @@ mod tests {
     fn reading_a_dead_slot_panics() {
         let scene = GpuScene::new();
         let _ = scene.entry(0);
+    }
+
+    /// Between plan builds the plan owns `cmd_index` and re-keys groups from
+    /// `buffer_id`. A mesh re-uploaded into another slab re-resolves its
+    /// slots; the rows must keep their command index (else the geo writes
+    /// another geo's arena slot) and an epoch must force the next plan build
+    /// to re-key the moved group. The pre-fix behaviour (wipe `cmd_index`
+    /// to 0, keep the epoch on a slab move) displaced the command into the
+    /// first arena slot: two geos raced writing one command and the loser's
+    /// draw came out as stretched triangles in the shadow maps.
+    #[test]
+    fn re_resolve_keeps_plan_assignment_consistent() {
+        use crate::renderer::features::gpu_cull::CommandGroups;
+
+        let mut scene = GpuScene::new();
+        let a = scene.insert(record(&three_bins())).unwrap();
+        let b = scene.insert(record(&one_bin_record())).unwrap();
+        scene.resolve(a, gpu_handle(200, 30));
+        scene.resolve(b, gpu_handle(300, 30));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene);
+        scene.dirty_geo.clear();
+        scene.dirty_meta.clear();
+        // Arena order: a's three geos, then b's — one contiguous command run.
+        let indices: Vec<u32> = scene
+            .persistent_geos()
+            .iter()
+            .map(|geo| geo.gpu.cmd_index)
+            .collect();
+        assert_eq!(indices, [0, 1, 2, 3]);
+
+        // Re-upload the same mesh at a different offset in the same slab:
+        // membership is unchanged, so the epoch stays and every geo keeps
+        // its plan-assigned command index (a wiped index would land the geo
+        // on arena slot 0).
+        let epoch = scene.epoch();
+        scene.resolve(a, gpu_handle(500, 30));
+        assert_eq!(scene.epoch(), epoch, "same-slab re-resolve keeps the plan");
+        let after: Vec<u32> = scene
+            .persistent_geos()
+            .iter()
+            .map(|geo| geo.gpu.cmd_index)
+            .collect();
+        assert_eq!(after, indices, "re-resolve must keep cmd_index");
+
+        // Re-upload into ANOTHER slab: the geo's group membership moves
+        // (the group key carries buffer_id), so the epoch must move the
+        // plan to a rebuild — the stale plan would keep drawing the geo
+        // with the old slab's buffers.
+        let mut moved = gpu_handle(500, 30);
+        moved.buffer_id = 9;
+        scene.resolve(a, moved);
+        assert!(
+            scene.epoch() > epoch,
+            "a slab move re-keys groups: the epoch must advance"
+        );
+        plan.build(&mut scene);
+        let (b_group, a_group) = (
+            plan.groups().iter().position(|g| g.buffer_id == 2).unwrap(),
+            plan.groups().iter().position(|g| g.buffer_id == 9).unwrap(),
+        );
+        assert_ne!(b_group, a_group, "the moved geo sits in its own group");
+        // The rebuilt plan's indices are disjoint per stream: no two
+        // drawable geos share an arena slot.
+        let mut seen = std::collections::HashSet::new();
+        for (gi, geo) in scene.persistent_geos().iter().enumerate() {
+            if geo.gpu.index_count == 0 {
+                continue;
+            }
+            assert_eq!(
+                geo.gpu.cmd_index,
+                plan.cmd_indices()[gi],
+                "plan and mirror agree"
+            );
+            assert!(seen.insert(geo.gpu.cmd_index), "no duplicate command slot");
+        }
     }
 }

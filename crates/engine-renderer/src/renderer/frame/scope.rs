@@ -30,6 +30,10 @@ pub fn node_enabled(pass: ForwardPass, phase: Phase) -> bool {
             ForwardPass::TransparentSort => pass_mask & cam_pass::MESH != 0,
             // The GPU cull feeds only the mesh passes.
             ForwardPass::CullCompute => pass_mask & cam_pass::MESH != 0,
+            // The sun shadow map is the primary camera's (the executor
+            // checks `ctx.primary`); it renders before the depth prepass so
+            // the frame stays one encoder while the map feeds the mesh pass.
+            ForwardPass::SunShadow => pass_mask & cam_pass::MESH != 0,
             // Depth-only occluder prepass: writes the depth the mesh pass
             // loads and hiz_build downsamples.
             ForwardPass::DepthPrepass => pass_mask & cam_pass::MESH != 0,

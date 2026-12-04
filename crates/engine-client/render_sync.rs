@@ -33,6 +33,14 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
     r.set_occlusion(cvar.get_bool_or("r_occlusion", true));
+    r.set_shadows(cvar.get_bool_or("r_shadows", false));
+    r.set_shadow_size(cvar.get_f32_or("r_shadow_size", 2048.0).round() as u32);
+    r.set_shadow_cascades(cvar.get_f32_or("r_shadow_cascades", 3.0).round() as u32);
+    r.set_shadow_near(cvar.get_f32_or("r_shadow_near", 15.0));
+    r.set_shadow_range(cvar.get_f32_or("r_shadow_range", 180.0));
+    r.set_shadow_softness(cvar.get_f32_or("r_shadow_softness", 0.53));
+    r.set_shadow_schedule(cvar.get_f32_or("r_shadow_schedule", 1.0) >= 0.5);
+    r.set_shadow_debug(cvar.get_f32_or("r_shadow_debug", 0.0).round().max(0.0) as u32);
     r.set_transparent_sort_mode(
         cvar.get_string("r_transparent_sort")
             .as_deref()
