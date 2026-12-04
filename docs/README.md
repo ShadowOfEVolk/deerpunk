@@ -28,3 +28,20 @@ cd docs
 npm install
 npm run dev
 ```
+
+## Markdown editions
+
+Every page is also published as plain Markdown for LLM readers. It is generated at build time
+by [`starlight-llms-txt`](https://github.com/delucis/starlight-llms-txt) from the rendered pages,
+so MDX components come out as plain text.
+
+| Address | Content |
+|---------|---------|
+| `llms.txt` | Index of the manual: every page with its description, in sidebar order |
+| `<page path>.md` | One page as Markdown, for example `guide/gamelib/methoddb.md` |
+| `llms-full.txt` | The whole manual in one file |
+| `llms-small.txt` | The manual without notes, tips and collapsible details |
+
+Drawings are not reproduced; a figure keeps its label and caption. The per-page files are cut
+from `llms-full.txt` after the build (`src/markdown-editions.mjs`), so they exist in the build
+output only, not under `npm run dev`.

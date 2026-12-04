@@ -4,11 +4,24 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import starlight from '@astrojs/starlight';
 import mdx from '@astrojs/mdx';
+import starlightLlmsTxt from 'starlight-llms-txt';
 import { unified } from '@astrojs/markdown-remark';
 import remarkRepoLinks from './src/plugins/repo-links.mjs';
 import remarkStripTitle from './src/plugins/strip-title.mjs';
+import {
+  LLM_DESCRIPTION,
+  LLM_TITLE,
+  MANUAL_PAGES,
+  PAGE_SEPARATOR,
+  pageIndex,
+  writePageTwins,
+} from './src/markdown-editions.mjs';
+import { SIDEBAR } from './src/sidebar.mjs';
 
 const BASE = '/deerpunk';
+const SITE = 'https://shadowofevolk.github.io';
+/** Root of the published site, base path included: what every Markdown edition links to. */
+const SITE_ROOT = `${SITE}${BASE}/`;
 
 /**
  * Expressive Code names its stylesheet after the number of style rules known at the moment a
@@ -47,18 +60,20 @@ async function repairCodeStylesheets(outDir) {
   }
 }
 
-/** Site-wide glue: the browser-side Mermaid renderer and the post-build step above. */
+/** Site-wide glue: the browser-side Mermaid renderer and the post-build steps. */
 const siteScripts = {
   name: 'deerpunk-docs-site',
   hooks: {
     'astro:build:done': async ({ dir }) => {
-      await repairCodeStylesheets(fileURLToPath(dir));
+      const outDir = fileURLToPath(dir);
+      await repairCodeStylesheets(outDir);
+      await writePageTwins(outDir, SITE_ROOT);
     },
   },
 };
 
 export default defineConfig({
-  site: 'https://shadowofevolk.github.io',
+  site: SITE,
   base: BASE,
   integrations: [
     starlight({
@@ -89,102 +104,31 @@ export default defineConfig({
       // The built-in 404 route looks up a `404` docs entry, which this content layout does not
       // have and warns about on every build. `src/pages/404.astro` serves the 404 page instead.
       disable404Route: true,
-      // The engine docs are loaded from the project root (`docs/*.md`, `docs/shaders/*.md`)
-      // instead of `src/content/docs/`. `processedDirs` extends Starlight’s Markdown pipeline
-      // (asides, heading anchors) to that location; the loader is defined in src/content.config.ts.
+      // The manual lives in `docs/guide/` instead of `src/content/docs/`. `processedDirs`
+      // extends Starlight’s Markdown pipeline (asides, heading anchors) to that location; the
+      // loader is defined in src/content.config.ts.
       markdown: {
         processedDirs: ['./'],
       },
-      sidebar: [
-        {
-          label: 'Start here',
-          items: [
-            { slug: 'guide/intro/introduction', label: 'Introduction' },
-            { slug: 'guide/intro/getting-started', label: 'Getting started' },
-            { slug: 'guide/intro/creating-a-project', label: 'Creating a project' },
-            { slug: 'guide/intro/architecture', label: 'Architecture' },
-          ],
-        },
-        {
-          label: 'Game library',
-          items: [
-            { slug: 'guide/gamelib/lifecycle', label: 'Lifecycle' },
-            { slug: 'guide/gamelib/methoddb', label: 'MethodDB in depth' },
-            { slug: 'guide/gamelib/components-and-systems', label: 'Components and systems' },
-            { slug: 'guide/gamelib/console-and-cvars', label: 'Console and cvars' },
-          ],
-        },
-        {
-          label: 'World',
-          items: [
-            { slug: 'guide/world/world-and-scenes', label: 'Worlds and scenes' },
-            { slug: 'guide/world/physics', label: 'Physics' },
-            { slug: 'guide/world/particles', label: 'Particles' },
-          ],
-        },
-        {
-          label: 'Networking',
-          items: [
-            { slug: 'guide/networking/replication', label: 'Replication' },
-            { slug: 'guide/networking/prediction-and-interpolation', label: 'Prediction and interpolation' },
-            { slug: 'guide/networking/user-messages', label: 'User messages' },
-          ],
-        },
-        {
-          label: 'Rendering',
-          items: [
-            { slug: 'guide/rendering/frame-pipeline', label: 'The frame on the GPU' },
-            { slug: 'guide/rendering/gpu-scene', label: 'The GPU scene' },
-            { slug: 'guide/rendering/culling', label: 'Culling' },
-            { slug: 'guide/rendering/draw-submission', label: 'Draw submission' },
-            { slug: 'guide/rendering/lighting-and-post', label: 'Light, tonemap and post FX' },
-          ],
-        },
-        {
-          label: 'Materials and shaders',
-          items: [
-            { slug: 'guide/materials/materials', label: 'Materials' },
-            { slug: 'guide/materials/shader-authoring', label: 'Writing shaders' },
-            { slug: 'guide/materials/vertex-layouts', label: 'Vertex layouts' },
-            { slug: 'guide/materials/textures', label: 'Textures' },
-          ],
-        },
-        {
-          label: 'Assets',
-          items: [
-            { slug: 'guide/assets/gamedir', label: 'The gamedir' },
-            { slug: 'guide/assets/resource-pipeline', label: 'Resources and loaders' },
-            { slug: 'guide/assets/meshes', label: 'Meshes' },
-            { slug: 'guide/assets/prefabs-and-maps', label: 'Prefabs and maps' },
-          ],
-        },
-        {
-          label: 'Interface',
-          items: [
-            { slug: 'guide/ui/ui-overview', label: 'User interface' },
-            { slug: 'guide/ui/ui-data-and-scripting', label: 'UI data and scripting' },
-            { slug: 'guide/audio/audio', label: 'Audio' },
-          ],
-        },
-        {
-          label: 'Tooling',
-          items: [
-            { slug: 'guide/tooling/studio', label: 'Studio' },
-            { slug: 'guide/tooling/inspector-and-mcp', label: 'Inspector and MCP' },
-            { slug: 'guide/tooling/headless-and-scripts', label: 'Headless mode and scripts' },
-            { slug: 'guide/tooling/console-reference', label: 'Console reference' },
-          ],
-        },
-        {
-          label: 'Advanced',
-          items: [
-            { slug: 'guide/advanced/debugging', label: 'Debugging and profiling' },
-            { slug: 'guide/advanced/extending', label: 'Extending the engine' },
-            { slug: 'guide/gamelib/methoddb-api', label: 'MethodDB API' },
-          ],
-        },
-      ],
+      sidebar: SIDEBAR,
       customCss: ['./src/styles/tokens.css', './src/styles/custom.css', './src/styles/fig.css'],
+      // Markdown editions for LLM readers, written from the rendered pages so that MDX
+      // components come out as plain text. `src/markdown-editions.mjs` supplies the page
+      // index, fixes the page order and cuts `llms-full.txt` into per-page `.md` twins.
+      plugins: [
+        starlightLlmsTxt({
+          projectName: LLM_TITLE,
+          description: LLM_DESCRIPTION,
+          details: await pageIndex(SITE_ROOT),
+          // The plugin sorts by the number of leading underscores a page is promoted with,
+          // so promoting the pages one by one in reading order keeps that order in its output.
+          promote: MANUAL_PAGES.map(({ slug }) => slug),
+          pageSeparator: PAGE_SEPARATOR,
+          // Starlight's "Section titled …" anchor link on every heading and the inline SVG
+          // of a drawing carry no prose; a figure keeps its label and caption.
+          customSelectors: { all: ['a.sl-anchor-link', '.dp-fig__canvas'] },
+        }),
+      ],
     }),
     siteScripts,
     mdx(),
