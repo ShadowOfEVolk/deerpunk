@@ -290,8 +290,14 @@ fn write_pod_u32(
         return false;
     }
     unsafe {
-        *(ptr.add(offset as usize) as *mut u32) = v;
+        let p = ptr.add(offset as usize) as *mut u32;
+        if *p == v {
+            return true;
+        }
+        *p = v;
     }
+    // Raw write: flag the component for change-detection queries.
+    world.mark_changed(entity, component_id);
     true
 }
 
@@ -310,8 +316,13 @@ fn write_pod_u16(
         return false;
     }
     unsafe {
-        *(ptr.add(offset as usize) as *mut u16) = v;
+        let p = ptr.add(offset as usize) as *mut u16;
+        if *p == v {
+            return true;
+        }
+        *p = v;
     }
+    world.mark_changed(entity, component_id);
     true
 }
 
@@ -330,8 +341,13 @@ fn write_pod_u8(
         return false;
     }
     unsafe {
-        *(ptr.add(offset as usize) as *mut u8) = v;
+        let p = ptr.add(offset as usize) as *mut u8;
+        if *p == v {
+            return true;
+        }
+        *p = v;
     }
+    world.mark_changed(entity, component_id);
     true
 }
 
@@ -351,10 +367,19 @@ fn write_pod_f32x3(
     }
     unsafe {
         let p = ptr.add(offset as usize);
+        let old = [
+            *(p as *const f32),
+            *(p.add(4) as *const f32),
+            *(p.add(8) as *const f32),
+        ];
+        if old == *v {
+            return;
+        }
         *(p as *mut f32) = v[0];
         *(p.add(4) as *mut f32) = v[1];
         *(p.add(8) as *mut f32) = v[2];
     }
+    world.mark_changed(entity, component_id);
 }
 
 fn read_draw_material_uri(world: &World, entity: EntityId) -> Option<String> {
@@ -385,6 +410,10 @@ fn read_mesh3d_uri(world: &World, entity: EntityId) -> Option<String> {
     }
 }
 
+/// Write through the entity's `TransformComponent`, marking the component
+/// changed through Flecs when the value actually moved — the transform sync
+/// walks only Flecs-flagged tables, so an unmarked raw write would never be
+/// seen by extract. An unchanged pose must not dirty anything.
 fn with_transform_mut(world: &World, entity: EntityId, f: impl FnOnce(&mut TransformComponent)) {
     let id = world.component_init::<TransformComponent>();
     if !world.has(entity, id) {
@@ -398,6 +427,122 @@ fn with_transform_mut(world: &World, entity: EntityId, f: impl FnOnce(&mut Trans
         return;
     }
     unsafe {
+        let before = *ptr;
         f(&mut *ptr);
+        if *ptr != before {
+            world.mark_changed(entity, id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::property::PropertyId;
+    use crate::world::QueryId;
+
+    /// Entities of batches the detect-changes query reports as changed.
+    fn changed_entities(world: &World, query: QueryId) -> Vec<EntityId> {
+        let mut out = Vec::new();
+        if let Some(batches) = world.query_batches(query) {
+            for batch in batches {
+                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if batch.changed {
+                    out.extend_from_slice(ents);
+                }
+            }
+        }
+        out
+    }
+
+    /// `apply_field_ex` / `apply_memory_at` write component memory directly,
+    /// so each write must flag the component through Flecs exactly when the
+    /// value moved — flagged rows are what the transform sync and the scene
+    /// sync walk; an unchanged value must not dirty anything.
+    #[test]
+    fn raw_writes_mark_changed_only_on_real_changes() {
+        let mut world = World::new();
+        let tid = world.component_init::<TransformComponent>();
+        let q = world.query_prepare_detect_changes("TransformComponent");
+
+        let ent = world.spawn();
+        world.set(
+            ent,
+            tid,
+            TransformComponent {
+                position: Vec3::new(1.0, 2.0, 3.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        );
+        // Consume the setup flags.
+        let _ = changed_entities(&world, q);
+
+        // Same position: written nothing, flagged nothing.
+        let ok = apply_field_ex(
+            &world,
+            None,
+            None,
+            None,
+            ent,
+            PropertyId::TRANSFORM_POSITION,
+            &FieldValue::Vec3([1.0, 2.0, 3.0]),
+        );
+        assert!(ok);
+        assert!(
+            changed_entities(&world, q).is_empty(),
+            "value-equal apply must not flag"
+        );
+
+        // Moved position: flagged exactly once, value landed.
+        let ok = apply_field_ex(
+            &world,
+            None,
+            None,
+            None,
+            ent,
+            PropertyId::TRANSFORM_POSITION,
+            &FieldValue::Vec3([4.0, 2.0, 3.0]),
+        );
+        assert!(ok);
+        assert_eq!(changed_entities(&world, q), vec![ent]);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert_eq!(t.position, Vec3::new(4.0, 2.0, 3.0));
+
+        // Non-transform memory write (Mesh3D.layer_mask via apply_memory_at)
+        // marks its component too: the scene sync watches Mesh3D.
+        let mesh_id = world.component_init::<Mesh3D>();
+        let q_mesh = world.query_prepare_detect_changes("Mesh3D");
+        let mesh_ent = world.spawn();
+        world.set(mesh_ent, mesh_id, Mesh3D::with_uri("bistro/wall.png"));
+        // Consume the spawn flag.
+        let _ = changed_entities(&world, q_mesh);
+        let layer_offset = offset_of!(Mesh3D, layer_mask) as u32;
+        let ok = apply_memory_at(
+            &world,
+            mesh_ent,
+            mesh_id,
+            layer_offset,
+            WireKind::U32,
+            &FieldValue::U32(7),
+        );
+        assert!(ok);
+        assert_eq!(changed_entities(&world, q_mesh), vec![mesh_ent]);
+        assert_eq!(
+            world.get::<Mesh3D>(mesh_ent, mesh_id).unwrap().layer_mask,
+            7
+        );
+
+        // Same value again: no flag.
+        let ok = apply_memory_at(
+            &world,
+            mesh_ent,
+            mesh_id,
+            layer_offset,
+            WireKind::U32,
+            &FieldValue::U32(7),
+        );
+        assert!(ok);
+        assert!(changed_entities(&world, q_mesh).is_empty());
     }
 }

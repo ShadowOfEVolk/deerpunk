@@ -9,6 +9,8 @@ use crate::client_engine::{ClientEngine, DebugDrawBuf};
 use crate::{entity_debug, phys_debug};
 
 pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
+    client.set_transform_audit(cvar.get_bool_or("cl_xf_audit", false));
+    client.set_transform_fullwalk(cvar.get_bool_or("cl_xf_fullwalk", false));
     let r = client.renderer_mut();
     r.set_fullbright(cvar.get_bool_or("r_fullbright", false));
     r.set_vsync(cvar.get_bool_or("r_vsync", true));

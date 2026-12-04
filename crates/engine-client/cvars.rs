@@ -10,6 +10,20 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "cl_xf_audit",
+    "0",
+    "Debug: every frame recompute all world poses (full walk) and log rows whose \
+     stored WorldTransformComponent differs (1=on).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "cl_xf_fullwalk",
+    "0",
+    "Debug: world transform sync walks every table every frame (pre-change \
+     full walk) instead of Flecs change detection (1=on).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "cl_showfps",
     "0",
     "Show FPS in the client infobox (0=off, 1=on).",

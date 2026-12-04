@@ -10,12 +10,12 @@ use deerpunk_engine_common::world::{ComponentId, QueryId, World};
 use deerpunk_engine_renderer::gpu_scene::GpuScene;
 use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
-use deerpunk_engine_renderer::TerrainFamilies;
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
     CameraDefinition, PointLightDraw, RenderScene, RenderTarget,
 };
 use deerpunk_engine_renderer::SceneExtractGpuStats;
+use deerpunk_engine_renderer::TerrainFamilies;
 
 pub struct RenderExtractor {
     q_cameras: QueryId,
@@ -42,8 +42,15 @@ impl RenderExtractor {
         // Registers `Mesh3D`, `SkinnedMesh3D`, `DrawMaterial`, `MeshDrawHidden`,
         // `TerrainSplatMaterial`, then prepares its own queries.
         let scene_sync = SceneSync::new(world);
-        let q_world_sync_roots = world.query_prepare("TransformComponent, !(ChildOf, *)");
-        let q_world_sync_parented = world.query_prepare("TransformComponent, (ChildOf, *)");
+        // Change detection + cascade: the sync walks only tables Flecs
+        // flagged, and the `[none] ?TransformComponent(cascade ChildOf)` term
+        // orders the parented query parents-first so a moved parent's subtree
+        // is re-evaluated in the same pass (see `sync_world_transforms`).
+        let q_world_sync_roots =
+            world.query_prepare_detect_changes("TransformComponent, !(ChildOf, *)");
+        let q_world_sync_parented = world.query_prepare_detect_changes(
+            "TransformComponent, (ChildOf, *), [none] ?TransformComponent(cascade ChildOf)",
+        );
         Self {
             q_cameras: world.query_prepare("TransformComponent, CameraComponent"),
             q_lights: world.query_prepare("WorldTransformComponent, PointLight"),
@@ -59,11 +66,13 @@ impl RenderExtractor {
     pub fn sync_world_transforms(
         &self,
         world: &mut World,
+        mode: deerpunk_engine_common::transform_hierarchy::SyncMode,
     ) -> deerpunk_engine_common::transform_hierarchy::SyncWorldTransformStats {
-        deerpunk_engine_common::transform_hierarchy::sync_world_transforms(
+        deerpunk_engine_common::transform_hierarchy::sync_world_transforms_with_mode(
             world,
             self.q_world_sync_roots,
             self.q_world_sync_parented,
+            mode,
         )
     }
 
@@ -99,7 +108,8 @@ impl RenderExtractor {
         let extract_body_start = std::time::Instant::now();
 
         let _z_cam = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.cameras");
-        if let Some(batches) = world.query_batches(self.q_cameras) {
+        if let Some(mut batches) = world.query_batches(self.q_cameras) {
+            batches.read_only();
             self.camera_list_scratch.clear();
             for batch in batches {
                 let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
@@ -162,7 +172,8 @@ impl RenderExtractor {
             });
         }
         let _z_lights = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.lights");
-        if let Some(batches) = world.query_batches(self.q_lights) {
+        if let Some(mut batches) = world.query_batches(self.q_lights) {
+            batches.read_only();
             for batch in batches {
                 // World poses: glTF-scene lights are parented under their
                 // scene's nodes, so the local `TransformComponent` position is

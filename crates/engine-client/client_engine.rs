@@ -76,6 +76,15 @@ pub struct ClientEngine {
     /// Client ECS mirror (replicated entities, render hooks). One [`World::simulate`] per frame in host update.
     pub world: World,
     extractor: Option<RenderExtractor>,
+    /// `cl_xf_audit` (debug): run [`transform_hierarchy::audit_world_transforms`]
+    /// each frame and log stale rows. Off → zero cost.
+    transform_audit: bool,
+    /// `cl_xf_fullwalk` (debug): sync walks every table every frame.
+    transform_fullwalk: bool,
+    /// Entities the audit already reported (one line per stale entity).
+    transform_audit_reported: HashSet<u64>,
+    /// Frames elapsed since client start, for audit log lines.
+    audit_frames: u64,
     pub input: Input,
     /// Must be declared before [`Self::ui`]: Drop closes documents first,
     /// then RmlUi shuts down (declaration order).
@@ -197,6 +206,10 @@ impl ClientEngine {
             renderer,
             world: World::new(),
             extractor: None,
+            transform_audit: false,
+            transform_fullwalk: false,
+            transform_audit_reported: HashSet::new(),
+            audit_frames: 0,
             input: Input::new(),
             ui_controller: UiController::new(),
             ui: None,
@@ -1048,6 +1061,19 @@ impl ClientEngine {
         self.extractor = Some(RenderExtractor::new(&mut self.world));
     }
 
+    /// Enable the `cl_xf_audit` full-walk world-pose check (debug only).
+    pub fn set_transform_audit(&mut self, on: bool) {
+        if self.transform_audit != on {
+            log::info!("[xf_audit] enabled={on}");
+        }
+        self.transform_audit = on;
+    }
+
+    /// Switch the sync to the `cl_xf_fullwalk` every-table walk (debug only).
+    pub fn set_transform_fullwalk(&mut self, on: bool) {
+        self.transform_fullwalk = on;
+    }
+
     pub fn extract_scene(
         &mut self,
         meshes: &mut deerpunk_engine_common::resource::MeshRegistry,
@@ -1082,12 +1108,67 @@ impl ClientEngine {
             self.shader_registry.ensure_gbuffer_variants(&root);
         }
         self.renderer.bind_mesh_registry(meshes);
+        let mut sync_visited = None;
+        let mut sync_unchanged = None;
         if let Some(ext) = self.extractor.as_ref() {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.sync_world");
             let sync_start = std::time::Instant::now();
-            let sync_stats = ext.sync_world_transforms(&mut self.world);
+            let mode = if self.transform_fullwalk {
+                deerpunk_engine_common::transform_hierarchy::SyncMode::FullWalk
+            } else {
+                deerpunk_engine_common::transform_hierarchy::SyncMode::ChangeDetected
+            };
+            let sync_stats = ext.sync_world_transforms(&mut self.world, mode);
             extract_gpu.sync_world_ms = sync_start.elapsed().as_secs_f32() * 1000.0;
             extract_gpu.sync_world_unchanged = sync_stats.unchanged;
+            sync_visited = Some(sync_stats.visited);
+            sync_unchanged = Some(sync_stats.unchanged);
+        }
+        if self.transform_audit {
+            self.audit_frames += 1;
+            if self.audit_frames == 1 {
+                for line in
+                    deerpunk_engine_common::transform_hierarchy::dump_light_chains(&self.world)
+                {
+                    log::warn!("{}", line);
+                }
+            }
+            let rows =
+                deerpunk_engine_common::transform_hierarchy::audit_world_transforms(&self.world);
+            if !rows.is_empty() {
+                let mut new_rows = 0usize;
+                for row in &rows {
+                    if self.transform_audit_reported.insert(row.entity) {
+                        new_rows += 1;
+                        log::warn!(
+                            "[xf_audit] stale entity {} parent {:?} depth {} comps {:?} \
+                             stored {:?} expected {:?} stale_ancestors {:?}",
+                            row.entity,
+                            row.parent,
+                            row.depth,
+                            row.components,
+                            row.stored.map(|s| s.position),
+                            row.expected.position,
+                            row.stale_ancestors,
+                        );
+                    }
+                }
+                log::warn!(
+                    "[xf_audit] frame {}: {} stale rows ({} new), sync visited {:?} unchanged {:?}",
+                    self.audit_frames,
+                    rows.len(),
+                    new_rows,
+                    sync_visited,
+                    sync_unchanged,
+                );
+            } else if self.audit_frames % 60 == 1 {
+                log::warn!(
+                    "[xf_audit] frame {}: 0 stale rows, sync visited {:?} unchanged {:?}",
+                    self.audit_frames,
+                    sync_visited,
+                    sync_unchanged,
+                );
+            }
         }
         {
             // Engine particles: simulate + pack the instanced frame before

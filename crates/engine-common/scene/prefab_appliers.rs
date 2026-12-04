@@ -202,7 +202,12 @@ fn apply_rigid_body(
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0) as f32,
         ccd_enabled: u32::from(value.get("ccd").and_then(|v| v.as_bool()).unwrap_or(false)),
-        can_sleep: u32::from(value.get("can_sleep").and_then(|v| v.as_bool()).unwrap_or(true)),
+        can_sleep: u32::from(
+            value
+                .get("can_sleep")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+        ),
     };
     world.set(entity, comp, rb);
     Ok(())
@@ -242,8 +247,10 @@ fn parse_collider_shape(v: &Value) -> Result<ColliderShapeDesc, String> {
             local_pos: [0.0; 3],
         });
     }
-    Err("Collider.shapes entry must be {\"box\":[x,y,z]}, {\"ball\":r} or {\"capsule\":{...}}"
-        .to_string())
+    Err(
+        "Collider.shapes entry must be {\"box\":[x,y,z]}, {\"ball\":r} or {\"capsule\":{...}}"
+            .to_string(),
+    )
 }
 
 fn apply_collider(
@@ -288,10 +295,21 @@ fn apply_collider(
             Some(v) => parse_category_bits(v, "masks")?,
             None => 0xFFFF,
         },
-        friction: value.get("friction").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32,
-        restitution: value.get("restitution").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+        friction: value
+            .get("friction")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.5) as f32,
+        restitution: value
+            .get("restitution")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32,
         density: value.get("density").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-        sensor: u32::from(value.get("sensor").and_then(|v| v.as_bool()).unwrap_or(false)),
+        sensor: u32::from(
+            value
+                .get("sensor")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        ),
     };
     world.set(entity, comp, collider);
     Ok(())

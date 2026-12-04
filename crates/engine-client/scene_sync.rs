@@ -239,6 +239,10 @@ pub struct SceneSync {
     mesh_draw_hidden_id: ComponentId,
     /// Frame counter: slots not seen by the current sync are stale.
     stamp: u64,
+    /// Last seen [`GpuScene::clear_epoch`]; a change means every slot id went
+    /// stale at once, so the next sync re-processes everything regardless of
+    /// change flags.
+    last_clear_epoch: u64,
     /// Entities already logged for a material without a shader (logged once, ever).
     missing_shader: HashSet<EntityId>,
 }
@@ -258,13 +262,19 @@ impl SceneSync {
             slots: HashMap::new(),
             skinned: HashMap::new(),
             terrain_slots: HashMap::new(),
-            q_static: world.query_prepare("WorldTransformComponent, Mesh3D, DrawMaterial"),
-            q_skinned: world.query_prepare("WorldTransformComponent, SkinnedMesh3D, DrawMaterial"),
-            q_terrain: world.query_prepare("WorldTransformComponent, Mesh3D, TerrainSplatMaterial"),
+            q_static: world
+                .query_prepare_detect_changes("WorldTransformComponent, Mesh3D, DrawMaterial"),
+            q_skinned: world.query_prepare_detect_changes(
+                "WorldTransformComponent, SkinnedMesh3D, DrawMaterial",
+            ),
+            q_terrain: world.query_prepare_detect_changes(
+                "WorldTransformComponent, Mesh3D, TerrainSplatMaterial",
+            ),
             mesh3d_id,
             skinned3d_id,
             mesh_draw_hidden_id: world.component_init::<MeshDrawHidden>(),
             stamp: 0,
+            last_clear_epoch: 0,
             missing_shader: HashSet::new(),
         }
     }
@@ -351,10 +361,35 @@ impl SceneSync {
         let mut removes = 0u32;
         let mut resolve_ms = 0.0f32;
 
+        // A cleared scene invalidates every remembered slot id at once; the
+        // per-table change flags know nothing about it, so force one full
+        // pass to rebuild (and make the stamp touch below not resurrect
+        // dead slot ids).
+        let clear_epoch = scene.clear_epoch();
+        let force_full = clear_epoch != self.last_clear_epoch;
+        self.last_clear_epoch = clear_epoch;
+        if force_full {
+            self.slots.clear();
+            self.skinned.clear();
+            self.terrain_slots.clear();
+        }
+
         // ── Statics ─────────────────────────────────────────────────────────
         if let Some(batches) = world.query_batches(self.q_static) {
             for batch in batches {
                 let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if !force_full && !batch.changed {
+                    // Nothing in this table changed since the last sync: the
+                    // slots are already what the full path would rebuild.
+                    // Only their stamp moves so the removal sweep below
+                    // keeps them alive.
+                    for &ent in entities {
+                        if let Some(synced) = self.slots.get_mut(&ent) {
+                            synced.stamp = stamp;
+                        }
+                    }
+                    continue;
+                }
                 let world_xforms = unsafe {
                     std::slice::from_raw_parts(
                         batch.columns[0] as *const WorldTransformComponent,
@@ -564,6 +599,14 @@ impl SceneSync {
         if let Some(batches) = world.query_batches(self.q_skinned) {
             for batch in batches {
                 let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if !force_full && !batch.changed {
+                    for &ent in entities {
+                        if let Some(synced) = self.skinned.get_mut(&ent) {
+                            synced.stamp = stamp;
+                        }
+                    }
+                    continue;
+                }
                 let world_xforms = unsafe {
                     std::slice::from_raw_parts(
                         batch.columns[0] as *const WorldTransformComponent,
@@ -710,6 +753,14 @@ impl SceneSync {
         if let Some(batches) = world.query_batches(self.q_terrain) {
             for batch in batches {
                 let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if !force_full && !batch.changed {
+                    for &ent in entities {
+                        if let Some(synced) = self.terrain_slots.get_mut(&ent) {
+                            synced.stamp = stamp;
+                        }
+                    }
+                    continue;
+                }
                 let world_xforms = unsafe {
                     std::slice::from_raw_parts(
                         batch.columns[0] as *const WorldTransformComponent,

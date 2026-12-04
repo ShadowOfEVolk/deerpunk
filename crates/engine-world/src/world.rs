@@ -147,6 +147,47 @@ extern "C-unwind" fn revision_observer_bridge(
     revs.bump_all(batch);
 }
 
+/// Structural events the world-transform sync must see: `(ChildOf, _)`
+/// add/remove and [`TransformComponent`](deerpunk_engine_common::components::TransformComponent)
+/// add/remove. Flecs' per-table change flags already cover the moved row
+/// itself; this buffer exists so the sync can additionally re-derive rows
+/// whose pose changed without any write to their tables — descendants of a
+/// parent that lost its transform.
+struct TransformInvalidations {
+    pending: Mutex<Vec<EntityId>>,
+}
+
+impl TransformInvalidations {
+    fn push_batch(&self, batch: &[EntityId]) {
+        self.pending
+            .lock()
+            .expect("transform invalidation buffer")
+            .extend_from_slice(batch);
+    }
+
+    fn take(&self) -> Vec<EntityId> {
+        std::mem::take(&mut self.pending.lock().expect("transform invalidation buffer"))
+    }
+}
+
+/// Observer bridge for [`World::ensure_transform_invalidation_observers`]:
+/// appends the event batch to the sync-owned buffer. Touches only the
+/// [`TransformInvalidations`] state behind the observer handle — never the
+/// `World` or host code (observers run inside Flecs operations).
+extern "C-unwind" fn transform_invalidation_bridge(
+    entities: *const EntityId,
+    count: u32,
+    _dt: f32,
+    ctx: *mut c_void,
+) {
+    if entities.is_null() || ctx.is_null() || count == 0 {
+        return;
+    }
+    let pending = unsafe { &*(ctx as *const TransformInvalidations) };
+    let batch = unsafe { std::slice::from_raw_parts(entities, count as usize) };
+    pending.push_batch(batch);
+}
+
 struct CallbackSlot {
     _name: CString,
     _query: CString,
@@ -232,9 +273,17 @@ unsafe extern "C-unwind" fn progress_system_bridge(it: *mut sys::ecs_iter_t) {
     }
 }
 
+/// A prepared query and whether it tracks Flecs change state (queries
+/// prepared without it have a trivial query cache — calling
+/// `ecs_iter_changed` on those aborts, so the flag gates the call).
+struct PreparedQuery {
+    query: *mut sys::ecs_query_t,
+    detect_changes: bool,
+}
+
 pub struct World {
     inner: *mut sys::ecs_world_t,
-    queries: Vec<*mut sys::ecs_query_t>,
+    queries: Vec<PreparedQuery>,
     prefab_appliers: Mutex<HashMap<String, PrefabApplier>>,
     inspect: ComponentInspectRegistry,
     layout_meta: LayoutMetaRegistry,
@@ -246,6 +295,13 @@ pub struct World {
     entity_revs: Arc<EntityRevisions>,
     /// Observer handle (`Arc::into_raw` of [`Self::entity_revs`]); reclaimed in [`Drop`].
     entity_revs_handle: *const EntityRevisions,
+    /// Structural events for the world-transform sync (filled by the
+    /// observers [`Self::ensure_transform_invalidation_observers`] registers).
+    transform_invalidations: Arc<TransformInvalidations>,
+    /// Observer handle (`Arc::into_raw` of [`Self::transform_invalidations`]); reclaimed in [`Drop`].
+    transform_invalidations_handle: *const TransformInvalidations,
+    /// The transform-invalidation observers are registered once per world.
+    transform_observers_registered: bool,
 }
 
 unsafe impl Send for World {}
@@ -277,6 +333,11 @@ impl World {
                 revs: Mutex::new(HashMap::new()),
             }),
             entity_revs_handle: std::ptr::null(),
+            transform_invalidations: Arc::new(TransformInvalidations {
+                pending: Mutex::new(Vec::new()),
+            }),
+            transform_invalidations_handle: std::ptr::null(),
+            transform_observers_registered: false,
         };
         world.entity_revs_handle = Arc::into_raw(Arc::clone(&world.entity_revs));
         world.register_entity_revision_observer();
@@ -306,6 +367,47 @@ impl World {
     /// `0` when no component event was recorded yet.
     pub fn entity_rev(&self, entity: EntityId) -> u64 {
         self.entity_revs.get(entity).unwrap_or(0)
+    }
+
+    /// Register the structural-change observers the world-transform sync
+    /// drains via [`Self::take_transform_invalidations`]: `(ChildOf, _)`
+    /// add/remove and `TransformComponent` add/remove. Idempotent; call once
+    /// per world after `TransformComponent` is registered (the observer
+    /// queries name the component). The callbacks only append entity ids to
+    /// a buffer — no host calls, so they are safe inside Flecs
+    /// apply/progress.
+    pub fn ensure_transform_invalidation_observers(&mut self) {
+        if self.transform_observers_registered {
+            return;
+        }
+        self.transform_observers_registered = true;
+        self.transform_invalidations_handle =
+            Arc::into_raw(Arc::clone(&self.transform_invalidations));
+        let ctx = self.transform_invalidations_handle as *mut c_void;
+        for (query, events) in [
+            (
+                "TransformComponent",
+                &[WatchEvent::OnAdd, WatchEvent::OnRemove][..],
+            ),
+            (
+                "(ChildOf, *)",
+                &[WatchEvent::OnAdd, WatchEvent::OnRemove][..],
+            ),
+        ] {
+            self.register_observer(
+                query,
+                events,
+                ctx,
+                transform_invalidation_bridge as EcsCallback,
+            )
+            .unwrap_or_else(|error| panic!("transform invalidation observer '{query}': {error}"));
+        }
+    }
+
+    /// Drain the structural events recorded since the last call (see
+    /// [`Self::ensure_transform_invalidation_observers`]). Order unspecified.
+    pub fn take_transform_invalidations(&self) -> Vec<EntityId> {
+        self.transform_invalidations.take()
     }
 
     pub fn inspect_registry(&self) -> &ComponentInspectRegistry {
@@ -1046,7 +1148,38 @@ impl World {
                 );
             }
             let id = self.queries.len();
-            self.queries.push(q);
+            self.queries.push(PreparedQuery {
+                query: q,
+                detect_changes: false,
+            });
+            id
+        }
+    }
+
+    /// Like [`Self::query_prepare`], but the query tracks Flecs change state:
+    /// every batch it yields reports [`QueryBatch::changed`] (any monitored
+    /// component written since this query last iterated that table). Monitors
+    /// only the entity-owned data terms of the expression (per-table
+    /// granularity — one changed row marks its whole table changed).
+    pub fn query_prepare_detect_changes(&mut self, expression: &str) -> QueryId {
+        let c_expr = CString::new(expression).expect("query expression contains null byte");
+        unsafe {
+            let mut desc: sys::ecs_query_desc_t = std::mem::zeroed();
+            desc.expr = c_expr.as_ptr();
+            desc.flags |= sys::EcsQueryDetectChanges;
+            let q = sys::ecs_query_init(self.inner, &desc);
+            if q.is_null() {
+                panic!(
+                    "ecs_query_init failed for expression: {}, code: {}",
+                    expression,
+                    sys::ecs_log_last_error()
+                );
+            }
+            let id = self.queries.len();
+            self.queries.push(PreparedQuery {
+                query: q,
+                detect_changes: true,
+            });
             id
         }
     }
@@ -1071,7 +1204,10 @@ impl World {
                 );
             }
             let id = self.queries.len();
-            self.queries.push(q);
+            self.queries.push(PreparedQuery {
+                query: q,
+                detect_changes: false,
+            });
             id
         }
     }
@@ -1079,11 +1215,11 @@ impl World {
     /// Release a previously prepared query.
     pub fn query_release(&mut self, query_id: QueryId) {
         if let Some(q) = self.queries.get_mut(query_id) {
-            if !q.is_null() {
+            if !q.query.is_null() {
                 unsafe {
-                    sys::ecs_query_fini(*q);
+                    sys::ecs_query_fini(q.query);
                 }
-                *q = std::ptr::null_mut();
+                q.query = std::ptr::null_mut();
             }
         }
     }
@@ -1092,16 +1228,42 @@ impl World {
     /// Each batch gives contiguous pointers to entity IDs and component columns.
     pub fn query_batches(&self, query_id: QueryId) -> Option<QueryBatches<'_>> {
         let q = self.queries.get(query_id)?;
-        if q.is_null() {
+        if q.query.is_null() {
             return None;
         }
         unsafe {
-            let it = Box::new(sys::ecs_query_iter(self.inner, *q));
+            let it = Box::new(sys::ecs_query_iter(self.inner, q.query));
             Some(QueryBatches {
                 it,
+                detect_changes: q.detect_changes,
+                skip_marks: false,
                 done: false,
                 _marker: std::marker::PhantomData,
             })
+        }
+    }
+
+    /// Mark an existing component as changed without writing it (Flecs
+    /// `ecs_modified_id`): detect-changes queries report the entity's table
+    /// changed on their next iteration. Raw memory writes (net apply,
+    /// interpolation) must pair with this or the change is invisible to them.
+    pub fn mark_changed(&self, entity: EntityId, comp: ComponentId) {
+        crate::ecs_validate::assert_component_id(comp, "mark_changed");
+        crate::ecs_validate::assert_entity_alive(self, entity, "mark_changed");
+        unsafe { sys::ecs_modified_id(self.inner, entity, comp) };
+    }
+
+    /// Visit the direct `(ChildOf, _)` children of `entity` (relationship
+    /// index lookup, no query). Order is unspecified.
+    pub fn for_each_child(&self, entity: EntityId, mut f: impl FnMut(EntityId)) {
+        unsafe {
+            let mut it = sys::ecs_children(self.inner, entity);
+            while sys::ecs_children_next(&mut it) {
+                let ids = std::slice::from_raw_parts(it.entities, it.count as usize);
+                for &child in ids {
+                    f(child);
+                }
+            }
         }
     }
 }
@@ -1115,12 +1277,32 @@ pub struct QueryBatch {
     pub count: usize,
     pub columns: Vec<*const std::ffi::c_void>,
     pub sizes: Vec<usize>,
+    /// Any row's monitored component was written since this query last
+    /// iterated the table (or the table newly matched / gained rows). Always
+    /// `false` unless the query was prepared with
+    /// [`World::query_prepare_detect_changes`]; **per table** — one changed
+    /// row marks the whole batch changed.
+    pub changed: bool,
 }
 
 pub struct QueryBatches<'a> {
     it: Box<sys::ecs_iter_t>,
+    detect_changes: bool,
+    skip_marks: bool,
     done: bool,
     _marker: std::marker::PhantomData<&'a World>,
+}
+
+impl<'a> QueryBatches<'a> {
+    /// Treat this iteration as a pure read: flecs' `EcsIterSkip` is set for
+    /// every `next` call, so the tables' shared dirty state is not bumped
+    /// while walking (in this flecs build, a plain query iteration marks its
+    /// matched tables even for `In` terms, which would make change-detected
+    /// syncs re-visit them). Call before the first `next`. Writers must NOT
+    /// use this — their in-place writes rely on the automatic marking.
+    pub fn read_only(&mut self) {
+        self.skip_marks = true;
+    }
 }
 
 impl<'a> Iterator for QueryBatches<'a> {
@@ -1131,6 +1313,11 @@ impl<'a> Iterator for QueryBatches<'a> {
             return None;
         }
         unsafe {
+            // Re-asserted every call: ecs_query_next consults EcsIterSkip for
+            // the previous batch's change handling, then clears it.
+            if self.skip_marks {
+                self.it.flags |= sys::EcsIterSkip;
+            }
             if !sys::ecs_query_next(&mut *self.it) {
                 self.done = true;
                 return None;
@@ -1151,11 +1338,13 @@ impl<'a> Iterator for QueryBatches<'a> {
                 columns.push(col as *const std::ffi::c_void);
                 sizes.push(size);
             }
+            let changed = self.detect_changes && sys::ecs_iter_changed(&mut *self.it);
             Some(QueryBatch {
                 entities: self.it.entities,
                 count,
                 columns,
                 sizes,
+                changed,
             })
         }
     }
@@ -1428,8 +1617,8 @@ impl Drop for World {
     fn drop(&mut self) {
         unsafe {
             for q in &self.queries {
-                if !q.is_null() {
-                    sys::ecs_query_fini(*q);
+                if !q.query.is_null() {
+                    sys::ecs_query_fini(q.query);
                 }
             }
             for slot in self.stages.lock().unwrap().by_name.values() {
@@ -1438,9 +1627,14 @@ impl Drop for World {
                 }
             }
             sys::ecs_fini(self.inner);
-            // The observer is gone with the Flecs world; reclaim its handle.
+            // The observers are gone with the Flecs world; reclaim their handles.
+            // SAFETY: each handle came from `Arc::into_raw` of a count that
+            // this `World` still owns (see `World::new`).
             if !self.entity_revs_handle.is_null() {
-                drop(unsafe { Arc::from_raw(self.entity_revs_handle) });
+                drop(Arc::from_raw(self.entity_revs_handle));
+            }
+            if !self.transform_invalidations_handle.is_null() {
+                drop(Arc::from_raw(self.transform_invalidations_handle));
             }
         }
     }
@@ -1478,6 +1672,129 @@ mod stage_tests {
         user: *mut c_void,
     ) {
         unsafe { *(user as *mut u32) += 1 };
+    }
+
+    /// Entities of batches the detect-changes query reports as changed since
+    /// its last iteration (the exact signal [`sync_world_transforms`] uses).
+    fn changed_entities(world: &World, query: QueryId) -> Vec<EntityId> {
+        let mut out = Vec::new();
+        if let Some(batches) = world.query_batches(query) {
+            for batch in batches {
+                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if batch.changed {
+                    out.extend_from_slice(ents);
+                }
+            }
+        }
+        out
+    }
+
+    /// Detect-changes queries: per-table changed flags, cascade ordering,
+    /// `mark_changed` visibility, per-query independence, and settled frames
+    /// staying settled.
+    #[test]
+    fn detect_changes_reports_tables_and_cascade_orders_parents_first() {
+        #[derive(Clone, Copy)]
+        struct ProbeXf {
+            pos: [f32; 4],
+        }
+        let mut world = World::new();
+        let tid = world.component_init::<ProbeXf>();
+        let q_roots = world.query_prepare_detect_changes("ProbeXf, !(ChildOf, *)");
+        let q_parented = world.query_prepare_detect_changes(
+            "ProbeXf, (ChildOf, *), [none] ?ProbeXf(cascade ChildOf)",
+        );
+
+        let root = world.spawn();
+        world.set(root, tid, ProbeXf { pos: [0.0; 4] });
+        let mid = world.spawn_child(root);
+        world.set(mid, tid, ProbeXf { pos: [1.0; 4] });
+        let leaf = world.spawn_child(mid);
+        world.set(leaf, tid, ProbeXf { pos: [2.0; 4] });
+
+        // First frame: every table newly matched → changed. The parented
+        // query reports mid and leaf (cascade-ordered), the roots query root.
+        assert_eq!(
+            changed_entities(&world, q_parented),
+            vec![mid, leaf],
+            "cascade must order parents first"
+        );
+        assert_eq!(changed_entities(&world, q_roots), vec![root]);
+
+        // Second frame with no writes: nothing changed.
+        assert!(changed_entities(&world, q_parented).is_empty());
+        assert!(changed_entities(&world, q_roots).is_empty());
+
+        // `mark_changed` (no data write) marks the entity's table changed.
+        world.mark_changed(mid, tid);
+        assert_eq!(changed_entities(&world, q_parented), vec![mid]);
+
+        // A write only flags tables of the query it belongs to. Root's table
+        // is matched by the roots query only — and a parent VALUE change
+        // never flags child tables (the cascade term matches the parent's
+        // table, not the child's): the sync propagates that itself.
+        world.set(root, tid, ProbeXf { pos: [9.0; 4] });
+        assert_eq!(changed_entities(&world, q_roots), vec![root]);
+        assert!(
+            changed_entities(&world, q_parented).is_empty(),
+            "parent value change does not flag child tables"
+        );
+
+        // Cascade ordering under changes: parents (depth 1) before children
+        // (depth 2) when both moved.
+        world.set(mid, tid, ProbeXf { pos: [6.0; 4] });
+        world.set(leaf, tid, ProbeXf { pos: [6.0; 4] });
+        assert_eq!(
+            changed_entities(&world, q_parented),
+            vec![mid, leaf],
+            "cascade must order parents first"
+        );
+
+        // Moving a parent again does not mark the child's own table.
+        world.set(mid, tid, ProbeXf { pos: [7.0; 4] });
+        assert_eq!(changed_entities(&world, q_parented), vec![mid]);
+
+        // `for_each_child` visits direct children only.
+        let mut kids = Vec::new();
+        world.for_each_child(root, |c| kids.push(c));
+        assert_eq!(kids, vec![mid]);
+        kids.clear();
+        world.for_each_child(mid, |c| kids.push(c));
+        assert_eq!(kids, vec![leaf]);
+    }
+
+    /// The cascade term's structural rematch (a parent loses the component it
+    /// matches) does **not** set the child table's changed flag — flecs flags
+    /// only writes to `$this`-matched components. Parent-removal is therefore
+    /// the sync's responsibility (it propagates value changes itself); a
+    /// parent component being *removed* mid-session is out of its model and
+    /// documented in [`sync_world_transforms`].
+    #[test]
+    fn parent_structural_change_does_not_flag_child_tables() {
+        #[derive(Clone, Copy)]
+        struct ProbeXf {
+            pos: [f32; 4],
+        }
+        let mut world = World::new();
+        let tid = world.component_init::<ProbeXf>();
+        let q_parented = world.query_prepare_detect_changes(
+            "ProbeXf, (ChildOf, *), [none] ?ProbeXf(cascade ChildOf)",
+        );
+
+        let parent = world.spawn();
+        world.set(parent, tid, ProbeXf { pos: [0.0; 4] });
+        let child = world.spawn_child(parent);
+        world.set(child, tid, ProbeXf { pos: [1.0; 4] });
+
+        assert_eq!(changed_entities(&world, q_parented), vec![child]);
+
+        world.remove(parent, tid);
+        // The child still matches (its own component is intact) but its table
+        // is not flagged: the rematch touched only the departed parent's row.
+        assert!(
+            !changed_entities(&world, q_parented).contains(&child),
+            "structural parent change does not flag the child table"
+        );
     }
 
     #[test]
@@ -1613,5 +1930,64 @@ mod stage_tests {
 
         world.destroy(entity);
         assert_eq!(world.entity_rev(entity), 0, "destroy drops the entry");
+    }
+}
+
+#[cfg(test)]
+mod read_only_tests {
+    use super::*;
+
+    /// Plain query iteration bumps the tables' shared dirty state in this
+    /// flecs build (even for `In` terms) — a detect-changes query over the
+    /// same component then reports the table changed. `read_only` iteration
+    /// must not.
+    #[test]
+    fn read_only_iteration_leaves_change_state_alone() {
+        #[derive(Clone, Copy)]
+        struct ProbeXf {
+            pos: [f32; 4],
+        }
+        let mut world = World::new();
+        let tid = world.component_init::<ProbeXf>();
+        let q_detect = world.query_prepare_detect_changes("ProbeXf");
+        let q_plain = world.query_prepare("ProbeXf");
+
+        let ent = world.spawn();
+        world.set(ent, tid, ProbeXf { pos: [1.0; 4] });
+        // Settle the detect query.
+        if let Some(b) = world.query_batches(q_detect) {
+            for _ in b {}
+        }
+
+        // Plain (non-read-only) iteration dirties the table for the detect
+        // query — documented behaviour of the shared dirty state.
+        if let Some(mut b) = world.query_batches(q_plain) {
+            for _ in b {}
+        }
+        let mut flagged = false;
+        if let Some(b) = world.query_batches(q_detect) {
+            for batch in b {
+                if batch.changed {
+                    flagged = true;
+                }
+            }
+        }
+        assert!(flagged, "plain iteration marks the table");
+
+        // And a read-only iteration does not.
+        if let Some(mut b) = world.query_batches(q_plain) {
+            b.read_only();
+            for _ in b {}
+        }
+        let mut flagged = false;
+        if let Some(b) = world.query_batches(q_detect) {
+            for batch in b {
+                if batch.changed {
+                    flagged = true;
+                }
+            }
+        }
+        assert!(!flagged, "read_only iteration must not mark the table");
+        let _ = ent;
     }
 }

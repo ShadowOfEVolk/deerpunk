@@ -6,9 +6,7 @@ use std::path::Path;
 use deerpunk_engine_common::components::NetworkEntity;
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
-use deerpunk_engine_common::network::{
-    mark_replication_dirty, take_replication_dirty,
-};
+use deerpunk_engine_common::network::{mark_replication_dirty, take_replication_dirty};
 use deerpunk_engine_common::network::{
     PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate, StreamInRpc, StreamOutRpc,
     StreamUpdateBatchRpc,
@@ -194,12 +192,7 @@ impl ServerPrefabReplication {
     /// AOI-aware replication tick: destroys (broadcast), per-slot spawn
     /// gating, per-slot hot deltas. `radius <= 0` disables AOI (everything
     /// relevant everywhere, packets still split per slot).
-    pub fn tick_aoi(
-        &mut self,
-        world: &World,
-        slots: &[AoiSlot],
-        radius: f32,
-    ) -> ReplicationOutput {
+    pub fn tick_aoi(&mut self, world: &World, slots: &[AoiSlot], radius: f32) -> ReplicationOutput {
         let mut out = ReplicationOutput::default();
         // Prune state for disconnected slots.
         self.per_slot_spawned
@@ -264,7 +257,10 @@ impl ServerPrefabReplication {
         if prefab.is_empty() {
             return None;
         }
-        let prefab_id = self.prefab_ids.id_of(prefab).unwrap_or(PrefabNetId::INVALID);
+        let prefab_id = self
+            .prefab_ids
+            .id_of(prefab)
+            .unwrap_or(PrefabNetId::INVALID);
         if !prefab_id.is_valid() {
             log::warn!(
                 "[prefab_rep] unknown prefab id for '{prefab}' ent={entity:#x} — skip stream.in"
@@ -314,7 +310,10 @@ impl ServerPrefabReplication {
                 s.to_string()
             };
 
-            let prefab_id = self.prefab_ids.id_of(&prefab).unwrap_or(PrefabNetId::INVALID);
+            let prefab_id = self
+                .prefab_ids
+                .id_of(&prefab)
+                .unwrap_or(PrefabNetId::INVALID);
             if !prefab_id.is_valid() {
                 log::warn!(
                     "[prefab_rep] unknown prefab id for '{prefab}' ent={entity:#x} — skip stream.in"
@@ -420,12 +419,11 @@ impl ServerPrefabReplication {
                 }
                 continue;
             }
-            let pos = read_field(world, b.entity, PropertyId::TRANSFORM_POSITION).and_then(|v| {
-                match v {
+            let pos =
+                read_field(world, b.entity, PropertyId::TRANSFORM_POSITION).and_then(|v| match v {
                     FieldValue::Vec3(p) => Some(p),
                     _ => None,
-                }
-            });
+                });
             for slot in slots {
                 let relevant = aoi_relevant(slot.anchor, pos, radius);
                 let spawned = self
@@ -444,13 +442,7 @@ impl ServerPrefabReplication {
                     if let Some(set) = self.per_slot_spawned.get_mut(&slot.slot) {
                         set.remove(&b.net_id);
                     }
-                    out.push_slot(
-                        slot.slot,
-                        StreamOutRpc {
-                            net_id: b.net_id,
-                        }
-                        .to_packet(),
-                    );
+                    out.push_slot(slot.slot, StreamOutRpc { net_id: b.net_id }.to_packet());
                 }
             }
         }
@@ -524,7 +516,10 @@ impl ServerPrefabReplication {
             if for_slot.is_empty() {
                 continue;
             }
-            out.push_slot(slot.slot, StreamUpdateBatchRpc { updates: for_slot }.to_packet());
+            out.push_slot(
+                slot.slot,
+                StreamUpdateBatchRpc { updates: for_slot }.to_packet(),
+            );
         }
     }
 
@@ -770,12 +765,7 @@ mod dirty_delta_tests {
         assert!(out.broadcast.is_empty());
         assert_eq!(net_id(&out.per_slot, 1), 1, "near slot gets stream.in");
         assert_eq!(net_id(&out.per_slot, 2), 0, "far slot gets nothing");
-        let pkt = &out
-            .per_slot
-            .iter()
-            .find(|(s, _)| *s == 1)
-            .unwrap()
-            .1[0];
+        let pkt = &out.per_slot.iter().find(|(s, _)| *s == 1).unwrap().1[0];
         let stream_in = StreamInRpc::decode(&pkt[1..]).expect("decode stream.in");
         assert_eq!(stream_in.net_id, rep.net_id_of(e).unwrap());
 
@@ -838,6 +828,10 @@ mod dirty_delta_tests {
             anchor: None,
         };
         let out = rep.tick_aoi(&world, &[any], 64.0);
-        assert_eq!(net_id(&out.per_slot, 3), 1, "unfiltered slot gets stream.in");
+        assert_eq!(
+            net_id(&out.per_slot, 3),
+            1,
+            "unfiltered slot gets stream.in"
+        );
     }
 }

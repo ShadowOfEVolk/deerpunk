@@ -8,11 +8,11 @@ use deerpunk_engine_common::layout_meta::FieldFlags;
 use deerpunk_engine_common::network::field_apply::apply_field_ex;
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
 use deerpunk_engine_common::network::protocol::SVC;
-use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::network::{
     NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, PrefabNetRegistry, SpawnPrefabRpc, StreamInRpc,
     StreamOutRpc, StreamUpdateBatchRpc,
 };
+use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::scene::spawn_prefab_filtered_with_component_overrides_cached;
 use deerpunk_engine_common::scene::PrefabManager;
@@ -38,7 +38,10 @@ pub const INTERP_SUPPORTED_FIELDS: &[PropertyId] = &[
 
 /// `Some((field, value))` when a net field should be captured for snapshot
 /// interpolation: sampler-supported, `INTERPOLATE`-marked, lerp-able wire value.
-fn interp_capture(path: PropertyId, value: &FieldValue) -> Option<(PropertyId, crate::network::interp::InterpVal)> {
+fn interp_capture(
+    path: PropertyId,
+    value: &FieldValue,
+) -> Option<(PropertyId, crate::network::interp::InterpVal)> {
     if !INTERP_SUPPORTED_FIELDS.contains(&path) {
         return None;
     }
@@ -442,9 +445,7 @@ impl ClientPrefabReplication {
                 }
                 continue;
             }
-            if let Some((field, val)) =
-                interp_capture(*path, value).filter(|_| !is_view)
-            {
+            if let Some((field, val)) = interp_capture(*path, value).filter(|_| !is_view) {
                 let handle = crate::network::interp::ensure_handle(world, entity);
                 if handle != 0 {
                     if stream_in {

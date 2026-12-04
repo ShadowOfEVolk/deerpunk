@@ -50,7 +50,9 @@ impl InterpVal {
     /// Linear blend; `Quat` takes the shortest arc (`t` in `0..=1`).
     pub fn lerp(a: Self, b: Self, t: f32) -> Option<Self> {
         Some(match (a, b) {
-            (Self::V3(x), Self::V3(y)) => Self::V3(std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t)),
+            (Self::V3(x), Self::V3(y)) => {
+                Self::V3(std::array::from_fn(|i| x[i] + (y[i] - x[i]) * t))
+            }
             (Self::Q(x), Self::Q(y)) => Self::Q(slerp_q(x, y, t)),
             (Self::F32(x), Self::F32(y)) => Self::F32(x + (y - x) * t),
             _ => return None,
@@ -314,11 +316,21 @@ pub fn push(handle: u32, field: PropertyId, val: InterpVal) {
 /// prediction-owned transform. Fields outside the sampler-supported set
 /// (`crate::network::prefab_rep::INTERP_SUPPORTED_FIELDS`) are captured but
 /// not sampled yet.
+///
+/// Writes go through raw pointers (query field access), so each *different*
+/// sampled value is compared first and then marked changed through Flecs
+/// (`World::mark_changed`) — without the mark the transform sync, which walks
+/// only Flecs-flagged tables, would never see interpolated movement. Writing
+/// the same value again (hold-`curr` frames between snapshots) marks nothing.
 pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
     let sample_t = now() - delay();
-    let Some(batches) = world.query_batches(query) else {
+    let transform_id = world.component_init::<TransformComponent>();
+    let Some(mut batches) = world.query_batches(query) else {
         return;
     };
+    // Pure reader: don't bump the tables' shared dirty state (the sync sees
+    // only the explicit `mark_changed` for values that actually moved).
+    batches.read_only();
     for batch in batches {
         if batch.count == 0 || batch.columns.len() < 2 {
             continue;
@@ -328,9 +340,12 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
         // Writes go through the mutable term pointer, mirroring gamelib
         // system field access; no component is added/removed here.
         let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-        let nets = unsafe { std::slice::from_raw_parts(batch.columns[0] as *const NetworkEntity, batch.count) };
-        let transforms =
-            unsafe { std::slice::from_raw_parts_mut(batch.columns[1] as *mut TransformComponent, batch.count) };
+        let nets = unsafe {
+            std::slice::from_raw_parts(batch.columns[0] as *const NetworkEntity, batch.count)
+        };
+        let transforms = unsafe {
+            std::slice::from_raw_parts_mut(batch.columns[1] as *mut TransformComponent, batch.count)
+        };
         for (i, &entity) in ents.iter().enumerate() {
             let handle = nets[i].interp;
             if handle == 0 || Some(entity) == exclude {
@@ -349,7 +364,11 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
             for &(id, val) in slot.curr.vals.iter().take(slot.curr.count as usize) {
                 let field = PropertyId(id);
                 let sampled = if a <= 0.0 {
-                    slot.prev.vals.iter().find(|(p, _)| *p == id).map(|(_, v)| *v)
+                    slot.prev
+                        .vals
+                        .iter()
+                        .find(|(p, _)| *p == id)
+                        .map(|(_, v)| *v)
                 } else if a >= 1.0 {
                     Some(val)
                 } else {
@@ -362,12 +381,29 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
                 };
                 let Some(sampled) = sampled else { continue };
                 let tc = &mut transforms[i];
-                match (field, sampled) {
-                    (PropertyId::TRANSFORM_POSITION, InterpVal::V3(v)) => tc.position = v.into(),
-                    (PropertyId::TRANSFORM_ROTATION, InterpVal::Q(q)) => {
-                        tc.rotation = glam::Quat::from_array(q)
+                let wrote = match (field, sampled) {
+                    (PropertyId::TRANSFORM_POSITION, InterpVal::V3(v)) => {
+                        let v = glam::Vec3::from(v);
+                        if tc.position != v {
+                            tc.position = v;
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    _ => {}
+                    (PropertyId::TRANSFORM_ROTATION, InterpVal::Q(q)) => {
+                        let q = glam::Quat::from_array(q);
+                        if tc.rotation != q {
+                            tc.rotation = q;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if wrote {
+                    world.mark_changed(entity, transform_id);
                 }
             }
         }
@@ -397,7 +433,11 @@ mod tests {
         // First push seeds an empty arena slot: curr opens with the value.
         arena.push(h, PropertyId::TRANSFORM_POSITION, InterpVal::V3([1.0; 3]));
         // Collapse: immediately pushed field merges into curr.
-        arena.push(h, PropertyId::TRANSFORM_ROTATION, InterpVal::Q([0.0, 0.0, 0.0, 1.0]));
+        arena.push(
+            h,
+            PropertyId::TRANSFORM_ROTATION,
+            InterpVal::Q([0.0, 0.0, 0.0, 1.0]),
+        );
         // Enough time passes → new snapshot; fields not in the update keep
         // their previous values.
         let slot = arena.slot_mut(h).unwrap();
@@ -415,7 +455,10 @@ mod tests {
         assert_eq!(curr_pos.1, InterpVal::V3([2.0; 3]));
         // Carried-over field: rotation survives into the new snapshot.
         assert!(
-            slot.curr.vals.iter().any(|(id, _)| *id == PropertyId::TRANSFORM_ROTATION.0),
+            slot.curr
+                .vals
+                .iter()
+                .any(|(id, _)| *id == PropertyId::TRANSFORM_ROTATION.0),
             "fields not in the update keep their previous values"
         );
     }
@@ -461,4 +504,95 @@ mod tests {
         assert_eq!(slot.curr.count, 1);
         assert_eq!(slot.curr.vals[0].1, InterpVal::V3([5.0; 3]));
     }
+
+    /// `sample_world` writes through raw pointers, so it must flag the
+    /// component through Flecs when (and only when) the sampled pose differs
+    /// — otherwise the change-detected transform sync never sees the move.
+    #[test]
+    fn sample_marks_changed_only_on_real_changes() {
+        let mut world = World::new();
+        let tid = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        // sample_world reads `NetworkEntity, TransformComponent` columns, the
+        // production query shape; the detect-changes query is only the
+        // assertion lens here.
+        let sample_q = world.query_prepare_ids(&[ne_id, tid]);
+        let q = world.query_prepare_detect_changes("TransformComponent");
+
+        let ent = world.spawn();
+        world.set(
+            ent,
+            tid,
+            TransformComponent {
+                position: glam::Vec3::new(1.0, 2.0, 3.0),
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            },
+        );
+        world.set(ent, ne_id, NetworkEntity::default());
+        // Fresh global arena first: `clear_all` would drop the handle below.
+        clear_all();
+        let handle = ensure_handle(&world, ent);
+        assert_ne!(handle, 0, "NetworkEntity + arena give a handle");
+        // Consume the setup flags (initial set + the table move that adding
+        // NetworkEntity causes).
+        let _ = changed_entities(&world, q);
+
+        // Hold-frames: sampling the same pose must not flag anything.
+        set_delay(0.0);
+        let _ = changed_entities(&world, q);
+        seed(
+            handle,
+            PropertyId::TRANSFORM_POSITION,
+            InterpVal::V3([1.0, 2.0, 3.0]),
+        );
+        sample_world(&world, sample_q, None);
+        assert!(
+            changed_entities(&world, q).is_empty(),
+            "identical sample writes nothing"
+        );
+
+        // A moved snapshot flags the entity's table exactly once.
+        push(
+            handle,
+            PropertyId::TRANSFORM_POSITION,
+            InterpVal::V3([4.0, 2.0, 3.0]),
+        );
+        sample_world(&world, sample_q, None);
+        assert_eq!(changed_entities(&world, q), vec![ent]);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert_eq!(t.position, glam::Vec3::new(4.0, 2.0, 3.0));
+
+        // Re-sampling the settled pose flags nothing.
+        sample_world(&world, sample_q, None);
+        assert!(changed_entities(&world, q).is_empty());
+    }
+
+    /// Entities of batches the detect-changes query reports as changed.
+    fn changed_entities(world: &World, query: QueryId) -> Vec<EntityId> {
+        let mut out = Vec::new();
+        if let Some(batches) = world.query_batches(query) {
+            for batch in batches {
+                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if batch.changed {
+                    out.extend_from_slice(ents);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Entities of batches the detect-changes query reports as changed.
+fn changed_entities(world: &World, query: QueryId) -> Vec<EntityId> {
+    let mut out = Vec::new();
+    if let Some(batches) = world.query_batches(query) {
+        for batch in batches {
+            let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+            if batch.changed {
+                out.extend_from_slice(ents);
+            }
+        }
+    }
+    out
 }

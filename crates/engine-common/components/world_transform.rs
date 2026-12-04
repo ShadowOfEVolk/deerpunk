@@ -4,7 +4,7 @@ use super::TransformComponent;
 
 /// **World-space** pose after parent chain (written by [`crate::transform_hierarchy::sync_world_transforms`], read by render/audio/etc.).
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Default)]
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
 pub struct WorldTransformComponent {
     pub position: Vec3,
     pub rotation: Quat,
