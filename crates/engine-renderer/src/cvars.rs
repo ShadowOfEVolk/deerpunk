@@ -99,6 +99,12 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_show_light_sources",
+    "0",
+    "Screen-facing billboard at every scene point light (0=off, 1=on): bright fill in the light's color (warm yellow when the color is empty) with a dark ring, drawn after tone mapping without depth test so sources behind walls are visible.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_transparent_sort",
     "cpu",
     "Transparent stream sort: cpu = CPU depth sort of the scene mirror, gpu = compute bitonic sort (back-to-front per group either way).",

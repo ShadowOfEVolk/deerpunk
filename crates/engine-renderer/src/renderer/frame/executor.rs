@@ -163,6 +163,10 @@ fn run_forward_pass(
             render_scope!("render/tonemap_ui");
             r.pass_tonemap(ctx, encoder);
         }
+        ForwardPass::LightMarkers => {
+            render_scope!("render/light_markers");
+            r.pass_light_markers(ctx, encoder);
+        }
         ForwardPass::PostFx => {
             render_scope!("render/post_fx");
             r.pass_postfx(ctx, encoder);
@@ -219,6 +223,7 @@ pub fn format_graph_speeds_lines(
     const POST: [ForwardPass; 3] = [
         ForwardPass::Hud,
         ForwardPass::TonemapUi,
+        ForwardPass::LightMarkers,
         ForwardPass::PostFx,
     ];
 
@@ -356,6 +361,7 @@ mod speeds_tests {
             "debug",
             "hud",
             "tonemap_ui",
+            "light_markers",
             "post_fx",
         ]
         .iter()

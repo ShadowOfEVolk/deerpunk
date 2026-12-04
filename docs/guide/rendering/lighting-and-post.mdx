@@ -17,6 +17,9 @@ Lights are client ECS components, extracted per frame with prepared queries:
   `RenderScene.point_lights`; at mesh-pass prepare they pack into a `LightsUniform` —
   up to `MAX_POINT_LIGHTS = 32` per frame — bound as mesh bind group 2. Range clamps
   to at least `1.0` so a zero-range light still contributes nothing gracefully.
+  `r_show_light_sources 1` draws one billboard per extracted light at its world
+  position (after tone mapping, no depth test), so wrong world poses are visible
+  directly against the scene.
 - **Sun and ambient.** The sun direction, ambient and zenith colors are renderer scene
   state set from the extracted sky, not per-entity data. `r_fullbright 1` skips mesh
   lighting entirely; the flag is even carried inside every slot's `material_data.z`,

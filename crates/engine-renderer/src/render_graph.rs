@@ -46,7 +46,14 @@ pub enum ForwardPass {
     Particles,
     Debug,
     Hud,
+    /// render target in the post phase, before tonemap composites mip 0.
+    Bloom,
     TonemapUi,
+    /// Light source markers (`r_show_light_sources 1`): one screen-facing
+    /// billboard per scene point light onto the tonemapped output, with no
+    /// depth test so sources behind walls stay visible. Once per render
+    /// target in the post phase, before the HUD; skipped with the cvar off.
+    LightMarkers,
     /// LDR post chain (`gamedir/shaders/post_fx/chain.toml`), after tonemap,
     /// before the UI composite so menus stay crisp.
     PostFx,
@@ -70,6 +77,7 @@ impl ForwardPass {
             ForwardPass::Debug => "debug",
             ForwardPass::Hud => "hud",
             ForwardPass::TonemapUi => "tonemap_ui",
+            ForwardPass::LightMarkers => "light_markers",
             ForwardPass::PostFx => "post_fx",
         }
     }
@@ -93,5 +101,6 @@ impl ForwardPass {
     ForwardPass::Debug,
     ForwardPass::Hud,
     ForwardPass::TonemapUi,
+    ForwardPass::LightMarkers,
     ForwardPass::PostFx,
 ];

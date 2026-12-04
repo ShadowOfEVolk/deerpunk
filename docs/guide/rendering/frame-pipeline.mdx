@@ -88,14 +88,31 @@ material SSBO, build the frame's draw plan); `sky` and `clear_hdr` fill the HDR 
 and `sprites_3d` draws billboard, map and font quads (instances sorted by their texture
 selection, one draw per contiguous texture run); `transparent_sort` assigns
 back-to-front command positions and `cull_compute` fills the camera's indirect command
-arena, frustum-only; `depth_prepass`, `hiz_build` and `cull_occlusion` produce and apply
-the same-frame occlusion verdict (primary camera only); then the draws — `mesh` issues
+arena, frustum-only; `sun_shadow` renders the cascaded sun shadow map (primary camera
+only, `r_shadows 1` — one caster cull + depth-only pass per cascade whose sun frame or
+casters changed, staggered refreshes and cached layers for the rest, then the receiver
+uniform the lit mesh shaders sample); `geometry_prepass`, `hiz_build` and `cull_occlusion` produce and apply
+the same-frame occlusion verdict (primary camera only). The prepass is a *geometry*
+pass for the primary camera under `r_gbuffer 1`: beside the depth it renders two
+G-buffer colour targets — world-space normals with the normal map applied (+ roughness
+in the alpha) and linear albedo (+ metallic in the alpha), both cleared to zero —
+written by the gamedir shaders that opt in with a `DEERPUNK_GBUFFER` variant
+([authoring](../materials/shader-authoring.mdx)); every other camera, and `r_gbuffer 0`,
+keeps the pass depth-only. `ambient_occlusion` (primary
+camera only, `r_ao 1`) turns the prepass depth into a linear-distance mip chain, sweeps
+a visibility bitmask per pixel (Bevy's VBAO — with the G-buffer's true normals where
+the frame wrote them, depth-reconstructed ones everywhere else) and
+denoises it into the texture lit shaders read through
+`internal://shaders/inc/ao.wgsl`; then the draws — `mesh` issues
 one `multi_draw_indexed_indirect` per batch group, `particles` draws GPU billboards (their instance data uploads as dirty
 spans of the particle arena, so only the changed part of the pool is written),
-`debug` draws line primitives. The post phase runs once per render target: `hud` draws
-2D HUD instances in HDR, `tonemap_ui` applies exposure, god rays and FXAA, and
+`debug` draws line primitives. The post phase runs once per render target: `bloom` builds the progressive bloom mip chain from the HDR target (13-tap prefilter with soft-knee threshold and firefly clamp, 13-tap downsamples, additively blended 9-tap tent upsamples; skipped under `r_bloom 0`) and, while `r_exposure` is automatic, encodes the two-step log-luminance probe (256² then 64²) whose readback steers eye adaptation a frame later; `hud` draws
+2D HUD instances in HDR, `tonemap_ui` applies exposure, composites bloom mip 0 (`r_bloom_intensity`), god rays and FXAA, and
 `post_fx` runs the gamedir LDR chain, records the screenshot capture, then composites
-RmlUi on top. After the graph, the same encoder records the gamelib UI, the host UI
+RmlUi on top. Between tonemap and HUD, `light_markers` (`r_show_light_sources 1`)
+draws one screen-facing billboard per scene point light onto the tonemapped output —
+no depth test, so sources behind walls stay visible; with the cvar off the pass
+skips before any GPU work. After the graph, the same encoder records the gamelib UI, the host UI
 (console), the luminance readback, the deferred screenshot copy and the swapchain
 present.
 
@@ -108,7 +125,9 @@ Details worth knowing:
   packed at extract time is drawn by the primary camera only.
 - **Targets live outside the graph.** HDR color and the surface come from `FrameCtx`;
   depth comes from a ring of two textures per depth target, so the HiZ build samples
-  the slot the prepass just wrote while the next frame's prepass writes the other.
+  the slot the prepass just wrote while the next frame's prepass writes the other. The
+  G-buffer colour targets ring the same way (`r_gbuffer 1`, primary camera only) — the
+  AO pass and the `r_gbuffer_debug` view read the slot the geometry prepass just wrote.
 
 All of these rings are one mechanism: the frame ring
 (`renderer/frame_ring.rs`) keeps `FRAME_RING_SLOTS` instances of every per-frame GPU
@@ -116,6 +135,39 @@ resource — frame uniforms, depth, the HiZ pyramid, the cull command arenas —
 `Renderer::frame_ring()`. The pipelined submit is what makes the duplicates necessary:
 the next frame always writes a different slot, so it never overwrites what the previous
 frame still reads.
+
+## Clustered point lights
+
+The legacy `LightsUniform` (group 2, binding 0) carries the sun, the sky ambient and
+the **nearest 32** of the frame's point lights — the cap ohmyblock's shaders still read.
+Scenes with more lamps than that (the Bistro exterior authors 102) light only through
+the **clustered** path: `prepare_mesh_frame` (`renderer/features/mesh.rs`) runs a pure
+CPU assignment (`renderer/features/clustered_lights.rs`, no compute pass, unit-tested)
+that buckets every frame light into a screen-space cluster grid, and mesh shaders that
+include `internal://shaders/inc/clustered_lights.wgsl` iterate the lights of their own
+pixel's cluster instead of the fixed array.
+
+The grid is 32×32-scene-pixel tiles over the scene render target times 24 depth slices
+exponential between the camera's near and far planes (recovered from the mesh clip
+matrix; `CameraComponent` defaults as the fallback). Cluster index =
+`(tile_x + tile_y * tiles_x) * 24 + slice` — the same formula the WGSL `cluster_of`
+evaluates; the Rust tests mirror the shader math so the two cannot drift apart. For
+every light the assignment bounds, per depth slice, the sphere's cross-section within
+that slice's depth window (the slab box `[vx ± ρ, vy ± ρ] × [w0, w1]` projected through
+the clip matrix) and writes the light index into every tile of the slices whose slab
+touches the viewport — once per light and cluster, blocks contiguous via prefix sums.
+
+The four buffers ride in the same group 2 bind group as the lights uniform and the
+shadow/AO bindings (all `FRAGMENT`): read-only storages `cluster_lights`
+(`MAX_CLUSTER_LIGHTS` = 1024 × 32 B), `cluster_indices` (`MAX_CLUSTER_INDICES` = 524288
+× u32, sized to twice the measured Bistro-exterior street need) and `cluster_ranges` (8 B per cluster, sized to the scene target, recreated on a
+scene-size change), plus the small `ClusterGrid` uniform (tiles, slice scale, light
+count, enabled flag). Overflow stops appending for the frame and warns once per second
+with the uncapped pair total and the heaviest lights (position, range, tile extent,
+slice span) — the frame shades a prefix of its lights, never out of bounds. The
+`r_speeds 3` line
+gains `lights <frame lights>/<cluster indices>` and the CPU milliseconds of the
+assignment (`cluster`).
 
 ## HDR in, LDR out
 

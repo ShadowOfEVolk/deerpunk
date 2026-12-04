@@ -22,6 +22,7 @@ use crate::renderer::{
     build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
 };
 use crate::shader_registry::ShaderRegistry;
+use crate::snapshot::PointLightDraw;
 
 /// What the pass binds per family beyond the pass-constant groups (group 2
 /// lights; group 1 texture set for every non-terrain family).
@@ -173,6 +174,37 @@ impl StaticDrawStats<'_> {
         bin.0 += draws;
         bin.1 += tris;
     }
+}
+
+fn distance_squared(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Upload order for the frame's point lights into [`LightsUniform`]: the
+/// forward shader has a fixed [`MAX_POINT_LIGHTS`] budget while extract order
+/// is entity order (glTF node order for scene lights), so over budget the
+/// nearest lights must win — sorted by squared camera distance, stable, with
+/// larger range first on ties (a wider light covers more of the frame). Under
+/// budget every light fits and extract order is kept. Appends the capped
+/// index list to `out` (cleared first; callers reuse the vec across frames).
+pub(crate) fn nearest_light_order(
+    point_lights: &[PointLightDraw],
+    camera_pos: [f32; 3],
+    out: &mut Vec<u32>,
+) {
+    out.clear();
+    out.extend(0..point_lights.len() as u32);
+    if point_lights.len() <= MAX_POINT_LIGHTS {
+        return;
+    }
+    out.sort_by(|&a, &b| {
+        let (first, second) = (&point_lights[a as usize], &point_lights[b as usize]);
+        distance_squared(first.position, camera_pos)
+            .total_cmp(&distance_squared(second.position, camera_pos))
+            .then_with(|| second.range.total_cmp(&first.range))
+    });
+    out.truncate(MAX_POINT_LIGHTS);
 }
 
 impl Renderer {
@@ -460,7 +492,8 @@ impl Renderer {
         ];
         lights.sun_dir = self.scene_sun_dir;
         lights.ambient = self.scene_ambient;
-        for (i, pl) in ctx.snapshot.point_lights.iter().take(n).enumerate() {
+        for (i, &light_idx) in self.light_order_scratch.iter().enumerate() {
+            let pl = &ctx.snapshot.point_lights[light_idx as usize];
             lights.lights[i] = GpuPointLight {
                 position: pl.position,
                 range: pl.range.max(1.0),
@@ -471,6 +504,7 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.lights_bufs[ring], 0, bytemuck::bytes_of(&lights));
+        self.prepare_cluster_lights(ctx);
     }
 
     /// One stream of the scene (opaque or transparent): one render pass, one

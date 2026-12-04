@@ -1170,7 +1170,9 @@ impl Host {
                 p.mesh_index_count,
                 p.sprite_instances,
                 p.hud_instances,
-                p.point_lights
+                p.point_lights,
+                p.cluster_indices,
+                p.cluster_ms
             ));
             let zero_cmds = p.scene_candidates.saturating_sub(p.scene_visible);
             lines.push(format!(

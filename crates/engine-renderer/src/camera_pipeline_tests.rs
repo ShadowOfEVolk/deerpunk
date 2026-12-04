@@ -142,3 +142,48 @@ fn overlay_camera_has_own_depth_and_loads_color() {
     assert_eq!(snaps[1].depth.load, DepthLoad::Clear(1.0));
     assert_eq!(snaps[1].pass_mask, cam_features::DEFAULT_OVERLAY);
 }
+
+fn test_light(position: [f32; 3], range: f32) -> PointLightDraw {
+    PointLightDraw {
+        position,
+        color: [1.0; 3],
+        intensity: 1.0,
+        range,
+    }
+}
+
+/// More point lights than the forward budget, in arbitrary extract order:
+/// the nearest [`MAX_POINT_LIGHTS`] upload, ascending by distance.
+#[test]
+fn point_light_order_keeps_the_nearest_within_the_budget() {
+    // Light i sits at distance 10·(i+1); extract order is a fixed reversal so
+    // the selection cannot pass by luck.
+    let mut lights: Vec<PointLightDraw> = (0..40)
+        .map(|i| test_light([10.0 * (i as f32 + 1.0), 0.0, 0.0], 10.0))
+        .collect();
+    lights.reverse();
+
+    let mut order = Vec::new();
+    nearest_light_order(&lights, [0.0; 3], &mut order);
+    assert_eq!(order.len(), MAX_POINT_LIGHTS);
+    // After the reversal the 32 nearest lights (distance 10..320) live at
+    // positions 39..8; upload order is nearest first.
+    let expected: Vec<u32> = (8..40).rev().collect();
+    assert_eq!(order, expected);
+}
+
+/// Equal distances break ties by range (larger first).
+#[test]
+fn point_light_order_breaks_distance_ties_by_range() {
+    // One over-budget frame: two co-located near lights plus far filler.
+    let mut lights: Vec<PointLightDraw> = (0..35)
+        .map(|i| test_light([100.0 + 10.0 * i as f32, 0.0, 0.0], 5.0))
+        .collect();
+    lights[0] = test_light([1.0, 0.0, 0.0], 2.0);
+    lights[7] = test_light([1.0, 0.0, 0.0], 8.0);
+
+    let mut order = Vec::new();
+    nearest_light_order(&lights, [0.0; 3], &mut order);
+    assert_eq!(order[0], 7);
+    assert_eq!(order[1], 0);
+}

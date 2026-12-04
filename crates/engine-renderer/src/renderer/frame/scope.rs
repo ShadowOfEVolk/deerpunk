@@ -88,7 +88,13 @@ mod tests {
     #[test]
     fn post_runs_ui_pipeline() {
         assert!(node_enabled(ForwardPass::TonemapUi, Phase::Post));
+        assert!(node_enabled(ForwardPass::LightMarkers, Phase::Post));
         assert!(node_enabled(ForwardPass::Hud, Phase::Post));
         assert!(!node_enabled(ForwardPass::Mesh, Phase::Post));
+        // Markers are a post-phase overlay: no camera phase runs them.
+        let world = Phase::Camera {
+            pass_mask: cam_pass::DEFAULT_WORLD,
+        };
+        assert!(!node_enabled(ForwardPass::LightMarkers, world));
     }
 }

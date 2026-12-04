@@ -1,4 +1,55 @@
-use crate::snapshot::RenderSnapshot;
+use crate::snapshot::{PointLightDraw, RenderSnapshot};
+
+/// One screen-facing light source marker instance (CPU build step, GPU
+/// instance stride): world-space center + premultiplied-ready fill color.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LightMarkerGpu {
+    pub position: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Warm-yellow fallback fill for lights whose color carries no usable value.
+const LIGHT_MARKER_FALLBACK: [f32; 3] = [1.0, 0.82, 0.35];
+
+/// Fill color for a light marker: the light color hue-preserving normalized
+/// (brightest channel to 1.0) so HDR-scale intensities still read as their
+/// hue instead of clamping to white; warm yellow when the color is black or
+/// non-finite.
+fn light_marker_fill_color(color: [f32; 3]) -> [f32; 4] {
+    // `f32::max` swallows NaN operands and NaN fails every comparison, so
+    // finiteness is checked per channel before any arithmetic.
+    let max_component = if color.iter().all(|c| c.is_finite()) {
+        Some(color[0].max(color[1]).max(color[2]))
+    } else {
+        None
+    };
+    let Some(max_component) = max_component.filter(|&m| m > 0.0) else {
+        return [
+            LIGHT_MARKER_FALLBACK[0],
+            LIGHT_MARKER_FALLBACK[1],
+            LIGHT_MARKER_FALLBACK[2],
+            1.0,
+        ];
+    };
+    [
+        (color[0] / max_component).clamp(0.0, 1.0),
+        (color[1] / max_component).clamp(0.0, 1.0),
+        (color[2] / max_component).clamp(0.0, 1.0),
+        1.0,
+    ]
+}
+
+/// Build one marker per scene point light into `out` (cleared first), in the
+/// snapshot's light order so marker positions stay stable frame to frame.
+/// Reuses `out`'s allocation across frames; no per-frame allocation once warm.
+pub fn light_marker_instances_into(point_lights: &[PointLightDraw], out: &mut Vec<LightMarkerGpu>) {
+    out.clear();
+    out.extend(point_lights.iter().map(|light| LightMarkerGpu {
+        position: light.position,
+        color: light_marker_fill_color(light.color),
+    }));
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct DebugColor {
@@ -303,4 +354,70 @@ pub fn collect_vertices(
         }
     }
     verts
+}
+
+#[cfg(test)]
+mod light_marker_tests {
+    use super::*;
+
+    fn light(position: [f32; 3], color: [f32; 3]) -> PointLightDraw {
+        PointLightDraw {
+            position,
+            color,
+            intensity: 1.0,
+            range: 10.0,
+        }
+    }
+
+    #[test]
+    fn one_marker_per_light_in_snapshot_order() {
+        let lights = [
+            light([10.0, 0.0, 2.5], [1.0, 0.5, 0.25]),
+            light([-3.0, 7.0, 1.0], [0.2, 0.4, 0.9]),
+            light([0.0, 0.0, 5.0], [0.0, 1.0, 0.0]),
+        ];
+        let mut out = Vec::new();
+        light_marker_instances_into(&lights, &mut out);
+        assert_eq!(out.len(), 3);
+        // Order follows the snapshot, not position or color sorting.
+        for (marker, li) in out.iter().zip(lights.iter()) {
+            assert_eq!(marker.position, li.position);
+        }
+        // Rebuilding into the same buffer (the per-frame reuse path) is stable.
+        let first = out.clone();
+        light_marker_instances_into(&lights, &mut out);
+        assert_eq!(out, first);
+    }
+
+    #[test]
+    fn empty_scene_builds_empty_list() {
+        let mut out = vec![LightMarkerGpu {
+            position: [1.0; 3],
+            color: [1.0; 4],
+        }];
+        light_marker_instances_into(&[], &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn fill_color_hue_preserved_with_fallback_for_unusable() {
+        // Brightest channel normalized to 1.0 keeps the hue across intensities.
+        assert_eq!(
+            light_marker_fill_color([4.0, 2.0, 1.0]),
+            [1.0, 0.5, 0.25, 1.0]
+        );
+        assert_eq!(
+            light_marker_fill_color([0.0, 0.25, 0.5]),
+            [0.0, 0.5, 1.0, 1.0]
+        );
+        // Black and non-finite fall back to the warm yellow.
+        let warm = [
+            LIGHT_MARKER_FALLBACK[0],
+            LIGHT_MARKER_FALLBACK[1],
+            LIGHT_MARKER_FALLBACK[2],
+            1.0,
+        ];
+        assert_eq!(light_marker_fill_color([0.0, 0.0, 0.0]), warm);
+        assert_eq!(light_marker_fill_color([f32::NAN, 1.0, 0.0]), warm);
+    }
 }

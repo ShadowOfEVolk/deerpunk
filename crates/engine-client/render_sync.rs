@@ -41,6 +41,7 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_shadow_softness(cvar.get_f32_or("r_shadow_softness", 0.53));
     r.set_shadow_schedule(cvar.get_f32_or("r_shadow_schedule", 1.0) >= 0.5);
     r.set_shadow_debug(cvar.get_f32_or("r_shadow_debug", 0.0).round().max(0.0) as u32);
+    r.set_show_light_sources(cvar.get_bool_or("r_show_light_sources", false));
     r.set_transparent_sort_mode(
         cvar.get_string("r_transparent_sort")
             .as_deref()

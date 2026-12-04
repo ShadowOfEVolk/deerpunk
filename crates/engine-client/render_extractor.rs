@@ -46,7 +46,7 @@ impl RenderExtractor {
         let q_world_sync_parented = world.query_prepare("TransformComponent, (ChildOf, *)");
         Self {
             q_cameras: world.query_prepare("TransformComponent, CameraComponent"),
-            q_lights: world.query_prepare("TransformComponent, PointLight"),
+            q_lights: world.query_prepare("WorldTransformComponent, PointLight"),
             world_transform_id,
             q_world_sync_roots,
             q_world_sync_parented,
@@ -164,9 +164,12 @@ impl RenderExtractor {
         let _z_lights = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.lights");
         if let Some(batches) = world.query_batches(self.q_lights) {
             for batch in batches {
+                // World poses: glTF-scene lights are parented under their
+                // scene's nodes, so the local `TransformComponent` position is
+                // file units (pre root scale) and useless for shading.
                 let transforms = unsafe {
                     std::slice::from_raw_parts(
-                        batch.columns[0] as *const TransformComponent,
+                        batch.columns[0] as *const WorldTransformComponent,
                         batch.count,
                     )
                 };

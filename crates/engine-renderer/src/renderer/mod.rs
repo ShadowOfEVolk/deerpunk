@@ -377,6 +377,28 @@ pub(crate) struct LightsUniform {
 const _: () = assert!(std::mem::size_of::<LightsUniform>() == 64 + 32 * MAX_POINT_LIGHTS);
 const _: () = assert!(std::mem::size_of::<GpuPointLight>() == 32);
 
+/// GPU mirror of WGSL `ClusterGridUniform`
+/// (`internal://shaders/inc/clustered_lights.wgsl`): the cluster grid the
+/// CPU assignment filled (see [`features::clustered_lights`]). `enabled` is
+/// 0 when the frame has no lights — shaders then read zero light counts
+/// without touching the (stale) storage buffers.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct ClusterGridUniform {
+    tiles_x: u32,
+    tiles_y: u32,
+    slices: u32,
+    light_count: u32,
+    near: f32,
+    /// `slices / log2(far / near)` — scales `log2(depth/near)` into slice
+    /// units (the WGSL `cluster_of` multiplies by it).
+    slice_scale: f32,
+    enabled: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ClusterGridUniform>() == 32);
+
 #[derive(Clone, Copy)]
 pub(crate) struct SpriteSlot {
     uv: [f32; 4],
@@ -647,6 +669,31 @@ pub struct Renderer {
     /// Receiver uniform per ring slot (all cascades), group 2 / binding 3.
     shadow_uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
 
+    /// Clustered forward lights (group 2, bindings 5–8,
+    /// `internal://shaders/inc/clustered_lights.wgsl`), per ring slot: the
+    /// frame's light storage, the global index list, the per-cluster ranges
+    /// and the small grid uniform. Ranges/grid are recreated with the scene
+    /// size (`ensure_cluster_buffers`, `cluster_buffers_version` tells the
+    /// bind-group rebuild).
+    cluster_lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    cluster_indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    cluster_ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    cluster_grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    /// Scene size the current ranges/grid buffers are sized for
+    /// (`None` = the 1-tile placeholders from `new`).
+    cluster_buffers_size: Option<(u32, u32)>,
+    /// Bumped whenever `cluster_ranges_bufs` / `cluster_grid_bufs` move; the
+    /// lights bind groups cache it next to the shadow/AO versions.
+    cluster_buffers_version: u64,
+    /// CPU assignment scratch — cleared and refilled every frame, no
+    /// steady-state allocation (`features/clustered_lights.rs`).
+    cluster_assign: features::clustered_lights::ClusterAssignment,
+    /// Light storage upload scratch (the capped light prefix, `write_buffer`
+    /// takes a byte slice of it).
+    cluster_light_scratch: Vec<crate::renderer::GpuPointLight>,
+    /// Last `truncated` warning time: one per second, not one per frame.
+    cluster_last_warn: Option<std::time::Instant>,
+
     sky: features::sky::Sky,
 
     debug_globals_buf: wgpu::Buffer,
@@ -657,6 +704,18 @@ pub struct Renderer {
     debug_pipeline: Option<wgpu::RenderPipeline>,
     debug_pipeline_occluded: Option<wgpu::RenderPipeline>,
     debug_vertex_buf: wgpu::Buffer,
+
+    // Light source markers (`r_show_light_sources`): post-phase billboards
+    // over the tonemapped output, one per scene point light.
+    show_light_sources: bool,
+    light_marker_instances: Vec<crate::debug_draw::LightMarkerGpu>,
+    light_marker_vbuf: wgpu::Buffer,
+    light_marker_vbuf_capacity: usize,
+    light_marker_globals_buf: wgpu::Buffer,
+    light_marker_globals_bg: wgpu::BindGroup,
+    light_marker_pipeline_layout: wgpu::PipelineLayout,
+    light_marker_pipeline: Option<wgpu::RenderPipeline>,
+    light_marker_pipeline_format: Option<wgpu::TextureFormat>,
 
     globals_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
@@ -824,6 +883,9 @@ pub struct Renderer {
         deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         ShaderId,
     )>,
+    /// Reused scratch: point-light upload order, nearest camera first
+    /// (`prepare_mesh_frame`, see [`nearest_light_order`]).
+    light_order_scratch: Vec<u32>,
     defer_surface_submit: bool,
     pending_surface_present: Option<PendingSurfacePresent>,
     /// Swapchain texture of the frame being composed (source for one-shot captures).
@@ -1110,6 +1172,22 @@ impl Renderer {
                         binding: 3,
                         resource: uniform_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cluster_lights_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cluster_indices_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cluster_ranges_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cluster_grid_bufs[i].as_entire_binding(),
+                    },
                 ],
             });
             lights_bufs.push(lights_buf);
@@ -1135,6 +1213,22 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: shadow_uniform_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: cluster_lights_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: cluster_indices_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: cluster_ranges_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: cluster_grid_bufs[i].as_entire_binding(),
                     },
                 ],
             })
@@ -1296,6 +1390,53 @@ impl Renderer {
         let debug_vb = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("debug vertices"),
             size: 4 * 1024 * 1024, // 4MB — enough for circles on many wheels
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let light_marker_globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("light marker globals layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let light_marker_globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light marker globals"),
+            size: std::mem::size_of::<features::light_markers::LightMarkerGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let light_marker_globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light marker globals bg"),
+            layout: &light_marker_globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &light_marker_globals_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+        let light_marker_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light marker pipeline layout"),
+                bind_group_layouts: &[Some(&light_marker_globals_layout)],
+                immediate_size: 0,
+            });
+        let light_marker_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light marker instances"),
+            size: (features::light_markers::LIGHT_MARKER_INSTANCES_INIT
+                * std::mem::size_of::<crate::debug_draw::LightMarkerGpu>())
+                as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1594,6 +1735,15 @@ impl Renderer {
             lights_bufs,
             lights_bgs,
             lights_caster_bgs,
+            cluster_lights_bufs,
+            cluster_indices_bufs,
+            cluster_ranges_bufs,
+            cluster_grid_bufs,
+            cluster_buffers_size: None,
+            cluster_buffers_version: 0,
+            cluster_assign: features::clustered_lights::ClusterAssignment::default(),
+            cluster_light_scratch: Vec::new(),
+            cluster_last_warn: None,
             lights_bg_layout,
             shadows: false,
             shadow_size: 2048,
@@ -1621,6 +1771,16 @@ impl Renderer {
             debug_pipeline: None,
             debug_pipeline_occluded: None,
             debug_vertex_buf: debug_vb,
+
+            show_light_sources: false,
+            light_marker_instances: Vec::new(),
+            light_marker_vbuf,
+            light_marker_vbuf_capacity: features::light_markers::LIGHT_MARKER_INSTANCES_INIT,
+            light_marker_globals_buf,
+            light_marker_globals_bg,
+            light_marker_pipeline_layout,
+            light_marker_pipeline: None,
+            light_marker_pipeline_format: None,
 
             globals_buf,
             instance_buf,
@@ -1711,6 +1871,7 @@ impl Renderer {
             visible_seen_epoch: 0,
             visible_ids_scratch: Vec::new(),
             upload_list_scratch: Vec::new(),
+            light_order_scratch: Vec::new(),
             defer_surface_submit: false,
             pending_surface_present: None,
             frame_surface_texture: None,

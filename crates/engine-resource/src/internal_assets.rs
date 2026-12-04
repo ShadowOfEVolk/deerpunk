@@ -21,6 +21,10 @@ const FILES: &[(&str, &str)] = &[
         "shaders/inc/shadow.wgsl",
         include_str!("../assets/internal/shaders/inc/shadow.wgsl"),
     ),
+        "shaders/inc/clustered_lights.wgsl",
+        include_str!("../assets/internal/shaders/inc/clustered_lights.wgsl"),
+    ),
+    (
 ];
 
 /// Normalize `internal://` path: forward slashes, no leading `/`.
@@ -50,6 +54,17 @@ mod tests {
     fn dither_embedded() {
         let s = internal_asset("shaders/inc/dither.wgsl").expect("dither");
         assert!(s.contains("dither_threshold"));
+    }
+
+    #[test]
+    fn clustered_lights_embedded() {
+        let s = internal_asset("shaders/inc/clustered_lights.wgsl").expect("clustered lights");
+        // The accessors and bindings the mesh shaders include it for.
+        assert!(s.contains("fn cluster_of"));
+        assert!(s.contains("fn clustered_light_count"));
+        assert!(s.contains("fn clustered_light"));
+        assert!(s.contains("@group(2) @binding(5)"));
+        assert!(s.contains("@group(2) @binding(8)"));
     }
 
     #[test]
