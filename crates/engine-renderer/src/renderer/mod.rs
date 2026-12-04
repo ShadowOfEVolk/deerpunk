@@ -20,13 +20,13 @@ use crate::shader_registry::ShaderRegistry;
 use tiny_skia::Pixmap;
 use wgpu::util::DeviceExt;
 
-use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
+use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
-use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
+use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
 use crate::frame::context::FrameCtx;
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
+use crate::texture_array::{MAX_SIZE_CLASSES, TextureArrayPool};
 
 pub(crate) mod features;
 
@@ -36,7 +36,7 @@ pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 mod capture;
 mod frame_ring;
 
-pub(crate) use frame_ring::{per_slot, FRAME_RING_SLOTS};
+pub(crate) use frame_ring::{FRAME_RING_SLOTS, per_slot};
 pub mod frame;
 mod hdr;
 
@@ -675,9 +675,19 @@ pub struct Renderer {
     /// Stand-in array view for size classes no pool has created yet.
     texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
-    /// `(shader_id, format, skinned_bind_group_layout)` — static draws use `false`, skinned draws `true`.
-    shader_mesh_pipelines:
-        HashMap<(ShaderId, wgpu::TextureFormat, bool, bool), wgpu::RenderPipeline>,
+    /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
+    /// static draws use `skinned = false`, skinned draws `true`; `cull` is the
+    /// resolved face-culling (`#@shader cull=` or the pass default).
+    shader_mesh_pipelines: HashMap<
+        (
+            ShaderId,
+            wgpu::TextureFormat,
+            bool,
+            bool,
+            Option<wgpu::Face>,
+        ),
+        wgpu::RenderPipeline,
+    >,
     repeat_sampler: wgpu::Sampler,
     /// Trilinear with anisotropy: the materials of shaders declaring
     /// `#@shader filter=linear` (bit 15 of their texture slots).
@@ -720,12 +730,19 @@ pub struct Renderer {
     /// Bumped whenever the bind-group-visible shadow state changed (enabled
     /// flag or the depth array); the lights bind groups cache it.
     shadow_map_version: u64,
+    /// `(shadow_map_version, ambient occlusion generation, cluster buffer
+    /// version)` the lights bind groups were built at.
+    lights_bgs_version: (u64, u64, u64),
     /// Comparison sampler (LessEqual, linear, clamp-to-edge) receivers
     /// PCF/PCSS through.
     shadow_sampler: wgpu::Sampler,
     /// 1×1 depth-array view bound while shadows are off (never read: the
     /// receiver uniform's valid flag gates sampling off).
     shadow_dummy_view: wgpu::TextureView,
+    /// 1×1 white float view bound as the ambient occlusion texture (group 2 /
+    /// binding 4, `internal://shaders/inc/ao.wgsl`) while `r_ao 0`: the
+    /// include reads 1 — unoccluded — from it.
+    ao_dummy_view: wgpu::TextureView,
     /// Per-(ring, cascade) light view uniforms of the caster pipelines
     /// (group 0 / binding 2).
     shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS],
@@ -889,6 +906,8 @@ pub struct Renderer {
     post_chain_start: std::time::Instant,
     /// Progressive bloom chain + auto-exposure probe host (`features/bloom.rs`).
     bloom: features::bloom::Bloom,
+    /// Screen-space ambient occlusion (`features/ao.rs`).
+    ao: features::ao::AmbientOcclusion,
     /// G-buffer debug view (`r_gbuffer_debug`, `features/gbuffer.rs`): the
     /// fullscreen pass the tonemap slot swaps in to show a G-buffer target.
     gbuffer_debug_view: features::gbuffer::GbufferDebug,
@@ -1255,12 +1274,228 @@ impl Renderer {
                     },
                     count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            features::shadow::SunShadowUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+                // The ambient occlusion texture (`internal://shaders/inc/ao.wgsl`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // Clustered forward lights (`internal://shaders/inc/clustered_lights.wgsl`):
+                // the frame's light storage, the global index list and the
+                // per-cluster (offset, count) ranges, plus the grid uniform.
+                // Same opt-in rule as the shadow entries above — pipelines
+                // carry them whether or not the module declares them.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            std::mem::size_of::<GpuPointLight>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(8),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            ClusterGridUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        // The shadow map starts absent: bind groups go to the dummy view until
+        // the first (re)build (`lights_bgs_version` sentinel).
+        let shadow_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sun shadow dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_dummy_view = shadow_dummy.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("sun shadow dummy view"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            aspect: wgpu::TextureAspect::DepthOnly,
+            ..Default::default()
+        });
+        // Ambient occlusion starts disabled: the lights bind groups bind a 1x1
+        // white stand-in until `r_ao 1` builds the real texture.
+        let ao_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ambient occlusion dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ao_dummy_view = ao_dummy.create_view(&wgpu::TextureViewDescriptor::default());
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &ao_dummy,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::bytes_of(&1.0f32),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sun shadow compare"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("shadow view {slot}")),
+                size: std::mem::size_of::<MeshViewUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let shadow_uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("sun shadow uniform {slot}")),
+                size: std::mem::size_of::<features::shadow::SunShadowUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        // Clustered forward light buffers (bindings 5–8): light storage and
+        // index list are fixed-capacity; the ranges/grid start as 1-tile
+        // placeholders and are recreated for the real scene size on the
+        // first light upload (`ensure_cluster_buffers`).
+        let cluster_lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster lights {slot}")),
+                size: (features::clustered_lights::MAX_CLUSTER_LIGHTS
+                    * std::mem::size_of::<GpuPointLight>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let cluster_indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster indices {slot}")),
+                size: (features::clustered_lights::MAX_CLUSTER_INDICES * std::mem::size_of::<u32>())
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let cluster_ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster ranges {slot}")),
+                size: (features::clustered_lights::CLUSTER_SLICES as u64)
+                    .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let cluster_grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster grid {slot}")),
+                size: std::mem::size_of::<ClusterGridUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         let mut lights_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
         let mut lights_bgs = Vec::with_capacity(FRAME_RING_SLOTS);
-        for i in 0..FRAME_RING_SLOTS {
+        for (i, uniform_buf) in shadow_uniform_bufs
+            .iter()
+            .enumerate()
+            .take(FRAME_RING_SLOTS)
+        {
             let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("point lights {i}")),
                 size: std::mem::size_of::<LightsUniform>() as u64,
@@ -1286,6 +1521,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&ao_dummy_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -1328,6 +1567,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: shadow_uniform_bufs[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&ao_dummy_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
@@ -1807,6 +2050,7 @@ impl Renderer {
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         let bloom = features::bloom::Bloom::new(device);
+        let ao = features::ao::AmbientOcclusion::new(device, queue);
         let gbuffer_debug_view = features::gbuffer::GbufferDebug::new(device);
         let shadow_debug_view = features::shadow::ShadowDebugView::new(device);
         Self {
@@ -1872,6 +2116,7 @@ impl Renderer {
             shadow_scheduler: features::shadow::ShadowScheduler::new(0),
             shadow_map: None,
             shadow_map_version: 0,
+            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX),
             shadow_sampler,
             shadow_dummy_view,
             shadow_view_bufs,
@@ -1941,8 +2186,10 @@ impl Renderer {
             post_chain,
             post_chain_start: std::time::Instant::now(),
             bloom,
+            ao,
             gbuffer_debug_view,
             shadow_debug_view,
+            ao_dummy_view,
 
             shaders,
 
@@ -2042,6 +2289,38 @@ impl Renderer {
         let (sw, sh) = self.scene_size();
         let (ow, oh) = frame_size();
         self.ensure_hdr_texture(sw, sh, ow, oh);
+    }
+
+    /// Size the clustered-lights range buffers for `size` scene pixels
+    /// (`tiles_x * tiles_y * slices` `(offset, count)` pairs per ring slot).
+    /// No-op while they match; a reallocation bumps
+    /// [`Renderer::cluster_buffers_version`], which rebuilds the lights bind
+    /// groups before the next mesh pass binds them. The fixed-capacity
+    /// light/index/grid buffers never move.
+    fn ensure_cluster_buffers(&mut self, size: (u32, u32)) {
+        if self.cluster_buffers_size == Some(size) {
+            return;
+        }
+        let (tiles_x, tiles_y) =
+            features::clustered_lights::ClusterGrid::tile_counts([size.0, size.1]);
+        let ranges_size = ((tiles_x * tiles_y * features::clustered_lights::CLUSTER_SLICES) as u64)
+            .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64);
+        for slot in 0..FRAME_RING_SLOTS {
+            // Plain reassignment, no `destroy()`: bind groups built earlier
+            // in the frame (the sun-shadow pass binds group 2 before the
+            // first light upload) still reference the old buffers, and a
+            // destroyed buffer fails their submit. Dropping defers the free
+            // until the last bind group is gone.
+            self.cluster_ranges_bufs[slot] =
+                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("cluster ranges {slot}")),
+                    size: ranges_size.max(std::mem::size_of::<[u32; 2]>() as u64),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+        }
+        self.cluster_buffers_size = Some(size);
+        self.cluster_buffers_version += 1;
     }
 
     pub fn defer_surface_submit(&self) -> bool {
@@ -2884,7 +3163,7 @@ impl Renderer {
                 wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
                 wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
                 wgpu::CurrentSurfaceTexture::Validation => {
-                    return Err(FrameError::SurfaceValidation)
+                    return Err(FrameError::SurfaceValidation);
                 }
             };
             self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
@@ -2973,6 +3252,11 @@ impl Renderer {
         // submit. The uniform ring keeps the previous frame's slot alive. Do not
         // `poll(wait_indefinitely)` here — that stalls the GPU for a full frame.
         self.upload_prepped = false;
+        // The debug views are set by this frame's primary geometry prepass /
+        // sun shadow pass; a frame without them must not sample the previous
+        // frame's targets.
+        self.gbuffer_debug_views = None;
+        self.shadow_debug_views = None;
         self.frame_ring_slot = self.frame_ring_slot.wrapping_add(1) % FRAME_RING_SLOTS as u8;
         let frame_start = std::time::Instant::now();
         let mut lap = frame_start;
@@ -3792,3 +4076,53 @@ const _: () = {
     assert!(Shape::Solid as u32 == 1);
     assert!(Shape::Circle as u32 == 2);
 };
+
+#[cfg(test)]
+mod gbuffer_ring_tests {
+    use super::*;
+
+    /// A headless adapter for GPU tests; `None` on machines without one.
+    fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    /// The geometry prepass's colour targets: the G-buffer format, the
+    /// requested size, and the usages both readers (AO pass, debug view) and
+    /// the render pass need. One slot per frame-ring slot. Skipped without a
+    /// GPU adapter.
+    #[test]
+    fn gbuffer_ring_targets_match_scene_size() {
+        let Some((device, _queue)) = headless_device() else {
+            eprintln!("gbuffer_ring_targets_match_scene_size: no GPU adapter, skipped");
+            return;
+        };
+        let ring = GbufferRing::new(&device, 320, 200);
+        assert_eq!(ring.slots.len(), FRAME_RING_SLOTS);
+        for slot in &ring.slots {
+            for (tex, name) in [
+                (&slot.normal_texture, "normal"),
+                (&slot.albedo_texture, "albedo"),
+            ] {
+                assert_eq!(tex.format(), GBUFFER_FORMAT, "{name}");
+                assert_eq!(tex.width(), 320, "{name}");
+                assert_eq!(tex.height(), 200, "{name}");
+                let usage = tex.usage();
+                assert!(
+                    usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
+                    "{name}"
+                );
+                assert!(
+                    usage.contains(wgpu::TextureUsages::TEXTURE_BINDING),
+                    "{name}"
+                );
+            }
+        }
+    }
+}

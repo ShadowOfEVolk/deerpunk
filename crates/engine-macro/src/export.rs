@@ -19,7 +19,10 @@ fn parse_scope_flags(expr: &Expr) -> syn::Result<u32> {
         ));
     };
     if arr.elems.is_empty() {
-        return Err(syn::Error::new_spanned(expr, "scope array must not be empty"));
+        return Err(syn::Error::new_spanned(
+            expr,
+            "scope array must not be empty",
+        ));
     }
     let mut flags = 0u32;
     for elem in &arr.elems {
@@ -30,7 +33,10 @@ fn parse_scope_flags(expr: &Expr) -> syn::Result<u32> {
             ));
         };
         let syn::Lit::Str(s) = &expr_lit.lit else {
-            return Err(syn::Error::new_spanned(&expr_lit.lit, "scope entries must be strings"));
+            return Err(syn::Error::new_spanned(
+                &expr_lit.lit,
+                "scope entries must be strings",
+            ));
         };
         match s.value().as_str() {
             "server" => flags |= 1 << 0,

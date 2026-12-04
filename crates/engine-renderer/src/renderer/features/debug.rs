@@ -2,7 +2,7 @@
 
 use crate::frame::context::FrameCtx;
 use crate::render_profile::lap_ms;
-use crate::renderer::{DebugViewUniform, Renderer, DEPTH_FORMAT};
+use crate::renderer::{DEPTH_FORMAT, DebugViewUniform, Renderer};
 
 impl Renderer {
     pub(crate) fn pass_debug_lines(

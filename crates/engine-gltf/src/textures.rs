@@ -124,7 +124,9 @@ extern "C" fn gltf_texture_load(
     let uri = format!("gltf://{path}");
     let guard = store().lock().unwrap();
     let Some(image) = guard.get(&uri) else {
-        log::error!("[gltf] texture '{uri}' not in the loader store (served only while a scene's materials are created; load the scene again after an evict)");
+        log::error!(
+            "[gltf] texture '{uri}' not in the loader store (served only while a scene's materials are created; load the scene again after an evict)"
+        );
         return std::ptr::null_mut();
     };
     // The FFI hands the host an owned buffer and the host caches it per URI;

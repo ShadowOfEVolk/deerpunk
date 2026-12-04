@@ -54,8 +54,12 @@ impl ClientWorldApi {
             get_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:get")) },
             set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:set")) },
             has_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:has")) },
-            get_parent_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:get_parent")) },
-            set_parent_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:set_parent")) },
+            get_parent_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:client_world:get_parent"))
+            },
+            set_parent_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:client_world:set_parent"))
+            },
             spawn_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:spawn")) },
             destroy_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:destroy")) },
             remove_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:remove")) },

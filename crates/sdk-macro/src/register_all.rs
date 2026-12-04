@@ -1,8 +1,6 @@
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{
-    parse::Parse, parse::ParseStream, punctuated::Punctuated, Ident, Token, Type,
-};
+use syn::{parse::Parse, parse::ParseStream, punctuated::Punctuated, Ident, Token, Type};
 
 struct Input {
     api: Ident,

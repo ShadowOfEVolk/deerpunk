@@ -45,15 +45,27 @@ pub fn node_enabled(pass: ForwardPass, phase: Phase) -> bool {
             // The occlusion re-check rewrites the mesh pass's opaque commands
             // (primary only; the executor checks `ctx.primary`).
             ForwardPass::CullOcclusion => pass_mask & cam_pass::MESH != 0,
+            // Ambient occlusion reads the depth this camera's prepass wrote
+            // and feeds its mesh pass (primary only; the executor checks
+            // `ctx.primary`).
+            ForwardPass::AmbientOcclusion => pass_mask & cam_pass::MESH != 0,
             // Additive GPU billboards over the opaque scene: same world pass as
             // meshes (the old particles were mesh_transparent queue draws).
             ForwardPass::Particles => pass_mask & cam_pass::MESH != 0,
             ForwardPass::Debug => pass_mask & cam_pass::DEBUG != 0,
-            ForwardPass::Hud | ForwardPass::TonemapUi | ForwardPass::PostFx => false,
+            ForwardPass::Bloom
+            | ForwardPass::Hud
+            | ForwardPass::TonemapUi
+            | ForwardPass::LightMarkers
+            | ForwardPass::PostFx => false,
         },
         Phase::Post => matches!(
             pass,
-            ForwardPass::Hud | ForwardPass::TonemapUi | ForwardPass::PostFx
+            ForwardPass::Bloom
+                | ForwardPass::Hud
+                | ForwardPass::TonemapUi
+                | ForwardPass::LightMarkers
+                | ForwardPass::PostFx
         ),
     }
 }

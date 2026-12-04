@@ -363,6 +363,7 @@ mod tests {
         assert!((cam.position[2] - BASE_SPEED).abs() < 1e-4);
         assert!(cam.position[0].abs() < 1e-4 && cam.position[1].abs() < 1e-4);
     }
+
     #[test]
     fn movement_eases_in_and_glides_to_a_stop() {
         let smoothing = Smoothing {

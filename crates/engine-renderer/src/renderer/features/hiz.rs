@@ -21,7 +21,6 @@
 //! the previous frame's cull still reads. Within a frame the build writes
 //! and the cull reads the same slot, ordered by the encoder.
 
-
 use crate::frame::context::FrameCtx;
 use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 

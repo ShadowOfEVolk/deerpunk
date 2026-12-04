@@ -3,7 +3,11 @@ use glam::{Quat, Vec3};
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
 use deerpunk_engine_common::components::{ColorLoad, DepthAttachment, DepthLoad, DepthTargetId};
 
-use crate::snapshot::{cam_features, CameraDefinition, RenderScene, RenderTarget, SkyDraw};
+use crate::renderer::features::mesh::nearest_light_order;
+use crate::renderer::MAX_POINT_LIGHTS;
+use crate::snapshot::{
+    cam_features, CameraDefinition, PointLightDraw, RenderScene, RenderTarget, SkyDraw,
+};
 
 /// Overlay layer bit (game-defined convention; bit 1).
 const OVERLAY_LAYER: u32 = 1 << 1;

@@ -2,8 +2,8 @@
 
 use crate::frame::context::FrameCtx;
 use crate::frame::scope::{self, Phase};
-use crate::render_graph::{ForwardPass, FORWARD_PASSES};
-use crate::render_profile::{lap_ms, GraphNodeTiming};
+use crate::render_graph::{FORWARD_PASSES, ForwardPass};
+use crate::render_profile::{GraphNodeTiming, lap_ms};
 use crate::renderer::Renderer;
 use crate::snapshot::cam_features;
 
@@ -135,6 +135,16 @@ fn run_forward_pass(
                 let _ = lap_ms(ctx.lap);
             }
         }
+        ForwardPass::AmbientOcclusion => {
+            render_scope!("render/ambient_occlusion");
+            // The AO texture is the primary camera's; other cameras skip.
+            if ctx.primary {
+                r.pass_ambient_occlusion(ctx, encoder);
+            } else {
+                skipped = true;
+                let _ = lap_ms(ctx.lap);
+            }
+        }
         ForwardPass::Mesh => {
             render_scope!("render/mesh");
             r.pass_mesh(ctx, encoder);
@@ -209,7 +219,7 @@ pub fn format_graph_speeds_lines(
 ) -> Vec<String> {
     use crate::render_graph::ForwardPass;
 
-    const CAM: [ForwardPass; 12] = [
+    const CAM: [ForwardPass; 14] = [
         ForwardPass::UploadPrep,
         ForwardPass::Sky,
         ForwardPass::ClearHdr,
@@ -220,12 +230,13 @@ pub fn format_graph_speeds_lines(
         ForwardPass::GeometryPrepass,
         ForwardPass::HizBuild,
         ForwardPass::CullOcclusion,
+        ForwardPass::AmbientOcclusion,
         ForwardPass::Mesh,
         ForwardPass::Particles,
         ForwardPass::Debug,
     ];
-    const POST: [ForwardPass; 3] = [
-        ForwardPass::Hud,
+    const POST: [ForwardPass; 5] = [
+        ForwardPass::Bloom,
         ForwardPass::TonemapUi,
         ForwardPass::LightMarkers,
         ForwardPass::Hud,
@@ -337,7 +348,13 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        assert!(lines[0].starts_with("graph 3.80 ms"), "{})", lines[0]);
+        // 2 header rows, 14 camera passes, 5 post passes, 1 trailing summary.
+        assert_eq!(lines.len(), 23, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("ambient_occlusion")),
+            "{lines:?}"
+        );
+        assert!(lines[0].starts_with("graph 4.20 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
         assert!(lines[2].contains("3.10"), "{}", lines[2]);

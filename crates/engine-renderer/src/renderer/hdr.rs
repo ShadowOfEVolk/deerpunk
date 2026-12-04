@@ -269,23 +269,52 @@ impl super::Renderer {
         if !hdr_recreate && !ldr_recreate {
             return;
         }
-        let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("hdr intermediate"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: self.hdr.format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        self.hdr.texture = Some(tex);
-        self.hdr.view = Some(view);
+        if hdr_recreate {
+            let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hdr intermediate"),
+                size: wgpu::Extent3d {
+                    width: scene_w,
+                    height: scene_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.hdr.view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.hdr.texture = Some(tex);
+            // The probe bind group holds the HDR view.
+            self.hdr.lum_bg_hdr = None;
+        }
+        if ldr_recreate {
+            // Linear LDR tonemap target for the post chain (output size: the
+            // chain runs at native resolution on top of the up-sampled scene).
+            let ldr_tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("ldr intermediate"),
+                size: wgpu::Extent3d {
+                    width: out_w,
+                    height: out_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.hdr.ldr_view = Some(ldr_tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.hdr.ldr_texture = Some(ldr_tex);
+        }
+        // The tonemap bind group holds the HDR view, the chain's first bind
+        // group the LDR view — both would sample the replaced texture.
+        self.postfx.invalidate_tonemap_bind();
+        self.post_chain.invalidate_size();
 
         // Create 64x64 luminance texture (for auto-exposure readback)
         let lum_tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -405,7 +434,164 @@ impl super::Renderer {
         self.hdr.tonemap_mode = mode;
     }
 
-    /// Luminance readback is not part of the runtime frame.
+    /// Encode the two-step luminance probe (HDR → 256² → 64² log-lum) when
+    /// exposure is automatic and no readback is in flight. The submit tail
+    /// (`append_lum_copy_to_encoder`) copies the 64² result to the staging
+    /// buffer and starts the `map_async`.
+    pub(in crate::renderer) fn encode_lum_probe(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if self.hdr.exposure_override.is_some() || self.hdr.lum_readback_pending {
+            return;
+        }
+        let Some(hdr_view) = self.hdr.view.clone() else {
+            return;
+        };
+        let Some(lum_view) = self.hdr.lum_view.clone() else {
+            return;
+        };
+        if self.hdr.lum_pipeline.is_none() {
+            let shader = self
+                .gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("luminance shader"),
+                    source: wgpu::ShaderSource::Wgsl(self.shaders.luminance.clone().into()),
+                });
+            let layout = self
+                .gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("lum probe pipeline layout"),
+                    bind_group_layouts: &[Some(&self.hdr.lum_bg_layout)],
+                    immediate_size: 0,
+                });
+            let pipeline =
+                self.gpu
+                    .device
+                    .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                        label: Some("lum probe pipeline"),
+                        layout: Some(&layout),
+                        vertex: wgpu::VertexState {
+                            module: &shader,
+                            entry_point: Some("vs_fullscreen"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: wgpu::PrimitiveState::default(),
+                        depth_stencil: None,
+                        multisample: wgpu::MultisampleState::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some("fs_main"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState {
+                                format: wgpu::TextureFormat::R32Float,
+                                blend: None,
+                                write_mask: wgpu::ColorWrites::ALL,
+                            })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    });
+            self.hdr.lum_pipeline = Some(pipeline);
+        }
+        if self.hdr.lum_bg_hdr.is_none() || self.hdr.lum_bg_256.is_none() {
+            let layout = &self.hdr.lum_bg_layout;
+            let uniform = &self.hdr.lum_uniform_buf;
+            let uniform_size =
+                std::num::NonZeroU64::new(size_of::<LuminanceParams>() as u64).unwrap();
+            let mk_bg = |device: &wgpu::Device, view: &wgpu::TextureView, offset: u64| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("lum probe bg"),
+                    layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: uniform,
+                                offset,
+                                size: Some(uniform_size),
+                            }),
+                        },
+                    ],
+                })
+            };
+            let bg_hdr = mk_bg(&self.gpu.device, &hdr_view, 0);
+            // Slot 1 striding `min_uniform_buffer_offset_alignment` (256 B).
+            let bg_256 = mk_bg(&self.gpu.device, &self.hdr.lum_view_256, 256);
+            self.hdr.lum_bg_hdr = Some(bg_hdr);
+            self.hdr.lum_bg_256 = Some(bg_256);
+        }
+
+        let (hdr_w, hdr_h) = (hdr_view.texture().width(), hdr_view.texture().height());
+        let mode0 = LuminanceParams {
+            source_texel: [1.0 / hdr_w as f32, 1.0 / hdr_h as f32],
+            mode: 0.0,
+            _pad: 0.0,
+        };
+        let mode1 = LuminanceParams {
+            source_texel: [1.0 / LUM_PROBE_W as f32, 1.0 / LUM_PROBE_H as f32],
+            mode: 1.0,
+            _pad: 0.0,
+        };
+        self.gpu
+            .queue
+            .write_buffer(&self.hdr.lum_uniform_buf, 0, bytemuck::bytes_of(&mode0));
+        self.gpu
+            .queue
+            .write_buffer(&self.hdr.lum_uniform_buf, 256, bytemuck::bytes_of(&mode1));
+
+        let pipeline = self.hdr.lum_pipeline.as_ref().unwrap().clone();
+        // Step 1: HDR → 256² log-luminance.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lum probe 256"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.hdr.lum_view_256,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, self.hdr.lum_bg_hdr.as_ref().unwrap(), &[]);
+            pass.draw(0..3, 0..1);
+        }
+        // Step 2: 256² → 64².
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lum probe 64"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &lum_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, self.hdr.lum_bg_256.as_ref().unwrap(), &[]);
+        pass.draw(0..3, 0..1);
+        self.hdr.lum_probe_encoded = true;
+    }
+
+    /// Copy the encoded probe result into the staging buffer when this
+    /// frame's passes produced one; returns whether a copy was recorded.
     pub(in crate::renderer) fn append_lum_copy_to_encoder(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -479,12 +665,18 @@ impl super::Renderer {
         self.hdr.lum_readback_pending = false;
         self.hdr.lum_readback_rx = None;
 
-        let avg_lum = log_avg.exp();
-        self.hdr.target_exposure = 0.18 / (avg_lum + 0.001);
-        self.hdr.target_exposure = self.hdr.target_exposure.clamp(0.001, 100.0);
-        if self.hdr.exposure_override.is_none() {
-            let adaptation_speed = 0.03;
-            self.hdr.exposure += (self.hdr.target_exposure - self.hdr.exposure) * adaptation_speed;
+        // A NaN average (a NaN HDR texel reached the probe) must not become
+        // the exposure: keep the current one and wait for the next sample.
+        if !avg_log.is_finite() {
+            return;
+        }
+        self.hdr.lum_log_avg = avg_log.clamp(LN_MIN_LUM, LN_MAX_LUM);
+        // Middle-grey metering: 18% grey maps to exposure 1 at EV 0.
+        let key = 0.18 * (2.0f32).powf(self.hdr.exposure_compensation);
+        self.hdr.target_exposure =
+            (key / self.hdr.lum_log_avg.exp()).clamp(EXPOSURE_MIN, EXPOSURE_MAX);
+        if self.hdr.exposure_override.is_some() {
+            return;
         }
         // Adapt by elapsed time, not frames; the first sample snaps.
         let now = Instant::now();

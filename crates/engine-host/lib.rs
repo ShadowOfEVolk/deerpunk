@@ -188,6 +188,12 @@ pub struct Host {
     /// through the inspector's `frame.step`, and paused state survives a
     /// vanished tool (no auto-resume).
     headless: bool,
+    /// `--inspector-port` / `--inspector-host`: bind the inspector here for
+    /// this run, ahead of the `sv_inspector_*` cvars. The cvars are left as
+    /// the config files set them, so a one-off flag never lands in the
+    /// saved config.
+    cli_inspector_port: Option<u16>,
+    cli_inspector_host: Option<String>,
     /// Set by `frame.step`, cleared by `frame.resume`: the loop renders only
     /// inspector-stepped frames.
     frames_paused: bool,
@@ -319,6 +325,8 @@ impl Host {
             headless,
             frames_paused: headless,
             frames_stepped_by_tool: false,
+            cli_inspector_port: None,
+            cli_inspector_host: None,
             game_configs_executed: false,
         }
     }
@@ -492,6 +500,13 @@ impl Host {
         log::info!("Engine initialized");
     }
 
+    /// `--inspector-port` / `--inspector-host` from the command line (either
+    /// may be absent). It wins over the `sv_inspector_*` cvars at start.
+    pub fn set_cli_inspector(&mut self, port: Option<u16>, host: Option<String>) {
+        self.cli_inspector_port = port;
+        self.cli_inspector_host = host;
+    }
+
     /// Start inspector WS using current cvars (after configs / stuffcmds).
     pub fn start_inspector(&mut self) {
         // Runtime/definition descriptors must be registered on the Host that
@@ -555,16 +570,20 @@ impl Host {
                 id_field: "index".into(),
                 nested_in: None,
             });
-        // Force queued CLI overrides (`--inspector-*`) over config.cfg values.
-        self.cvar.apply_overrides();
+        // The command-line endpoint wins over whatever the configs put in the
+        // `sv_inspector_*` cvars.
         let port = self
-            .cvar
-            .get_string("sv_inspector_port")
-            .and_then(|s| s.parse::<u16>().ok())
+            .cli_inspector_port
+            .or_else(|| {
+                self.cvar
+                    .get_string("sv_inspector_port")
+                    .and_then(|s| s.parse::<u16>().ok())
+            })
             .unwrap_or(9000);
         let host = self
-            .cvar
-            .get_string("sv_inspector_host")
+            .cli_inspector_host
+            .clone()
+            .or_else(|| self.cvar.get_string("sv_inspector_host"))
             .unwrap_or_else(|| "127.0.0.1".into());
         log::info!("[inspector] start host={host} port={port}");
         self.inspector.start(&host, port);
@@ -864,6 +883,8 @@ impl Host {
                 client.console.tick_input(&self.cvar, &mut client.input);
                 let cons_open = console::Console::visible(&self.cvar);
                 client.set_console_open(cons_open);
+                let fp_open = deerpunk_engine_client::fastpanel::Fastpanel::visible(&self.cvar);
+                client.set_fastpanel_open(fp_open);
                 binds::global().tick(&client.input, &self.cmd, cons_open);
             }
         }
@@ -1173,7 +1194,7 @@ impl Host {
                 format!(" scene {}x{}", scene_size.0, scene_size.1)
             };
             lines.push(format!(
-                "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}",
+                "{}x{}{scene_note}  mesh {} idx~{}  spr {} hud {}  lights {}/{}  cluster {:.2} ms",
                 p.width,
                 p.height,
                 p.mesh_draws,
@@ -1571,6 +1592,16 @@ impl Host {
             {
                 let _g = system_profiler::scope("frame.bootstrap");
                 stdin_cmd::drain(&self.cmd);
+                // A pending capture (`shot` readback, `profile <frames>` capture
+                // window) keeps the command stream frozen
+                // (`CmdSystem::hold_for_capture`) until the frame loop has
+                // written the file or dropped the capture.
+                #[cfg(any(feature = "client", feature = "full"))]
+                let pending_capture =
+                    crate::screenshot::has_pending_capture() || profile::has_pending();
+                #[cfg(not(any(feature = "client", feature = "full")))]
+                let pending_capture = profile::has_pending();
+                self.cmd.set_capture_hold(pending_capture);
                 self.drain_ui_commands();
                 self.drain_loopback();
 

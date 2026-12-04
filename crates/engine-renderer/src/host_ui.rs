@@ -60,7 +60,24 @@ unsafe extern "C" {
     fn host_ui_separator(ui: *mut HostUiOpaque);
     fn host_ui_group_begin(ui: *mut HostUiOpaque, id: *const i8, h: f32) -> i32;
     fn host_ui_group_end(ui: *mut HostUiOpaque, id: *const i8, follow_tail: i32);
+    fn host_ui_group_scroll_get(ui: *mut HostUiOpaque, id: *const i8, x: *mut u32, y: *mut u32);
+    fn host_ui_group_scroll_set(ui: *mut HostUiOpaque, id: *const i8, x: u32, y: u32);
+    fn host_ui_console_font_height(ui: *mut HostUiOpaque) -> f32;
+    fn host_ui_console_text_width(ui: *mut HostUiOpaque, text: *const i8) -> f32;
+    fn host_ui_label_wrap(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32, a: f32);
+    fn host_ui_prompt_edit(
+        ui: *mut HostUiOpaque,
+        prompt: *const i8,
+        buf: *mut i8,
+        cap: i32,
+        h: f32,
+    ) -> i32;
     fn host_ui_selectable(ui: *mut HostUiOpaque, label: *const i8, selected: i32) -> i32;
+    fn host_ui_checkbox(ui: *mut HostUiOpaque, label: *const i8, active: *mut i32) -> i32;
+    fn host_ui_button_label(ui: *mut HostUiOpaque, label: *const i8) -> i32;
+    fn host_ui_slide_float(ui: *mut HostUiOpaque, min: f32, val: f32, max: f32, step: f32) -> f32;
+    fn host_ui_enum_row(ui: *mut HostUiOpaque, value: *const i8, h: f32) -> i32;
+    fn host_ui_flags_fastpanel() -> i32;
     fn host_ui_edit_focus(ui: *mut HostUiOpaque);
     fn host_ui_edit_set_cursor(ui: *mut HostUiOpaque, pos: i32);
     fn host_ui_edit(ui: *mut HostUiOpaque, buf: *mut i8, cap: i32) -> i32;
@@ -579,6 +596,16 @@ pub fn begin_console(w: f32, h: f32) -> bool {
             host_ui_flags_console(),
         ) != 0
     }
+}
+
+/// Titled panel anchored to the given rect every frame (not movable/draggable).
+pub fn begin_anchored_panel(title: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let ui = current();
+    if ui.is_null() {
+        return false;
+    }
+    let t = cstr(title);
+    unsafe { host_ui_begin(ui, t.as_ptr().cast(), x, y, w, h, host_ui_flags_fastpanel()) != 0 }
 }
 
 pub fn end_window() {

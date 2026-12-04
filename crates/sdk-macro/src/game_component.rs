@@ -78,12 +78,7 @@ impl Parse for Attrs {
     }
 }
 
-fn inventory_submit(
-    ident: &syn::Ident,
-    name: &str,
-    both: bool,
-    client: bool,
-) -> TokenStream {
+fn inventory_submit(ident: &syn::Ident, name: &str, both: bool, client: bool) -> TokenStream {
     let worlds = if both {
         quote! { deerpunk_engine_sdk::GameComponentWorlds::Both }
     } else if client {

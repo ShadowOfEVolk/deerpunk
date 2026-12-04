@@ -6,21 +6,74 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
+use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec, shader_meta::CullMode};
 
-use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
-use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
+use crate::asset_inventory::{ASSET_ID_MESH, AssetEntry, AssetKind};
+use crate::bone_gpu::{GPU_BONE_BLOCK_SIZE, GpuBoneBlock};
 use crate::frame::context::FrameCtx;
 use crate::gpu_scene::{family_key, family_kind};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
+use crate::renderer::features::clustered_lights;
 use crate::renderer::features::gpu_cull::{
+    CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
+    PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT, ring_index, shadow_ring_index,
+    shadow_view_slot_of,
+};
+use crate::renderer::features::shadow::{
+    CascadeDecision, LightFrame, MAX_SHADOW_CASCADES, SunShadowUniform, bounds_reach_light_frame,
+    cascade_radii, sun_light_frame,
 };
 use crate::renderer::{
-    build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer,
+    ALBEDO_TEX_FORMAT, ClusterGridUniform, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight,
+    LightsUniform, MAX_POINT_LIGHTS, Renderer, SHADOW_VIEW_SLOTS, ShadowMap,
+    build_rgba_mipmap_chain, texture_mip_levels,
 };
 use crate::shader_registry::ShaderRegistry;
 use crate::snapshot::PointLightDraw;
+
+/// Face culling of a mesh pipeline: the `#@shader cull=` override where set,
+/// otherwise the pass default — opaque culls back faces (transparent quads
+/// spin and flip winding; culling halves them), transparent culls nothing.
+fn resolve_mesh_cull(mode: CullMode, transparent: bool) -> Option<wgpu::Face> {
+    match mode {
+        CullMode::Auto => (!transparent).then_some(wgpu::Face::Back),
+        CullMode::Back => Some(wgpu::Face::Back),
+        CullMode::Front => Some(wgpu::Face::Front),
+        CullMode::None => None,
+    }
+}
+
+/// Which flavour of the shared mesh draw loop a pass runs: it selects the
+/// pipeline family variant and the static family's group-0 bind group.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::renderer) enum MeshPassFlavour {
+    /// Camera mesh pass with color + depth and full lighting binds.
+    Color,
+    /// Depth-only occluder prepass into the camera's depth (secondary
+    /// cameras, or `r_gbuffer 0`).
+    DepthPrepass,
+    /// Geometry prepass of the primary camera (`r_gbuffer 1`): the same
+    /// opaque stream into the camera's depth plus the two G-buffer colour
+    /// targets. A shader's `DEERPUNK_GBUFFER` variant writes the targets;
+    /// shaders without one keep the depth-only pipelines with the targets
+    /// write-masked off.
+    GeometryPrepass,
+    /// Sun shadow caster pass into one cascade layer: depth-only pipelines of
+    /// the `DEERPUNK_SHADOW_CASTER` shader variants, shadow group-0 binds,
+    /// `cull: None` (thin two-sided geometry must cast).
+    SunShadow,
+}
+
+/// Which of the draw plan's groups a mesh pass issues. The shadow caster
+/// pass draws both streams (the cull writes every candidate, either stream,
+/// into the shadow arena); the camera passes draw one stream run each.
+#[derive(Clone, Copy)]
+pub(in crate::renderer) enum PassGroups {
+    Stream(u32),
+    All,
+}
 
 /// What the pass binds per family beyond the pass-constant groups (group 2
 /// lights; group 1 texture set for every non-terrain family).
@@ -484,6 +537,7 @@ impl Renderer {
             return;
         };
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), frame_ring);
+        let hiz = CullHiz { view, generation };
         let params = CullParams {
             view_proj: ctx.snapshot.view_proj,
             camera_pos: ctx.snapshot.camera_pos,
@@ -495,9 +549,8 @@ impl Renderer {
             viewport_h: dims[1] as f32,
             hiz_mips: mips,
             recheck: 0,
-            _pad: 0,
+            shadow: 0,
         };
-        let hiz = CullHiz { view, generation };
         let scene = &mut self.scene;
         let cull = &mut self.gpu_cull;
         cull.encode(
@@ -510,6 +563,218 @@ impl Renderer {
             Some(hiz),
             PARAM_SLOT_OPAQUE_RECHECK,
         );
+    }
+
+    /// Sun shadow map (`r_shadows 1`, primary camera only): one texel-snapped
+    /// ortho light frame per cascade, one caster cull dispatch + depth-only
+    /// render pass per cascade into its layer of the depth array, then the
+    /// receiver uniform all lit mesh fragments sample through. Runs between
+    /// the camera cull and the depth prepass; everything is skipped (with the
+    /// receiver uniform marked invalid so receivers stay sunlit) when
+    /// shadows are off, the sun is off, or the scene has no casters.
+    ///
+    /// With `r_shadow_schedule 1` (default) the schedule (`features/shadow.rs`)
+    /// decides per cascade whether to raster this frame: cascades whose light
+    /// frame and casters are unchanged reuse their cached layer, with
+    /// staggered refresh intervals as a safety net. The receiver uniform is
+    /// written every frame either way — a skipped cascade's rows equal the
+    /// cached layer's frame, so receivers sample consistent data.
+    pub(crate) fn pass_sun_shadow(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        if !self.shadows || !ctx.primary {
+            return;
+        }
+        let ring = self.frame_ring();
+        let invalid = |r: &Renderer| {
+            // Mark the map invalid for this ring: receivers must not sample a
+            // stale or half-written frame.
+            r.gpu.queue.write_buffer(
+                &r.shadow_uniform_bufs[ring],
+                0,
+                bytemuck::bytes_of(&SunShadowUniform::invalid()),
+            );
+        };
+        // Consume the scene's change set every frame, before any early-out:
+        // a frame without a valid map must still account for caster changes,
+        // or the cascade caches would go stale while later frames trust them.
+        let changes = self.scene.consume_sync_changes();
+        let sun = self.scene_sun_dir;
+        let geo_count = self.scene.persistent_geo_count() as u32;
+        if sun[3] <= 0.0 || geo_count == 0 || self.cull_groups.groups().is_empty() {
+            // Caster changes this frame cannot be attributed to layers the
+            // pass did not touch: drop the caches and start over next frame.
+            if changes.epoch_changed {
+                self.shadow_scheduler.reset();
+            }
+            invalid(self);
+            return;
+        }
+
+        let radii = cascade_radii(self.shadow_cascades, self.shadow_near, self.shadow_range);
+        // Snapshot the map state (Arc-cheap view clones) so the loop below can
+        // take `&mut self` for the cull dispatches.
+        let (size, layer_views) = {
+            let map = self.ensure_shadow_map();
+            (map.size, map.layer_views.clone())
+        };
+        // Tan of the half-angle from `r_shadow_softness` (angular diameter in
+        // degrees) — the PCSS penumbra scale.
+        let tan_half = (self.shadow_softness.to_radians() * 0.5).tan();
+
+        // Light frames first: total failure means no valid map this frame.
+        let frames: Vec<Option<LightFrame>> = radii
+            .iter()
+            .map(|&radius| sun_light_frame(sun, ctx.snapshot.camera_pos, radius, size))
+            .collect();
+        if frames.iter().all(Option::is_none) {
+            invalid(self);
+            return;
+        }
+
+        // Per-cascade forced flags from the consumed change set: dirty scene
+        // rows whose bounds reach a cascade's raster volume force it (the
+        // volume is exact — a caster outside it writes no texels there). A
+        // change with no attributable rows (mesh re-upload, scene clear) or
+        // touching removed slots — no bounds to test — forces every cascade.
+        let mut forced = [false; MAX_SHADOW_CASCADES];
+        if changes.epoch_changed
+            && (changes.meta_ranges.is_empty()
+                || self
+                    .scene
+                    .dirty_ranges_touch_dead_slots(&changes.meta_ranges))
+        {
+            forced = [true; MAX_SHADOW_CASCADES];
+        } else if changes.epoch_changed {
+            for meta in self.scene.dirty_slot_metas(&changes.meta_ranges) {
+                for (cascade, frame) in frames.iter().enumerate() {
+                    let Some(frame) = frame else { continue };
+                    forced[cascade] |=
+                        bounds_reach_light_frame(meta.bounds_min, meta.bounds_max, frame);
+                }
+            }
+        }
+        // Skinned slots deform through bone palettes the scene rows cannot
+        // see (no epoch bump on palette content), so their pose extent is
+        // unknowable here. Conservative stand-in: a caster anywhere within
+        // bounds grown by the bounds' own diagonal — generous for typical
+        // rigs, and cheap to invalidate when it proves too tight.
+        if self.scene.skinned_slot_count() > 0 {
+            for meta in self.scene.skinned_slot_metas() {
+                let (min, max) = (meta.bounds_min, meta.bounds_max);
+                let d = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
+                let grow = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let grown_min = [min[0] - grow, min[1] - grow, min[2] - grow];
+                let grown_max = [max[0] + grow, max[1] + grow, max[2] + grow];
+                for (cascade, frame) in frames.iter().enumerate() {
+                    let Some(frame) = frame else { continue };
+                    forced[cascade] |= bounds_reach_light_frame(grown_min, grown_max, frame);
+                }
+            }
+        }
+
+        // Bone palettes of the frame's skinned slots (the mesh passes'
+        // prepare runs later, after this pass).
+        for palette in ctx.snapshot.bone_palettes.iter() {
+            self.ensure_skinned_bone_bind_group(palette.handle, &palette.matrices);
+        }
+
+        // Caster plan inputs: both stream runs' bases (the shadow dispatch
+        // addresses commands by each geo's own stream) and the full group
+        // list (the shadow pass issues opaque + transparent itself).
+        let opaque_base = self.cull_groups.run_base(STREAM_OPAQUE);
+        let transparent_base = self.cull_groups.run_base(STREAM_TRANSPARENT);
+        let groups = self.cull_groups.groups().to_vec();
+
+        let mut uniform = SunShadowUniform::from_frames(&frames, size, tan_half);
+        uniform.set_radii(&radii);
+        // Advance the schedule's decision frame (drops caches on a map
+        // identity change), then let it pick the cascades to raster. Skipped
+        // cascades reuse their cached layer: its light frame equals this
+        // frame's (`decide` would have forced it otherwise), so the uniform
+        // rows written below match the cached texels exactly.
+        self.shadow_scheduler.begin_frame(self.shadow_map_version);
+        for (cascade, frame) in frames.iter().enumerate() {
+            let Some(frame) = frame else { continue };
+            match self.shadow_scheduler.decide(
+                cascade,
+                frame,
+                forced[cascade],
+                self.shadow_schedule,
+            ) {
+                CascadeDecision::Skip => continue,
+                CascadeDecision::Render => {}
+            }
+            let slot = shadow_ring_index(ring, cascade);
+            self.gpu.queue.write_buffer(
+                &self.shadow_view_bufs[shadow_view_slot_of(slot)],
+                0,
+                bytemuck::bytes_of(&crate::renderer::MeshViewUniform {
+                    view_proj: frame.view_proj,
+                    camera_pos: frame.eye,
+                    _pad_cam: 0.0,
+                }),
+            );
+            // Caster cull: one dispatch over every persistent geo under the
+            // light view (`camera_pos` = light eye, so the cardinal-face test
+            // reads it as the light would), both streams as candidates,
+            // commands in arena order. The shadow arenas are separate from
+            // the camera's, so the camera passes' commands and stats stay
+            // untouched.
+            let params = CullParams {
+                view_proj: frame.view_proj,
+                camera_pos: frame.eye,
+                layer_mask: ctx.snapshot.layer_mask,
+                geo_count,
+                stream: STREAM_OPAQUE,
+                group_base: opaque_base,
+                viewport_w: 0.0,
+                viewport_h: 0.0,
+                hiz_mips: 0,
+                recheck: 0,
+                shadow: 1,
+            };
+            let scene = &mut self.scene;
+            let cull = &mut self.gpu_cull;
+            cull.encode_shadow(
+                encoder,
+                &groups,
+                &params,
+                scene,
+                slot,
+                [opaque_base, transparent_base],
+            );
+            // Caster draw: depth-only into this cascade's layer, cleared to
+            // 1.0 (far). The pipelines are the caster variants (`cull: None`
+            // — thin two-sided geometry must cast); biasing happens on the
+            // receiver side.
+            let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
+            self.encode_group_stream_pass(
+                ctx,
+                encoder,
+                MeshPassFlavour::SunShadow,
+                PassColor::None,
+                &layer_views[cascade],
+                wgpu::LoadOp::Clear(1.0),
+                "sun shadow",
+                PassGroups::All,
+                slot,
+                &mut shader_bins,
+            );
+        }
+        self.gpu.queue.write_buffer(
+            &self.shadow_uniform_bufs[ring],
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
+        // The post-phase cascade debug view samples these (`r_shadow_debug`);
+        // nothing else reads the layer views after this frame's passes wrote
+        // them. `None` on the skipped paths above keeps the tonemap running.
+        self.shadow_debug_views = Some(layer_views);
+        // Caster command count for `r_speeds` (one frame of readback delay).
+        ctx.prof.mesh_stats.caster_commands = self.gpu_cull.last_shadow_visible_total();
     }
 
     pub(crate) fn pass_mesh(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut wgpu::CommandEncoder) {
@@ -643,17 +908,42 @@ impl Renderer {
         // No draw accounting either way (the mesh pass reports the scene's
         // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
-        self.encode_group_stream_pass(
-            ctx,
-            encoder,
-            None,
-            &depth_view,
-            depth_load,
-            "depth prepass",
-            STREAM_OPAQUE,
-            arena_slot,
-            &mut shader_bins,
-        );
+        if prepass_flavour(ctx.primary, self.gbuffer) == MeshPassFlavour::GeometryPrepass {
+            let (w, h) = self.scene_size();
+            let (normal, albedo) = self.ensure_gbuffer(ctx.snapshot.depth.target, w, h);
+            // The post-phase debug view samples these; nothing else reads the
+            // views back after this frame's pass wrote them.
+            self.gbuffer_debug_views = Some((normal.clone(), albedo.clone()));
+            self.gbuffer_prepass_ran = true;
+            self.encode_group_stream_pass(
+                ctx,
+                encoder,
+                MeshPassFlavour::GeometryPrepass,
+                PassColor::Gbuffer {
+                    normal: &normal,
+                    albedo: &albedo,
+                },
+                &depth_view,
+                depth_load,
+                "geometry prepass",
+                PassGroups::Stream(STREAM_OPAQUE),
+                arena_slot,
+                &mut shader_bins,
+            );
+        } else {
+            self.encode_group_stream_pass(
+                ctx,
+                encoder,
+                MeshPassFlavour::DepthPrepass,
+                PassColor::None,
+                &depth_view,
+                depth_load,
+                "depth prepass",
+                PassGroups::Stream(STREAM_OPAQUE),
+                arena_slot,
+                &mut shader_bins,
+            );
+        }
     }
 
     /// Camera view and scene lights for the mesh passes. Per-slot `scene_meta`
@@ -678,7 +968,12 @@ impl Renderer {
         ctx.prof.mesh_stats.uniforms_ms = lap_ms(ctx.lap);
 
         let mut lights = LightsUniform::zeroed();
-        let n = ctx.snapshot.point_lights.len().min(MAX_POINT_LIGHTS);
+        nearest_light_order(
+            &ctx.snapshot.point_lights,
+            ctx.snapshot.camera_pos,
+            &mut self.light_order_scratch,
+        );
+        let n = self.light_order_scratch.len();
         lights.count = n as u32;
         lights.scene_time_bits = ctx.snapshot.game_time.to_bits();
         lights._pad[0] = self.scene_fog[0].to_bits();
@@ -706,7 +1001,110 @@ impl Renderer {
         self.prepare_cluster_lights(ctx);
     }
 
-    /// One stream of the scene (opaque or transparent): one render pass, one
+    /// Clustered forward assignment + upload (group 2 bindings 5–8,
+    /// `internal://shaders/inc/clustered_lights.wgsl`): the frame's extracted
+    /// lights into their screen-space clusters. Shaders that include the file
+    /// iterate the pixel's cluster; the capped 32-light uniform above stays
+    /// for shaders that do not (ohmyblock). Cost and sizes land in `r_speeds`
+    /// (`lights n/idx`, `cluster` ms).
+    fn prepare_cluster_lights(&mut self, ctx: &mut FrameCtx<'_>) {
+        let (scene_w, scene_h) = self.scene_size();
+        self.ensure_cluster_buffers((scene_w, scene_h));
+        let (near, far) = clustered_lights::near_far_from_mesh_clip(&ctx.snapshot.view_proj);
+        render_scope!("cluster_lights");
+        let started = std::time::Instant::now();
+        clustered_lights::assign(
+            &ctx.snapshot.point_lights,
+            &ctx.snapshot.view_proj,
+            ctx.snapshot.camera_pos,
+            [scene_w, scene_h],
+            near,
+            far,
+            &mut self.cluster_assign,
+        );
+        ctx.prof.cluster_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let uploaded_lights = self.cluster_assign.uploaded_lights;
+        let indices_len = self.cluster_assign.indices.len();
+        let truncated = self.cluster_assign.truncated;
+        let grid = self.cluster_assign.grid;
+        let enabled = self.cluster_assign.enabled;
+        ctx.prof.cluster_lights = uploaded_lights;
+        ctx.prof.cluster_indices = indices_len as u32;
+        if truncated {
+            self.warn_cluster_overflow(indices_len, &ctx.snapshot.point_lights);
+        }
+
+        // The grid uniform always goes up (it carries `enabled`); with no
+        // lights the stale storage stays unread.
+        let ring = self.frame_ring();
+        let uniform = ClusterGridUniform {
+            tiles_x: grid.tiles_x,
+            tiles_y: grid.tiles_y,
+            slices: clustered_lights::CLUSTER_SLICES,
+            light_count: uploaded_lights,
+            near: grid.near,
+            slice_scale: grid.slice_scale(),
+            enabled: enabled as u32,
+            _pad: 0,
+        };
+        self.gpu.queue.write_buffer(
+            &self.cluster_grid_bufs[ring],
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
+        if !enabled {
+            return;
+        }
+        self.cluster_light_scratch.clear();
+        for light in &ctx.snapshot.point_lights[..uploaded_lights as usize] {
+            self.cluster_light_scratch.push(GpuPointLight {
+                position: light.position,
+                range: light.range.max(1.0),
+                color: light.color,
+                intensity: light.intensity,
+            });
+        }
+        self.gpu.queue.write_buffer(
+            &self.cluster_lights_bufs[ring],
+            0,
+            bytemuck::cast_slice(&self.cluster_light_scratch),
+        );
+        self.gpu.queue.write_buffer(
+            &self.cluster_indices_bufs[ring],
+            0,
+            bytemuck::cast_slice(&self.cluster_assign.indices),
+        );
+        self.gpu.queue.write_buffer(
+            &self.cluster_ranges_bufs[ring],
+            0,
+            bytemuck::cast_slice(&self.cluster_assign.ranges),
+        );
+    }
+
+    /// One `truncated` warning per second, with the numbers that hit the
+    /// caps and the uncapped pair need the cap is sized against.
+    fn warn_cluster_overflow(&mut self, indices: usize, lights: &[PointLightDraw]) {
+        let now = std::time::Instant::now();
+        if self
+            .cluster_last_warn
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.cluster_last_warn = Some(now);
+        log::warn!(
+            "clustered lights truncated: {} lights, {} indices against caps {}/{} — the frame shades a prefix of its lights",
+            lights.len(),
+            indices,
+            clustered_lights::MAX_CLUSTER_LIGHTS,
+            clustered_lights::MAX_CLUSTER_INDICES,
+        );
+        for line in clustered_lights::overflow_report(&self.cluster_assign, lights) {
+            log::warn!("{}", line);
+        }
+    }
+
+    /// One run of the shared mesh draw loop: one render pass, one
     /// `multi_draw_indexed_indirect` per `CommandGroup` — pipeline per
     /// `(family kind, shader)` (variant per [`MeshPassFlavour`]), vertex +
     /// index buffer per `buffer_id`, the family's group 0/1 binds before the
@@ -714,10 +1112,13 @@ impl Renderer {
     /// `arena_slot`; the GPU zeroes culled commands, so every candidate is
     /// issued at the cost of a single indirect call per group.
     ///
-    /// `color == None` encodes the depth-only occlusion prepass: no color
-    /// attachments, depth-only pipelines (fragment survives only where it
-    /// `discard`s), and no `r_speeds` draw accounting — the mesh pass owns
-    /// the scene's reported draws.
+    /// [`MeshPassFlavour::Color`] is the lit camera pass. The depth-only
+    /// flavours have no `r_speeds` draw accounting — the mesh pass owns the
+    /// scene's reported draws; [`DepthPrepass`] reuses the material
+    /// pipelines' depth-only variants, [`GeometryPrepass`] the
+    /// `DEERPUNK_GBUFFER` ones into the two G-buffer targets, [`SunShadow`]
+    /// compiles the caster variants and swaps group 0 to the shadow globals.
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn encode_group_stream_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
@@ -800,6 +1201,9 @@ impl Renderer {
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, false)
                             }
+                            MeshPassFlavour::GeometryPrepass => {
+                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, group.shader, false)
+                            }
                             MeshPassFlavour::SunShadow => {
                                 self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, false)
                             }
@@ -814,6 +1218,9 @@ impl Renderer {
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, true)
                             }
+                            MeshPassFlavour::GeometryPrepass => {
+                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, group.shader, true)
+                            }
                             MeshPassFlavour::SunShadow => {
                                 self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, true)
                             }
@@ -822,7 +1229,17 @@ impl Renderer {
                             MeshPassFlavour::Color => {
                                 self.ensure_terrain_splat_pipeline(ctx.hdr_format)
                             }
-                        }
+                            // The splat shader never discards and never
+                            // writes the G-buffer outputs, so the depth-only
+                            // pipelines (write-masked targets in the geometry
+                            // prepass) serve the other flavours.
+                            MeshPassFlavour::DepthPrepass | MeshPassFlavour::SunShadow => {
+                                self.ensure_terrain_splat_depth_pipeline()
+                            }
+                            MeshPassFlavour::GeometryPrepass => {
+                                self.ensure_terrain_splat_gbuffer_pipeline()
+                            }
+                        },
                     };
                     if !depth_only {
                         ctx.draw_acc.note_pipeline();
@@ -858,8 +1275,13 @@ impl Renderer {
                             crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Skinned(palette) => {
-                            let bone_bg =
-                                &self.skinned_mesh_globals_bgs.get(&palette).expect(
+                            let globals = match flavour {
+                                MeshPassFlavour::SunShadow => {
+                                    &self.skinned_shadow_globals_bgs.get(&palette).expect(
+                                        "bone palette missing — upload bone_palettes before draw",
+                                    )[shadow_view_slot_of(arena_slot)]
+                                }
+                                _ => &self.skinned_mesh_globals_bgs.get(&palette).expect(
                                     "bone palette missing — upload bone_palettes before draw",
                                 )[ring],
                             };
@@ -993,6 +1415,46 @@ impl Renderer {
             let bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
                 bgs.try_into().expect("skinned globals ring");
             self.skinned_mesh_globals_bgs.insert(handle, bgs);
+            // Shadow-caster group 0 for the same palette: scene meta + bones +
+            // the (ring, cascade) light view uniform (see
+            // `renderer/features/shadow.rs`; slot layout = `shadow_ring_index`).
+            if !self.skinned_shadow_globals_bgs.contains_key(&handle) {
+                let bone_buf = self.bone_gpu_bufs.get(&handle).expect("bone palette buf");
+                let mut bgs = Vec::with_capacity(SHADOW_VIEW_SLOTS);
+                for slot in 0..SHADOW_VIEW_SLOTS {
+                    bgs.push(
+                        self.gpu
+                            .device
+                            .create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("skinned shadow globals bg"),
+                                layout: &self.skinned_mesh_globals_bg_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::Buffer(
+                                            wgpu::BufferBinding {
+                                                buffer: self.scene.meta_buffer(),
+                                                offset: 0,
+                                                size: None,
+                                            },
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: bone_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: self.shadow_view_bufs[slot].as_entire_binding(),
+                                    },
+                                ],
+                            }),
+                    );
+                }
+                let bgs: [wgpu::BindGroup; SHADOW_VIEW_SLOTS] =
+                    bgs.try_into().expect("skinned shadow globals ring");
+                self.skinned_shadow_globals_bgs.insert(handle, bgs);
+            }
         }
         let block = GpuBoneBlock::from_palette(palette);
         let buf = self.bone_gpu_bufs.get(&handle).unwrap();
@@ -1247,10 +1709,57 @@ impl Renderer {
                     .expect("mesh pass shaders declare #@vertex"),
                 skinned,
                 def.fragment_discards,
+                cull,
+                wgpu::DepthBiasState {
+                    constant: 8,
+                    slope_scale: 8.0,
+                    clamp: 0.0,
+                },
             );
             self.depth_mesh_pipelines.insert(key, p);
         }
         self.depth_mesh_pipelines.get(&key).unwrap()
+    }
+
+    /// Shadow-caster pipeline of a scene shader, cached by
+    /// `(shader, skinned vertex)`: the shader's `DEERPUNK_SHADOW_CASTER`
+    /// variant (see `ShaderRegistry::shadow_variant`), no color targets,
+    /// `cull: None` (thin two-sided geometry must cast), zero bias — the
+    /// receiver biases. The fragment stage survives only where the *variant*
+    /// `discard`s, so MASK cutouts keep casting holes while plain opaque
+    /// shaders drop the stage.
+    ///
+    /// Falls back to the depth-prepass pipeline when the variant was never
+    /// compiled (it is ensured per frame while `r_shadows` is on, so this is
+    /// a harness-path safety net): the map stays valid, it just loses that
+    /// shader's cutout accuracy.
+    pub(in crate::renderer) fn ensure_shadow_mesh_pipeline(
+        &mut self,
+        shaders: &ShaderRegistry,
+        shader_id: ShaderId,
+        skinned_layout: bool,
+    ) -> &wgpu::RenderPipeline {
+        let Some(def) = shaders
+            .shadow_variant(shader_id)
+            .and_then(|id| shaders.get(id))
+        else {
+            return self.ensure_depth_mesh_pipeline(shaders, shader_id, skinned_layout);
+        };
+        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
+        let key = (shader_id, skinned);
+        if !self.shadow_mesh_pipelines.contains_key(&key) {
+            let p = self.build_depth_mesh_pipeline(
+                &def.wgsl,
+                def.mesh_vertex_layout()
+                    .expect("mesh pass shaders declare #@vertex"),
+                skinned,
+                def.fragment_discards,
+                None,
+                wgpu::DepthBiasState::default(),
+            );
+            self.shadow_mesh_pipelines.insert(key, p);
+        }
+        self.shadow_mesh_pipelines.get(&key).unwrap()
     }
 
     /// Geometry-prepass pipeline of a scene shader, cached by
@@ -1630,6 +2139,291 @@ impl Renderer {
         self.occlusion = on;
     }
 
+    /// `r_shadows` — sun shadow map on/off. Engine default is off so
+    /// existing gamedirs render unchanged. Disabling also invalidates the
+    /// receiver uniforms (the bind groups switch to the dummy view; a stale
+    /// valid row would sample it).
+    pub fn set_shadows(&mut self, on: bool) {
+        if self.shadows == on {
+            return;
+        }
+        self.shadows = on;
+        self.shadow_map_version += 1;
+        if !on {
+            // The caches describe layers the receivers must not sample while
+            // the map is disabled; start the schedule fresh on re-enable.
+            self.shadow_scheduler.reset();
+            for buf in &self.shadow_uniform_bufs {
+                self.gpu.queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::bytes_of(&SunShadowUniform::invalid()),
+                );
+            }
+        }
+    }
+
+    pub fn shadows_enabled(&self) -> bool {
+        self.shadows
+    }
+
+    /// `r_gbuffer` — the primary camera's prepass renders the G-buffer
+    /// (world normals with normal maps + albedo) beside the depth. Engine
+    /// default is on; `0` runs today's depth-only prepass unchanged as the
+    /// A/B cost baseline (and compiles no G-buffer shader variants).
+    pub fn set_gbuffer(&mut self, on: bool) {
+        self.gbuffer = on;
+    }
+
+    pub fn gbuffer_enabled(&self) -> bool {
+        self.gbuffer
+    }
+
+    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo: the tonemap pass
+    /// shows the chosen G-buffer target instead of the scene so the buffers
+    /// can be inspected. Values outside 0..=2 clamp like any numeric cvar.
+    pub fn set_gbuffer_debug(&mut self, mode: u32) {
+        self.gbuffer_debug = mode.min(2);
+    }
+
+    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
+    /// layer the tonemap slot shows raw, so the caster map can be inspected
+    /// (`features/shadow.rs`). Values beyond the cascade count show nothing
+    /// (the tonemap runs); the view never changes rendering.
+    pub fn set_shadow_debug(&mut self, mode: u32) {
+        self.shadow_debug = mode.min(MAX_SHADOW_CASCADES as u32);
+    }
+
+    /// `r_shadow_schedule` — per-cascade update scheduling
+    /// (`features/shadow.rs` `ShadowScheduler`): skip cascades whose light
+    /// frame and casters are unchanged, refresh the rest on staggered
+    /// intervals; changed sun, camera or casters still force a same-frame
+    /// update. `false` = every cascade every frame.
+    pub fn set_shadow_schedule(&mut self, on: bool) {
+        self.shadow_schedule = on;
+    }
+
+    /// `r_shadow_size` — shadow map resolution per cascade, clamped.
+    pub fn set_shadow_size(&mut self, size: u32) {
+        let size = size.clamp(256, 8192);
+        if self.shadow_size != size {
+            self.shadow_size = size;
+            self.shadow_map_version += 1;
+        }
+    }
+
+    /// `r_shadow_range` — outermost cascade radius (world units).
+    pub fn set_shadow_range(&mut self, range: f32) {
+        let range = range.max(1.0);
+        if self.shadow_range != range {
+            self.shadow_range = range;
+        }
+    }
+
+    /// `r_shadow_cascades` — 1..4 nested maps.
+    pub fn set_shadow_cascades(&mut self, count: u32) {
+        let count = count.clamp(1, MAX_SHADOW_CASCADES as u32);
+        if self.shadow_cascades != count {
+            self.shadow_cascades = count;
+            self.shadow_map_version += 1;
+        }
+    }
+
+    /// `r_shadow_near` — innermost cascade radius (world units).
+    pub fn set_shadow_near(&mut self, near: f32) {
+        self.shadow_near = near.max(1e-3);
+    }
+
+    /// `r_shadow_softness` — sun angular diameter in degrees (PCSS); the
+    /// uniform consumes it per frame, no rebuild needed.
+    pub fn set_shadow_softness(&mut self, degrees: f32) {
+        self.shadow_softness = degrees.clamp(0.05, 10.0);
+    }
+
+    /// The sun shadow depth array, (re)created when `r_shadow_size` or the
+    /// cascade count moved. The version bump makes the next lights-bind-group
+    /// rebuild pick up the new sample view.
+    fn ensure_shadow_map(&mut self) -> &ShadowMap {
+        let size = self.shadow_size;
+        let layers = self.shadow_cascades;
+        let rebuild = match &self.shadow_map {
+            Some(map) => map.size != size || map.layers != layers,
+            None => true,
+        };
+        if rebuild {
+            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sun shadow map"),
+                size: wgpu::Extent3d {
+                    width: size,
+                    height: size,
+                    depth_or_array_layers: layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("sun shadow map sample"),
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            });
+            let layer_views = (0..layers)
+                .map(|layer| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        label: Some(&format!("sun shadow layer {layer}")),
+                        dimension: Some(wgpu::TextureViewDimension::D2),
+                        aspect: wgpu::TextureAspect::DepthOnly,
+                        base_array_layer: layer,
+                        array_layer_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            self.shadow_map = Some(ShadowMap {
+                sample_view,
+                layer_views,
+                size,
+                layers,
+            });
+            self.shadow_map_version += 1;
+        }
+        self.shadow_map.as_ref().expect("shadow map just built")
+    }
+
+    /// Rebuild the lights bind groups when the shadow map identity moved
+    /// (enabled flag, size, layer count) or the ambient occlusion texture
+    /// did (flag, scene size). Called where a mesh pass binds group 2; a
+    /// version compare keeps steady-state frames free.
+    fn ensure_lights_bind_groups(&mut self) {
+        let ao_generation = self.ao.generation();
+        if self.lights_bgs_version
+            == (
+                self.shadow_map_version,
+                ao_generation,
+                self.cluster_buffers_version,
+            )
+        {
+            return;
+        }
+        let sample_view = self
+            .shadow_map
+            .as_ref()
+            .map(|map| map.sample_view.clone())
+            .unwrap_or_else(|| self.shadow_dummy_view.clone());
+        let caster_view = self.shadow_dummy_view.clone();
+        // The denoised AO texture while `r_ao 1`, else the 1x1 white stand-in
+        // (the include reads 1 from it). Bound in both twins: no pass writes
+        // the texture while a mesh pass reads it.
+        let ao_view = self
+            .ao
+            .result_view()
+            .cloned()
+            .unwrap_or_else(|| self.ao_dummy_view.clone());
+        for (i, bg) in self.lights_bgs.iter_mut().enumerate() {
+            *bg = self
+                .gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(&format!("point lights bg {i}")),
+                    layout: &self.lights_bg_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.lights_bufs[i].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&sample_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: self.shadow_uniform_bufs[i].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::TextureView(&ao_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.cluster_lights_bufs[i].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: self.cluster_indices_bufs[i].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 7,
+                            resource: self.cluster_ranges_bufs[i].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 8,
+                            resource: self.cluster_grid_bufs[i].as_entire_binding(),
+                        },
+                    ],
+                });
+            // Caster twin: never binds the live map (see the field doc).
+            self.lights_caster_bgs[i] =
+                self.gpu
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(&format!("point lights caster bg {i}")),
+                        layout: &self.lights_bg_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.lights_bufs[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::TextureView(&caster_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: self.shadow_uniform_bufs[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(&ao_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: self.cluster_lights_bufs[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: self.cluster_indices_bufs[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: self.cluster_ranges_bufs[i].as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: self.cluster_grid_bufs[i].as_entire_binding(),
+                            },
+                        ],
+                    });
+        }
+        self.lights_bgs_version = (
+            self.shadow_map_version,
+            ao_generation,
+            self.cluster_buffers_version,
+        );
+    }
+
     pub(in crate::renderer) fn create_sampled_texture_2d(
         &self,
         label: &'static str,
@@ -1691,5 +2485,188 @@ impl Renderer {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod gbuffer_pipeline_tests {
+    use super::*;
+
+    #[test]
+    fn prepass_flavour_follows_camera_and_cvar() {
+        // `r_gbuffer 1`, primary camera: the geometry pass.
+        assert_eq!(
+            prepass_flavour(true, true),
+            MeshPassFlavour::GeometryPrepass
+        );
+        // `r_gbuffer 0`: today's depth-only prepass (its pipeline keys too).
+        assert_eq!(prepass_flavour(true, false), MeshPassFlavour::DepthPrepass);
+        // Secondary cameras never pay for the colour targets.
+        assert_eq!(prepass_flavour(false, true), MeshPassFlavour::DepthPrepass);
+    }
+
+    #[test]
+    fn gbuffer_write_mask_follows_fragment_outputs() {
+        assert_eq!(gbuffer_write_mask(2), wgpu::ColorWrites::ALL);
+        assert_eq!(gbuffer_write_mask(3), wgpu::ColorWrites::ALL);
+        // Depth-only behaviour: the targets ride along, unwritten.
+        assert_eq!(gbuffer_write_mask(0), wgpu::ColorWrites::empty());
+        assert_eq!(gbuffer_write_mask(1), wgpu::ColorWrites::empty());
+    }
+
+    /// A headless adapter for GPU tests; `None` on machines without one.
+    fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            ..Default::default()
+        }))
+        .ok()?;
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    }
+
+    /// The wgpu constraint the geometry pass leans on: every pipeline set in
+    /// the pass must declare its two colour attachments, a G-buffer fragment
+    /// with both outputs may write them, and a depth-only fragment rides
+    /// along with `write_mask: NONE` — discarded texels keep their holes.
+    /// Skipped without a GPU adapter.
+    #[test]
+    fn gbuffer_pipelines_validate_in_the_pass() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("gbuffer_pipelines_validate_in_the_pass: no GPU adapter, skipped");
+            return;
+        };
+        let errors: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let errors = errors.clone();
+            device.on_uncaptured_error(std::sync::Arc::new(move |e| {
+                errors.lock().unwrap().push(e.to_string());
+            }));
+        }
+
+        // One attachment set exactly like the renderer's `GbufferRing` + the
+        // depth the pass renders beside.
+        let make_target = |label: &str| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: crate::renderer::GBUFFER_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let normal_view = make_target("test gbuffer normal");
+        let albedo_view = make_target("test gbuffer albedo");
+        let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test depth"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::renderer::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // The mesh pipeline layout is the caller's (group 0/1/2 binds); the
+        // test shaders declare none, so an empty layout stands in.
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test gbuffer layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let vertex_layout = deerpunk_engine_common::material::VertexLayoutSpec::legacy_basic();
+        let mrt_wgsl = r#"
+struct GbufferOut {
+    @location(0) normal: vec4<f32>,
+    @location(1) albedo: vec4<f32>,
+};
+@vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs_main() -> GbufferOut {
+    var out: GbufferOut;
+    out.normal = vec4<f32>(0.0, 1.0, 0.0, 0.5);
+    out.albedo = vec4<f32>(1.0);
+    return out;
+}
+"#;
+        let depth_only_wgsl = r#"
+@vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs_main() { discard; }
+"#;
+        let full = build_gbuffer_mesh_pipeline(
+            &device,
+            &layout,
+            false,
+            mrt_wgsl,
+            &vertex_layout,
+            Some(mrt_wgsl),
+            2,
+            Some(wgpu::Face::Back),
+        );
+        // `fragment_discards` true: a cutout's fragment survives, writes
+        // nothing (mask off), and keeps its holes.
+        let masked = build_gbuffer_mesh_pipeline(
+            &device,
+            &layout,
+            false,
+            depth_only_wgsl,
+            &vertex_layout,
+            Some(depth_only_wgsl),
+            0,
+            Some(wgpu::Face::Back),
+        );
+        // A shader that neither discards nor writes outputs rides along on
+        // the empty stub fragment: the pass's attachments are declared, and
+        // nothing is written (a fragment-less pipeline could not join the
+        // two-attachment pass at all).
+        let stub = build_gbuffer_mesh_pipeline(
+            &device,
+            &layout,
+            false,
+            depth_only_wgsl,
+            &vertex_layout,
+            None,
+            0,
+            Some(wgpu::Face::Back),
+        );
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test gbuffer pass"),
+        });
+        {
+            let mut pass = begin_gbuffer_pass(
+                &mut encoder,
+                "test gbuffer pass",
+                &normal_view,
+                &albedo_view,
+                &depth_view,
+                wgpu::LoadOp::Clear(1.0),
+            );
+            pass.set_pipeline(&full);
+            pass.set_pipeline(&masked);
+            pass.set_pipeline(&stub);
+        }
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = errors.lock().unwrap().join("; ");
+        assert!(
+            errors.is_empty(),
+            "wgpu validation rejected a geometry-prepass pipeline shape: {errors}"
+        );
     }
 }

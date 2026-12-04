@@ -431,20 +431,13 @@ impl RenderScene {
     }
 
     /// Для каждой камеры строит CameraRenderSnapshot (матрицы + shared data).
-    pub fn build_snapshots(
-        &self,
-        aspect: f32,
-    ) -> Vec<CameraRenderSnapshot> {
+    pub fn build_snapshots(&self, aspect: f32) -> Vec<CameraRenderSnapshot> {
         let mut out = Vec::new();
         self.build_snapshots_into(aspect, &mut out);
         out
     }
 
-    pub fn build_snapshots_into(
-        &self,
-        aspect: f32,
-        out: &mut Vec<CameraRenderSnapshot>,
-    ) {
+    pub fn build_snapshots_into(&self, aspect: f32, out: &mut Vec<CameraRenderSnapshot>) {
         out.clear();
         out.reserve(self.cameras.len());
         // Shared per frame (refcounted): every camera snapshot points at the same

@@ -1,6 +1,7 @@
 //! GPU features. Each module owns one subsystem's resources and its render pass.
 //! Child of [`crate::gpu`] so passes can use private [`super::super::Renderer`] fields.
 
+pub mod ao;
 pub mod bloom;
 pub mod clustered_lights;
 pub mod debug;

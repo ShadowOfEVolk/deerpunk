@@ -3,19 +3,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use deerpunk_engine_common::components::{NetworkEntity, SoundEmitter, TransformComponent};
-use deerpunk_engine_common::input::Input;
+use deerpunk_engine_common::input::{
+    Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
+    KEY_RIGHT, KEY_RSHIFT,
+};
 use deerpunk_engine_common::material::ShaderPreprocessor;
-use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
+use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
+use deerpunk_engine_common::resource::{ResourceManager, ShaderSource, path_to_file_uri};
 use deerpunk_engine_common::world::{QueryId, World};
+use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
-use deerpunk_engine_renderer::snapshot::{BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget};
-use deerpunk_engine_renderer::ScreenSprite;
+use deerpunk_engine_renderer::snapshot::{
+    BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget,
+};
 
 use crate::camera_compose::pack_surface_camera;
 
@@ -1277,19 +1282,21 @@ impl ClientEngine {
                 })
                 .collect()
         };
-        self.renderer.scene.insert(deerpunk_engine_renderer::SceneRecord {
-            family: deerpunk_engine_renderer::gpu_scene::FAMILY_STATIC,
-            mesh,
-            shader_id,
-            material_id,
-            uniform_aux: desc.uniform_aux,
-            layer_mask: desc.layer_mask,
-            model,
-            bounds,
-            entity_id: desc.entity,
-            flags,
-            bins: &bins,
-        })
+        self.renderer
+            .scene
+            .insert(deerpunk_engine_renderer::SceneRecord {
+                family: deerpunk_engine_renderer::gpu_scene::FAMILY_STATIC,
+                mesh,
+                shader_id,
+                material_id,
+                uniform_aux: desc.uniform_aux,
+                layer_mask: desc.layer_mask,
+                model,
+                bounds,
+                entity_id: desc.entity,
+                flags,
+                bins: &bins,
+            })
     }
 
     /// Rewrite `material_data.y` of one persistent slot.
@@ -1340,10 +1347,7 @@ impl ClientEngine {
     }
 
     /// Remove one persistent slot. Its id is reused by later inserts.
-    pub fn scene_remove(
-        &mut self,
-        slot: deerpunk_engine_common::scene_submit::SceneSlot,
-    ) -> bool {
+    pub fn scene_remove(&mut self, slot: deerpunk_engine_common::scene_submit::SceneSlot) -> bool {
         self.renderer.scene.remove(slot)
     }
 
@@ -1445,7 +1449,10 @@ impl ClientEngine {
             }
             if let Some(mats) = self.bone_buffers.matrices(BoneBufferHandle(palette)) {
                 let matrices = mats.iter().map(|m| m.to_cols_array_2d()).collect();
-                scene.bone_palettes.push(BonePaletteUpload { handle: palette, matrices });
+                scene.bone_palettes.push(BonePaletteUpload {
+                    handle: palette,
+                    matrices,
+                });
             }
         }
     }
@@ -1830,11 +1837,17 @@ impl ClientEngine {
                     text = String::from_utf8_lossy(&buf[..n]).into_owned();
                 }
                 let map = [
-                    (40u16, deerpunk_engine_renderer::host_ui::UiKey::enter()),
-                    (42, deerpunk_engine_renderer::host_ui::UiKey::backspace()),
-                    (76, deerpunk_engine_renderer::host_ui::UiKey::del()),
-                    (80, deerpunk_engine_renderer::host_ui::UiKey::left()),
-                    (79, deerpunk_engine_renderer::host_ui::UiKey::right()),
+                    (
+                        KEY_RETURN,
+                        deerpunk_engine_renderer::host_ui::UiKey::enter(),
+                    ),
+                    (
+                        KEY_BACKSPACE,
+                        deerpunk_engine_renderer::host_ui::UiKey::backspace(),
+                    ),
+                    (KEY_DELETE, deerpunk_engine_renderer::host_ui::UiKey::del()),
+                    (KEY_LEFT, deerpunk_engine_renderer::host_ui::UiKey::left()),
+                    (KEY_RIGHT, deerpunk_engine_renderer::host_ui::UiKey::right()),
                 ];
                 for (sc, key) in map {
                     keys.push((key, self.input.is_down(sc)));
@@ -1853,7 +1866,11 @@ impl ClientEngine {
                 .set_host_ui_input(deerpunk_engine_renderer::host_ui::UiFrameInput {
                     mouse: [mx, my],
                     buttons: [b & 1 != 0, b & 2 != 0, b & 4 != 0],
-                    wheel: if self.console_open { wheel } else { 0.0 },
+                    wheel: if self.console_open || panel_has_pointer {
+                        wheel
+                    } else {
+                        0.0
+                    },
                     text,
                     keys,
                 });
