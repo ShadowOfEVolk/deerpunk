@@ -615,6 +615,36 @@
   stroke-width: 2;
 }
 
+/* --------------------------------- shot --------------------------------- */
+
+/* An engine capture (docs/scripts/shots.py, DESIGN section 6) on the same plate as the SVG
+   drawings: plain images at canvas width, capped at their natural size by the `max-width`
+   Shot writes from the image metadata, so wide screens never upscale them. */
+.dp-shot__loop,
+.dp-shot__still {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+/* With a loop, exactly one image shows: the loop normally, the still as the static
+   reading, under reduced motion and in print. Both stay in the DOM, so the still is
+   loaded by the time it is needed. */
+.dp-shot--loop .dp-shot__still {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce), print {
+  .dp-shot--loop .dp-shot__loop {
+    display: none;
+  }
+
+  .dp-shot--loop .dp-shot__still {
+    display: block;
+  }
+}
+
 /* ---------------------- motion rules (DESIGN section 5) ---------------------- */
 
 /* Scripts have not run yet: keep the playback controls out rather than render dead buttons. */

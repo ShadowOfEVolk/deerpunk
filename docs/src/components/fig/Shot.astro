@@ -1,0 +1,48 @@
+---
+/**
+ * Engine capture in the `Fig` frame (docs/DESIGN.md, section 6). The files come out of
+ * `docs/scripts/shots.py` and arrive here as Astro image imports, so `src`, `width` and
+ * `height` are the real metadata. The pictures go into plain `<img>` elements on purpose:
+ * Astro's image service would re-encode them and drop the WebP animation. With `loop`,
+ * both images stay in the DOM and exactly one is visible — the loop normally, the still
+ * as the static reading under reduced motion and in print.
+ */
+import type { ImageMetadata } from 'astro';
+import Fig from './Fig.astro';
+
+interface Props {
+  label: string;
+  caption?: string;
+  /** What the still shows, for readers who cannot see it. */
+  alt: string;
+  still: ImageMetadata;
+  loop?: ImageMetadata;
+}
+
+const { label, caption, alt, still, loop } = Astro.props;
+---
+
+<Fig label={label} caption={caption}>
+  <div class:list={['dp-shot', { 'dp-shot--loop': loop }]}>
+    {loop && (
+      <img
+        class="dp-shot__loop"
+        src={loop.src}
+        width={loop.width}
+        height={loop.height}
+        style={`max-width: ${loop.width}px`}
+        alt={alt}
+        decoding="async"
+      />
+    )}
+    <img
+      class="dp-shot__still"
+      src={still.src}
+      width={still.width}
+      height={still.height}
+      style={`max-width: ${still.width}px`}
+      alt={alt}
+      decoding="async"
+    />
+  </div>
+</Fig>

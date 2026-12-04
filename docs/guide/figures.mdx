@@ -4,7 +4,9 @@ title: Figure kit
 description: The figure components and the bespoke SVG vocabulary of the deerpunk manual.
 sidebar: { hidden: true }
 ---
-import { Arrows, Fig, Pipeline, Sequence, Walkthrough } from '@/components/fig';
+import { Arrows, Fig, Pipeline, Sequence, Shot, Walkthrough } from '@/components/fig';
+import foxRunLoop from './world/figures/fox-run-loop.webp';
+import foxRunStrip from './world/figures/fox-run-strip.webp';
 
 <Arrows />
 
@@ -287,6 +289,33 @@ the step highlights.
     <path class="dp-arrow dp-arrow--data" d="M 211 186 H 188" />
   </svg>
 </Walkthrough>
+
+## Shot — a capture from the engine
+
+A frame rendered by the engine sits in the same frame as a drawing. The files are WebP made by `docs/scripts/shots.py`, imported next to the page that uses them.
+
+```mdx
+import foxRunLoop from './figures/fox-run-loop.webp';
+import foxRunStrip from './figures/fox-run-strip.webp';
+
+<Shot
+  label="FOX, RUN"
+  caption="One sentence at most."
+  alt="What the still shows, for readers who cannot see it."
+  still={foxRunStrip}
+  loop={foxRunLoop}
+/>
+```
+
+`still` is required. It is what a reader sees when the page must not move: the system's reduced-motion setting, or a printed page. `loop` is optional and plays in its place.
+
+<Shot
+  label="FOX, RUN"
+  caption="The showcase's Fox under its Run clip."
+  alt="A low-poly fox seen from the side against sky and ground, in running poses."
+  still={foxRunStrip}
+  loop={foxRunLoop}
+/>
 
 ## Arrowheads for `.md` pages
 

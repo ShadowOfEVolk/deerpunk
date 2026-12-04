@@ -120,7 +120,10 @@ line of steps is a list.
 - Every animated figure has a static reading: at its final state all boxes, arrows and labels
   are visible.
 - Accessible: `role="img"` with an `aria-label` on bespoke SVG; controls are keyboard-operable.
-- No emoji as icons. No external images.
+- No emoji as icons. No external images. The one exception is an engine capture produced by
+  `docs/scripts/shots.py`: WebP files that live in `figures/` next to the page that uses
+  them. A capture that loops has a static reading like any animated figure: a still with
+  its key poses replaces the loop under `prefers-reduced-motion: reduce` and in print.
 
 ### Bespoke SVG vocabulary
 
@@ -186,6 +189,9 @@ import { Fig, Pipeline, Sequence, Walkthrough } from '@/components/fig';
 - `Sequence`: lanes per actor; messages appear in order and the diagram loops.
 - `Walkthrough`: the drawing stays in view while the reader scrolls the steps; each step
   highlights the groups listed in `focus`.
+- `Shot`: the `Fig` frame around an engine capture,
+  `import { Shot } from '@/components/fig'`; props `label`, `alt`, `still` (an imported
+  WebP), `loop` (an optional animated WebP) and `caption`.
 
 ## 7. Pages
 
