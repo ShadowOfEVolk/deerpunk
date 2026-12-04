@@ -1,5 +1,6 @@
 //! Tonemap of the HDR color target onto the surface.
-//! Bloom and film grain are not part of the runtime frame.
+//! Film grain is not part of the runtime frame; the bloom mip chain runs in
+//! the frame's `bloom` pass and composites here (mip 0 view + intensity).
 
 use std::mem::size_of;
 use std::time::Instant;
@@ -46,6 +47,9 @@ struct TonemapGlobals {
     sun_elevation: f32,
     /// Screen-space FXAA in tonemap pass (0..1, from `r_aa`).
     aa_strength: f32,
+    /// Bloom mip 0 added into HDR before god rays / tonemap / FXAA (0 when
+    /// `r_bloom 0`).
+    bloom_intensity: f32,
 }
 
 pub struct PostFx {
@@ -61,10 +65,17 @@ pub struct PostFx {
     tonemap_bg_layout: wgpu::BindGroupLayout,
     /// HDR → surface only.
     tonemap_bind: Option<wgpu::BindGroup>,
+    /// 1x1 black view bound when bloom is off (never contributes: intensity
+    /// is 0, the binding only satisfies the layout).
+    bloom_off_view: wgpu::TextureView,
 }
 
 impl PostFx {
-    pub fn new(device: &wgpu::Device, tonemap_bg_layout: wgpu::BindGroupLayout) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tonemap_bg_layout: wgpu::BindGroupLayout,
+    ) -> Self {
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("postfx linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -73,6 +84,42 @@ impl PostFx {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+
+        // 1x1 black texture for `r_bloom 0`: the shader still samples it, but
+        // with intensity 0 it never contributes.
+        let bloom_off = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bloom off dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &bloom_off,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 8], // one Rgba16Float texel
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
 
         Self {
             godray_strength: 0.58,
@@ -84,6 +131,7 @@ impl PostFx {
             linear_sampler,
             tonemap_bg_layout,
             tonemap_bind: None,
+            bloom_off_view: bloom_off.create_view(&wgpu::TextureViewDescriptor::default()),
         }
     }
 
@@ -94,10 +142,17 @@ impl PostFx {
         self.tonemap_bind = None;
     }
 
+    /// Drop only the tonemap bind group; keeps the size keys. Call when the
+    /// HDR texture itself was recreated (same output size, new source view).
+    pub(crate) fn invalidate_tonemap_bind(&mut self) {
+        self.tonemap_bind = None;
+    }
+
     fn make_tonemap_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         src: &wgpu::TextureView,
+        bloom_view: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         tonemap_uniform_buf: &wgpu::Buffer,
         label: &str,
@@ -118,17 +173,26 @@ impl PostFx {
                     binding: 2,
                     resource: tonemap_uniform_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(bloom_view),
+                },
             ],
         })
     }
 
-    /// Tonemap the HDR target onto the surface (exposure + curve).
+    /// Tonemap the HDR target onto the surface (exposure + curve). `bloom_view`
+    /// is the bloom mip 0 (or `None`: the engine's 1x1 black dummy is bound
+    /// and `bloom_intensity` is forced to 0).
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_tonemap_chain(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         hdr_view: &wgpu::TextureView,
+        bloom_view: Option<&wgpu::TextureView>,
+        bloom_intensity: f32,
         w: u32,
         h: u32,
         _surface_format: wgpu::TextureFormat,
@@ -150,6 +214,7 @@ impl PostFx {
                 device,
                 &self.tonemap_bg_layout,
                 hdr_view,
+                bloom_view.unwrap_or(&self.bloom_off_view),
                 &self.linear_sampler,
                 tonemap_uniform_buf,
                 "tonemap hdr bg",
@@ -167,6 +232,11 @@ impl PostFx {
             godray_density: self.godray_density,
             sun_elevation: scene_sun_dir[2],
             aa_strength: self.aa_strength.clamp(0.0, 1.0),
+            bloom_intensity: if bloom_view.is_some() {
+                bloom_intensity
+            } else {
+                0.0
+            },
         };
         queue.write_buffer(tonemap_uniform_buf, 0, bytemuck::bytes_of(&globals));
 

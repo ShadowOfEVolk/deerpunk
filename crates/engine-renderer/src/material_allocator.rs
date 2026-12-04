@@ -12,11 +12,16 @@ pub struct MaterialGpuEntry {
     pub albedo_idx: u32,
     pub normal_idx: u32,
     pub orm_idx: u32,
-    pub _pad: u32,
+    pub emissive_idx: u32,
     pub emission: [f32; 4],
     pub sun_dir: [f32; 4],
     pub ambient: [f32; 4],
 }
+
+// Row layout is fixed by `internal://shaders/inc/material_data.wgsl`: six
+// scalar words between `params` and `emission` keep the row a whole number of
+// 16-byte WGSL uniforms.
+const _: () = assert!(std::mem::size_of::<MaterialGpuEntry>() == 96);
 
 /// Invalid material ID sentinel.
 pub const MATERIAL_WHITE_ID: u32 = 0;
@@ -52,7 +57,7 @@ impl MaterialAllocator {
             albedo_idx: MeshTexture::WHITE.0,
             normal_idx: MeshTexture::WHITE.0,
             orm_idx: MeshTexture::WHITE.0,
-            _pad: 0,
+            emissive_idx: MeshTexture::WHITE.0,
             emission: [0.0, 0.0, 0.0, 0.0],
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0, 0.0, 0.0, 0.0],

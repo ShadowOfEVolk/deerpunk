@@ -10,10 +10,9 @@
 use std::sync::Arc;
 use std::sync::LazyLock;
 
-use deerpunk_engine_common::frame::{frame_height, frame_width};
 use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
 
-use super::super::{MeshViewUniform, Renderer, DEPTH_FORMAT};
+use super::super::{DEPTH_FORMAT, MeshViewUniform, Renderer};
 use crate::frame::context::FrameCtx;
 use crate::render_profile::lap_ms;
 use crate::snapshot::{MeshTexture, RenderSnapshot};
@@ -82,8 +81,8 @@ impl Renderer {
         ctx.prof.particle_upload_bytes = self.sync_particles(ctx.snapshot);
         // Clone (Arc-cheap): releases the `&mut self` borrow for ensure_depth.
         let pipeline = self.ensure_particle_pipeline(ctx.hdr_format).clone();
-        let depth_view =
-            self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height());
+        let (sw, sh) = self.scene_size();
+        let depth_view = self.ensure_depth(ctx.snapshot.depth.target, sw, sh);
 
         ctx.draw_acc.note_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

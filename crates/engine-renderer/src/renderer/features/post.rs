@@ -39,25 +39,47 @@ impl Renderer {
         };
         self.ensure_tonemap_pipeline(target_format);
         render_scope!("tonemap_ui/chain");
-        let hdr_view_ref = self.hdr.view.as_ref().expect("HDR texture not initialized");
         let w = frame_width();
         let h = frame_height();
-        let exposure = self.hdr.exposure;
-        let tonemap_mode = self.hdr.tonemap_mode;
-        let pipeline = self.hdr.tonemap_pipeline.as_ref().unwrap().clone();
-        let dst_view: &wgpu::TextureView = if chain_loaded {
+        // Arc-cheap clone: the debug pass below needs `&mut self` while the
+        // tonemap borrows HDR views from it.
+        let dst_view_owned: wgpu::TextureView = if chain_loaded {
             self.hdr
                 .ldr_view
                 .as_ref()
                 .expect("LDR texture not initialized")
+                .clone()
         } else {
-            ctx.surface_view.unwrap()
+            ctx.surface_view.unwrap().clone()
         };
+        let dst_view = &dst_view_owned;
+        // `r_gbuffer_debug`: show the chosen G-buffer target instead of the
+        // tonemapped scene (the LDR post chain still runs over it). Falls
+        // back to the tonemap when this frame ran no geometry prepass.
+        if self.gbuffer_debug != 0
+            && self.pass_gbuffer_debug(encoder, dst_view, w, h, target_format)
+        {
+            ctx.prof.tonemap_ui.chain_ms = lap_ms(ctx.lap);
+            return;
+        }
+        // `r_shadow_debug`: show one sun cascade's depth layer the same way.
+        if self.shadow_debug != 0 && self.pass_shadow_debug(encoder, dst_view, w, h, target_format)
+        {
+            ctx.prof.tonemap_ui.chain_ms = lap_ms(ctx.lap);
+            return;
+        }
+        let hdr_view_ref = self.hdr.view.as_ref().expect("HDR texture not initialized");
+        let exposure = self.hdr.exposure;
+        let tonemap_mode = self.hdr.tonemap_mode;
+        let pipeline = self.hdr.tonemap_pipeline.as_ref().unwrap().clone();
+        let (bloom_view, bloom_intensity) = self.bloom.tonemap_input();
         self.postfx.encode_tonemap_chain(
             &self.gpu.device,
             &self.gpu.queue,
             encoder,
             hdr_view_ref,
+            bloom_view,
+            bloom_intensity,
             w,
             h,
             ctx.surface_format,

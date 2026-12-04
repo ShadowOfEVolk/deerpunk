@@ -7,8 +7,8 @@ use deerpunk_engine_common::frame::{frame_height, frame_width};
 use crate::frame::context::FrameCtx;
 use crate::render_profile::lap_ms;
 use crate::renderer::{
-    fit_sprite, Globals, GpuInstance, Renderer, SpriteSlot, SPRITE_ATLAS_SIZE, SPRITE_CELL,
-    SPRITE_CELLS, SPRITE_COLS,
+    Globals, GpuInstance, Renderer, SPRITE_ATLAS_SIZE, SPRITE_CELL, SPRITE_CELLS, SPRITE_COLS,
+    SpriteSlot, fit_sprite,
 };
 use crate::snapshot::{Instance, RenderSnapshot, TexSel};
 
@@ -161,8 +161,10 @@ impl Renderer {
         instances: &[GpuInstance],
         view_proj: [[f32; 4]; 4],
     ) {
+        // Sprites render into the scene-sized HDR target.
+        let (sw, sh) = self.scene_size();
         let globals = Globals {
-            screen: [frame_width() as f32, frame_height() as f32],
+            screen: [sw as f32, sh as f32],
             exposure: 1.0,
             tonemap_mode: 0.0,
             view_proj,
@@ -180,6 +182,8 @@ impl Renderer {
         instances: &[GpuInstance],
         view_proj: [[f32; 4]; 4],
     ) {
+        // HUD instances are authored in output pixels and draw at output
+        // resolution (never into the scaled scene target).
         let globals = Globals {
             screen: [frame_width() as f32, frame_height() as f32],
             exposure: 1.0,

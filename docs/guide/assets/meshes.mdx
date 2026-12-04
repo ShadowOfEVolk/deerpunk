@@ -59,16 +59,16 @@ Materials map as follows:
 | glTF | Engine |
 |------|--------|
 | `alphaMode: OPAQUE` | `GltfLoadOptions::opaque_shader` (default `shaders/mesh.wgsl`) |
-| MASK | `GltfLoadOptions::alpha_shader` + the `ALPHA_MASK` define (fixed discard at 0.5) |
+| MASK | `GltfLoadOptions::cutout_shader` (default `shaders/gltf_pbr_cutout.wgsl`, `pass=mesh_opaque`; fixed alpha test at 0.5) |
 | BLEND | the alpha shader, blended by the mesh transparent pass |
 | `pbrMetallicRoughness` + `occlusionTexture` | composed on the CPU into one ORM image (R = AO, G = roughness, B = metallic), factors fill missing channels |
-| emissive factor (× `KHR_materials_emissive_strength`) | the `_Emission` color; emissive *textures* are dropped with a warning |
-| double-sided OPAQUE | rendered on the transparent pass (the only pass without back-face culling) |
+| emissive factor (× `KHR_materials_emissive_strength` × `emissive_scale`) | the `_Emission` color; `emissiveTexture` becomes a `_EmissionMap` texture prop (emissive role), so lamps glow with their pattern |
+| `doubleSided` | OPAQUE / MASK shaders load with the `DOUBLE_SIDED` define (`#@shader cull=none`); BLEND never culls |
 | `KHR_materials_transmission` | alpha blend on the transparent pass, logged |
 
 Nodes become entities: one entity per node carrying `TransformComponent` (file-local TRS) plus `Mesh3D` on the first primitive; extra primitives of the same node get child entities. The whole up-axis conversion lives on a single scene root — the default `root_rotation` is +90° about X (glTF +Y → engine +Z) and `scale` puts metres into your world scale — so non-conformant files are corrected by changing only the root, not per-node data. Point lights from `KHR_lights_punctual` become `PointLight` components; directional and spot lights are skipped with a warning.
 
-Textures flow through a `gltf://<scene path>/<tag>` URI space: during material creation the loader publishes decoded pixels into an in-memory store served through a resource loader, the engine resolves each URI while creating the material and uploads it into the right texture-array role (albedo / normal / ORM), deduplicating by `(role, uri)`. The loader-side store is dropped as soon as the materials exist, so re-loading a scene re-decodes the file but re-uploads nothing.
+Textures flow through a `gltf://<scene path>/<tag>` URI space: during material creation the loader publishes decoded pixels into an in-memory store served through a resource loader, the engine resolves each URI while creating the material and uploads it into the right texture-array role (albedo / normal / ORM / emissive), deduplicating by `(role, uri)`. The loader-side store is dropped as soon as the materials exist, so re-loading a scene re-decodes the file but re-uploads nothing.
 
 With `prefer_ktx2(true)`, any texture whose sibling `<stem>.ktx2` exists loads GPU block-compressed ASTC 4×4 / BC7 data with a full mip chain and skips CPU decode entirely — images that feed the ORM composer always decode, because composition needs pixels. The KTX2 reader accepts the plain subset the asset pipeline produces (no Basis, no supercompression; see `examples/showcase/prepare_bistro.py` for the encoding step).
 

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use deerpunk_engine_common::MeshTexture;
 
-use crate::gpu_scene::{family_key, FAMILY_TERRAIN};
+use crate::gpu_scene::{FAMILY_TERRAIN, family_key};
 use crate::texture_array::TextureRole;
 
 use super::super::Renderer;
@@ -152,84 +152,137 @@ impl Renderer {
         &mut self,
     ) -> &wgpu::RenderPipeline {
         if self.terrain_splat_depth_pipeline.is_none() {
-            let shader = self
-                .gpu
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("terrain_splat_depth"),
-                    source: wgpu::ShaderSource::Wgsl(self.shaders.terrain_splat.clone().into()),
-                });
-            // naga parse of a shader the material pipeline already compiles;
-            // a failure keeps the fragment stage (safe: cutout semantics
-            // unknown, no holes punched into depth).
-            let fragment_discards = match naga::front::wgsl::parse_str(&self.shaders.terrain_splat)
-            {
-                Ok(module) => crate::shader_registry::module_fragment_discards(&module),
-                Err(e) => {
-                    log::error!("[terrain] splat WGSL naga parse failed: {e:?} — keeping fragment stage in the depth prepass");
-                    true
-                }
-            };
-            let layout_spec = deerpunk_engine_common::material::VertexLayoutSpec::legacy_basic();
-            let vertex_buf_layout = wgpu::VertexBufferLayout {
-                array_stride: layout_spec.stride as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &super::mesh::mesh_vertex_attributes(&layout_spec),
-            };
-            let p = self
-                .gpu
-                .device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("terrain splat depth pipeline"),
-                    layout: Some(&self.terrain_splat_pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        buffers: &[Some(vertex_buf_layout)],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    },
-                    // Kept for `discard`ing splat shaders; outputs are ignored
-                    // without color targets.
-                    fragment: fragment_discards.then(|| wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        targets: &[],
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology: wgpu::PrimitiveTopology::TriangleList,
-                        strip_index_format: None,
-                        front_face: wgpu::FrontFace::Ccw,
-                        cull_mode: Some(wgpu::Face::Back),
-                        polygon_mode: if self.wireframe {
-                            wgpu::PolygonMode::Line
-                        } else {
-                            wgpu::PolygonMode::Fill
-                        },
-                        unclipped_depth: false,
-                        conservative: false,
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: crate::renderer::DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                        stencil: wgpu::StencilState::default(),
-                        // Same as the registry depth pipelines: a few ULPs of
-                        // positive bias keep the mesh pass's coplanar splat
-                        // fragments from rejecting against prepass depth.
-                        bias: wgpu::DepthBiasState {
-                            constant: 8,
-                            slope_scale: 8.0,
-                            clamp: 0.0,
-                        },
-                    }),
-                    multisample: wgpu::MultisampleState::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-            self.terrain_splat_depth_pipeline = Some(p);
+            self.terrain_splat_depth_pipeline =
+                Some(self.build_terrain_splat_depth_pipeline(false));
         }
         self.terrain_splat_depth_pipeline.as_ref().unwrap()
+    }
+
+    /// The same for the geometry prepass (`r_gbuffer 1`): the splat WGSL
+    /// never writes the G-buffer outputs, so the two colour targets ride
+    /// along write-masked off — every pipeline of the pass must declare the
+    /// pass's attachments. The splat shader has no `DEERPUNK_GBUFFER`
+    /// variant (it is engine-internal, not a registry shader).
+    pub(in crate::renderer) fn ensure_terrain_splat_gbuffer_pipeline(
+        &mut self,
+    ) -> &wgpu::RenderPipeline {
+        if self.terrain_splat_gbuffer_pipeline.is_none() {
+            self.terrain_splat_gbuffer_pipeline =
+                Some(self.build_terrain_splat_depth_pipeline(true));
+        }
+        self.terrain_splat_gbuffer_pipeline.as_ref().unwrap()
+    }
+
+    fn build_terrain_splat_depth_pipeline(&self, gbuffer: bool) -> wgpu::RenderPipeline {
+        let shader = self
+            .gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("terrain_splat_depth"),
+                source: wgpu::ShaderSource::Wgsl(self.shaders.terrain_splat.clone().into()),
+            });
+        // naga parse of a shader the material pipeline already compiles;
+        // a failure keeps the fragment stage (safe: cutout semantics
+        // unknown, no holes punched into depth).
+        let fragment_discards = match naga::front::wgsl::parse_str(&self.shaders.terrain_splat) {
+            Ok(module) => crate::shader_registry::module_fragment_discards(&module),
+            Err(e) => {
+                log::error!(
+                    "[terrain] splat WGSL naga parse failed: {e:?} — keeping fragment stage in the depth prepass"
+                );
+                true
+            }
+        };
+        let layout_spec = deerpunk_engine_common::material::VertexLayoutSpec::legacy_basic();
+        let vertex_buf_layout = wgpu::VertexBufferLayout {
+            array_stride: layout_spec.stride as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &super::mesh::mesh_vertex_attributes(&layout_spec),
+        };
+        // G-buffer pass: the two inert targets every pipeline of the pass
+        // must declare. Depth-only pass: no targets at all.
+        let inert_target = Some(wgpu::ColorTargetState {
+            format: crate::renderer::GBUFFER_FORMAT,
+            blend: None,
+            write_mask: wgpu::ColorWrites::empty(),
+        });
+        let gbuffer_targets = [inert_target.clone(), inert_target];
+        let targets: &[Option<wgpu::ColorTargetState>] =
+            if gbuffer { &gbuffer_targets } else { &[] };
+        // The fragment stage: the splat WGSL's own when it `discard`s (the
+        // holes must survive both prepasses), else — in the G-buffer pass,
+        // where every pipeline must declare the attachments — the empty
+        // stub: wgpu reads a pipeline's colour targets from its fragment
+        // state, and a plain depth-only splat must not run its shaded
+        // fragment for nothing. Without discards in the depth-only pass
+        // there is no fragment stage at all, as today.
+        let fragment_wgsl: Option<&str> = if fragment_discards {
+            Some(&self.shaders.terrain_splat)
+        } else if gbuffer {
+            Some(super::mesh::GBUFFER_STUB_FRAGMENT_WGSL)
+        } else {
+            None
+        };
+        let fragment_module = fragment_wgsl.map(|wgsl| {
+            self.gpu
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("terrain_splat_depth_fragment"),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                })
+        });
+        self.gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if gbuffer {
+                    "terrain splat gbuffer pipeline"
+                } else {
+                    "terrain splat depth pipeline"
+                }),
+                layout: Some(&self.terrain_splat_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(vertex_buf_layout)],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: fragment_module.as_ref().map(|module| wgpu::FragmentState {
+                    module,
+                    entry_point: Some("fs_main"),
+                    targets,
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    polygon_mode: if self.wireframe {
+                        wgpu::PolygonMode::Line
+                    } else {
+                        wgpu::PolygonMode::Fill
+                    },
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: crate::renderer::DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    // Same as the registry depth pipelines: a few ULPs of
+                    // positive bias keep the mesh pass's coplanar splat
+                    // fragments from rejecting against prepass depth.
+                    bias: wgpu::DepthBiasState {
+                        constant: 8,
+                        slope_scale: 8.0,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
     }
 
     /// Group 1 of one terrain family: the material's five albedo-array layer

@@ -21,10 +21,18 @@ const FILES: &[(&str, &str)] = &[
         "shaders/inc/shadow.wgsl",
         include_str!("../assets/internal/shaders/inc/shadow.wgsl"),
     ),
+    (
+        "shaders/inc/ao.wgsl",
+        include_str!("../assets/internal/shaders/inc/ao.wgsl"),
+    ),
+    (
         "shaders/inc/clustered_lights.wgsl",
         include_str!("../assets/internal/shaders/inc/clustered_lights.wgsl"),
     ),
     (
+        "shaders/inc/gbuffer.wgsl",
+        include_str!("../assets/internal/shaders/inc/gbuffer.wgsl"),
+    ),
 ];
 
 /// Normalize `internal://` path: forward slashes, no leading `/`.

@@ -12,10 +12,10 @@ Every mesh texture is one layer of a `texture_2d_array`, grouped into pools by r
 
 ## Texture arrays
 
-The renderer owns one pool per role (`TextureArrayPool` in `crates/engine-renderer/src/texture_array.rs`): **albedo** (`Rgba8UnormSrgb` — the sampler decodes it), **normal** and **ORM** (`Rgba8Unorm` — data, returned as stored). A pool groups its textures into at most 8 **size classes**; a class is a `(format, size)` pair, so an RGBA8 32×32 and a BC7 32×32 live in separate classes. Each class is one array texture whose every layer shares size and mip chain.
+The renderer owns one pool per role (`TextureArrayPool` in `crates/engine-renderer/src/texture_array.rs`): **albedo** and **emissive** (`Rgba8UnormSrgb` — the sampler decodes them), **normal** and **ORM** (`Rgba8Unorm` — data, returned as stored). A pool groups its textures into at most 8 **size classes**; a class is a `(format, size)` pair, so an RGBA8 32×32 and a BC7 32×32 live in separate classes. Each class is one array texture whose every layer shares size and mip chain.
 
-<Fig label="TEXTURE SET" caption="Three role pools feed one binding array per role; a slot names class and layer.">
-  <svg class="dp-svg" viewBox="0 0 960 440" role="img" aria-label="The albedo, normal and ORM texture pools with size classes and array layers, plus the slot bit layout">
+<Fig label="TEXTURE SET" caption="Role pools feed one binding array per role; a slot names class and layer.">
+  <svg class="dp-svg" viewBox="0 0 960 440" role="img" aria-label="The albedo, normal, ORM and emissive texture pools with size classes and array layers, plus the slot bit layout">
     <g class="dp-zone--gpu">
       {/* albedo pool */}
       <g>
@@ -53,18 +53,28 @@ The renderer owns one pool per role (`TextureArrayPool` in `crates/engine-render
         <text class="dp-dim" x="562" y="176">AO / rough / metal</text>
         <text class="dp-dim" x="562" y="194">packed in one texture</text>
       </g>
+      {/* emissive pool */}
+      <g>
+        <rect class="dp-box" x="762" y="40" width="174" height="118"></rect>
+        <text class="dp-label" x="778" y="64">emissive pool</text>
+        <text class="dp-dim" x="778" y="84">sRGB</text>
+        <rect class="dp-box" x="778" y="96" width="142" height="52"></rect>
+        <text class="dp-mono" x="790" y="116">class 0 · white</text>
+        <text class="dp-dim" x="778" y="160">glow pattern, same</text>
+        <text class="dp-dim" x="778" y="178">rules as albedo</text>
+      </g>
       {/* binding arrays */}
       <g>
-        <rect class="dp-box" x="762" y="40" width="174" height="250"></rect>
-        <text class="dp-label" x="778" y="64">group 1</text>
-        <text class="dp-mono" x="778" y="90">{'binding 1 u_albedo'}</text>
-        <text class="dp-mono" x="778" y="112">{'binding 2 u_normal'}</text>
-        <text class="dp-mono" x="778" y="134">{'binding 3 u_orm'}</text>
-        <text class="dp-mono" x="778" y="160">binding 4/5 samplers</text>
-        <text class="dp-dim" x="778" y="188">{'binding_array length 8'}</text>
-        <text class="dp-dim" x="778" y="206">{'= MAX_SIZE_CLASSES;'}</text>
-        <text class="dp-dim" x="778" y="224">empty classes get an</text>
-        <text class="dp-dim" x="778" y="242">unused 1×1 view</text>
+        <text class="dp-label" x="778" y="216">group 1</text>
+        <text class="dp-mono" x="778" y="240">{'binding 1 u_albedo'}</text>
+        <text class="dp-mono" x="778" y="262">{'binding 2 u_normal'}</text>
+        <text class="dp-mono" x="778" y="284">{'binding 3 u_orm'}</text>
+        <text class="dp-mono" x="778" y="306">{'binding 6 u_emissive'}</text>
+        <text class="dp-mono" x="778" y="328">binding 4/5 samplers</text>
+        <text class="dp-dim" x="778" y="346">{'binding_array length 8'}</text>
+        <text class="dp-dim" x="778" y="364">{'= MAX_SIZE_CLASSES;'}</text>
+        <text class="dp-dim" x="778" y="382">empty classes get an</text>
+        <text class="dp-dim" x="778" y="400">unused 1×1 view</text>
       </g>
 
       {/* slot bits */}
@@ -86,9 +96,9 @@ Rules the pools live by:
 
 - Classes start at 16 layers and **double** when full, copying live layers on the GPU; the cap is the device's `max_texture_array_layers`. A 9th distinct size is a typed error, not a panic.
 - **Layers are never released** — a slot stays valid for the renderer's lifetime, so a texture can be dropped without invalidating anyone.
-- Class 0 is the 1×1 default class; its layer 0 is the pool default (white albedo, flat normal `128,128,255`, white ORM) and is what slot 0 means everywhere.
+- Class 0 is the 1×1 default class; its layer 0 is the pool default (white albedo, flat normal `128,128,255`, white ORM, white emissive) and is what slot 0 means everywhere.
 - The linear-filter flag rides in bit 15 of the slot, set per material by `#@shader filter=linear`; the class and layer stay readable beneath it.
-- Shaders index the binding arrays non-uniformly (the class id is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` from `texture_set.wgsl` instead of raw `textureSample`.
+- Shaders index the binding arrays non-uniformly (the class id is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` / `sample_emissive` from `texture_set.wgsl` instead of raw `textureSample`.
 
 ## Uploading
 
@@ -121,7 +131,7 @@ Lightmap references are texture properties pointing into map assets through a ga
 ## Where it lives in the source
 
 - [`crates/engine-renderer/src/texture_array.rs`](../../../crates/engine-renderer/src/texture_array.rs) — pools, size classes, slot packing, compressed upload
-- [`crates/engine-renderer/src/renderer/mod.rs`](../../../crates/engine-renderer/src/renderer/mod.rs) — the three pools and their defaults
+- [`crates/engine-renderer/src/renderer/mod.rs`](../../../crates/engine-renderer/src/renderer/mod.rs) — the pools and their defaults
 - [`crates/engine-resource/src/texture_image.rs`](../../../crates/engine-resource/src/texture_image.rs) — `RgbaImage`, `CompressedImage`, `TextureImage`
 - [`crates/engine-gltf/src/ktx2.rs`](../../../crates/engine-gltf/src/ktx2.rs) — the KTX2 reader
 - [`crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl) — the binding arrays and sample helpers

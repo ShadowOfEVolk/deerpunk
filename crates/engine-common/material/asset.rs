@@ -158,30 +158,6 @@ impl MaterialAsset {
             .find(|(n, _)| n == name)
             .map(|(_, v)| v)
     }
-
-    /// BSP `#material:…` assets sometimes assign `file://…#lightmap:…` to `_BaseMap`.
-    /// Lightmaps must use [`_Lightmap`](Self::get) — move misplaced URIs before GPU resolve.
-    pub fn normalize_lightmap_texture_props(&mut self) {
-        let has_lightmap = self.properties.iter().any(|(n, _)| n == "_Lightmap");
-        let mut stolen: Vec<String> = Vec::new();
-        self.properties.retain(|(name, value)| {
-            if let PropertyValueSer::Texture(uri) = value {
-                if uri.contains("#lightmap:") && name != "_Lightmap" {
-                    if !stolen.iter().any(|u| u == uri) {
-                        stolen.push(uri.clone());
-                    }
-                    return false;
-                }
-            }
-            true
-        });
-        if !has_lightmap {
-            for uri in stolen {
-                self.properties
-                    .push(("_Lightmap".into(), PropertyValueSer::Texture(uri)));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -223,26 +199,6 @@ mod tests {
         let back = MaterialAsset::from_cbor(&cbor).unwrap();
         assert_eq!(back.shader, mat.shader);
         assert_eq!(back.properties.len(), 1);
-    }
-
-    #[test]
-    fn bsp_lightmap_on_base_map_moved() {
-        let mut mat = MaterialAsset {
-            shader: "file://shaders/mesh.wgsl".into(),
-            shader_defines: vec![],
-            properties: vec![(
-                "_BaseMap".into(),
-                PropertyValueSer::Texture("file://maps/oldlifehome.bsp#lightmap:world".into()),
-            )],
-        };
-        mat.normalize_lightmap_texture_props();
-        assert!(mat.get("_BaseMap").is_none());
-        assert_eq!(
-            mat.get("_Lightmap"),
-            Some(&PropertyValueSer::Texture(
-                "file://maps/oldlifehome.bsp#lightmap:world".into()
-            ))
-        );
     }
 
     #[test]

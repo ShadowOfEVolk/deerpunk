@@ -3,6 +3,7 @@
 
 @group(0) @binding(0) var hdr_tex: texture_2d<f32>;
 @group(0) @binding(1) var hdr_sampler: sampler;
+@group(0) @binding(3) var bloom_tex: texture_2d<f32>;
 
 struct Globals {
     screen: vec2<f32>,
@@ -15,6 +16,7 @@ struct Globals {
     godray_density: f32,
     sun_elevation: f32,
     aa_strength: f32,
+    bloom_intensity: f32,
 }
 @group(0) @binding(2) var<uniform> globals: Globals;
 
@@ -130,9 +132,11 @@ fn apply_god_rays(hdr: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     return out;
 }
 
-/// Tonemap HDR at `uv` without god rays (neighbor taps for FXAA).
+/// Tonemap HDR at `uv` without god rays (neighbor taps for FXAA). The bloom
+/// mip chain adds in here too, so the neighbor taps see the composited color.
 fn sample_ldr_at(uv: vec2<f32>) -> vec3<f32> {
-    let hdr = textureSampleLevel(hdr_tex, hdr_sampler, uv, 0.0).rgb;
+    let hdr = textureSampleLevel(hdr_tex, hdr_sampler, uv, 0.0).rgb
+        + textureSampleLevel(bloom_tex, hdr_sampler, uv, 0.0).rgb * globals.bloom_intensity;
     if globals.tonemap_mode < -0.5 {
         return clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
     }
@@ -153,7 +157,9 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
 @fragment
 fn fs_main(@builtin(position) frag_coord: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(frag_coord.xy) / globals.screen;
-    var hdr_color = textureSample(hdr_tex, hdr_sampler, uv).rgb;
+    // Bloom composites into HDR before god rays / tonemap / FXAA.
+    var hdr_color = textureSample(hdr_tex, hdr_sampler, uv).rgb
+        + textureSample(bloom_tex, hdr_sampler, uv).rgb * globals.bloom_intensity;
     hdr_color = apply_god_rays(hdr_color, uv);
 
     if globals.tonemap_mode < -0.5 {

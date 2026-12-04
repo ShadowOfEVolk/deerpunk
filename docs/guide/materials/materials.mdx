@@ -71,6 +71,7 @@ A texture value is a URI the host ResourceManager can load. The property *name* 
 | `_BaseMap` (and any other name) | Albedo | sRGB array, decoded by the sampler |
 | `_NormalMap` | Normal | linear array |
 | `_ORMMap` | ORM | linear array |
+| `_EmissionMap` | Emissive | sRGB array, decoded by the sampler |
 
 Accepted values:
 
@@ -86,7 +87,7 @@ A shader with `#@shader filter=linear` marks every texture slot of its materials
 
 **Deduplication.** A file loaded twice by path is one material. Runtime materials (`v1:materials:create`) have no path, so they dedup by content alone: the hash covers the shader URI, defines, and every property (floats by bit pattern, textures by URI). Two materials that differ in any property are distinct even with the same shader.
 
-**Property to slot.** At creation, each declared property resolves in shader-meta order: scalars stay inline, textures resolve through a `TextureResolver` that uploads to the role array and caches by `(role, URI)` on the store. The names `_BaseColor`, `_Metallic`, `_Roughness`, `_Emission`, `_BaseMap`, `_NormalMap`, `_ORMMap` also fill the entry's convenience fields, which mirror the standard PBR convention.
+**Property to slot.** At creation, each declared property resolves in shader-meta order: scalars stay inline, textures resolve through a `TextureResolver` that uploads to the role array and caches by `(role, URI)` on the store. The names `_BaseColor`, `_Metallic`, `_Roughness`, `_Emission`, `_BaseMap`, `_NormalMap`, `_ORMMap`, `_EmissionMap` also fill the entry's convenience fields, which mirror the standard PBR convention.
 
 **GPU row.** The first `resolve_gpu` for a handle writes one 96-byte row into the `MaterialAllocator` SSBO — the same `materials` storage buffer the texture set binds as group 1 binding 0. `material_data.x` of a draw's [mesh uniform slot](./vertex-layouts.mdx#per-draw-data) points at that row.
 
@@ -104,19 +105,20 @@ A shader with `#@shader filter=linear` marks every texture slot of its materials
         <text class="dp-mono" x="158" y="60" text-anchor="middle">params</text>
         <text class="dp-dim"  x="158" y="76" text-anchor="middle">met, rough</text>
 
-        <rect class="dp-box" x="204" y="44" width="202" height="40"></rect>
+        <rect class="dp-box" x="204" y="44" width="266" height="40"></rect>
         <text class="dp-mono" x="236" y="60" text-anchor="middle">albedo</text>
         <text class="dp-mono" x="303" y="60" text-anchor="middle">normal</text>
         <text class="dp-mono" x="368" y="60" text-anchor="middle">orm</text>
-        <text class="dp-dim"  x="305" y="76" text-anchor="middle">three packed slots</text>
+        <text class="dp-mono" x="435" y="60" text-anchor="middle">emis</text>
+        <text class="dp-dim"  x="305" y="76" text-anchor="middle">four packed slots</text>
 
-        <rect class="dp-box" x="408" y="44" width="128" height="40"></rect>
-        <text class="dp-mono" x="472" y="60" text-anchor="middle">emission</text>
-        <text class="dp-dim"  x="472" y="76" text-anchor="middle">rgba</text>
+        <rect class="dp-box" x="472" y="44" width="110" height="40"></rect>
+        <text class="dp-mono" x="527" y="60" text-anchor="middle">emission</text>
+        <text class="dp-dim"  x="527" y="76" text-anchor="middle">rgba</text>
 
-        <rect class="dp-box" x="538" y="44" width="176" height="40"></rect>
-        <text class="dp-mono" x="626" y="60" text-anchor="middle">{'sun_dir, ambient'}</text>
-        <text class="dp-dim"  x="626" y="76" text-anchor="middle">scene lighting copies</text>
+        <rect class="dp-box" x="584" y="44" width="176" height="40"></rect>
+        <text class="dp-mono" x="672" y="60" text-anchor="middle">{'sun_dir, ambient'}</text>
+        <text class="dp-dim"  x="672" y="76" text-anchor="middle">scene lighting copies</text>
       </g>
       <text class="dp-dim" x="24" y="108">{'words of 4 B · WGSL MaterialData, read as materials[mu.material_data.x]'}</text>
 
@@ -130,7 +132,7 @@ A shader with `#@shader filter=linear` marks every texture slot of its materials
         <text class="dp-mono" x="264" y="187" text-anchor="middle">filter</text>
         <text class="dp-mono" x="410" y="187" text-anchor="middle">layer = slot &amp; 0x7FFF</text>
         <text class="dp-dim" x="24" y="226">bits 31..16 size class (index into the binding array) · bit 15 linear sampler · bits 14..0 array layer</text>
-        <text class="dp-dim" x="24" y="246">slot 0 is the role default: white albedo, flat normal, white ORM</text>
+        <text class="dp-dim" x="24" y="246">slot 0 is the role default: white albedo, flat normal, white ORM, white emissive</text>
       </g>
     </g>
   </svg>
@@ -148,7 +150,7 @@ All methods live in `crates/engine-host/engine_api/materials.rs`, wrapped for ga
 | `load_with_defines` | `(path, defines) -> asset_id` | Merges extra comma-separated defines; the cache key becomes `path#defines`. |
 | `resolve` | `(asset_id) -> handle` | Host-side: uploads GPU state. Called by the engine during scene sync; gamelib code does not call it. |
 | `create` | `(shader_path, defines, props_json) -> handle` | Runtime material from a JSON property list; keyed by content, so repeat calls return the same handle. |
-| `set_texture` | `(handle, prop_name, slot) -> 0 or -1` | Replaces `_BaseMap`, `_NormalMap` or `_ORMMap`; keeps the filter flag and invalidates the GPU row. |
+| `set_texture` | `(handle, prop_name, slot) -> 0 or -1` | Replaces `_BaseMap`, `_NormalMap`, `_ORMMap` or `_EmissionMap`; keeps the filter flag and invalidates the GPU row. |
 
 The usual game flow does not call `resolve` at all: assign a `DrawMaterial` component (URI or asset id) next to `Mesh3D`, and the client resolves it into a handle during sync. The flow in ohmyblock (`crates/client/src/features/voxel/material_load.rs`):
 

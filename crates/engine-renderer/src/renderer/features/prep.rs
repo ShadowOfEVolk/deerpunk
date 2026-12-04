@@ -252,6 +252,7 @@ impl Renderer {
         // Every camera starts its pass list here: the depth prepass of the
         // previous camera must not leak into this one's mesh pass.
         self.depth_prepass_ran = false;
+        self.gbuffer_prepass_ran = false;
         // SceneSync may have interned new terrain families during this frame's
         // extract: learn their textures before the mesh pass draws them.
         self.absorb_terrain_families();

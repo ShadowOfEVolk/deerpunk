@@ -15,7 +15,19 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_benchmark(cvar.get_bool_or("r_benchmark", false));
     let e = cvar.get_f32_or("r_exposure", 1.0);
     r.set_exposure_override(if e < 0.0 { None } else { Some(e) });
+    r.set_exposure_compensation(cvar.get_f32_or("r_exposure_compensation", 0.0));
     r.set_tonemap_mode(cvar.get_f32_or("r_tonemap", -1.0));
+    r.set_bloom(
+        cvar.get_bool_or("r_bloom", true),
+        deerpunk_engine_renderer::renderer::BloomTuning {
+            intensity: cvar.get_f32_or("r_bloom_intensity", 0.05),
+            threshold: cvar.get_f32_or("r_bloom_threshold", 1.0),
+            knee: cvar.get_f32_or("r_bloom_knee", 0.5),
+            clamp_max: cvar.get_f32_or("r_bloom_clamp", 16.0),
+        },
+        cvar.get_f32_or("r_bloom_mips", 6.0),
+        cvar.get_f32_or("r_bloom_downscale", 2.0),
+    );
     r.set_godrays(
         cvar.get_f32_or("r_godrays", 1.0) >= 0.5,
         cvar.get_f32_or("r_godray_intensity", 0.58),
@@ -33,6 +45,9 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
     r.set_occlusion(cvar.get_bool_or("r_occlusion", true));
+    r.set_gbuffer(cvar.get_bool_or("r_gbuffer", true));
+    r.set_gbuffer_debug(cvar.get_f32_or("r_gbuffer_debug", 0.0).round().max(0.0) as u32);
+    r.set_render_scale(cvar.get_f32_or("r_render_scale", 1.0));
     r.set_shadows(cvar.get_bool_or("r_shadows", false));
     r.set_shadow_size(cvar.get_f32_or("r_shadow_size", 2048.0).round() as u32);
     r.set_shadow_cascades(cvar.get_f32_or("r_shadow_cascades", 3.0).round() as u32);

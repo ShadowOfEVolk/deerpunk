@@ -154,7 +154,7 @@ fn materials_reload(host: &mut crate::Host, path: &str) -> i32 {
 
 /// Update a texture property on an existing material.
 /// `handle` — MaterialHandle from `load`/`create`.
-/// `prop_name` — "_BaseMap", "_NormalMap", or "_ORMMap".
+/// `prop_name` — "_BaseMap", "_NormalMap", "_ORMMap", or "_EmissionMap".
 /// `slot` — texture slot from `renderer.upload_texture_raw` / `flush_pending_albedos`.
 /// Returns 0 on success, -1 on error.
 fn materials_set_texture(host: &mut crate::Host, handle: u32, prop_name: &str, slot: u32) -> i32 {

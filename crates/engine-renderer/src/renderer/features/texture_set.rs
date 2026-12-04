@@ -3,7 +3,7 @@
 //! arrays.
 //!
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
-//! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..5).
+//! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..6).
 
 use deerpunk_engine_common::MeshTexture;
 
@@ -17,6 +17,7 @@ const TEXTURE_SET_NORMAL_BINDING: u32 = 2;
 const TEXTURE_SET_ORM_BINDING: u32 = 3;
 const TEXTURE_SET_SAMPLER_BINDING: u32 = 4;
 const TEXTURE_SET_FILTERED_SAMPLER_BINDING: u32 = 5;
+const TEXTURE_SET_EMISSIVE_BINDING: u32 = 6;
 
 impl Renderer {
     /// Upload an RGBA8 texture into the albedo arrays. Returns its slot;
@@ -152,13 +153,14 @@ impl Renderer {
             self.textures[0].generation(),
             self.textures[1].generation(),
             self.textures[2].generation(),
+            self.textures[3].generation(),
             self.material_allocator.generation,
         );
         if self.texture_set_key == Some(key) {
             return;
         }
         // A binding array is one entry whose resource lists every class view.
-        let class_views: [Vec<&wgpu::TextureView>; 3] = std::array::from_fn(|role| {
+        let class_views: [Vec<&wgpu::TextureView>; 4] = std::array::from_fn(|role| {
             self.textures[role]
                 .array_views(&self.texture_unused_view)
                 .collect()
@@ -187,6 +189,10 @@ impl Renderer {
             wgpu::BindGroupEntry {
                 binding: TEXTURE_SET_FILTERED_SAMPLER_BINDING,
                 resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: TEXTURE_SET_EMISSIVE_BINDING,
+                resource: wgpu::BindingResource::TextureViewArray(&class_views[3]),
             },
         ];
         self.texture_set_bg = Some(

@@ -16,7 +16,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
-    BlendMode, PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta, TextureFilter,
+    BlendMode, CullMode, PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta,
+    TextureFilter,
 };
 
 /// Error during shader preprocessing.
@@ -472,6 +473,10 @@ fn parse_shader_line(rest: &str, meta: &mut ShaderMeta) -> Result<(), ShaderErro
                     meta.texture_filter = TextureFilter::parse(val)
                         .ok_or_else(|| ShaderError::UnknownShaderKey(format!("filter={val}")))?;
                 }
+                "cull" => {
+                    meta.cull = CullMode::parse(val)
+                        .ok_or_else(|| ShaderError::UnknownShaderKey(format!("cull={val}")))?;
+                }
                 _ => return Err(ShaderError::UnknownShaderKey(key.to_string())),
             }
         }
@@ -819,6 +824,45 @@ mod particle_shader_tests {
         );
         assert!(out.wgsl.contains("vs_main"));
         assert!(out.wgsl.contains("dither_keep"), "Bayer include expanded");
+    }
+
+    /// `#@shader cull=` overrides the per-pass face culling; the default is
+    /// `Auto`, and any other value is an unknown key. A `#@shader` line
+    /// inside a non-emitting `#ifdef` branch is skipped, so an ubershader
+    /// can pick `cull=none` under a define.
+    #[test]
+    fn shader_cull_key() {
+        let src_for = |cull: &str| {
+            format!(
+                "#@shader pass=mesh_opaque {cull}\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> {{ return vec4<f32>(0.0); }}"
+            )
+        };
+        let out = ShaderPreprocessor::process_at(&src_for("cull=none"), &[], Some(Path::new("/")))
+            .expect("preprocess");
+        assert_eq!(out.meta.cull, CullMode::None);
+
+        let out = ShaderPreprocessor::process_at(&src_for("cull=front"), &[], Some(Path::new("/")))
+            .expect("preprocess");
+        assert_eq!(out.meta.cull, CullMode::Front);
+
+        let out = ShaderPreprocessor::process_at(&src_for(""), &[], Some(Path::new("/")))
+            .expect("preprocess");
+        assert_eq!(out.meta.cull, CullMode::Auto);
+
+        let err = ShaderPreprocessor::process_at(&src_for("cull=both"), &[], Some(Path::new("/")));
+        assert!(matches!(err, Err(ShaderError::UnknownShaderKey(_))));
+
+        let ifdef_src = "#ifdef DOUBLE_SIDED\n#@shader pass=mesh_opaque cull=none\n#else\n#@shader pass=mesh_opaque\n#endif\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }";
+        let out = ShaderPreprocessor::process_at(
+            ifdef_src,
+            &["DOUBLE_SIDED".into()],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(out.meta.cull, CullMode::None);
+        let out = ShaderPreprocessor::process_at(ifdef_src, &[], Some(Path::new("/")))
+            .expect("preprocess");
+        assert_eq!(out.meta.cull, CullMode::Auto);
     }
 
     /// `#@shader filter=` picks the texture sampling of the materials; the

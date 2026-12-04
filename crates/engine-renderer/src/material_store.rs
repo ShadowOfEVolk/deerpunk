@@ -41,6 +41,7 @@ pub struct MaterialEntry {
     pub albedo: MeshTexture,
     pub normal: MeshTexture,
     pub orm: MeshTexture,
+    pub emissive: MeshTexture,
     /// Resolved scalar params for the GPU SSBO entry.
     pub color: [f32; 4],
     pub metallic: f32,
@@ -61,6 +62,7 @@ impl MaterialEntry {
             albedo: MeshTexture::WHITE,
             normal: MeshTexture::WHITE,
             orm: MeshTexture::WHITE,
+            emissive: MeshTexture::WHITE,
             color: [1.0; 4],
             metallic: 0.0,
             roughness: 0.5,
@@ -327,7 +329,7 @@ impl MaterialStore {
             albedo_idx: entry.albedo.0,
             normal_idx: entry.normal.0,
             orm_idx: entry.orm.0,
-            _pad: 0,
+            emissive_idx: entry.emissive.0,
             emission: entry.emission,
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0; 4],
@@ -343,12 +345,13 @@ impl MaterialStore {
 
     /// Update a texture property on an existing material by name.
     ///
-    /// Sets the convenience field (`albedo`/`normal`/`orm`) and invalidates
-    /// the GPU cache so the next `resolve_gpu` re-uploads with the new
-    /// texture. All entities sharing this handle pick up the change — no
-    /// need to re-assign `DrawMaterial` per entity.
+    /// Sets the convenience field (`albedo`/`normal`/`orm`/`emissive`) and
+    /// invalidates the GPU cache so the next `resolve_gpu` re-uploads with
+    /// the new texture. All entities sharing this handle pick up the
+    /// change — no need to re-assign `DrawMaterial` per entity.
     ///
-    /// `prop_name` — one of `"_BaseMap"`, `"_NormalMap"`, `"_ORMMap"`.
+    /// `prop_name` — one of `"_BaseMap"`, `"_NormalMap"`, `"_ORMMap"`,
+    /// `"_EmissionMap"`.
     /// Returns `false` if the handle is invalid or the prop name is unknown.
     pub fn set_texture(
         &mut self,
@@ -364,6 +367,7 @@ impl MaterialStore {
             "_BaseMap" => entry.albedo,
             "_NormalMap" => entry.normal,
             "_ORMMap" => entry.orm,
+            "_EmissionMap" => entry.emissive,
             _ => return false,
         };
         let slot = if current.0 & FILTER_LINEAR_BIT != 0 {
@@ -375,6 +379,7 @@ impl MaterialStore {
             "_BaseMap" => entry.albedo = slot,
             "_NormalMap" => entry.normal = slot,
             "_ORMMap" => entry.orm = slot,
+            "_EmissionMap" => entry.emissive = slot,
             _ => return false,
         }
         // Invalidate GPU cache — next resolve_gpu re-uploads.
@@ -441,10 +446,10 @@ fn resolve_properties(
 }
 
 /// Extract scene-slot-relevant fields from resolved properties.
-/// Fills the MaterialEntry's albedo/normal/orm/color/metallic/roughness/emission
-/// by matching property **names** against the standard PBR convention
-/// (`_BaseColor`, `_Metallic`, `_Roughness`, `_BaseMap`, `_NormalMap`, `_ORMMap`,
-/// `_Emission`).
+/// Fills the MaterialEntry's albedo/normal/orm/emissive/color/metallic/
+/// roughness/emission by matching property **names** against the standard
+/// PBR convention (`_BaseColor`, `_Metallic`, `_Roughness`, `_BaseMap`,
+/// `_NormalMap`, `_ORMMap`, `_EmissionMap`, `_Emission`).
 fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
     for (prop_meta, value) in meta.properties.iter().zip(entry.props.iter()) {
         match (prop_meta.name.as_str(), value) {
@@ -455,6 +460,7 @@ fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
             ("_BaseMap", PropertyValue::Texture(slot)) => entry.albedo = *slot,
             ("_NormalMap", PropertyValue::Texture(slot)) => entry.normal = *slot,
             ("_ORMMap", PropertyValue::Texture(slot)) => entry.orm = *slot,
+            ("_EmissionMap", PropertyValue::Texture(slot)) => entry.emissive = *slot,
             _ => {}
         }
     }
@@ -474,26 +480,15 @@ fn resolve_value(
         (PropertyValueSer::Vec3(v), K::Vec3) => Ok(PropertyValue::Vec3(*v)),
         (PropertyValueSer::Vec4(v), K::Vec4) => Ok(PropertyValue::Vec4(*v)),
         (PropertyValueSer::Texture(path), K::Texture2d) => {
-            if is_lightmap_texture_uri(prop_name, path) {
-                return Ok(PropertyValue::Texture(MeshTexture::WHITE));
-            }
             let slot = tex_resolver.resolve(path, TextureRole::from_prop_name(prop_name))?;
             Ok(PropertyValue::Texture(slot))
         }
         (PropertyValueSer::Texture(path), K::TextureCube) => {
-            if is_lightmap_texture_uri(prop_name, path) {
-                return Ok(PropertyValue::Texture(MeshTexture::WHITE));
-            }
             let slot = tex_resolver.resolve(path, TextureRole::from_prop_name(prop_name))?;
             Ok(PropertyValue::Texture(slot))
         }
         _ => Err("property value kind mismatch".to_string()),
     }
-}
-
-#[inline]
-fn is_lightmap_texture_uri(_prop_name: &str, path: &str) -> bool {
-    path.contains("#lightmap:")
 }
 
 /// Get default value for a property.
@@ -514,9 +509,6 @@ fn default_value(
         | (PropDefault::Texture(name), K::TextureCube) => {
             let uri = deerpunk_engine_common::resource::fallback_name_to_texgen_uri(name)
                 .unwrap_or(name.as_str());
-            if is_lightmap_texture_uri(prop_name, uri) {
-                return PropertyValue::Texture(MeshTexture::WHITE);
-            }
             let slot = tex_resolver
                 .resolve(uri, TextureRole::from_prop_name(prop_name))
                 .expect("material default texture resolve");
@@ -712,9 +704,16 @@ fn fs_main() -> @location(0) vec4<f32> {
         }
 
         fn load_shader_source(&mut self, path: &str) -> Result<String, String> {
-            // `linear.wgsl` is the same shader with `#@shader filter=linear`.
+            // `linear.wgsl` is the same shader with `#@shader filter=linear`;
+            // `emissive.wgsl` adds an `_EmissionMap` texture prop.
             if path == "linear.wgsl" {
                 return Ok(SHADER.replacen("queue=1000", "queue=1000 filter=linear", 1));
+            }
+            if path == "emissive.wgsl" {
+                return Ok(SHADER.replace(
+                    "#@prop _BaseMap texture2d white\n@group(0) @binding(1) var base_map: texture_2d<f32>;",
+                    "#@prop _BaseMap texture2d white\n@group(0) @binding(1) var base_map: texture_2d<f32>;\n\n#@prop _EmissionMap texture2d white\n@group(0) @binding(3) var emission_map: texture_2d<f32>;",
+                ));
             }
             Ok(SHADER.to_owned())
         }
@@ -792,5 +791,40 @@ fn fs_main() -> @location(0) vec4<f32> {
         let slot = store.get(linear).unwrap().albedo.0;
         assert_ne!(slot & FILTER_LINEAR_BIT, 0, "set_texture keeps the mark");
         assert_eq!(slot_layer(slot), 7);
+    }
+
+    /// `_EmissionMap` resolves into its own (emissive) role and lands in the
+    /// entry's `emissive` slot; `set_texture` reaches it and a material whose
+    /// shader declares no emissive map keeps the white default.
+    #[test]
+    fn emission_map_fills_the_emissive_slot() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        let mut glow_asset = asset("texgen://a");
+        glow_asset.shader = "emissive.wgsl".to_owned();
+        glow_asset.properties.push((
+            "_EmissionMap".to_owned(),
+            PropertyValueSer::Texture("texgen://glow".to_owned()),
+        ));
+        let handle = store
+            .create_runtime(&glow_asset, &mut shaders, &mut resolver)
+            .unwrap();
+        let entry = store.get(handle).unwrap();
+        assert_eq!(
+            entry.emissive,
+            MeshTexture(2),
+            "second distinct URI, own role"
+        );
+        assert_ne!(entry.albedo, entry.emissive);
+
+        assert!(store.set_texture(handle, "_EmissionMap", MeshTexture(9)));
+        assert_eq!(store.get(handle).unwrap().emissive, MeshTexture(9));
+
+        let plain = store
+            .create_runtime(&asset("texgen://b"), &mut shaders, &mut resolver)
+            .unwrap();
+        assert_eq!(store.get(plain).unwrap().emissive, MeshTexture::WHITE);
     }
 }

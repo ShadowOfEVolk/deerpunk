@@ -47,6 +47,7 @@ Sets the pipeline the shader runs in:
 | `skinned` | flag or `true` | Group 0 gains a bone palette (`mesh_skinned` layout). |
 | `blend` | `alpha` (default), `additive` | Output blend mode; additive for particles and glows. |
 | `filter` | `nearest` (default), `linear` | How the material textures sample: linear marks every slot with the filter bit. |
+| `cull` | `back`, `front`, `none` | Face culling of the colour and depth-only mesh pipelines. Default is per pass: `mesh_opaque` culls back faces, `mesh_transparent` culls nothing (shadow casters always render two-sided). `cull=none` is how two-sided geometry (foliage cards, cloth) stays on the opaque pass — see the `DOUBLE_SIDED` variants of the showcase shaders. |
 
 Unknown keys or values are hard errors at load, not warnings.
 
@@ -78,6 +79,7 @@ Declares the vertex buffer layout the pipeline will use; the engine derives loca
 - `shader_defines` in the `.mat.json` — the ubershader mechanism.
 - `v1:materials:load_with_defines(path, "A,B")` merges extra keys into the asset.
 - The engine maps the `r_dither` cvar to the dither defines: 1 adds `DEERPUNK_DITHER_BLUE`, 2 adds `DEERPUNK_DITHER_WHITE`, 0 (default) leaves the Bayer path. Games mirror this for their own variants — ohmyblock's `dither` module passes `OHMYBLOCK_DITHER_*` names, which the shipped dither include also accepts.
+- The engine maps `r_gbuffer` to `DEERPUNK_GBUFFER`: while the geometry prepass runs (`r_gbuffer 1`), every loaded variant gets a twin compiled with the define, lazily like the shadow-caster one. A mesh shader's fragment opts into the G-buffer under that define by returning `gbuffer_out(...)` from `internal://shaders/inc/gbuffer.wgsl` — world normal (with the normal map applied), roughness, linear albedo, metallic. Shaders without the block keep exact depth-only prepass behaviour.
 
 ## The shader registry
 
@@ -99,8 +101,9 @@ Four files are embedded in the engine binary and included by URI (`crates/engine
 |---|---|
 | `internal://shaders/inc/mesh_uniform_slot.wgsl` | `mesh_uniform_slots` (group 0 binding 0, one 128 B row per scene slot), `mesh_view`, and `mesh_mu_slot(slot)` |
 | `internal://shaders/inc/material_data.wgsl` | `materials` storage rows (`MaterialData`) at group 1 binding 0 |
-| `internal://shaders/inc/texture_set.wgsl` | The albedo/normal/ORM `binding_array`s, both samplers, and the `sample_albedo*` / `sample_normal` / `sample_orm` helpers |
+| `internal://shaders/inc/texture_set.wgsl` | The albedo/normal/ORM/emissive `binding_array`s, both samplers, and the `sample_albedo*` / `sample_normal` / `sample_orm` / `sample_emissive` helpers |
 | `internal://shaders/inc/dither.wgsl` | `dither_threshold` / `dither_keep` with the Bayer / blue / white variants behind defines |
+| `internal://shaders/inc/gbuffer.wgsl` | `GbufferOut` + `gbuffer_out(...)` — the geometry prepass's outputs a `DEERPUNK_GBUFFER` fragment returns |
 | `internal://shaders/inc/clustered_lights.wgsl` | The clustered forward point lights (group 2 bindings 5–8): `cluster_of(frag_px, clip_w)`, `clustered_light_count(cluster)`, `clustered_light(cluster, i)` |
 
 Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the engine binds it for mesh passes, and ohmyblock declares the matching struct itself (`inc/lights_uniform.wgsl` in the game's gamedir). Bindings 1–3 are the sun shadow receiver, binding 4 the screen-space AO texture, and bindings 5–8 the clustered point lights (`inc/clustered_lights.wgsl` above; see [Clustered point lights](../rendering/frame-pipeline.mdx#clustered-point-lights)). A gamedir shader opts into any of them by including the file — the engine's bind groups carry every entry whether the module declares it or not, so a shader that skips an include keeps working unchanged.

@@ -1,7 +1,7 @@
 //! In-memory texture store served to the engine through a resource loader.
 //!
-//! The engine's texture arrays live in per-role pools (albedo / normal / ORM,
-//! `engine-renderer/src/texture_array.rs`), and `upload_texture_raw` only
+//! The engine's texture arrays live in per-role pools (albedo / normal / ORM
+//! / emissive, `engine-renderer/src/texture_array.rs`), and `upload_texture_raw` only
 //! fills the albedo pool. Materials instead reference textures as
 //! `gltf://<scene path>/<tag>` URIs; the engine's material resolution loads
 //! each URI through the loader registered here, uploads into the correct

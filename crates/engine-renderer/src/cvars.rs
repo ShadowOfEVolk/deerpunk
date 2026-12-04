@@ -99,6 +99,84 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_gbuffer",
+    "1",
+    "Geometry prepass (0/1): the primary camera's depth prepass also renders world-space normals (with normal maps) and albedo into two G-buffer targets the screen-space passes read — AO uses the true normals, phase-2 SSIL will consume both. 0 = depth-only prepass (the A/B cost baseline; no G-buffer shader variants compile). Shaders without a DEERPUNK_GBUFFER variant keep depth-only behaviour either way.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_gbuffer_debug",
+    "0",
+    "G-buffer debug view in the tonemap slot (0=off, 1=normals, 2=albedo): shows the chosen target raw so the geometry prepass can be inspected. Falls back to the normal tonemap on frames without a geometry prepass.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ao",
+    "0",
+    "Screen-space ambient occlusion (0/1): Bevy's Visibility Bitmask AO between the depth prepass and the mesh pass of the primary camera. Off by default; a gamedir opts in with internal://shaders/inc/ao.wgsl in its lit shaders.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ao_radius",
+    "0.7285",
+    "Ambient occlusion radius in world units (r_ao): the maximum sample distance; the object thickness scales with it.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_render_scale",
+    "1",
+    "3D scene render scale as a fraction of the output size (clamped 0.25..1 when used; 0.5 = half width and height). Scene targets (HDR, depth, HiZ) render scaled, the tonemap upscales to the surface, UI/HUD stay native. Applies from the next frame.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadows",
+    "0",
+    "Sun shadow map (0/1). Cascaded ortho maps fitted around the primary camera; off by default so existing gamedirs render unchanged. Static, skinned and terrain families cast.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_size",
+    "1024",
+    "Sun shadow map resolution per cascade (clamped to 256..8192; applied when the map is (re)created).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_cascades",
+    "3",
+    "Number of sun shadow cascades (1..4): nested ortho maps around the camera, radii geometric between r_shadow_near and r_shadow_range.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_near",
+    "15",
+    "Radius (world units) of the innermost sun shadow cascade — the highest-detail ring around the camera.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_range",
+    "180",
+    "Radius (world units) of the outermost sun shadow cascade; nothing shadows beyond it. World-unit scale lives in these cvars — content at other scales resizes the shadowed volume here.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_softness",
+    "0.53",
+    "Sun angular diameter in degrees for PCSS penumbra width (0.53 = the real sun; larger = softer shadows).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_schedule",
+    "1",
+    "Per-cascade sun shadow update scheduling (0/1). 1 = a cascade re-renders only when its sun frame, camera frame or casters changed, with staggered refresh intervals (near cascade every frame, farther ones every 2/4/8 frames) as a safety net; changed sun, camera or casters still force a same-frame update. 0 = every cascade every frame.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_shadow_debug",
+    "0",
+    "Sun cascade debug view in the tonemap slot (0=off, 1..4=cascade): shows that cascade's sun shadow depth layer raw — casters bright, never-drawn texels black — so the caster map can be inspected. Falls back to the normal tonemap on frames without a sun shadow pass.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_show_light_sources",
     "0",
     "Screen-facing billboard at every scene point light (0=off, 1=on): bright fill in the light's color (warm yellow when the color is empty) with a dark ring, drawn after tone mapping without depth test so sources behind walls are visible.",
@@ -125,7 +203,13 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "r_exposure",
     "1",
-    "Exposure for tonemap. -1 = auto-exposure, otherwise fixed multiplier. 1 = GoldSrc-style.",
+    "Exposure for tonemap. <0 = auto-exposure (eye adaptation), otherwise fixed multiplier. 1 = GoldSrc-style.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_exposure_compensation",
+    "0",
+    "Auto-exposure exposure compensation in EV (r_exposure < 0 only). 0 = 18% grey maps to exposure 1.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
@@ -134,18 +218,46 @@ deerpunk_engine_common::cvar_def!(
     "Tonemap mode: -1=passthrough (GoldSrc-style raw), 0=ACES, 1=Reinhard, 2=Hable.",
     RENDERINFO
 );
-deerpunk_engine_common::cvar_def!("r_bloom", "1", "Enable HDR bloom postfx (0/1).", RENDERINFO);
 deerpunk_engine_common::cvar_def!(
-    "r_bloom_threshold",
-    "0.7",
-    "Bloom luminance threshold.",
+    "r_bloom",
+    "1",
+    "Enable progressive HDR bloom, composited in the tonemap pass (0/1).",
     RENDERINFO
 );
-deerpunk_engine_common::cvar_def!("r_bloom_intensity", "1", "Bloom add intensity.", RENDERINFO);
+deerpunk_engine_common::cvar_def!(
+    "r_bloom_threshold",
+    "1.0",
+    "Bloom soft-knee threshold in post-exposure luminance (1.0 = white before tonemap).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_bloom_intensity",
+    "0.05",
+    "Fraction of the extracted bloom light scattered into its neighbourhood.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_bloom_knee",
+    "0.5",
+    "Soft-knee half-width as a fraction of r_bloom_threshold (0 = hard knee).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_bloom_mips",
+    "6",
+    "Bloom mip chain levels (1..8); each level halves, minimum 8x8 texels.",
+    RENDERINFO
+);
 deerpunk_engine_common::cvar_def!(
     "r_bloom_downscale",
     "2",
-    "Bloom buffer scale divisor (2=half res, 4=quarter — faster, softer).",
+    "Bloom mip 0 scale divisor relative to the scene target (2 = half res).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_bloom_clamp",
+    "16",
+    "Firefly clamp: max post-exposure tap luminance fed into the bloom chain.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

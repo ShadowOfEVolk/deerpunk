@@ -18,8 +18,9 @@
 //! next `@group/@binding var` or struct field below it.
 //!
 //! `#@shader` keys: `pass` (pipeline category), `queue` (sort key), `skinned`
-//! (bone palette in group 0), `blend` (alpha output mode) and `filter`
-//! (how the material textures are sampled, see [`TextureFilter`]).
+//! (bone palette in group 0), `blend` (alpha output mode), `filter`
+//! (how the material textures are sampled, see [`TextureFilter`]) and
+//! `cull` (face-culling override for the mesh pipelines, see [`CullMode`]).
 
 /// Render pass / pipeline category. Parsed from `#@shader pass=...`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -131,6 +132,34 @@ impl BlendMode {
     }
 }
 
+/// Face culling of the mesh pipelines. Parsed from `#@shader cull=...`;
+/// `Auto` (the default, key omitted) keeps the per-pass default —
+/// `mesh_opaque` culls back faces, `mesh_transparent` culls nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    /// Per-pass default (opaque → back faces, transparent → none).
+    #[default]
+    Auto,
+    /// Cull back faces (front-facing triangles stay visible).
+    Back,
+    /// Cull front faces (interior / flipped-geometry views).
+    Front,
+    /// Cull nothing: two-sided geometry (foliage cards, cloth, awnings).
+    None,
+}
+
+impl CullMode {
+    /// Parse from string (used by `#@shader cull=...`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "back" => Some(Self::Back),
+            "front" => Some(Self::Front),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 /// How a shader's material textures are sampled. Parsed from
 /// `#@shader filter=...`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -163,6 +192,9 @@ pub struct ShaderMeta {
     pub skinned: bool,
     /// Alpha output mode (`blend=additive` for particles/glows).
     pub blend: BlendMode,
+    /// Face culling override for the mesh pipelines (`cull=none` for
+    /// two-sided geometry). [`CullMode::Auto`] keeps the per-pass default.
+    pub cull: CullMode,
     /// Optional `#@vertex` mesh channel list (see [`super::vertex_layout`]).
     pub vertex_layout: Option<super::vertex_layout::VertexLayoutSpec>,
     /// Property declarations, in source order.

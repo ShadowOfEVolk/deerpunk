@@ -1,12 +1,13 @@
 // Texture set bound once per mesh pass (group 1): material rows plus one
 // texture array per size class, per texture role.
 //
-// A texture slot (`MaterialData.albedo_idx` / `normal_idx` / `orm_idx`) packs the
-// size class and the array layer: `class = slot >> 16`, `layer = slot & 0x7FFF`.
+// A texture slot (`MaterialData.albedo_idx` / `normal_idx` / `orm_idx` /
+// `emissive_idx`) packs the size class and the array layer:
+// `class = slot >> 16`, `layer = slot & 0x7FFF`.
 // Bit 15 is the filter flag: a material whose shader declares `filter=linear`
 // samples with `u_sampler_linear` (trilinear, anisotropic) instead of the
 // nearest `u_sampler`. Slot 0 is the role default: white albedo, flat normal,
-// white ORM.
+// white ORM, white emissive.
 //
 // The class index is per-draw data, so the binding arrays are indexed
 // non-uniformly. `textureSample` needs a uniform texture operand: sample with
@@ -20,6 +21,7 @@
 @group(1) @binding(3) var u_orm: binding_array<texture_2d_array<f32>, 8>;
 @group(1) @binding(4) var u_sampler: sampler;
 @group(1) @binding(5) var u_sampler_linear: sampler;
+@group(1) @binding(6) var u_emissive: binding_array<texture_2d_array<f32>, 8>;
 
 const TEX_FILTER_LINEAR: u32 = 0x8000u;
 
@@ -95,6 +97,18 @@ fn sample_orm(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 fn sample_orm_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
         u_orm[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+}
+
+fn sample_emissive(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    if (tex_filtered(slot)) {
+        return sample_emissive_with(u_sampler_linear, slot, uv);
+    }
+    return sample_emissive_with(u_sampler, slot, uv);
+}
+
+fn sample_emissive_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleGrad(
+        u_emissive[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
 }
 
 /// Base-level size in texels of a slot's albedo texture.

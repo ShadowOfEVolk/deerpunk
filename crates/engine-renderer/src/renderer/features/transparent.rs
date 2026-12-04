@@ -32,11 +32,11 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
-use crate::gpu_scene::{GpuScene, SceneSlot, SCENE_FLAG_TRANSPARENT};
+use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneSlot};
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT,
+    CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT, ring_index,
 };
-use crate::renderer::{Renderer, FRAME_RING_SLOTS};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer};
 
 /// `internal://shaders/gpu_scene/transparent_sort.wgsl`, embedded for the
 /// pipelines and the parse test.
@@ -667,7 +667,9 @@ impl TransparentSortStrategy for GpuBitonicSort {
                     ..Default::default()
                 });
             pass.set_pipeline(&self.pipelines.build);
-            pass.set_bind_group(0, &build_bg, &[]);
+            // The params binding carries a dynamic offset; the build reads
+            // entry 0.
+            pass.set_bind_group(0, &build_bg, &[0]);
             // Geos and pads in one dispatch: every key slot of the padded
             // run is written (keys at `geo.cmd_index`, pads at `i >= run_len`).
             let dispatches = args.geo_count.max(padded).div_ceil(SORT_WORKGROUP_SIZE);
@@ -692,7 +694,9 @@ impl TransparentSortStrategy for GpuBitonicSort {
                     ..Default::default()
                 });
             pass.set_pipeline(&self.pipelines.scatter);
-            pass.set_bind_group(0, &scatter_bg, &[]);
+            // The scatter reuses the build entry's params (it reads only
+            // `padded`), so its dynamic offset addresses entry 0 too.
+            pass.set_bind_group(0, &scatter_bg, &[0]);
             pass.dispatch_workgroups(padded.div_ceil(SORT_WORKGROUP_SIZE), 1, 1);
         }
     }

@@ -1075,6 +1075,12 @@ impl ClientEngine {
             let root = resources.base_dir();
             self.shader_registry.ensure_shadow_variants(&root);
         }
+        // Same lazy scheme for the geometry prepass's `DEERPUNK_GBUFFER`
+        // twins (`r_gbuffer 1`); the two ensures skip each other's variants.
+        if self.renderer.gbuffer_enabled() {
+            let root = resources.base_dir();
+            self.shader_registry.ensure_gbuffer_variants(&root);
+        }
         self.renderer.bind_mesh_registry(meshes);
         if let Some(ext) = self.extractor.as_ref() {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.sync_world");
@@ -2065,7 +2071,6 @@ impl ClientEngine {
             "luminance",
             "bloom_threshold",
             "bloom_blur",
-            "bloom_composite",
             "grain",
             "ui",
         ] {
@@ -2191,7 +2196,6 @@ fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> Shader
         luminance: load_wgsl_required(rm, shader_dir, "luminance", no_defines),
         bloom_threshold: load_wgsl_required(rm, shader_dir, "bloom_threshold", no_defines),
         bloom_blur: load_wgsl_required(rm, shader_dir, "bloom_blur", no_defines),
-        bloom_composite: load_wgsl_required(rm, shader_dir, "bloom_composite", no_defines),
         grain: load_wgsl_required(rm, shader_dir, "grain", no_defines),
         ui,
         post_fx: load_post_fx_chain(rm, shader_dir, no_defines),

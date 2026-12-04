@@ -9,7 +9,7 @@ struct MaterialData {
     albedo_idx: u32,
     normal_idx: u32,
     orm_idx: u32,
-    _pad: u32,
+    emissive_idx: u32,
     emission: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient: vec4<f32>,

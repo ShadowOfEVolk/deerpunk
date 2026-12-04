@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
-use deerpunk_engine_common::frame::{frame_height, frame_width};
+use deerpunk_engine_common::frame::{frame_height, frame_size, frame_width};
 use deerpunk_engine_common::material::ShaderId;
 
 use crate::shader_registry::ShaderRegistry;
@@ -30,6 +30,7 @@ use crate::texture_array::{TextureArrayPool, MAX_SIZE_CLASSES};
 
 pub(crate) mod features;
 
+pub use features::bloom::BloomTuning;
 pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 
 mod capture;
@@ -180,6 +181,12 @@ pub(crate) const TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Uno
 /// Block/item/albedo PNG atlases (sRGB storage, linear sample).
 pub(crate) const ALBEDO_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Colour targets of the geometry prepass (`r_gbuffer 1`, primary camera):
+/// `normal` = xyz normalized world-space normal with the normal map applied,
+/// w = roughness; `albedo` = rgb linear base colour, a = metallic. Float
+/// targets so the frame's screen-space passes (AO normals, SSIL in phase 2)
+/// read them unclamped; `Rgba16Float` filters, so debug views can sample.
+pub(crate) const GBUFFER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// One depth buffer in the per-target depth ring, with the view the mesh
 /// passes render into and the depth-only view the HiZ build samples.
@@ -260,6 +267,68 @@ impl DepthRing {
     }
 }
 
+/// The two colour targets of the geometry prepass for one ring slot, sized
+/// with the depth they ring next to. The G-buffer normal is the no-G-buffer
+/// marker: the pass clears both targets to zero, and `0,0,0` as a normal
+/// tells the AO pass (and the phase-2 SSIL) to fall back to the normal
+/// reconstructed from depth.
+pub(crate) struct GbufferTarget {
+    normal_texture: wgpu::Texture,
+    normal_view: wgpu::TextureView,
+    albedo_texture: wgpu::Texture,
+    albedo_view: wgpu::TextureView,
+}
+
+impl GbufferTarget {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        let make = |label: &str| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: GBUFFER_FORMAT,
+                // TEXTURE_BINDING: the AO pass and the `r_gbuffer_debug`
+                // view sample the same views the pass renders into.
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view)
+        };
+        let (normal_texture, normal_view) = make("gbuffer normal");
+        let (albedo_texture, albedo_view) = make("gbuffer albedo");
+        Self {
+            normal_texture,
+            normal_view,
+            albedo_texture,
+            albedo_view,
+        }
+    }
+}
+
+/// The geometry prepass's colour targets, one set per frame-ring slot for a
+/// target id, allocated only for primary cameras (the only ones the AO pass
+/// and the debug view read through). Recreated with the depth ring on a
+/// scene-size change.
+pub(crate) struct GbufferRing {
+    slots: [GbufferTarget; FRAME_RING_SLOTS],
+}
+
+impl GbufferRing {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            slots: per_slot(|_| GbufferTarget::new(device, w, h)),
+        }
+    }
+}
+
 pub struct ShaderSources {
     pub sprite: String,
     /// Built-in terrain splat pass (`terrain_splat.wgsl`), the pipeline of
@@ -272,7 +341,6 @@ pub struct ShaderSources {
     pub luminance: String,
     pub bloom_threshold: String,
     pub bloom_blur: String,
-    pub bloom_composite: String,
     pub grain: String,
     pub ui: String,
     /// Ordered LDR post chain (`gamedir/shaders/post_fx/chain.toml`), loaded
@@ -601,9 +669,9 @@ pub struct Renderer {
     texture_set_bg_layout: wgpu::BindGroupLayout,
     /// Rebuilt when a texture array or the material SSBO is recreated (`texture_set_key`).
     texture_set_bg: Option<wgpu::BindGroup>,
-    texture_set_key: Option<(u64, u64, u64, u64)>,
+    texture_set_key: Option<(u64, u64, u64, u64, u64)>,
     /// Texture arrays indexed by `TextureRole as usize`.
-    textures: [TextureArrayPool; 3],
+    textures: [TextureArrayPool; 4],
     /// Stand-in array view for size classes no pool has created yet.
     texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
@@ -763,6 +831,9 @@ pub struct Renderer {
     manual_stepping: bool,
     /// When the last swapchain frame was presented (`None` = present now).
     benchmark_last_present: Option<std::time::Instant>,
+    /// `r_render_scale` — fraction of the output size the 3D scene renders
+    /// at (clamped on use in [`Renderer::scene_size`]); 1.0 = native.
+    render_scale: f32,
     /// Offscreen final-color target for benchmark frames; matches
     /// `surface_config` size + format, recreated lazily.
     benchmark_target: Option<BenchmarkTarget>,
@@ -778,6 +849,19 @@ pub struct Renderer {
     /// overlay camera with its own near plane never corrupts the world depth).
     depth_pool:
         std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthRing>,
+    /// Geometry-prepass colour targets, keyed by the primary camera's
+    /// `DepthTargetId` (only primary cameras allocate: the AO pass and the
+    /// debug view are the only readers). Recreated with the depth ring on a
+    /// scene-size change.
+    gbuffer_pool:
+        std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, GbufferRing>,
+    /// `r_gbuffer` — the depth prepass of the primary camera also renders
+    /// world normals + albedo (1, engine default) or stays depth-only
+    /// (0: today's occluder prepass, the A/B cost baseline).
+    gbuffer: bool,
+    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo: the tonemap pass
+    /// shows the chosen G-buffer target instead of the scene.
+    gbuffer_debug: u32,
     /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
     /// layer the tonemap slot shows (clamped to `MAX_SHADOW_CASCADES`).
     shadow_debug: u32,
@@ -785,6 +869,14 @@ pub struct Renderer {
     /// debug view (`None` = no shadow pass ran, the tonemap runs unchanged).
     /// Cleared in `encode_compose`, set by `pass_sun_shadow`.
     shadow_debug_views: Option<Vec<wgpu::TextureView>>,
+    /// The primary camera's G-buffer views of this frame, for the debug view
+    /// in the post phase (`None` = no geometry prepass ran, the tonemap runs
+    /// unchanged). Cleared in `encode_compose`, set by the geometry prepass.
+    gbuffer_debug_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
+    /// The geometry prepass wrote the G-buffer for this camera: the AO pass
+    /// may read the current ring slot's normal target. Reset by
+    /// `pass_upload_prep` next to `depth_prepass_ran`.
+    gbuffer_prepass_ran: bool,
     /// Same-frame occluder depth pyramids + the passes that build them
     /// (primary camera only).
     hiz: crate::renderer::features::hiz::Hiz,
@@ -795,6 +887,11 @@ pub struct Renderer {
     post_chain: crate::postfx::PostFxChain,
     /// Post-chain animation clock (time seconds; frame = floor(time * 30)).
     post_chain_start: std::time::Instant,
+    /// Progressive bloom chain + auto-exposure probe host (`features/bloom.rs`).
+    bloom: features::bloom::Bloom,
+    /// G-buffer debug view (`r_gbuffer_debug`, `features/gbuffer.rs`): the
+    /// fullscreen pass the tonemap slot swaps in to show a G-buffer target.
+    gbuffer_debug_view: features::gbuffer::GbufferDebug,
     /// Sun cascade debug view (`r_shadow_debug`, `features/shadow.rs`): the
     /// fullscreen pass the tonemap slot swaps in to show one cascade's depth
     /// layer.
@@ -828,14 +925,23 @@ pub struct Renderer {
     /// dispatcher + per-frame item scratch (`renderer/features/transparent.rs`).
     transparent_sort: crate::renderer::features::transparent::TransparentSort,
     /// Depth-only mesh pipelines of the occlusion prepass, keyed by
-    /// `(shader, skinned vertex)`; fragment stages survive only where they
-    /// `discard` (see `Renderer::build_depth_mesh_pipeline`).
-    depth_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
+    /// `(shader, skinned vertex, cull)`; fragment stages survive only where
+    /// they `discard` (see `Renderer::build_depth_mesh_pipeline`).
+    depth_mesh_pipelines: HashMap<(ShaderId, bool, Option<wgpu::Face>), wgpu::RenderPipeline>,
     /// Shadow-caster mesh pipelines (`DEERPUNK_SHADOW_CASTER` variants), same
     /// keying; built while `r_shadows` is on, one per (shader, skinned).
     shadow_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
+    /// Geometry-prepass mesh pipelines (`r_gbuffer 1`, primary camera): a
+    /// shader's `DEERPUNK_GBUFFER` variant with the two colour targets when
+    /// the variant writes them, else the base WGSL with the same targets
+    /// write-masked off (depth-only behaviour). Keyed like the depth-only
+    /// pipelines.
+    gbuffer_mesh_pipelines: HashMap<(ShaderId, bool, Option<wgpu::Face>), wgpu::RenderPipeline>,
     /// Depth-only terrain splat pipeline (no color target ⇒ no format key).
     terrain_splat_depth_pipeline: Option<wgpu::RenderPipeline>,
+    /// Same for the geometry prepass: the splat WGSL never writes the G-buffer
+    /// outputs, so the two targets ride along write-masked off.
+    terrain_splat_gbuffer_pipeline: Option<wgpu::RenderPipeline>,
     /// `depth_prepass` ran for this camera: the view uniform is uploaded and
     /// the depth already holds the opaque stream (the mesh pass loads it).
     /// Reset by `pass_upload_prep`, the first pass of every camera.
@@ -1082,6 +1188,7 @@ impl Renderer {
                     texture_array_entry(3),
                     sampler_entry(4),
                     sampler_entry(5),
+                    texture_array_entry(6),
                 ],
             });
         let material_allocator = crate::material_allocator::MaterialAllocator::new(device);
@@ -1089,8 +1196,10 @@ impl Renderer {
         let scene_sun_dir: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
         let scene_ambient: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         let scene_fog: [f32; 2] = [0.0, 0.0];
-        // Albedo is sRGB (the sampler decodes it); normal and ORM maps are
-        // linear data. Slot 0 of a pool is its default: white, flat normal, white.
+        // Albedo and emissive are sRGB (the sampler decodes them); normal and
+        // ORM maps are linear data. Slot 0 of a pool is its default: white
+        // albedo, flat normal, white ORM, white emissive (a material without
+        // an emissive map keeps glowing with its `_Emission` color alone).
         let albedo =
             TextureArrayPool::new(device, queue, ALBEDO_TEX_FORMAT, "albedo array", [255; 4]);
         let normal = TextureArrayPool::new(
@@ -1101,8 +1210,10 @@ impl Renderer {
             [128, 128, 255, 255],
         );
         let orm = TextureArrayPool::new(device, queue, TEX_FORMAT, "orm array", [255; 4]);
+        let emissive =
+            TextureArrayPool::new(device, queue, ALBEDO_TEX_FORMAT, "emissive array", [255; 4]);
         // `TextureRole` declaration order.
-        let textures = [albedo, normal, orm];
+        let textures = [albedo, normal, orm, emissive];
         let texture_unused = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unused texture class"),
             size: wgpu::Extent3d {
@@ -1689,12 +1800,14 @@ impl Renderer {
         // Allocator id 0 = default built-in slab allocator.
         mesh_allocators.push(Box::new(crate::mesh_allocator::SlabMeshAllocator::new()));
         let ui_pass = crate::ui_pass::UiPass::new(device, shaders.ui.clone());
-        let postfx = crate::postfx::PostFx::new(device, hdr.tonemap_bg_layout.clone());
+        let postfx = crate::postfx::PostFx::new(device, queue, hdr.tonemap_bg_layout.clone());
         let mut post_chain = crate::postfx::PostFxChain::new(device, hdr.tonemap_bg_layout.clone());
         post_chain.set_sources(shaders.post_fx.clone());
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
+        let bloom = features::bloom::Bloom::new(device);
+        let gbuffer_debug_view = features::gbuffer::GbufferDebug::new(device);
         let shadow_debug_view = features::shadow::ShadowDebugView::new(device);
         Self {
             gpu,
@@ -1815,6 +1928,7 @@ impl Renderer {
             benchmark: false,
             manual_stepping: false,
             benchmark_last_present: None,
+            render_scale: 1.0,
             benchmark_target: None,
             offscreen: None,
             frame_buf: Vec::new(),
@@ -1826,6 +1940,8 @@ impl Renderer {
             postfx,
             post_chain,
             post_chain_start: std::time::Instant::now(),
+            bloom,
+            gbuffer_debug_view,
             shadow_debug_view,
 
             shaders,
@@ -1845,10 +1961,17 @@ impl Renderer {
             transparent_sort,
             depth_mesh_pipelines: HashMap::new(),
             shadow_mesh_pipelines: HashMap::new(),
+            gbuffer_mesh_pipelines: HashMap::new(),
             terrain_splat_depth_pipeline: None,
+            terrain_splat_gbuffer_pipeline: None,
             depth_prepass_ran: false,
+            gbuffer_pool: std::collections::HashMap::new(),
+            gbuffer: true,
+            gbuffer_debug: 0,
             shadow_debug: 0,
             shadow_debug_views: None,
+            gbuffer_debug_views: None,
+            gbuffer_prepass_ran: false,
             hiz,
             upload_prepped: false,
             draw_transparent: true,
@@ -1886,6 +2009,39 @@ impl Renderer {
 
     pub fn set_defer_surface_submit(&mut self, defer: bool) {
         self.defer_surface_submit = defer;
+    }
+
+    /// `r_render_scale` — fraction of the output size the 3D scene renders
+    /// at. Takes effect on the next frame: the target ensure recreates the
+    /// scene-sized targets when the derived size moved.
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.render_scale = scale;
+    }
+
+    /// Scene render-target size: the output frame size scaled by
+    /// `r_render_scale`, clamped to 0.25..=1.0 on use (non-finite values
+    /// count as 1.0), at least 1×1. HDR, depth, HiZ and the GPU-cull
+    /// viewport are this size; the tonemap up-samples to the output size
+    /// and UI/HUD stay native.
+    pub fn scene_size(&self) -> (u32, u32) {
+        let scale = match self.render_scale {
+            s if s.is_finite() => s.clamp(0.25, 1.0),
+            _ => 1.0,
+        };
+        let (w, h) = frame_size();
+        let sw = (w as f32 * scale).round().max(1.0) as u32;
+        let sh = (h as f32 * scale).round().max(1.0) as u32;
+        (sw, sh)
+    }
+
+    /// (Re)create the scene-sized HDR and output-sized LDR targets after an
+    /// `r_render_scale` or surface-size change. Cheap no-op while both sizes
+    /// match; call before cloning `self.hdr.view` for a frame so passes never
+    /// see a target from the previous size.
+    pub(crate) fn ensure_scene_targets(&mut self) {
+        let (sw, sh) = self.scene_size();
+        let (ow, oh) = frame_size();
+        self.ensure_hdr_texture(sw, sh, ow, oh);
     }
 
     pub fn defer_surface_submit(&self) -> bool {
@@ -1990,6 +2146,34 @@ impl Renderer {
             .clone()
     }
 
+    /// Ensure (and return clones of) the geometry-prepass colour targets of
+    /// the current ring slot for a target id, sized like
+    /// [`Self::ensure_depth`] — the two rings recreate on the same scene-size
+    /// change. Only primary cameras call this (`r_gbuffer 1`): secondary
+    /// cameras run a depth-only prepass, and the G-buffer's only readers
+    /// (the AO pass, the debug view) are primary-only too.
+    pub(crate) fn ensure_gbuffer(
+        &mut self,
+        target: deerpunk_engine_common::components::DepthTargetId,
+        w: u32,
+        h: u32,
+    ) -> (wgpu::TextureView, wgpu::TextureView) {
+        let ring = self.frame_ring();
+        let needs = match self.gbuffer_pool.get(&target) {
+            Some(g) => g
+                .slots
+                .iter()
+                .any(|s| s.normal_texture.width() != w || s.normal_texture.height() != h),
+            None => true,
+        };
+        if needs {
+            let ring = GbufferRing::new(&self.gpu.device, w, h);
+            self.gbuffer_pool.insert(target, ring);
+        }
+        let slot = &self.gbuffer_pool.get(&target).unwrap().slots[ring];
+        (slot.normal_view.clone(), slot.albedo_view.clone())
+    }
+
     /// Adapter name + backend for `r_speeds` (e.g. `Apple M2 Pro [metal]`).
     pub fn adapter_label(&self) -> String {
         let info = self.gpu.adapter.get_info();
@@ -2025,9 +2209,17 @@ impl Renderer {
         if let Some(tex) = &self.hdr.lum_texture {
             targets += texture_bytes(tex);
         }
+        targets += texture_bytes(&self.hdr.lum_tex_256);
+        targets += self.bloom.chain_texture_bytes();
         for d in self.depth_pool.values() {
             for slot in &d.slots {
                 targets += texture_bytes(&slot.texture);
+            }
+        }
+        for g in self.gbuffer_pool.values() {
+            for slot in &g.slots {
+                targets += texture_bytes(&slot.normal_texture);
+                targets += texture_bytes(&slot.albedo_texture);
             }
         }
         // Scene buffers exist (and only then) after the first `sync_gpu`.
@@ -2267,7 +2459,7 @@ impl Renderer {
         // Size/format may have moved; recreate the benchmark target on demand.
         self.benchmark_target = None;
 
-        self.ensure_hdr_texture(width, height);
+        self.ensure_scene_targets();
         self.ensure_tonemap_pipeline(format);
     }
 
@@ -2316,7 +2508,7 @@ impl Renderer {
                 surface.configure(&self.gpu.device, config);
             }
         }
-        self.ensure_hdr_texture(w, h);
+        self.ensure_scene_targets();
         // Drop all per-target depth textures so they recreate at the new size on next use.
         self.depth_pool.clear();
         self.postfx.invalidate_size();
@@ -2457,6 +2649,8 @@ impl Renderer {
         self.debug_pipeline_occluded = None;
         self.hdr.tonemap_pipeline = None;
         self.hdr.tonemap_pipeline_format = None;
+        self.hdr.lum_pipeline = None;
+        self.bloom.invalidate();
         self.post_chain.set_sources(self.shaders.post_fx.clone());
     }
 
@@ -2552,6 +2746,7 @@ impl Renderer {
             .map(|c| c.format)
             .unwrap_or(TEX_FORMAT);
 
+        self.ensure_scene_targets();
         let hdr_view = self.hdr.view.clone().expect("HDR texture not initialized");
 
         let (sw, sh) = self
@@ -2618,6 +2813,7 @@ impl Renderer {
             .map(|c| c.format)
             .unwrap_or(TEX_FORMAT);
 
+        self.ensure_scene_targets();
         let hdr_view = self.hdr.view.clone().expect("HDR texture not initialized");
 
         let (sw, sh) = self
@@ -2724,6 +2920,7 @@ impl Renderer {
             .map(|c| c.format)
             .unwrap_or(TEX_FORMAT);
 
+        self.ensure_scene_targets();
         let hdr_view = self.hdr.view.clone().expect("HDR texture not initialized");
 
         let (sw, sh) = self

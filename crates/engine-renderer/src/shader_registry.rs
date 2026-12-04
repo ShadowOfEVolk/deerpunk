@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use deerpunk_engine_common::material::{
-    shader_meta::BlendMode, RenderPass, ShaderMeta, ShaderPreprocessor, VertexLayoutSpec,
+    shader_meta::{BlendMode, CullMode},
+    RenderPass, ShaderMeta, ShaderPreprocessor, VertexLayoutSpec,
 };
 
 use crate::shader_fallback::ERROR_MESH_WGSL;
@@ -42,6 +43,11 @@ pub struct ShaderDef {
     /// prepass keeps such fragment stages — cutout texels must not write
     /// depth — and drops the fragment stage of everything else.
     pub fragment_discards: bool,
+    /// Number of colour outputs the mesh fragment stage (`fs_main`) writes:
+    /// 1 for the plain colour form, 2 for a `DEERPUNK_GBUFFER` variant
+    /// returning the G-buffer struct (`gbuffer.wgsl`). The geometry prepass
+    /// builds full MRT pipelines only from variants that declare both.
+    pub fragment_colour_outputs: u32,
 }
 
 /// A reflected binding entry from naga.
@@ -83,6 +89,9 @@ pub struct ShaderRegistry {
     /// Base ShaderId → its shadow-caster variant (see
     /// [`ShaderRegistry::load_shadow_variant`]).
     shadow_variants: HashMap<ShaderId, ShaderId>,
+    /// Base ShaderId → its G-buffer variant (see
+    /// [`ShaderRegistry::load_gbuffer_variant`]).
+    gbuffer_variants: HashMap<ShaderId, ShaderId>,
 }
 
 impl ShaderRegistry {
@@ -91,6 +100,7 @@ impl ShaderRegistry {
             defs: Vec::new(),
             cache: HashMap::new(),
             shadow_variants: HashMap::new(),
+            gbuffer_variants: HashMap::new(),
         }
     }
 
@@ -114,7 +124,7 @@ impl ShaderRegistry {
         }
 
         match compile_shader_source(path, defines, source, content_root) {
-            Ok((meta, wgsl, bindings, fragment_discards)) => {
+            Ok((meta, wgsl, bindings, fragment_discards, fragment_colour_outputs)) => {
                 let id = self.defs.len() as ShaderId + 1;
                 self.defs.push(Arc::new(make_shader_def(
                     id,
@@ -125,6 +135,7 @@ impl ShaderRegistry {
                     wgsl,
                     bindings,
                     fragment_discards,
+                    fragment_colour_outputs,
                     None,
                 )));
                 self.cache.insert(cache_key, id);
@@ -135,7 +146,7 @@ impl ShaderRegistry {
                 log::error!(
                     "[shader] '{path}' (defines={defines_key:?}): {e} — using engine error material"
                 );
-                let (meta, wgsl, bindings, fragment_discards) =
+                let (meta, wgsl, bindings, fragment_discards, fragment_colour_outputs) =
                     compile_shader_source(path, &[], ERROR_MESH_WGSL, content_root)
                         .map_err(|e2| format!("engine error shader failed: {e2}"))?;
                 let id = self.defs.len() as ShaderId + 1;
@@ -148,10 +159,115 @@ impl ShaderRegistry {
                     wgsl,
                     bindings,
                     fragment_discards,
+                    fragment_colour_outputs,
                     Some(e),
                 )));
                 self.cache.insert(cache_key, id);
                 Ok(id)
+            }
+        }
+    }
+
+    /// Preprocessor define that marks the depth-only shadow-caster variant of
+    /// a material shader (`r_shadows 1`).
+    pub const SHADOW_CASTER_DEFINE: &'static str = "DEERPUNK_SHADOW_CASTER";
+
+    /// Load (or fetch) the shadow-caster variant of shader `id`: the same
+    /// path + defines plus [`Self::SHADOW_CASTER_DEFINE`], compiled from the
+    /// source the base variant was loaded from. `None` when `id` is unknown
+    /// or the variant fails to compile. Call once after `load` (material
+    /// resolve time) so the mesh passes can pick the variant by
+    /// [`Self::shadow_variant`] later.
+    pub fn load_shadow_variant(&mut self, id: ShaderId, content_root: &Path) -> Option<ShaderId> {
+        if let Some(&shadow) = self.shadow_variants.get(&id) {
+            return Some(shadow);
+        }
+        let def = self.get(id)?;
+        let mut defines = def.defines.clone();
+        if !defines.iter().any(|d| d == Self::SHADOW_CASTER_DEFINE) {
+            defines.push(Self::SHADOW_CASTER_DEFINE.to_string());
+        }
+        let source = def.source.clone();
+        let path = def.path.clone();
+        let shadow = self.load(&path, &defines, &source, content_root).ok()?;
+        self.shadow_variants.insert(id, shadow);
+        Some(shadow)
+    }
+
+    /// The shadow-caster variant of `id` (see [`Self::load_shadow_variant`]).
+    pub fn shadow_variant(&self, id: ShaderId) -> Option<ShaderId> {
+        self.shadow_variants.get(&id).copied()
+    }
+
+    /// Ensure every loaded shader variant has its shadow-caster variant.
+    /// Called per frame while `r_shadows` is on (from the client's extract,
+    /// where the registry is `&mut`), which covers shaders that loaded while
+    /// shadows were off and runtime loads/hot reloads. With `r_shadows 0`
+    /// nothing compiles. No-op cost per call: one map lookup per base def.
+    /// Variants that already carry the `DEERPUNK_GBUFFER` define are skipped:
+    /// the shadow pass draws the caster variants of the *base* shaders, never
+    /// of their G-buffer twins.
+    pub fn ensure_shadow_variants(&mut self, content_root: &Path) {
+        let defs = self.defs.len() as ShaderId;
+        for id in 1..=defs {
+            let needs_variant = self.get(id).is_some_and(|def| {
+                !def.defines
+                    .iter()
+                    .any(|d| d == Self::SHADOW_CASTER_DEFINE || d == Self::GBUFFER_DEFINE)
+            });
+            if needs_variant {
+                self.load_shadow_variant(id, content_root);
+            }
+        }
+    }
+
+    /// Preprocessor define that marks the G-buffer variant of a material
+    /// shader (`r_gbuffer 1`): the fragment returns the geometry-prepass
+    /// outputs (`internal://shaders/inc/gbuffer.wgsl`) instead of a colour.
+    pub const GBUFFER_DEFINE: &'static str = "DEERPUNK_GBUFFER";
+
+    /// Load (or fetch) the G-buffer variant of shader `id`: the same path +
+    /// defines plus [`Self::GBUFFER_DEFINE`], compiled from the source the
+    /// base variant was loaded from. `None` when `id` is unknown or the
+    /// variant fails to compile. The geometry prepass picks the variant by
+    /// [`Self::gbuffer_variant`] when it builds pipelines.
+    pub fn load_gbuffer_variant(&mut self, id: ShaderId, content_root: &Path) -> Option<ShaderId> {
+        if let Some(&gbuffer) = self.gbuffer_variants.get(&id) {
+            return Some(gbuffer);
+        }
+        let def = self.get(id)?;
+        let mut defines = def.defines.clone();
+        if !defines.iter().any(|d| d == Self::GBUFFER_DEFINE) {
+            defines.push(Self::GBUFFER_DEFINE.to_string());
+        }
+        let source = def.source.clone();
+        let path = def.path.clone();
+        let gbuffer = self.load(&path, &defines, &source, content_root).ok()?;
+        self.gbuffer_variants.insert(id, gbuffer);
+        Some(gbuffer)
+    }
+
+    /// The G-buffer variant of `id` (see [`Self::load_gbuffer_variant`]).
+    pub fn gbuffer_variant(&self, id: ShaderId) -> Option<ShaderId> {
+        self.gbuffer_variants.get(&id).copied()
+    }
+
+    /// Ensure every loaded shader variant has its G-buffer variant. Called
+    /// per frame while `r_gbuffer` is on (from the client's extract, where
+    /// the registry is `&mut`); off, nothing compiles. Variants that already
+    /// carry the `DEERPUNK_SHADOW_CASTER` define are skipped — the caster
+    /// twins never draw into the geometry prepass, and the shadow ensure in
+    /// turn skips G-buffer variants, so the two never cross-compile.
+    pub fn ensure_gbuffer_variants(&mut self, content_root: &Path) {
+        let defs = self.defs.len() as ShaderId;
+        for id in 1..=defs {
+            let needs_variant = self.get(id).is_some_and(|def| {
+                !def.defines
+                    .iter()
+                    .any(|d| d == Self::GBUFFER_DEFINE || d == Self::SHADOW_CASTER_DEFINE)
+            });
+            if needs_variant {
+                self.load_gbuffer_variant(id, content_root);
             }
         }
     }
@@ -204,7 +320,7 @@ impl ShaderRegistry {
             .ok_or_else(|| format!("shader not loaded: {path}"))?;
 
         match compile_shader_source(path, defines, source, content_root) {
-            Ok((meta, wgsl, bindings, fragment_discards)) => {
+            Ok((meta, wgsl, bindings, fragment_discards, fragment_colour_outputs)) => {
                 self.defs[id as usize - 1] = Arc::new(make_shader_def(
                     id,
                     path,
@@ -214,6 +330,7 @@ impl ShaderRegistry {
                     wgsl,
                     bindings,
                     fragment_discards,
+                    fragment_colour_outputs,
                     None,
                 ));
             }
@@ -221,7 +338,7 @@ impl ShaderRegistry {
                 log::error!(
                     "[shader] reload '{path}' (defines={defines_key:?}): {e} — using engine error material"
                 );
-                let (meta, wgsl, bindings, fragment_discards) =
+                let (meta, wgsl, bindings, fragment_discards, fragment_colour_outputs) =
                     compile_shader_source(path, &[], ERROR_MESH_WGSL, content_root)
                         .map_err(|e2| format!("engine error shader failed: {e2}"))?;
                 self.defs[id as usize - 1] = Arc::new(make_shader_def(
@@ -233,6 +350,7 @@ impl ShaderRegistry {
                     wgsl,
                     bindings,
                     fragment_discards,
+                    fragment_colour_outputs,
                     Some(e),
                 ));
             }
@@ -276,9 +394,37 @@ impl ShaderDef {
         self.meta.blend == BlendMode::Additive
     }
 
+    /// `#@shader cull=...` face-culling mode of the mesh pipelines
+    /// ([`CullMode::Auto`] = per-pass default).
+    pub fn mesh_cull(&self) -> CullMode {
+        self.meta.cull
+    }
+
     pub fn mesh_queue(&self) -> u32 {
         self.meta.queue
     }
+}
+
+/// The shader facts the geometry-prepass pipeline of `shader_id` builds
+/// from: `(def, colour_outputs)`. With a `DEERPUNK_GBUFFER` variant whose
+/// fragment writes both colour outputs, the def is the *variant* (its WGSL
+/// and `fragment_discards` drive the MRT pipeline); otherwise the base def
+/// with `colour_outputs = 0` — the depth-only behaviour, with the two pass
+/// targets riding along write-masked off. Tested by
+/// `gbuffer_pipeline_facts_follow_variant_outputs`.
+pub fn gbuffer_pipeline_facts(
+    shaders: &ShaderRegistry,
+    shader_id: ShaderId,
+) -> (Arc<ShaderDef>, u32) {
+    let base = shaders
+        .get(shader_id)
+        .expect("scene slot shader_id not in ShaderRegistry");
+    shaders
+        .gbuffer_variant(shader_id)
+        .and_then(|id| shaders.get(id))
+        .filter(|variant| variant.fragment_colour_outputs >= 2)
+        .map(|variant| (variant.clone(), variant.fragment_colour_outputs))
+        .unwrap_or_else(|| (base.clone(), 0))
 }
 
 /// Canonicalize defines: sorted, comma-joined. Empty → "".
@@ -296,18 +442,20 @@ fn compile_shader_source(
     defines: &[String],
     source: &str,
     content_root: &Path,
-) -> Result<(ShaderMeta, String, Vec<BindingEntry>, bool), String> {
+) -> Result<(ShaderMeta, String, Vec<BindingEntry>, bool, u32), String> {
     let base = ShaderPreprocessor::shader_include_base(content_root, path);
     let preprocessed = ShaderPreprocessor::process_at(source, defines, base.as_deref())
         .map_err(|e| format!("shader preprocess '{path}': {e}"))?;
     let module = parse_and_validate(&preprocessed.wgsl)?;
     let bindings = reflect_bindings(&module);
     let fragment_discards = module_fragment_discards(&module);
+    let fragment_colour_outputs = module_fragment_colour_outputs(&module);
     Ok((
         preprocessed.meta,
         preprocessed.wgsl,
         bindings,
         fragment_discards,
+        fragment_colour_outputs,
     ))
 }
 
@@ -321,6 +469,7 @@ fn make_shader_def(
     wgsl: String,
     bindings: Vec<BindingEntry>,
     fragment_discards: bool,
+    fragment_colour_outputs: u32,
     compile_error: Option<String>,
 ) -> ShaderDef {
     // A mesh pass without `#@vertex` never reaches this point: the preprocessor rejects it.
@@ -336,6 +485,7 @@ fn make_shader_def(
         compile_error,
         vertex_layout,
         fragment_discards,
+        fragment_colour_outputs,
     }
 }
 
@@ -347,6 +497,32 @@ fn parse_and_validate(wgsl: &str) -> Result<naga::Module, String> {
         .validate(&module)
         .map_err(|e| format!("naga validate: {e:?}"))?;
     Ok(module)
+}
+
+/// Colour output count of the module's `fs_main` entry point: 2 for a
+/// G-buffer variant (the `GbufferOut` struct at locations 0/1), 1 for the
+/// plain colour form, 0 for a fragment without outputs. The count is what
+/// the geometry prepass keys the write masks on; outputs at other locations
+/// never occur in mesh shaders.
+pub(crate) fn module_fragment_colour_outputs(module: &naga::Module) -> u32 {
+    let Some(ep) = module.entry_points.iter().find(|ep| ep.name == "fs_main") else {
+        return 0;
+    };
+    let Some(result_ty) = &ep.function.result else {
+        return 0;
+    };
+    let naga::TypeInner::Struct { members, .. } = &module.types[result_ty.ty].inner else {
+        // A bare fragment result: one `@location(0)` output.
+        return 1;
+    };
+    members
+        .iter()
+        .filter_map(|member| match member.binding {
+            Some(naga::Binding::Location { location, .. }) => Some(location),
+            _ => None,
+        })
+        .max()
+        .map_or(0, |last| last + 1)
 }
 
 /// True when any function of the module contains a `discard` statement
@@ -597,6 +773,95 @@ struct LightsUniform2 {
             .load("cutout.wgsl", &[], cutout, Path::new("."))
             .unwrap();
         assert!(reg.get(cutout_id).unwrap().fragment_discards);
+    }
+
+    /// The G-buffer variant of a shader with the fragment ifdef: compiled
+    /// lazily with the define, its fragment analysis reports the two colour
+    /// outputs of the G-buffer struct, and the geometry-prepass pipeline
+    /// facts select it. Mirrors the showcase `mesh.wgsl` shape.
+    #[test]
+    fn gbuffer_variant_facts_follow_fragment_outputs() {
+        let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
+#ifdef DEERPUNK_GBUFFER
+#include "internal://shaders/inc/gbuffer.wgsl"
+#endif
+@vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+#ifdef DEERPUNK_GBUFFER
+@fragment fn fs_main() -> GbufferOut {
+    return gbuffer_out(vec3<f32>(0.0, 1.0, 0.0), 0.5, vec3<f32>(1.0), 0.0);
+}
+#else
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+#endif
+"#;
+        let mut reg = ShaderRegistry::new();
+        let id = reg.load("gbuf.wgsl", &[], src, Path::new(".")).unwrap();
+        // The base form writes its plain colour output.
+        assert_eq!(reg.get(id).unwrap().fragment_colour_outputs, 1);
+        assert!(reg.gbuffer_variant(id).is_none());
+
+        reg.ensure_gbuffer_variants(Path::new("."));
+        let variant = reg
+            .gbuffer_variant(id)
+            .expect("gbuffer variant compiled lazily");
+        assert_ne!(variant, id);
+        let vdef = reg.get(variant).unwrap();
+        assert_eq!(vdef.fragment_colour_outputs, 2);
+        assert!(vdef
+            .defines
+            .iter()
+            .any(|d| d == ShaderRegistry::GBUFFER_DEFINE));
+        let (facts_def, outputs) = gbuffer_pipeline_facts(&reg, id);
+        assert_eq!(facts_def.id, variant);
+        assert_eq!(outputs, 2);
+    }
+
+    /// A shader without the G-buffer ifdef: its variant compiles (same WGSL,
+    /// define set) but the fragment still writes a plain colour — the
+    /// pipeline facts stay with the base def and zero outputs, i.e. the two
+    /// pass targets ride along write-masked off (depth-only behaviour).
+    #[test]
+    fn gbuffer_facts_fall_back_to_base_without_outputs() {
+        let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
+@vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#;
+        let mut reg = ShaderRegistry::new();
+        let id = reg.load("plain.wgsl", &[], src, Path::new(".")).unwrap();
+        reg.ensure_gbuffer_variants(Path::new("."));
+        assert!(reg.gbuffer_variant(id).is_some());
+        let (facts_def, outputs) = gbuffer_pipeline_facts(&reg, id);
+        assert_eq!(facts_def.id, id);
+        assert_eq!(outputs, 0);
+    }
+
+    /// The two lazy ensures must not cross-compile each other's variants:
+    /// the shadow pass draws caster variants of the *base* shaders, the
+    /// geometry prepass G-buffer variants of them, never the combination.
+    #[test]
+    fn gbuffer_and_shadow_variants_do_not_cross_compile() {
+        let src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
+@vertex fn vs_main(@location(0) p: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+"#;
+        let mut reg = ShaderRegistry::new();
+        let id = reg.load("plain.wgsl", &[], src, Path::new(".")).unwrap();
+        let root = Path::new(".");
+        reg.ensure_gbuffer_variants(root);
+        reg.ensure_shadow_variants(root);
+        let gbuffer = reg.gbuffer_variant(id).expect("gbuffer variant");
+        let caster = reg.shadow_variant(id).expect("caster variant");
+        // Neither ensure compiles a variant of the other's variant, and a
+        // base def is never twinned twice.
+        assert!(reg.shadow_variant(gbuffer).is_none());
+        assert!(reg.gbuffer_variant(caster).is_none());
+        let defs_before = reg.len();
+        reg.ensure_gbuffer_variants(root);
+        reg.ensure_shadow_variants(root);
+        assert_eq!(reg.len(), defs_before, "re-running the ensures compiles");
     }
 }
 #[cfg(test)]

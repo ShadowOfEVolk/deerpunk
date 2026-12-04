@@ -111,9 +111,9 @@ fn run_forward_pass(
                 let _ = lap_ms(ctx.lap);
             }
         }
-        ForwardPass::DepthPrepass => {
-            render_scope!("render/depth_prepass");
-            r.pass_depth_prepass(ctx, encoder);
+        ForwardPass::GeometryPrepass => {
+            render_scope!("render/geometry_prepass");
+            r.pass_geometry_prepass(ctx, encoder);
         }
         ForwardPass::HizBuild => {
             render_scope!("render/hiz_build");
@@ -158,6 +158,10 @@ fn run_forward_pass(
         ForwardPass::Hud => {
             render_scope!("render/hud");
             r.pass_hud(ctx, encoder, sprite_pipeline, hud_vp);
+        }
+        ForwardPass::Bloom => {
+            render_scope!("render/bloom");
+            r.pass_bloom(ctx, encoder);
         }
         ForwardPass::TonemapUi => {
             render_scope!("render/tonemap_ui");
@@ -213,7 +217,7 @@ pub fn format_graph_speeds_lines(
         ForwardPass::TransparentSort,
         ForwardPass::CullCompute,
         ForwardPass::SunShadow,
-        ForwardPass::DepthPrepass,
+        ForwardPass::GeometryPrepass,
         ForwardPass::HizBuild,
         ForwardPass::CullOcclusion,
         ForwardPass::Mesh,
@@ -224,6 +228,7 @@ pub fn format_graph_speeds_lines(
         ForwardPass::Hud,
         ForwardPass::TonemapUi,
         ForwardPass::LightMarkers,
+        ForwardPass::Hud,
         ForwardPass::PostFx,
     ];
 
@@ -325,6 +330,7 @@ mod speeds_tests {
             node("sky", 0.0, true),
             node("mesh", 1.5, false),
             node("mesh", 1.5, false),
+            node("bloom", 0.4, false),
             node("hud", 0.2, false),
             node("tonemap_ui", 0.3, false),
             node("post_fx", 0.2, false),
@@ -339,9 +345,10 @@ mod speeds_tests {
         assert!(tree.contains("`-- post"), "{tree}");
         assert!(tree.contains("|   `-- debug"), "{tree}");
         assert!(tree.contains("|   |-- hiz_build"), "{tree}");
-        assert!(tree.contains("|   |-- depth_prepass"), "{tree}");
+        assert!(tree.contains("|   |-- geometry_prepass"), "{tree}");
         assert!(tree.contains("|   |-- cull_occlusion"), "{tree}");
         assert!(tree.contains("|   |-- sun_shadow"), "{tree}");
+        assert!(tree.contains("    |-- bloom"), "{tree}");
         assert!(tree.contains("    |-- tonemap_ui"), "{tree}");
         assert!(tree.contains("    `-- post_fx"), "{tree}");
         // Passes in execution order, one per line.
@@ -353,15 +360,16 @@ mod speeds_tests {
             "transparent_sort",
             "cull_compute",
             "sun_shadow",
-            "depth_prepass",
+            "geometry_prepass",
             "hiz_build",
             "cull_occlusion",
             "mesh",
             "particles",
             "debug",
-            "hud",
+            "bloom",
             "tonemap_ui",
             "light_markers",
+            "hud",
             "post_fx",
         ]
         .iter()

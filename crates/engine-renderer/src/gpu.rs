@@ -28,8 +28,8 @@ const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_
 /// fragment stage of a mesh pipeline.
 fn required_limits() -> wgpu::Limits {
     wgpu::Limits {
-        max_binding_array_elements_per_shader_stage: 3 * MAX_SIZE_CLASSES,
-        max_sampled_textures_per_shader_stage: 3 * MAX_SIZE_CLASSES,
+        max_binding_array_elements_per_shader_stage: 4 * MAX_SIZE_CLASSES,
+        max_sampled_textures_per_shader_stage: 4 * MAX_SIZE_CLASSES,
         ..wgpu::Limits::default()
     }
 }

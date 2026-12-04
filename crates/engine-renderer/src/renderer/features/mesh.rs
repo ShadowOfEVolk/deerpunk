@@ -6,8 +6,6 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::frame::{frame_height, frame_width};
-use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
 use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
@@ -95,6 +93,21 @@ fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> w
     }
 }
 
+/// Colour attachments of the shared mesh draw loop.
+pub(in crate::renderer) enum PassColor<'a> {
+    /// Depth-only: the prepass flavours and the shadow casters.
+    None,
+    /// The camera's HDR target, loaded (the sky or the clear pass wrote it).
+    Hdr(&'a wgpu::TextureView),
+    /// The geometry prepass's two G-buffer targets, cleared to zero every
+    /// frame — a zero normal marks "no G-buffer shader drew this pixel",
+    /// which the screen-space passes fall back from.
+    Gbuffer {
+        normal: &'a wgpu::TextureView,
+        albedo: &'a wgpu::TextureView,
+    },
+}
+
 fn begin_geometry_pass<'a>(
     encoder: &'a mut wgpu::CommandEncoder,
     label: &'static str,
@@ -151,6 +164,182 @@ fn begin_depth_pass<'a>(
         multiview_mask: None,
     })
 }
+
+/// Geometry-prepass variant: the camera's depth with the camera's load
+/// semantics plus the two G-buffer targets, both cleared to zero (the
+/// "nothing drew here" marker) and stored — the AO pass and the debug view
+/// read them within the same frame.
+fn begin_gbuffer_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    label: &'static str,
+    normal: &'a wgpu::TextureView,
+    albedo: &'a wgpu::TextureView,
+    depth: &'a wgpu::TextureView,
+    depth_load: wgpu::LoadOp<f32>,
+) -> wgpu::RenderPass<'a> {
+    let gbuffer_ops = || wgpu::Operations {
+        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+        store: wgpu::StoreOp::Store,
+    };
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[
+            Some(wgpu::RenderPassColorAttachment {
+                view: normal,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gbuffer_ops(),
+            }),
+            Some(wgpu::RenderPassColorAttachment {
+                view: albedo,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gbuffer_ops(),
+            }),
+        ],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(wgpu::Operations {
+                load: depth_load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    })
+}
+
+/// Number of colour outputs a `DEERPUNK_GBUFFER` fragment must declare
+/// before the geometry prepass trusts it with the targets: the `GbufferOut`
+/// struct of `internal://shaders/inc/gbuffer.wgsl` writes both.
+const GBUFFER_TARGETS: u32 = 2;
+
+/// Which prepass a camera runs: the primary camera's is the geometry pass
+/// under `r_gbuffer 1`; every other camera — and the primary under
+/// `r_gbuffer 0`, the A/B baseline — keeps the depth-only pass. Tested by
+/// `prepass_flavour_follows_camera_and_cvar`.
+pub(in crate::renderer) fn prepass_flavour(
+    primary: bool,
+    gbuffer_enabled: bool,
+) -> MeshPassFlavour {
+    if primary && gbuffer_enabled {
+        MeshPassFlavour::GeometryPrepass
+    } else {
+        MeshPassFlavour::DepthPrepass
+    }
+}
+
+/// Write masks of the geometry-prepass colour targets for a fragment that
+/// declares `colour_outputs`: both targets fully writable from a G-buffer
+/// variant, both inert otherwise (wgpu requires the attachments, not the
+/// writes). Tested by `gbuffer_write_mask_follows_fragment_outputs`.
+pub(in crate::renderer) fn gbuffer_write_mask(colour_outputs: u32) -> wgpu::ColorWrites {
+    if colour_outputs >= GBUFFER_TARGETS {
+        wgpu::ColorWrites::ALL
+    } else {
+        wgpu::ColorWrites::empty()
+    }
+}
+
+/// The geometry-prepass mesh pipeline: the same vertex stage, vertex buffer
+/// layout and pipeline layout as the depth-only pipeline, the same occluder
+/// bias — plus the two `GBUFFER_FORMAT` colour targets every pipeline of the
+/// pass must declare. Unlike the depth-only pass, a pipeline here always
+/// carries a fragment stage (`fragment_wgsl`, or an empty stub when `None`):
+/// wgpu reads a pipeline's colour targets from its fragment state, so a
+/// fragment-less pipeline could not join the two-attachment pass at all. A
+/// free function so the device tests can build it without a full
+/// [`crate::renderer::Renderer`]: the callers pass the renderer's pipeline
+/// layout and wireframe flag.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    wireframe: bool,
+    wgsl: &str,
+    vertex_layout: &VertexLayoutSpec,
+    fragment_wgsl: Option<&str>,
+    colour_outputs: u32,
+    cull_mode: Option<wgpu::Face>,
+) -> wgpu::RenderPipeline {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("registry gbuffer mesh shader"),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    let vertex_buf_layout = wgpu::VertexBufferLayout {
+        array_stride: vertex_layout.stride as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &mesh_vertex_attributes(vertex_layout),
+    };
+    let write_mask = gbuffer_write_mask(colour_outputs);
+    let target = || wgpu::ColorTargetState {
+        format: crate::renderer::GBUFFER_FORMAT,
+        blend: None,
+        write_mask,
+    };
+    let targets = [Some(target()), Some(target())];
+    // The variant's or the discard fragment's own module; the stub keeps a
+    // `discard`-less depth-only shader's zero fragment cost.
+    let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("registry gbuffer mesh fragment"),
+        source: wgpu::ShaderSource::Wgsl(
+            fragment_wgsl.unwrap_or(GBUFFER_STUB_FRAGMENT_WGSL).into(),
+        ),
+    });
+    let fragment = wgpu::FragmentState {
+        module: &fragment_module,
+        entry_point: Some("fs_main"),
+        targets: &targets,
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("shader gbuffer mesh pipeline"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            buffers: &[Some(vertex_buf_layout)],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        },
+        fragment: Some(fragment),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            polygon_mode: if wireframe {
+                wgpu::PolygonMode::Line
+            } else {
+                wgpu::PolygonMode::Fill
+            },
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: crate::renderer::DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::LessEqual),
+            stencil: wgpu::StencilState::default(),
+            // Same occluder bias as the depth-only pipelines: this pass IS
+            // the occluder prepass, the mesh pass draws over it.
+            bias: wgpu::DepthBiasState {
+                constant: 8,
+                slope_scale: 8.0,
+                clamp: 0.0,
+            },
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Empty fragment stage for a geometry-prepass pipeline whose shader has no
+/// G-buffer variant and no `discard` (the plain depth-only behaviour): the
+/// pass's colour attachments must be declared, and this writes nothing.
+pub(in crate::renderer) const GBUFFER_STUB_FRAGMENT_WGSL: &str = "@fragment fn fs_main() {}\n";
 
 /// Per-pass counters shared by the static draw helpers (`r_speeds`).
 pub(in crate::renderer) struct StaticDrawStats<'a> {
@@ -347,7 +536,8 @@ impl Renderer {
         //    load; later passes load the result.
         let depth_view = {
             render_scope!("ensure_depth");
-            self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
+            let (w, h) = self.scene_size();
+            self.ensure_depth(ctx.snapshot.depth.target, w, h)
         };
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
@@ -370,7 +560,7 @@ impl Renderer {
                 ctx,
                 encoder,
                 MeshPassFlavour::Color,
-                Some(ctx.hdr_view),
+                PassColor::Hdr(ctx.hdr_view),
                 &depth_view,
                 opaque_depth_load,
                 "static mesh pass",
@@ -389,7 +579,7 @@ impl Renderer {
                 ctx,
                 encoder,
                 MeshPassFlavour::Color,
-                Some(ctx.hdr_view),
+                PassColor::Hdr(ctx.hdr_view),
                 &depth_view,
                 transparent_depth_load,
                 "transparent mesh pass",
@@ -415,15 +605,23 @@ impl Renderer {
         ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
     }
 
-    /// Depth-only occluder prepass over the opaque stream (Unreal-style:
-    /// occluder depth first, so `hiz_build` + `cull_occlusion` decide
-    /// occlusion before the mesh pass opens, and the mesh pass draws over
-    /// the finished depth). Applies the camera's depth load semantics — the
-    /// camera's clear moves here from the mesh pass. Also runs
-    /// `prepare_mesh_frame` (the depth-only vertex stages read the view
-    /// uniform); `pass_mesh` skips its own prepare via `depth_prepass_ran`.
-    /// Skipped when the opaque run is empty (no occluders, nothing to write).
-    pub(crate) fn pass_depth_prepass(
+    /// Occluder prepass over the opaque stream (Unreal-style: occluder depth
+    /// first, so `hiz_build` + `cull_occlusion` decide occlusion before the
+    /// mesh pass opens, and the mesh pass draws over the finished depth).
+    /// Applies the camera's depth load semantics — the camera's clear moves
+    /// here from the mesh pass. Also runs `prepare_mesh_frame` (the
+    /// depth-only vertex stages read the view uniform); `pass_mesh` skips
+    /// its own prepare via `depth_prepass_ran`. Skipped when the opaque run
+    /// is empty (no occluders, nothing to write).
+    ///
+    /// The primary camera's pass is a *geometry* pass under `r_gbuffer 1`:
+    /// the depth is joined by the two G-buffer colour targets (normals +
+    /// albedo, cleared to zero, written by the `DEERPUNK_GBUFFER` shader
+    /// variants). Secondary cameras keep the depth-only pass — their colour
+    /// targets would never be read (the AO pass and the debug view are
+    /// primary-only) — and `r_gbuffer 0` turns the primary's pass back into
+    /// the plain depth-only prepass as the A/B cost baseline.
+    pub(crate) fn pass_geometry_prepass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
@@ -436,13 +634,14 @@ impl Renderer {
 
         let depth_view = {
             render_scope!("ensure_depth");
-            self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height())
+            let (w, h) = self.scene_size();
+            self.ensure_depth(ctx.snapshot.depth.target, w, h)
         };
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let ring = self.frame_ring();
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
-        // No color target, depth pipelines, and no `r_speeds` draw accounting
-        // (the mesh pass reports the scene's draws; the prepass is hidden).
+        // No draw accounting either way (the mesh pass reports the scene's
+        // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
         self.encode_group_stream_pass(
             ctx,
@@ -524,7 +723,7 @@ impl Renderer {
         ctx: &mut FrameCtx<'_>,
         encoder: &mut wgpu::CommandEncoder,
         flavour: MeshPassFlavour,
-        color: Option<&wgpu::TextureView>,
+        color: PassColor<'_>,
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
         label: &'static str,
@@ -549,10 +748,13 @@ impl Renderer {
         }
         crate::bind_log::begin_pass();
         let mut pass = match color {
-            Some(color_view) => {
+            PassColor::Hdr(color_view) => {
                 begin_geometry_pass(encoder, label, color_view, depth_view, depth_load)
             }
-            None => begin_depth_pass(encoder, label, depth_view, depth_load),
+            PassColor::Gbuffer { normal, albedo } => {
+                begin_gbuffer_pass(encoder, label, normal, albedo, depth_view, depth_load)
+            }
+            PassColor::None => begin_depth_pass(encoder, label, depth_view, depth_load),
         };
         let ring = self.frame_ring();
         if !depth_only {
@@ -800,6 +1002,7 @@ impl Renderer {
         &self.skinned_mesh_globals_bgs.get(&handle).unwrap()[self.frame_ring()]
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::renderer) fn build_shader_mesh_pipeline(
         &self,
         wgsl: &str,
@@ -808,6 +1011,7 @@ impl Renderer {
         skinned_vertex: bool,
         transparent: bool,
         additive: bool,
+        cull_mode: Option<wgpu::Face>,
     ) -> wgpu::RenderPipeline {
         let shader = self
             .gpu
@@ -870,9 +1074,11 @@ impl Renderer {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     strip_index_format: None,
                     front_face: wgpu::FrontFace::Ccw,
-                    // Transparent quads (billboards) spin and flip winding;
-                    // culling halves them and makes spinning ones pop.
-                    cull_mode: (!transparent).then_some(wgpu::Face::Back),
+                    // Resolved by the caller: the pass default (opaque culls
+                    // back faces — transparent quads spin and flip winding,
+                    // culling halves them and makes spinning ones pop) or the
+                    // shader's `#@shader cull=` override (two-sided geometry).
+                    cull_mode,
                     polygon_mode: if self.wireframe {
                         wgpu::PolygonMode::Line
                     } else {
@@ -995,15 +1201,13 @@ impl Renderer {
         format: wgpu::TextureFormat,
         skinned_layout: bool,
     ) -> &wgpu::RenderPipeline {
-        let transparent = shaders
+        let def = shaders
             .get(shader_id)
-            .map(|d| d.mesh_transparent())
-            .unwrap_or(false);
-        let key = (shader_id, format, skinned_layout, transparent);
+            .expect("scene slot shader_id not in ShaderRegistry");
+        let transparent = def.mesh_transparent();
+        let cull = resolve_mesh_cull(def.mesh_cull(), transparent);
+        let key = (shader_id, format, skinned_layout, transparent, cull);
         if !self.shader_mesh_pipelines.contains_key(&key) {
-            let def = shaders
-                .get(shader_id)
-                .expect("scene slot shader_id not in ShaderRegistry");
             let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
             let p = self.build_shader_mesh_pipeline(
                 &def.wgsl,
@@ -1013,6 +1217,7 @@ impl Renderer {
                 skinned,
                 transparent,
                 def.additive_blend(),
+                cull,
             );
             self.shader_mesh_pipelines.insert(key, p);
         }
@@ -1020,9 +1225,9 @@ impl Renderer {
     }
 
     /// Depth-only pipeline of a scene shader for the occlusion prepass,
-    /// cached by `(shader, skinned vertex)` — the same vertex stage as the
-    /// material pipeline (`skinned_layout` collapses the same way), no color
-    /// targets.
+    /// cached by `(shader, skinned vertex, cull)` — the same vertex stage as
+    /// the material pipeline (`skinned_layout` collapses the same way), no
+    /// color targets.
     pub(in crate::renderer) fn ensure_depth_mesh_pipeline(
         &mut self,
         shaders: &ShaderRegistry,
@@ -1033,7 +1238,8 @@ impl Renderer {
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
         let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
-        let key = (shader_id, skinned);
+        let cull = resolve_mesh_cull(def.mesh_cull(), def.mesh_transparent());
+        let key = (shader_id, skinned, cull);
         if !self.depth_mesh_pipelines.contains_key(&key) {
             let p = self.build_depth_mesh_pipeline(
                 &def.wgsl,
@@ -1045,6 +1251,64 @@ impl Renderer {
             self.depth_mesh_pipelines.insert(key, p);
         }
         self.depth_mesh_pipelines.get(&key).unwrap()
+    }
+
+    /// Geometry-prepass pipeline of a scene shader, cached by
+    /// `(shader, skinned vertex, cull)` like the depth-only pipelines. When
+    /// the shader has a `DEERPUNK_GBUFFER` variant whose fragment writes the
+    /// two colour outputs, the pipeline is the *variant* with both targets
+    /// fully writable; otherwise it is the base WGSL with the same two
+    /// targets write-masked off — wgpu requires every pipeline of a pass to
+    /// declare the pass's colour attachments, and a write-masked-off target
+    /// is the depth-only behaviour. The fragment stage survives only where
+    /// the shader `discard`s, exactly like the depth-only pipeline.
+    pub(in crate::renderer) fn ensure_gbuffer_mesh_pipeline(
+        &mut self,
+        shaders: &ShaderRegistry,
+        shader_id: ShaderId,
+        skinned_layout: bool,
+    ) -> &wgpu::RenderPipeline {
+        let def = shaders
+            .get(shader_id)
+            .expect("scene slot shader_id not in ShaderRegistry");
+        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
+        let cull = resolve_mesh_cull(def.mesh_cull(), def.mesh_transparent());
+        let key = (shader_id, skinned, cull);
+        if !self.gbuffer_mesh_pipelines.contains_key(&key) {
+            // The variant carries the G-buffer fragment; without one (never
+            // compiled, or its fragment has no colour outputs) the base WGSL
+            // rides along write-masked off. Its fragment stage: the
+            // variant's, the base's when it discards (cutout holes), else
+            // the empty stub — the pass's attachments must be declared, and
+            // a plain depth-only shader must not run its (lit!) fragment
+            // here for nothing.
+            let (facts_def, colour_outputs) =
+                crate::shader_registry::gbuffer_pipeline_facts(shaders, shader_id);
+            let fragment_wgsl = if colour_outputs >= GBUFFER_TARGETS || facts_def.fragment_discards
+            {
+                Some(facts_def.wgsl.as_str())
+            } else {
+                None
+            };
+            let p = build_gbuffer_mesh_pipeline(
+                &self.gpu.device,
+                if skinned {
+                    &self.skinned_mesh_pipeline_layout
+                } else {
+                    &self.mesh_pipeline_layout
+                },
+                self.wireframe,
+                &facts_def.wgsl,
+                facts_def
+                    .mesh_vertex_layout()
+                    .expect("mesh pass shaders declare #@vertex"),
+                fragment_wgsl,
+                colour_outputs,
+                cull,
+            );
+            self.gbuffer_mesh_pipelines.insert(key, p);
+        }
+        self.gbuffer_mesh_pipelines.get(&key).unwrap()
     }
 
     pub fn mesh_retain(&mut self, content_id: u64, allocator_id: u32) {

@@ -2,8 +2,8 @@
 //!
 //! Replaces the old `FrameGraphScope::{Primary,Stack,Full}` split. A camera now
 //! declares its own `pass_mask` (which passes it runs); the graph runs exactly
-//! those passes for it. HUD + tonemap run once per render target after all
-//! cameras (`Phase::Post`).
+//! those passes for it. Bloom (probe + chain), HUD + tonemap run once per
+//! render target after all cameras (`Phase::Post`).
 
 use crate::render_graph::ForwardPass;
 use deerpunk_engine_common::components::cam_pass;
@@ -36,7 +36,7 @@ pub fn node_enabled(pass: ForwardPass, phase: Phase) -> bool {
             ForwardPass::SunShadow => pass_mask & cam_pass::MESH != 0,
             // Depth-only occluder prepass: writes the depth the mesh pass
             // loads and hiz_build downsamples.
-            ForwardPass::DepthPrepass => pass_mask & cam_pass::MESH != 0,
+            ForwardPass::GeometryPrepass => pass_mask & cam_pass::MESH != 0,
             ForwardPass::Mesh => pass_mask & cam_pass::MESH != 0,
             // The HiZ pyramid is built from the depth this camera's depth
             // prepass just wrote (primary only; the executor checks
@@ -87,6 +87,7 @@ mod tests {
 
     #[test]
     fn post_runs_ui_pipeline() {
+        assert!(node_enabled(ForwardPass::Bloom, Phase::Post));
         assert!(node_enabled(ForwardPass::TonemapUi, Phase::Post));
         assert!(node_enabled(ForwardPass::LightMarkers, Phase::Post));
         assert!(node_enabled(ForwardPass::Hud, Phase::Post));

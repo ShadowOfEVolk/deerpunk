@@ -15,7 +15,7 @@ use deerpunk_engine_common::MeshTexture;
 
 /// Size classes one pool can hold. Mirrors the `binding_array` lengths in
 /// `internal://shaders/inc/texture_set.wgsl` and in the engine error shader;
-/// `size_classes_match_shader_sources` keeps the three in sync.
+/// `size_classes_match_shader_sources` keeps them in sync.
 pub const MAX_SIZE_CLASSES: u32 = 8;
 
 /// Layers a class starts with. A full class is recreated with twice as many.
@@ -37,23 +37,27 @@ const DEFAULT_SIZE: u32 = 1;
 
 /// Texture set a material texture belongs to.
 ///
-/// Albedo is color (sRGB storage, decoded by the sampler). Normal and ORM maps
-/// are data and live in linear arrays so the sampler returns the stored bytes.
+/// Albedo and emissive maps are color (sRGB storage, decoded by the sampler).
+/// Normal and ORM maps are data and live in linear arrays so the sampler
+/// returns the stored bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextureRole {
     Albedo,
     Normal,
     Orm,
+    Emissive,
 }
 
 impl TextureRole {
     /// Array a material texture property uploads into, by PBR convention:
-    /// `_NormalMap` and `_ORMMap` are data arrays; `_BaseMap` and any other
-    /// property name are color data.
+    /// `_NormalMap` and `_ORMMap` are data arrays, `_EmissionMap` is the
+    /// emissive color array; `_BaseMap` and any other property name are
+    /// color data.
     pub fn from_prop_name(name: &str) -> Self {
         match name {
             "_NormalMap" => Self::Normal,
             "_ORMMap" => Self::Orm,
+            "_EmissionMap" => Self::Emissive,
             _ => Self::Albedo,
         }
     }
@@ -182,8 +186,9 @@ struct TextureClass {
 ///
 /// Uncompressed (RGBA8) and block-compressed classes coexist in one pool:
 /// the compressed class's sRGB-ness follows the pool's base format, so an
-/// albedo pool (sRGB) stores ASTC/BC7 colour blocks decoded by the sampler
-/// while the linear normal / ORM pools store the same block layouts as data.
+/// sRGB pool (albedo, emissive) stores ASTC/BC7 colour blocks decoded by the
+/// sampler while the linear normal / ORM pools store the same block layouts
+/// as data.
 pub struct TextureArrayPool {
     /// Base format of the uncompressed classes (decides sRGB-ness).
     rgba_format: wgpu::TextureFormat,
@@ -873,6 +878,10 @@ mod tests {
             TextureRole::Normal
         );
         assert_eq!(TextureRole::from_prop_name("_ORMMap"), TextureRole::Orm);
+        assert_eq!(
+            TextureRole::from_prop_name("_EmissionMap"),
+            TextureRole::Emissive
+        );
         // Unknown property names fall back to albedo.
         assert_eq!(
             TextureRole::from_prop_name("_Emission"),
@@ -899,7 +908,7 @@ mod tests {
                     .expect("binding array length is an integer literal")
             })
             .collect();
-        assert_eq!(lengths, vec![MAX_SIZE_CLASSES; 3], "{include}");
+        assert_eq!(lengths, vec![MAX_SIZE_CLASSES; 4], "{include}");
     }
 
     /// A headless adapter for GPU tests; `None` on machines without one.

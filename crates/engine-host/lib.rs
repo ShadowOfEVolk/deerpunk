@@ -1165,6 +1165,13 @@ impl Host {
                 "scene slots: {}  upload {}+{} B",
                 up.slots, up.meta_bytes, up.geo_bytes
             ));
+            // Scene size only differs from the output under `r_render_scale`.
+            let scene_size = renderer.scene_size();
+            let scene_note = if scene_size == (p.width, p.height) {
+                String::new()
+            } else {
+                format!(" scene {}x{}", scene_size.0, scene_size.1)
+            };
             lines.push(format!(
                 "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}",
                 p.width,
@@ -1200,9 +1207,22 @@ impl Host {
                 p.particle_upload_bytes
             ));
             let tui = &p.tonemap_ui;
+            let (exposure, target_exposure, _) = renderer.auto_exposure_stats();
+            let exposure_mode = if renderer.exposure_override_active() {
+                "fixed"
+            } else {
+                "auto"
+            };
             lines.push(format!(
-                "tonemap_ui: chain {:.2} cap {:.2} sync {:.2} draw {:.2} blit {:.2}",
-                tui.chain_ms, tui.capture_ms, tui.ui_sync_ms, tui.ui_draw_ms, tui.ui_blit_ms
+                "tonemap_ui: chain {:.2} cap {:.2} sync {:.2} draw {:.2} blit {:.2}  exposure {} {:.3}→{:.3}",
+                tui.chain_ms,
+                tui.capture_ms,
+                tui.ui_sync_ms,
+                tui.ui_draw_ms,
+                tui.ui_blit_ms,
+                exposure_mode,
+                exposure,
+                target_exposure
             ));
         }
         if level >= 4 {

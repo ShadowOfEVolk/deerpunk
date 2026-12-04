@@ -3,7 +3,6 @@
 use crate::frame::context::FrameCtx;
 use crate::render_profile::lap_ms;
 use crate::renderer::{DebugViewUniform, Renderer, DEPTH_FORMAT};
-use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 impl Renderer {
     pub(crate) fn pass_debug_lines(
@@ -42,8 +41,8 @@ impl Renderer {
                     bytemuck::cast_slice(&verts),
                 );
                 let vcount = verts.len() as u32;
-                let depth_view =
-                    self.ensure_depth(ctx.snapshot.depth.target, frame_width(), frame_height());
+                let (sw, sh) = self.scene_size();
+                let depth_view = self.ensure_depth(ctx.snapshot.depth.target, sw, sh);
 
                 // 1) Behind geometry — dim (depth test: farther than scene).
                 if let Some(ref pipeline) = self.debug_pipeline_occluded {

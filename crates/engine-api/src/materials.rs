@@ -97,7 +97,8 @@ impl MaterialsApi {
     /// Update a texture property on an existing material.
     ///
     /// `handle` — MaterialHandle from `resolve`/`create`.
-    /// `prop_name` — `"_BaseMap"`, `"_NormalMap"`, or `"_ORMMap"`.
+    /// `prop_name` — `"_BaseMap"`, `"_NormalMap"`, `"_ORMMap"`, or
+    /// `"_EmissionMap"`.
     /// `slot` — texture slot from `renderer.upload_texture_raw` or
     /// `host.flush_pending_albedos`. Invalidates the GPU cache so the next
     /// draw re-uploads. All entities sharing the handle pick up the change.

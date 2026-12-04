@@ -21,10 +21,9 @@
 //! the previous frame's cull still reads. Within a frame the build writes
 //! and the cull reads the same slot, ordered by the encoder.
 
-use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 use crate::frame::context::FrameCtx;
-use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 
 /// `internal://shaders/gpu_scene/hiz_down.wgsl`, embedded for the pipelines
 /// and the parse test.
@@ -314,8 +313,7 @@ impl Renderer {
         if !ctx.primary {
             return;
         }
-        let w = frame_width().max(1);
-        let h = frame_height().max(1);
+        let (w, h) = self.scene_size();
         let target = ctx.snapshot.depth.target;
         // Current depth slot: what this frame's depth prepass just wrote.
         self.ensure_depth(target, w, h);
