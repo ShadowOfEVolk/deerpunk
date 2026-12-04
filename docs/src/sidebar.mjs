@@ -28,6 +28,7 @@ export const SIDEBAR = [
       { slug: 'guide/world/world-and-scenes', label: 'Worlds and scenes' },
       { slug: 'guide/world/physics', label: 'Physics' },
       { slug: 'guide/world/particles', label: 'Particles' },
+      { slug: 'guide/world/animation', label: 'Skinning and animation' },
     ],
   },
   {

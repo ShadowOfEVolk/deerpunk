@@ -1,0 +1,317 @@
+---
+tableOfContents: false
+description: "How a glTF skin reaches the GPU and what moves it: skin import, the bone palette and the skinned shader, ozz animation archives, the AnimationPlayer component and the per-frame playback system."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Pipeline, Shot } from '@/components/fig';
+import foxRunLoop from './figures/fox-run-loop.webp';
+import foxRunStrip from './figures/fox-run-strip.webp';
+
+# Skinning and skeletal animation
+
+A skinned mesh bends with a skeleton: every vertex follows up to four joints, and one table of matrices — the **bone palette** — tells the shader where each joint is this frame. This page follows that table end to end: how the glTF loader reads a skin, how the engine samples animation clips into a palette, and how the palette reaches the vertex shader. Read it to load an animated model, to drive its clips from a game library, or to write a shader that skins.
+
+## How it works
+
+Three parts make a skinned draw, and a different writer stands behind each:
+
+| Part | Carries | Written by |
+|---|---|---|
+| Skin data in the vertex buffer | Four joint indices and weights per vertex | The glTF loader, once at load |
+| A shader of the skinned family | The skinning math | The game; the loader routes skinned primitives to it |
+| The bone palette | One matrix per joint | The engine's playback system every frame, or the game through `v1:bone_buffer` |
+
+<Pipeline
+  label="CLIP TO VERTEX"
+  caption="One frame of a skinned mesh: the game sets the player, the engine fills the palette, the shader applies it."
+  stages={[
+    { id: 'player', label: 'AnimationPlayer', hint: 'The game library writes clip, clock, speed and fade on the skinned entity.', zone: 'client' },
+    { id: 'sample', label: 'Sample', hint: 'run_animation_system samples the clip, blends a running crossfade and computes model matrices.', zone: 'client' },
+    { id: 'palette', label: 'Palette', hint: 'compose_palette: pose(j) × inverse bind(j) for every joint, written into the bone buffer.', zone: 'client' },
+    { id: 'upload', label: 'Upload and bind', hint: 'The render extract collects each live palette; the mesh pass binds it at group 0, binding 1.', zone: 'gpu' },
+    { id: 'vertex', label: 'Vertex shader', hint: 'Each vertex blends four joint matrices, then takes the world transform.', zone: 'gpu' },
+  ]}
+/>
+
+The rest of the frame treats a skinned mesh like any other. The palette is per-frame data, and the mesh pass draws the skinned slot as soon as its bind group is set ([The GPU scene](../rendering/gpu-scene.mdx)).
+
+This is what comes out of it: the showcase's Fox, 24 joints under its `Run` clip, a frame every 24th of a second.
+
+<Shot
+  label="FOX, RUN"
+  caption="The showcase's Fox under its Run clip; four of the poses stand still when the page must not move."
+  alt="A low-poly fox seen from the side against sky and ground, in running poses."
+  still={foxRunStrip}
+  loop={foxRunLoop}
+/>
+
+## The skin
+
+- A primitive that carries `JOINTS_0` and `WEIGHTS_0` is skinned. Only that first set is read, so a vertex follows at most four joints.
+- Its vertices pack into the 64-byte `legacy_skinned` layout: `position float3, normal float3, uv float2, joints uint4, weights float4` ([Vertex layouts](../materials/vertex-layouts.mdx)).
+- Weights are normalized to sum to `1`, because the shader blends the four matrices with them directly. A vertex whose weights are all zero gets full weight on its first joint instead of collapsing onto the origin.
+- The skin contributes the joint list and one inverse-bind matrix per joint (`inverseBindMatrices`, column-major). The joint list is the row order of the palette; a `JOINTS_0` value is a row index into it.
+
+The loader refuses what cannot render and says why:
+
+| In the file | Result |
+|---|---|
+| `JOINTS_0` without `WEIGHTS_0`, or the reverse | Load fails |
+| A joint or weight count that differs from `POSITION` | Load fails |
+| More than 128 joints in one skin (`MAX_SKIN_JOINTS`) | Load fails |
+| An `inverseBindMatrices` count that differs from the joint count | Load fails |
+| A skinned mesh on a node that has no skin | Load fails |
+| No `inverseBindMatrices` | Warning; the bind pose is taken as the node transforms and no animation player is attached |
+| A joint index beyond the skin's joint list | Warning; the GPU clamps the lookup to the palette edge |
+
+Every skinned primitive draws with `GltfLoadOptions::skinned_shader` (default `file://shaders/gltf_pbr_skinned.wgsl`) and keeps the properties of its material. A glTF material that serves both skinned and static primitives gets two variants of its shader: the static one for the static primitives, the skinned one for the skinned primitives.
+
+The skinned node spawns a `SkinnedMesh3D` — the mesh handle, the bone-buffer handle, the camera `layer_mask` and object-space bounds. The loader then allocates one bone palette per skin that a skinned node draws with, sized to the joint count and filled with identity matrices. An identity palette moves nothing, so a freshly loaded scene stands in its bind pose until something writes the palette.
+
+## The palette and the shader
+
+For every joint `j`:
+
+```text
+palette[j] = pose(j) × inverse_bind(j)
+```
+
+- `pose(j)` comes from the animation. It maps the joint's local space to model space for the current frame.
+- `inverse_bind(j)` comes from the skin. It maps a vertex of the bind pose into the joint's local space.
+- Their product takes a mesh vertex to model space. It is column-major, and the node's world transform is applied after it.
+
+In the bind pose the two matrices cancel and the palette is identity. That is why an unwritten palette and the bind pose are the same state.
+
+The shader applies it per vertex (`gltf_pbr_skinned.wgsl`):
+
+```wgsl
+@group(0) @binding(1) var<uniform> bones: array<mat4x4<f32>, 128>;
+
+fn skin_matrix(j: vec4<u32>, w: vec4<f32>) -> mat4x4<f32> {
+    return bones[j.x] * w.x + bones[j.y] * w.y + bones[j.z] * w.z + bones[j.w] * w.w;
+}
+```
+
+`vs_main` transforms the position with `w = 1` and the normal with `w = 0`; both then take the node's world transform. Fragment shading, lighting and every material property are those of the static PBR shader.
+
+To write your own skinned shader, mark it `skinned` on its `#@shader` line and declare the 64-byte layout on `#@vertex`. The registry builds it from the skinned family, whose group 0 has the palette at binding 1 ([Writing shaders](../materials/shader-authoring.mdx)).
+
+Four rules stay the same whichever shader draws:
+
+- A palette holds 128 joints (`MAX_GPU_BONES`).
+- There is no skinned transparent shader. A BLEND material on skinned primitives renders on the opaque pass, and the loader logs it.
+- Culling sees the object-space bounds under the entity transform. The pose does not change them.
+- The scene sync leaves out a skinned entity that has no palette handle, no valid mesh, a zero `layer_mask`, no loaded shader or no object-space bounds. The missing shader is logged once per entity; the rest is silent.
+
+<Aside type="caution">
+  A pose that moves vertices outside the mesh's object-space bounds can be culled while it is still on screen. Give a `SkinnedMesh3D` bounds that cover the whole animation, not only the bind pose.
+</Aside>
+
+## Animation: from clip to pose
+
+Skeletal animation runs on the [ozz-animation](https://github.com/guillaumeblanc/ozz-animation) runtime (MIT), vendored into the workspace and compiled by the build as one static library. The runtime code lives in the `deerpunk-engine-animation` crate; nothing in it parses glTF. Importing animation data is a separate step on the development machine:
+
+1. **Offline import.** `examples/showcase/tools/ozz_import.sh` builds ozz's glTF importer once with cmake into `examples/showcase/.tools/ozz/` (git ignored), then converts a `.gltf` or `.glb` into `.ozz` archives: one skeleton and one file per clip.
+2. **Runtime.** `deerpunk-engine-animation` loads archives from memory, samples clips, blends layers and computes model-space matrices.
+3. **Engine integration.** The `AnimationPlayer` component carries playback state on a `SkinnedMesh3D` entity, the client animation system samples players every frame and writes their palettes, and resources load through the `v1:anim` binds.
+
+The crate needs only a C++ toolchain: ozz is vendored, so there is no cmake and no system library. Its C++ side is built with optimizations in every cargo profile, debug builds included, because ozz's scalar path — the one arm64 uses — is unusably slow unoptimized. It is also built with `NDEBUG`, since ozz's asserts would abort the process on a malformed archive; the wrapper validates every archive explicitly instead.
+
+### Importing a model
+
+```sh
+# The first run fetches the ozz 0.17.0 release and builds gltf2ozz (~1 min);
+# later runs reuse the built tools.
+examples/showcase/tools/ozz_import.sh /tmp/Fox.glb /tmp/fox-ozz
+# archive                         type      joints/tr. duration
+# Run.ozz                         clip      24        1.158
+# Walk.ozz                        clip      24        0.708
+# Survey.ozz                      clip      24        3.417
+# Fox_skeleton.ozz                skeleton  24        -
+```
+
+`OZZ_VERSION` overrides the release tag. Pass an output directory, or the tool writes next to its input. The file names are a contract the loader relies on: `<scene file stem>_skeleton.ozz` plus one `<AnimationName>.ozz` per *named* glTF animation. `examples/showcase/prepare_fox.py` runs the import for the Fox scene.
+
+### Loading and sampling
+
+```rust
+use deerpunk_engine_animation::{local_to_model, Animation, Pose, Sampler, Skeleton};
+
+let skeleton = Skeleton::from_bytes(&skeleton_bytes)?;
+let run = Animation::from_bytes(&run_bytes)?;
+
+// One slot per clip keeps ozz's per-slot sampling cache warm.
+let mut sampler = Sampler::new(&skeleton, 2)?;
+let mut pose = Pose::new(skeleton.num_soa_joints())?;
+
+// ratio is the unit interval [0, 1].
+sampler.sample_into(0, &run, ratio, &mut pose)?;
+
+let mut models = vec![glam::Mat4::ZERO; skeleton.num_joints()];
+local_to_model(&skeleton, &pose, &mut models)?;
+```
+
+Loading validates: a bad tag, an unsupported archive version or a corrupted payload returns `AnimationError` instead of panicking. `Skeleton`, `Animation` and `Sampler` are `Send + Sync`; sampling takes `&mut self` because the sampler owns the mutable sampling contexts.
+
+### Buffer layouts
+
+These layouts cross the FFI, and the animation system consumes them directly:
+
+- **Local poses (`Pose`)** are SoA buffers: one element per 4 joints, 40 `f32` each — translation (3 lanes), rotation quaternion (4 lanes), scale (3 lanes), each lane holding the same component of 4 joints. Buffers are 16-byte aligned because ozz's SIMD types are; hand the runtime a `Pose`, not a plain `Vec<f32>`.
+- **Model matrices** are `glam::Mat4` slices. ozz `Float4x4` stores four consecutive float4 *columns* — the same column-major layout as glam and WGSL — so sampled matrices are valid skinning matrices as-is.
+
+### Blending
+
+`blend(&skeleton, &[(pose, weight), …], &mut out)` blends any number of sampled poses in one ozz pass. Weights are normalized inside ozz: a layer with weight `0` is skipped, a layer at weight `1` with all others at `0` reproduces that clip exactly, and joints whose accumulated weight falls below the blend threshold (`0.1`) fall back to the skeleton rest pose — useful for fading a clip out to the bind pose.
+
+### Resource pools and handles
+
+The engine owns the resources. `AnimationResources` lives on the client engine and holds three generational pools: skeletons (each with one ozz `Sampler` and the per-frame pose, model and palette scratch), clips, and inverse-bind palettes.
+
+Handles are opaque `u32`s: generation in the high 16 bits, slot index in the low 16. The all-zero handle is never valid, and a handle to a freed slot fails the generation check after reuse, so a stale reference is skipped instead of reading another resource.
+
+## The `AnimationPlayer` component
+
+`deerpunk_engine_common::components::AnimationPlayer` is a `#[repr(C)]` POD registered in the client world under the name `AnimationPlayer`. There are no playback methods: a game library drives playback by writing the component.
+
+| Field | Meaning |
+|---|---|
+| `skeleton: u32` | Skeleton resource handle (`0` = none) |
+| `bind_pose: u32` | Inverse-bind palette handle, one matrix per joint in glTF joint-list order |
+| `clips: [u32; 8]`, `clip_count: u8` | Clip handles; a player holds at most `ANIM_MAX_CLIPS = 8` |
+| `clip: u8` | Active clip index into `clips` |
+| `fade_from_clip: u8`, `fade_from_time: f32` | The clip a crossfade blends away from, and its clock |
+| `fade_weight: f32`, `fade_duration: f32` | Blend weight of the target clip and the fade length in seconds; a fade runs while `fade_duration > 0` |
+| `time: f32` | Playback clock in clip space |
+| `speed: f32` | Playback rate multiplier (`1` = authored, `0` = frozen pose) |
+| `loop_mode: u8` | `AnimLoopMode`: `0` = Loop, `1` = Once (stops at the end), `2` = PingPong |
+| `playing: u8` | `1` = the clock advances; `0` = hold |
+
+The defaults describe an inactive player: no resources, not playing. The system skips a player without resources entirely, so attaching the component never disturbs the bind pose until the game starts playback.
+
+## The playback system
+
+`engine-client/animation.rs::run_animation_system` runs once per client frame from `ClientEngine::tick_world`, immediately after `world.simulate(dt)`. That position is the contract: the gamelib frame and every ECS system have already run, so playback state written this frame is current, and the palettes are in the bone-buffer pool before the same frame's render extract uploads them.
+
+For each entity that has both `AnimationPlayer` and `SkinnedMesh3D`, one pass:
+
+1. Advance the clock by `dt × speed`, wrapped per loop mode. `Once` stops at the end.
+2. Advance a running crossfade: the outgoing clip's clock moves on, and the target's weight ramps linearly to `1` over `fade_duration`; a finished fade clears itself.
+3. Sample the target clip — and the outgoing clip while fading — through the skeleton's sampler slots, then blend the two poses by the fade weight.
+4. Compute model matrices, compose the palette (`pose(j) × inverse_bind(j)`) and write it into the entity's bone buffer.
+
+A held player (`playing = 0`) is still evaluated at its frozen clock: a written `time` or `clip` shows up on the next frame, and a pause freezes a running fade together with the clock.
+
+Steady state performs no heap allocation: every buffer the system touches is allocated once when the skeleton loads, and the query is prepared once. A player the system cannot evaluate is skipped and leaves its palette as it was. The table below lists what is skipped with a warning (at most one warning per 5 seconds across all players); everything else — a zero-length clip, a sampling error — is skipped silently.
+
+| Warning | Meaning |
+|---|---|
+| `clip index out of range` | `clip` is not below `clip_count` |
+| `stale clip handle` / `stale skeleton handle` / `stale bind-pose handle` | A freed resource, or none |
+| `bone palette size differs from the skeleton joint count` | The `SkinnedMesh3D` palette was allocated for another skeleton |
+| `bind-pose count differs from the skeleton joint count` | The inverse-bind palette does not match the skeleton |
+
+## Loading an animated scene
+
+`GltfLoadOptions::animations_dir: Option<PathBuf>` turns animation on. The default, `None`, attaches no player and the scene renders its bind pose.
+
+When it is set, for every skin that a skinned node draws with, the loader:
+
+- loads `<dir>/<scene file stem>_skeleton.ozz` through `v1:anim:skeleton_load`;
+- stores the skin's inverse-bind matrices through `v1:anim:bind_set`;
+- loads one `<dir>/<AnimationName>.ozz` per named glTF animation through `v1:anim:animation_load`;
+- attaches a paused `AnimationPlayer` (clip 0, time 0) on the same entity as the `SkinnedMesh3D` and logs what it attached: `[gltf] <file>: skin N: animation player attached (24 joints, clips: Survey, Walk, Run)`.
+
+The handles free with the scene (`unload_scene` and load-abort rollback). A missing or corrupt archive **fails the load** naming the file — a player without its clips is worse than no player. A skin without `inverseBindMatrices` gets no player and a warning. Paths resolve through the engine file system like asset paths (gamedir-relative, absolute allowed).
+
+## Building a skinned mesh by hand
+
+A game with its own model pipeline skips the glTF loader and makes the same five calls:
+
+1. Upload the vertices packed at the 64-byte layout: `MeshApi::create_packed`.
+2. Allocate the palette with `BoneBufferApi::alloc(joint_count)`. It starts as identity, the bind pose.
+3. Load the animation resources with `AnimApi`: `skeleton_load`, `bind_set` with the skin's inverse-bind matrices, and `animation_load` per clip.
+4. Create a material from a skinned shader, for example `file://shaders/gltf_pbr_skinned.wgsl` ([Materials](../materials/materials.mdx)).
+5. Spawn the entity with a transform, `SkinnedMesh3D::new(mesh, palette).set_local_bounds(min, max)`, a `DrawMaterial` for that material and an `AnimationPlayer::new(skeleton, bind_pose, &clips)`. Set `playing = 1` to start; `AnimationPlayer::new` starts paused.
+
+From there the engine does the rest every frame. The handles are yours to free: `BoneBufferApi::free` and the `*_free` methods of `AnimApi`.
+
+## Driving playback from game code
+
+The showcase client shows the whole loop: find the players, change one, write it back.
+
+```rust
+let id = api
+    .client_world
+    .register_component("AnimationPlayer", size_of::<AnimationPlayer>(), align_of::<AnimationPlayer>())?;
+
+for entity in api.client_world.query(&[id], &[]) {
+    if let Some(mut player) = api.client_world.get::<AnimationPlayer>(entity, id) {
+        player.clip = index as u8;
+        player.time = 0.0;
+        player.playing = 1;
+        api.client_world.set(entity, id, player);
+    }
+}
+```
+
+A clip index comes from the loader's order or from `v1:anim:clip_find`, which matches a clip name case-insensitively among the player's handles. To crossfade instead of cutting, set `fade_from_clip`, `fade_from_time` and `fade_duration` on the same write. The general rules for components are in [Components and systems](../gamelib/components-and-systems.mdx).
+
+## The showcase Fox
+
+`examples/showcase/prepare_fox.py` downloads the Khronos Fox — a skinned mesh with 24 joints — into `gamedir/scenes/fox/` (git ignored) and runs the ozz import, so the directory ends up with `Fox.gltf`, `Fox.bin`, `Texture.png`, `Fox_skeleton.ozz`, `Survey.ozz`, `Walk.ozz` and `Run.ozz`. The `fox` scene sets `animations_dir: "scenes/fox"`; `test fox` loads it.
+
+The showcase client registers an `anim` console command, also on the fastpanel under "Scene":
+
+```text
+anim                        # player state + engine pool counts
+anim <clip>                 # switch clip (name like run, or index), no fade
+anim pause / anim play      # hold / resume
+anim speed 0.5              # playback rate multiplier
+anim at run 0.35            # seek to a clip time and hold that pose
+anim fade walk 0.3          # crossfade to walk over 0.3 s
+```
+
+## In the inspector
+
+`extract_gpu_skinned_draws` counts the skinned draws of the last extract; the same number is the `skinned=` field of the `r_loggpu` frame line. An entity dump shows `SkinnedMesh3D` as its mesh handle, whether that handle is valid, and the palette handle. There is no dump for `AnimationPlayer`: read playback state from the game side, as the `anim` command does.
+
+## Not included yet
+
+- IK jobs (`IKTwoBoneJob`, `IKAimJob`) — compiled in, not wrapped.
+- Float, `f2`, `f3` and `f4` tracks and trigger events.
+- Root motion extraction (an offline feature).
+- Additive layers and a playback state machine. The fade-from clip shares the player's loop mode and speed.
+- Multi-skin files load the skeleton archive once per skin: correct, but wasteful. The Fox has one skin.
+- Joint-name lookup is `Vec<&str>` per call in the runtime crate; `clip_find` covers clip names only.
+- Skinned transparent materials, and culling bounds that follow the pose.
+
+## Where it lives in the source
+
+| What | Where |
+|---|---|
+| Offline importer | [examples/showcase/tools/ozz_import.sh](../../../examples/showcase/tools/ozz_import.sh) |
+| ozz FFI wrapper, C ABI | [crates/engine-animation/ozz_c.cpp](../../../crates/engine-animation/ozz_c.cpp), [ffi.rs](../../../crates/engine-animation/src/ffi.rs) |
+| Runtime API: `Skeleton`, `Animation`, `Sampler`, `Pose`, `blend`, `local_to_model` | [crates/engine-animation/src](../../../crates/engine-animation/src/lib.rs) |
+| Resource pools, playback system, `compose_palette` | [crates/engine-client/animation.rs](../../../crates/engine-client/animation.rs) |
+| CPU bone palettes | [crates/engine-client/bone_buffer_pool.rs](../../../crates/engine-client/bone_buffer_pool.rs) |
+| `AnimationPlayer`, `AnimLoopMode`, `ANIM_MAX_CLIPS` | [crates/engine-common/components/animation_player.rs](../../../crates/engine-common/components/animation_player.rs) |
+| `SkinnedMesh3D` | [crates/engine-common/components/skinned_mesh3d.rs](../../../crates/engine-common/components/skinned_mesh3d.rs) |
+| glTF skin parsing and validation | [crates/engine-gltf/src/scene.rs](../../../crates/engine-gltf/src/scene.rs) |
+| Skinned vertex packing | [crates/engine-gltf/src/vertex.rs](../../../crates/engine-gltf/src/vertex.rs) |
+| Palettes and players at scene load | [crates/engine-gltf/src/lib.rs](../../../crates/engine-gltf/src/lib.rs) |
+| `v1:anim` binds | [crates/engine-host/engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs) |
+| Safe wrappers | [crates/engine-api/src/anim.rs](../../../crates/engine-api/src/anim.rs) |
+| GPU palette block, `MAX_GPU_BONES` | [crates/engine-renderer/src/bone_gpu.rs](../../../crates/engine-renderer/src/bone_gpu.rs) |
+| Skinned shader | [gltf_pbr_skinned.wgsl](../../../examples/showcase/gamedir/shaders/gltf_pbr_skinned.wgsl) |
+| Fox import, scene, `anim` command | [prepare_fox.py](../../../examples/showcase/prepare_fox.py), [scenes.rs](../../../examples/showcase/client/src/scenes.rs), [client/src/lib.rs](../../../examples/showcase/client/src/lib.rs) |
+
+## Related pages
+
+- [Meshes](../assets/meshes.mdx) — the skinned mesh upload and the `v1:bone_buffer` binds a game uses to write palettes itself.
+- [The GPU scene](../rendering/gpu-scene.mdx) — bone buffers as the per-frame data of skinned slots.
+- [Vertex layouts](../materials/vertex-layouts.mdx) — the `legacy_skinned` layout.
+- [Writing shaders](../materials/shader-authoring.mdx) — the `skinned` flag and how the registry detects it.
+- [MethodDB API reference](../gamelib/methoddb-api.mdx) — the `v1:anim` and `v1:bone_buffer` signatures.
+- [Components and systems](../gamelib/components-and-systems.mdx) — registering and writing a component from game code.

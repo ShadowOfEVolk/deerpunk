@@ -90,6 +90,8 @@ per palette. The matrices themselves are per-frame data:
 The slot rows are persistent; only the matrices are per-frame. That split is why an
 animated character costs one small upload plus its palette bind, not a scene rebuild.
 
+The matrices come from the engine's animation system: [Skinning and skeletal animation](../world/animation.mdx).
+
 ## Mesh upload paths and allocator tags
 
 Slots reference meshes; meshes reach the GPU through the pool and allocators

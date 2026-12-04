@@ -87,7 +87,7 @@ Declares the vertex buffer layout the pipeline will use; the engine derives loca
 - **Compile** runs naga's WGSL parser and the validator with all capabilities; a failure is a string error carrying the naga diagnostics.
 - **Reflect** walks the module's global variables into `BindingEntry { group, binding, kind, array, visibility }`. For a `binding_array<...>` the entry reports the element kind with `array = true` — that is how the mesh pass knows a shader wants the texture set. Kinds: `Uniform`, `Storage`, `Texture2d`, `Texture2dArray`, `TextureCube`, `Sampler`.
 - **`fragment_discards`** is an over-approximation: true when any function body contains a `discard` (`naga::Statement::Kill`), nested blocks included. The depth prepass keeps the fragment stage only for these shaders — cutout texels must not write depth — and drops the fragment stage of everything else.
-- **Skinned detection**: `#@shader skinned`, or (for `mesh_opaque`) a group 0 binding 1 uniform, which is what `mesh_uniform_slot.wgsl` reserves for the bone palette.
+- **Skinned detection**: `#@shader skinned`, or (for `mesh_opaque`) a group 0 binding 1 uniform, which is what `mesh_uniform_slot.wgsl` reserves for the bone palette. The playback system that fills the palette is described in [Skinning and skeletal animation](../world/animation.mdx).
 
 When anything above fails, `load` does not fail: it compiles the built-in `ERROR_MESH_WGSL` instead (a magenta `0.92, 0.08, 0.78` shader matching the mesh bind groups), stores it under the requested id, and records the original error in `ShaderDef::compile_error`. A broken shader shows as magenta geometry and logs the reason; `v1:renderer:load_shader` additionally warns that the variant is active as a fallback.
 

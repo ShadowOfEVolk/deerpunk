@@ -105,7 +105,7 @@ A mesh with `joint_indices` / `joint_weights` (four joints per vertex) is skinne
 - a bone palette buffer the game allocates and fills: `v1:bone_buffer:alloc(bone_count)` → handle, `v1:bone_buffer:write(handle, matrices, bone_count)` with **column-major** 4×4 matrices (16 floats per bone), `v1:bone_buffer:free(handle)`;
 - a `SkinnedMesh3D` component carrying the mesh handle, the bone-buffer handle, the camera `layer_mask` and object-space bounds; world bounds are baked per transform for culling.
 
-The palette is capped at 128 bones per block — a skeleton larger than that must split or the extra matrices are ignored.
+The palette is capped at 128 bones per block — a skeleton larger than that must split or the extra matrices are ignored. What fills the palette every frame is the playback system of [Skinning and skeletal animation](../world/animation.mdx).
 
 ## Streaming helpers
 
