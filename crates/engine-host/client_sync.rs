@@ -9,10 +9,12 @@ impl Host {
             return;
         }
 
-        let predict = self.cvar.get_usize_or("cl_predict", 1) != 0;
         let pawn = self.local_client_entity();
         if let Some(client) = self.client_engine.as_mut() {
-            client.local_sim.set_local_pawn(pawn, predict);
+            // Client-authoritative movement: the local pawn's transform is
+            // always client-owned (the replicated position is a trailing
+            // echo for other clients, never applied locally).
+            client.local_sim.set_local_pawn(pawn, true);
             // Bridge `cl_interp` into the snapshot-interpolation clock.
             let delay = self.cvar.get_f32_or("cl_interp", 0.1).clamp(0.0, 0.25) as f64;
             deerpunk_engine_client::network::interp::set_delay(delay);

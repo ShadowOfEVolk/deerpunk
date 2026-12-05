@@ -42,8 +42,10 @@ pub const BUTTON_ATTACK2: u64 = 1 << 9;
 pub const BUTTON_ATTACK3: u64 = 1 << 10;
 pub const BUTTON_DROP: u64 = 1 << 11;
 
-/// Client sends feet with the cmd (`sv_movement_authority` validate mode).
+/// Client sends feet with the cmd — client-authoritative movement.
 pub const USERCMD_FLAG_CLAIMED_FEET: u16 = 1 << 0;
+/// Client reports being on ground (rides with the claimed feet).
+pub const USERCMD_FLAG_GROUNDED: u16 = 1 << 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UserCmd {
@@ -56,6 +58,8 @@ pub struct UserCmd {
     /// Monotonic per client; server echoes ack via [`super::move_ack::UserCmdAckRpc`].
     pub sequence: u32,
     pub claimed_feet: [f32; 3],
+    /// Decoded from [`USERCMD_FLAG_GROUNDED`].
+    pub grounded: bool,
 }
 
 impl Default for UserCmd {
@@ -69,6 +73,7 @@ impl Default for UserCmd {
             axes: [0.0; AXIS_COUNT],
             sequence: 0,
             claimed_feet: [0.0; 3],
+            grounded: false,
         }
     }
 }
@@ -88,6 +93,14 @@ impl UserCmd {
             Some(self.claimed_feet)
         } else {
             None
+        }
+    }
+
+    pub fn set_grounded(&mut self, grounded: bool) {
+        if grounded {
+            self.flags |= USERCMD_FLAG_GROUNDED;
+        } else {
+            self.flags &= !USERCMD_FLAG_GROUNDED;
         }
     }
 
@@ -138,6 +151,7 @@ impl UserCmd {
             }
         }
         Some(Self {
+            grounded: flags & USERCMD_FLAG_GROUNDED != 0,
             version,
             flags,
             yaw,
