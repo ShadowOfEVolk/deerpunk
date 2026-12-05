@@ -66,6 +66,11 @@ pub struct FrameResources {
     /// The HiZ pyramid the build pass produced, as the occlusion re-check
     /// binds it (`None` = no pyramid this frame).
     pub hiz: Option<HizBinding>,
+    /// The SSILVB trace's output views of this frame (published by the
+    /// trace pass; the composite pass reads the indirect target, the debug
+    /// view both). `None` = no trace ran (`r_ssil 0`, or the gated-off
+    /// conditions — frame-scoped like `bloom`).
+    pub ssil: Option<SsilSlot>,
     /// Bloom chain output for the tonemap (`view: None` = the 1×1 black
     /// dummy with intensity 0).
     pub bloom: BloomInput,
@@ -99,6 +104,14 @@ pub struct HizBinding {
     pub dims: [u32; 2],
     pub mips: u32,
     pub generation: u64,
+}
+
+/// The SSILVB trace's output views of one frame (primary camera,
+/// `r_ssil 1`): the indirect radiance + sector visibility target and the
+/// farthest contributing ray distance target.
+pub struct SsilSlot {
+    pub indirect: wgpu::TextureView,
+    pub ray_dist: wgpu::TextureView,
 }
 
 /// What the tonemap composites over the scene (`None` view = bloom off: the

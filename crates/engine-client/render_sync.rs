@@ -51,6 +51,11 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_gbuffer_debug(cvar.get_f32_or("r_gbuffer_debug", 0.0).round().max(0.0) as u32);
     r.set_ao(cvar.get_bool_or("r_ao", false));
     r.set_ao_radius(cvar.get_f32_or("r_ao_radius", 0.7285));
+    r.set_ssil(cvar.get_bool_or("r_ssil", false));
+    r.set_ssil_intensity(cvar.get_f32_or("r_ssil_intensity", 6.0));
+    r.set_ssil_thickness(cvar.get_f32_or("r_ssil_thickness", 0.5));
+    r.set_ssil_scale(cvar.get_f32_or("r_ssil_scale", 1.0));
+    r.set_ssil_debug(cvar.get_f32_or("r_ssil_debug", 0.0).round().max(0.0) as u32);
     r.set_render_scale(cvar.get_f32_or("r_render_scale", 1.0));
     r.set_shadows(cvar.get_bool_or("r_shadows", false));
     r.set_shadow_size(cvar.get_f32_or("r_shadow_size", 2048.0).round() as u32);

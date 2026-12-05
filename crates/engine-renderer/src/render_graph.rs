@@ -55,6 +55,21 @@ pub enum ForwardPass {
     /// lit shaders read through the lights bind group.
     AmbientOcclusion,
     Mesh,
+    /// Screen-space indirect lighting with visibility bitmask (`r_ssil 1`,
+    /// primary camera only): one compute dispatch over the lit HDR frame +
+    /// depth + G-buffer normals building the raw indirect radiance (the
+    /// 32-sector bitmask sweep of Therrien et al. 2023, ported from
+    /// solis_3d).
+    SsilTrace,
+    /// SSILVB denoise (primary camera only): the edge-aware 3x3 depth-gated
+    /// blur over the raw traced radiance; publishes the denoised views into
+    /// `res.ssil`.
+    SsilDenoise,
+    /// SSILVB composite (primary camera only): a fullscreen additive pass
+    /// into the HDR target adding `radiance * albedo * intensity` right
+    /// after the trace, so bloom and the exposure probe meter the indirect
+    /// light. Skipped without a trace this frame.
+    SsilApply,
     Particles,
     Debug,
     /// `r_gbuffer_debug` — the chosen G-buffer target drawn into the
@@ -63,6 +78,9 @@ pub enum ForwardPass {
     GbufferDebug,
     /// `r_shadow_debug` — one sun cascade's depth layer drawn the same way.
     ShadowDebug,
+    /// `r_ssil_debug` — the SSILVB trace's output drawn the same way (1 =
+    /// indirect radiance, 2 = sector visibility, 3 = ray distance).
+    SsilDebug,
     /// Progressive bloom chain + auto-exposure luminance probe: HDR →
     /// prefilter → mip chain → additive tent upsample, plus the HDR → 256² →
     /// 64² log-luminance probe while `r_exposure` is automatic. Once per
@@ -103,10 +121,14 @@ impl ForwardPass {
             ForwardPass::CullOcclusion => "cull_occlusion",
             ForwardPass::AmbientOcclusion => "ambient_occlusion",
             ForwardPass::Mesh => "mesh",
+            ForwardPass::SsilTrace => "ssil_trace",
+            ForwardPass::SsilDenoise => "ssil_denoise",
+            ForwardPass::SsilApply => "ssil_apply",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
             ForwardPass::GbufferDebug => "gbuffer_debug",
             ForwardPass::ShadowDebug => "shadow_debug",
+            ForwardPass::SsilDebug => "ssil_debug",
             ForwardPass::Bloom => "bloom",
             ForwardPass::TonemapUi => "tonemap_ui",
             ForwardPass::LightMarkers => "light_markers",
@@ -122,10 +144,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 23] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 27] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 23] {
-    let mut out = [ForwardPass::UploadPrep; 23];
+const fn forward_passes() -> [ForwardPass; 27] {
+    let mut out = [ForwardPass::UploadPrep; 27];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

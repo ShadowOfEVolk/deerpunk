@@ -716,6 +716,9 @@ pub struct Renderer {
     bloom: features::bloom::Bloom,
     /// Screen-space ambient occlusion (`features/ao.rs`).
     ao: features::ao::AmbientOcclusion,
+    /// Screen-space indirect lighting with visibility bitmask
+    /// (`features/ssil.rs`, `r_ssil`).
+    ssil: features::ssil::Ssilvb,
 
     shaders: ShaderSources,
 
@@ -1701,6 +1704,7 @@ impl Renderer {
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         let bloom = features::bloom::Bloom::new(device);
         let ao = features::ao::AmbientOcclusion::new(device, queue);
+        let ssil = features::ssil::Ssilvb::new(device);
         let texture_set = features::texture_set::TextureSet::new();
         let depth_targets = features::depth_targets::DepthTargets::new();
         let mesh_feature = crate::renderer::features::mesh::MeshFeature::new();
@@ -1803,6 +1807,7 @@ impl Renderer {
             post,
             bloom,
             ao,
+            ssil,
             ao_dummy_view,
 
             shaders,

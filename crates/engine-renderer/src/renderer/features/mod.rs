@@ -29,6 +29,7 @@ pub mod prep;
 pub mod shadow;
 pub mod sky;
 pub mod sprites;
+pub mod ssil;
 pub mod surface;
 pub mod terrain_splat;
 pub mod texture_set;
@@ -51,6 +52,7 @@ pub(crate) mod prelude {
     pub(crate) use super::prep::Prep;
     pub(crate) use super::sky::Sky;
     pub(crate) use super::sprites::Sprites;
+    pub(crate) use super::ssil::Ssilvb;
     pub(crate) use super::surface::Surfaces;
     pub(crate) use super::terrain_splat::TerrainSplatFeature;
     pub(crate) use super::texture_set::TextureSet;

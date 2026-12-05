@@ -3,6 +3,7 @@ description: "How the mesh pass draws without a CPU draw list: per-camera indire
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
 
 # Draw submission
 
@@ -10,6 +11,50 @@ The mesh pass never builds a CPU draw list. A per-frame plan groups the scene's 
 into batch groups, the GPU cull fills one indirect command arena per camera, and the
 pass issues exactly one `multi_draw_indexed_indirect` per group. This page explains the
 plan, the arena, how binds are ordered, and what the counters mean.
+
+<Fig
+  label="DRAW PATH"
+  caption="The plan is rebuilt only when the scene epoch moved; every frame the culls fill the arena and the mesh pass issues one indirect call per group."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 150"
+    role="img"
+    aria-label="Draw path: the GpuCull provider builds the draw plan from the persistent scene, the cull dispatches fill the indirect command arena, and the mesh pass draws one multi_draw_indexed_indirect per batch group keyed on stream, shader, buffer and family."
+  >
+    <g class="dp-zone--client">
+      <rect class="dp-box dp-box--zone" x="16" y="40" width="156" height="76" />
+      <text class="dp-mono" x="94" y="66" text-anchor="middle">draw plan</text>
+      <text class="dp-dim" x="94" y="84" text-anchor="middle">GpuCull provider</text>
+      <text class="dp-dim" x="94" y="99" text-anchor="middle">persistent scene</text>
+      <text class="dp-dim dp-zonetag" x="94" y="132" text-anchor="middle">client</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="196" y="40" width="156" height="76" />
+      <text class="dp-mono" x="274" y="66" text-anchor="middle">command arena</text>
+      <text class="dp-dim" x="274" y="84" text-anchor="middle">cull_compute</text>
+      <text class="dp-dim" x="274" y="99" text-anchor="middle">cull_occlusion</text>
+      <text class="dp-dim dp-zonetag" x="274" y="132" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="376" y="40" width="156" height="76" />
+      <text class="dp-mono" x="454" y="66" text-anchor="middle">batch groups</text>
+      <text class="dp-dim" x="454" y="84" text-anchor="middle">stream · shader</text>
+      <text class="dp-dim" x="454" y="99" text-anchor="middle">buffer · family</text>
+      <text class="dp-dim dp-zonetag" x="454" y="132" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="556" y="40" width="156" height="76" />
+      <text class="dp-mono" x="634" y="66" text-anchor="middle">mesh pass</text>
+      <text class="dp-dim" x="634" y="84" text-anchor="middle">one indirect call</text>
+      <text class="dp-dim" x="634" y="99" text-anchor="middle">per group</text>
+      <text class="dp-dim dp-zonetag" x="634" y="132" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="176" y1="78" x2="192" y2="78" />
+    <line class="dp-arrow" x1="356" y1="78" x2="372" y2="78" />
+    <line class="dp-arrow dp-arrow--data" x1="536" y1="78" x2="552" y2="78" />
+  </svg>
+</Fig>
 
 ## The arena: one buffer of commands per camera
 

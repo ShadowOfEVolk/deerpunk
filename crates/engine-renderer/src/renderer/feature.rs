@@ -29,7 +29,7 @@ pub(crate) use self::ids::FeatureId;
 
 use crate::renderer::features::{
     ao, bloom, clustered_lights, debug, depth_targets, gpu_cull, hiz, hud, light_markers, mesh,
-    particles, post, prep, sky, sprites, surface, terrain_splat, texture_set, transparent,
+    particles, post, prep, sky, sprites, ssil, surface, terrain_splat, texture_set, transparent,
 };
 
 pub mod ids {
@@ -49,6 +49,7 @@ pub mod ids {
         Mesh,
         Hiz,
         Ao,
+        Ssil,
         Particles,
         Debug,
         Bloom,
@@ -247,6 +248,49 @@ pub(crate) mod decls {
         "render/ambient_occlusion",
     )];
 
+    /// SSILVB trace: consumes the lit HDR the mesh pass just wrote plus the
+    /// prepass's depth and G-buffer normals.
+    pub(crate) const SSIL_TRACE: &[PassDecl] = &[PassDecl::camera_primary(
+        P::SsilTrace,
+        cam_pass::MESH,
+        &[P::GeometryPrepass, P::Mesh],
+        "render/ssil_trace",
+    )];
+    /// Edge-aware 3x3 blur over the raw trace (the march point-samples, so
+    /// the raw radiance speckles where emitters are small and far).
+    pub(crate) const SSIL_DENOISE: &[PassDecl] = &[PassDecl::camera_primary(
+        P::SsilDenoise,
+        cam_pass::MESH,
+        &[P::SsilTrace],
+        "render/ssil_denoise",
+    )];
+    /// Additive composite of `radiance * albedo * intensity` into the HDR
+    /// target, before the post phase's bloom and exposure metering read it.
+    pub(crate) const SSIL_APPLY: &[PassDecl] = &[PassDecl::camera_primary(
+        P::SsilApply,
+        cam_pass::MESH,
+        &[P::SsilDenoise],
+        "render/ssil_apply",
+    )];
+    /// `r_ssil_debug`: the tonemap slot draws the trace's output raw (like
+    /// this feature's own debug views; the tonemap skips when it runs).
+    pub(crate) const SSIL_DEBUG: &[PassDecl] = &[PassDecl::post(
+        P::SsilDebug,
+        &[P::SsilDenoise],
+        "render/ssil_debug",
+    )];
+
+    /// The SSILVB feature's passes in its own frame order: trace + denoise +
+    /// composite in the camera phase (between the mesh and particle passes),
+    /// the debug view in the post phase (with the other tonemap-slot debug
+    /// views).
+    pub(crate) const SSIL: &[PassDecl] = &[
+        SSIL_TRACE[0],
+        SSIL_DENOISE[0],
+        SSIL_APPLY[0],
+        SSIL_DEBUG[0],
+    ];
+
     pub(crate) const PARTICLES: &[PassDecl] = &[PassDecl::camera_primary(
         P::Particles,
         cam_pass::MESH,
@@ -316,11 +360,15 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Mesh, decls::MESH_OCCLUSION[0]),
     pass_entry(FeatureId::Ao, decls::AO[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_DRAW[0]),
+    pass_entry(FeatureId::Ssil, decls::SSIL_TRACE[0]),
+    pass_entry(FeatureId::Ssil, decls::SSIL_DENOISE[0]),
+    pass_entry(FeatureId::Ssil, decls::SSIL_APPLY[0]),
     pass_entry(FeatureId::Particles, decls::PARTICLES[0]),
     pass_entry(FeatureId::Debug, decls::DEBUG[0]),
     pass_entry(FeatureId::Bloom, decls::BLOOM[0]),
     pass_entry(FeatureId::Post, decls::POST[0]),
     pass_entry(FeatureId::Post, decls::POST[1]),
+    pass_entry(FeatureId::Ssil, decls::SSIL_DEBUG[0]),
     pass_entry(FeatureId::Post, decls::POST[2]),
     pass_entry(FeatureId::LightMarkers, decls::LIGHT_MARKERS[0]),
     pass_entry(FeatureId::Hud, decls::HUD[0]),
@@ -352,6 +400,7 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         FeatureId::Mesh => <mesh::MeshFeature as RenderFeature>::DECLS,
         FeatureId::Hiz => <hiz::Hiz as RenderFeature>::DECLS,
         FeatureId::Ao => <ao::AmbientOcclusion as RenderFeature>::DECLS,
+        FeatureId::Ssil => <ssil::Ssilvb as RenderFeature>::DECLS,
         FeatureId::Particles => <particles::Particles as RenderFeature>::DECLS,
         FeatureId::Debug => <debug::DebugLines as RenderFeature>::DECLS,
         FeatureId::Bloom => <bloom::Bloom as RenderFeature>::DECLS,
@@ -399,7 +448,7 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 23] = [
+        let expected: [ForwardPass; 27] = [
             ForwardPass::UploadPrep,
             ForwardPass::Sky,
             ForwardPass::ClearHdr,
@@ -412,11 +461,15 @@ mod tests {
             ForwardPass::CullOcclusion,
             ForwardPass::AmbientOcclusion,
             ForwardPass::Mesh,
+            ForwardPass::SsilTrace,
+            ForwardPass::SsilDenoise,
+            ForwardPass::SsilApply,
             ForwardPass::Particles,
             ForwardPass::Debug,
             ForwardPass::Bloom,
             ForwardPass::GbufferDebug,
             ForwardPass::ShadowDebug,
+            ForwardPass::SsilDebug,
             ForwardPass::TonemapUi,
             ForwardPass::LightMarkers,
             ForwardPass::Hud,

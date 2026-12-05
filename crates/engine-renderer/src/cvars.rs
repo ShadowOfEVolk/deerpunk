@@ -123,6 +123,36 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_ssil",
+    "0",
+    "Screen-space indirect lighting with visibility bitmask (0/1): one-bounce GI over the lit HDR frame (Therrien et al. 2023, ported from solis_3d) — 8 slices x 8 samples per pixel through a 32-sector visibility bitmask, added as indirect*albedo*intensity to the HDR before bloom and exposure. Never modulates direct light (AO stays with r_ao). Needs the geometry prepass with the G-buffer (r_gbuffer 1) of the primary camera.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ssil_intensity",
+    "6",
+    "Indirect strength multiplier (r_ssil): scales the composite's indirect*albedo term. Calibrated on the showcase Cornell box; solis_3d's 0.6 assumes Bevy's brighter light units.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ssil_thickness",
+    "0.5",
+    "Occluder thickness in world units (r_ssil): how far light passes behind a thin sample before it counts as blocked (solis_3d default 0.5).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ssil_scale",
+    "1",
+    "Indirect resolution scale (r_ssil): fraction of the scene size the trace dispatches at (clamped 0.25..1; 0.5 = half width and height, upsampled in the composite).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ssil_debug",
+    "0",
+    "SSIL debug view in the tonemap slot (0=off, 1=indirect radiance, 2=sector visibility mask, 3=ray distance): shows the trace's output raw so the GI sweep can be inspected. Falls back to the normal tonemap on frames without a trace.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_render_scale",
     "1",
     "3D scene render scale as a fraction of the output size (clamped 0.25..1 when used; 0.5 = half width and height). Scene targets (HDR, depth, HiZ) render scaled, the tonemap upscales to the surface, UI/HUD stay native. Applies from the next frame.",

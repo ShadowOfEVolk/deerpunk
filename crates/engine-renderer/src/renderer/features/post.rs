@@ -77,9 +77,13 @@ impl Post {
 impl Renderer {
     /// The tonemap slot's destination: the output-sized LDR intermediate
     /// while a post chain is loaded (the chain composites onto the surface
-    /// afterwards), else the surface itself. Shared by the tonemap and both
-    /// debug views so they all target the same slot.
-    fn post_tonemap_dst(&mut self, ctx: &FrameCtx<'_>) -> Option<(wgpu::TextureView, wgpu::TextureFormat)> {
+    /// afterwards), else the surface itself. Shared by the tonemap and the
+    /// debug views (this feature's two and `features/ssil.rs`'s one) so they
+    /// all target the same slot.
+    pub(crate) fn post_tonemap_dst(
+        &mut self,
+        ctx: &FrameCtx<'_>,
+    ) -> Option<(wgpu::TextureView, wgpu::TextureFormat)> {
         ctx.surface_view?;
         // Build chain pipelines before deciding the tonemap target: the
         // post passes run in registry order, so frame 1 must already know.
