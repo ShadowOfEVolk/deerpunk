@@ -1,5 +1,6 @@
 #[cfg(any(feature = "client", feature = "full"))]
 use deerpunk_engine_client::client_engine::ClientEngine;
+use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend};
 pub type Entity = u64;
 
 pub mod gamelib_abi;
@@ -7,6 +8,7 @@ pub mod gamelib_system;
 pub use gamelib_abi::{ScheduleSystemFn, WorldQueryCallback};
 
 pub mod binds;
+mod client_physics;
 mod client_sync;
 pub mod cmd;
 pub mod cmd_completion;
@@ -156,6 +158,13 @@ pub struct Host {
     /// [`server_ctx::ServerThreadCtx`] facade. No second Host exists.
     #[cfg(any(feature = "client", feature = "full"))]
     pub client_engine: Option<ClientEngine>,
+    /// Client-side physics backend (query-only: static map colliders +
+    /// capsule/ray casts for client prediction). Null until
+    /// [`client_physics::attach_client_physics`] runs in [`Self::initialize`].
+    pub(crate) client_physics: Box<dyn PhysicsBackend>,
+    /// Set once the client backend is attached; its world observers hold a
+    /// raw `ctx` into the backend, so attaching twice would dangle them.
+    client_physics_attached: bool,
     /// Shared listen-server wire queues (in-memory transport).
     pub loopback: Arc<NetLoopback>,
     /// Simulation thread handle (owns the server engine via the facade).
@@ -308,6 +317,8 @@ impl Host {
         Self {
             #[cfg(any(feature = "client", feature = "full"))]
             client_engine,
+            client_physics: Box::new(NullPhysics),
+            client_physics_attached: false,
             loopback,
             server_thread: None,
             cvar: Arc::new(cvar::CvarSystem::new()),
@@ -483,6 +494,12 @@ impl Host {
             }
             self.rebind_cmd_refs();
         }
+
+        // Client physics backend before any gamelib DLL loads: the DLL's
+        // first `v1:physics:*` calls and its `PhysCollider` component
+        // registration need the observers attached to the client world.
+        #[cfg(any(feature = "client", feature = "full"))]
+        client_physics::attach_client_physics(self);
 
         // Sim thread owns the server engine behind the facade; this Host
         // shares loopback/cvar and mirrors enabled state + inspector data.
@@ -912,6 +929,15 @@ impl Host {
             self.sync_client_world();
         }
 
+        // Client physics: flush colliders applied by this frame's replication
+        // into the query structure before the gamelib frame casts (zero-dt
+        // step, no integration — the client has no dynamic bodies).
+        #[cfg(any(feature = "client", feature = "full"))]
+        {
+            let _g = system_profiler::scope("client.physics_flush_replicate");
+            client_physics::flush_client_physics(self);
+        }
+
         #[cfg(any(feature = "client", feature = "full"))]
         {
             let _g = system_profiler::scope("client.dll");
@@ -931,6 +957,15 @@ impl Host {
             if let Some(client) = self.client_engine.as_mut() {
                 client.tick_world(delta_time);
             }
+        }
+
+        // Client physics: flush colliders created during the gamelib frame
+        // (and observer events flushed by the simulate above) so the next
+        // frame's casts see them.
+        #[cfg(any(feature = "client", feature = "full"))]
+        {
+            let _g = system_profiler::scope("client.physics_flush_ecs");
+            client_physics::flush_client_physics(self);
         }
 
         // Inspector WS: client world served synchronously, server world from
@@ -2148,6 +2183,7 @@ impl Host {
                 client.shutdown_ui();
             }
         }
+        client_physics::shutdown_client_physics(self);
         self.cmd.shutdown();
         self.cvar.shutdown();
         self.fs.shutdown();

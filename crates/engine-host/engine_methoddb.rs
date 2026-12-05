@@ -2225,64 +2225,109 @@ impl crate::Host {
 
 #[methoddb::namespace(name = "v1:physics", on_host, scope = ["server", "client"])]
 impl crate::Host {
+    /// Client-side physics on this Host: the query-only backend attached to
+    /// the client world (see `client_physics.rs`). Server-scope callers reach
+    /// the sim-thread backend through the `ServerThreadCtx` binds instead.
     #[methoddb::bind(name = "trace_line")]
     pub fn api_physics_trace_line(
         &mut self,
-        _ox: f32,
-        _oy: f32,
-        _oz: f32,
-        _ex: f32,
-        _ey: f32,
-        _ez: f32,
-        _exclude_entity: u64,
-        _out: &mut PhysicsTraceResult,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        ex: f32,
+        ey: f32,
+        ez: f32,
+        exclude_entity: u64,
+        out: &mut PhysicsTraceResult,
     ) -> i32 {
-        0
+        crate::client_physics::client_physics_trace_line(
+            self,
+            ox,
+            oy,
+            oz,
+            ex,
+            ey,
+            ez,
+            exclude_entity,
+            out,
+        )
     }
 
     #[methoddb::bind(name = "create_shape")]
-    pub fn api_physics_create_shape(&mut self, _abi: &[u8]) -> u32 {
-        0
+    pub fn api_physics_create_shape(&mut self, abi: &[u8]) -> u32 {
+        if abi.is_empty() {
+            return 0;
+        }
+        self.client_physics.create_shape(abi)
     }
 
     #[methoddb::bind(name = "destroy_shape")]
-    pub fn api_physics_destroy_shape(&mut self, _handle: u32) -> i32 {
+    pub fn api_physics_destroy_shape(&mut self, handle: u32) -> i32 {
+        self.client_physics.destroy_shape(handle);
         0
     }
 
     #[methoddb::bind(name = "create_parts")]
-    pub fn api_physics_create_parts(&mut self, _parts: *const ColliderPart, _count: usize) -> u32 {
-        0
+    pub fn api_physics_create_parts(
+        &mut self,
+        parts_ptr: *const ColliderPart,
+        count: usize,
+    ) -> u32 {
+        if parts_ptr.is_null() || count == 0 {
+            return 0;
+        }
+        let parts = unsafe { std::slice::from_raw_parts(parts_ptr, count) };
+        self.client_physics.create_parts(parts)
     }
 
     #[methoddb::bind(name = "destroy_parts")]
-    pub fn api_physics_destroy_parts(&mut self, _handle: u32) -> i32 {
+    pub fn api_physics_destroy_parts(&mut self, handle: u32) -> i32 {
+        self.client_physics.destroy_parts(handle);
         0
     }
 
     #[methoddb::bind(name = "set_body_linvel")]
-    pub fn api_physics_set_body_linvel(
-        &mut self,
-        _entity: u64,
-        _vx: f32,
-        _vy: f32,
-        _vz: f32,
-    ) -> i32 {
+    pub fn api_physics_set_body_linvel(&mut self, entity: u64, vx: f32, vy: f32, vz: f32) -> i32 {
+        self.client_physics.set_body_linvel(entity, [vx, vy, vz]);
         0
     }
 
     #[methoddb::bind(name = "cast_capsule")]
     pub fn api_physics_cast_capsule(
         &mut self,
-        _center: *const f32,
-        _half_height: f32,
-        _radius: f32,
-        _dir: *const f32,
-        _max_dist: f32,
-        _exclude_entity: u64,
-        _out: &mut CapsuleCastHitOut,
+        center: *const f32,
+        half_height: f32,
+        radius: f32,
+        dir: *const f32,
+        max_dist: f32,
+        exclude_entity: u64,
+        out: &mut CapsuleCastHitOut,
     ) -> i32 {
-        -1
+        if center.is_null() || dir.is_null() {
+            return -1;
+        }
+        let center = unsafe { [*center, *center.add(1), *center.add(2)] };
+        let dir = unsafe { [*dir, *dir.add(1), *dir.add(2)] };
+        *out = CapsuleCastHitOut::default();
+        match self.client_physics.cast_capsule(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            exclude_entity,
+        ) {
+            Some(hit) => {
+                out.hit = 1;
+                out.start_solid = u32::from(hit.start_solid);
+                out.toi = hit.toi;
+                out.normal = hit.normal;
+                out.point = hit.point;
+                out.entity = hit.entity;
+                1
+            }
+            None => 0,
+        }
     }
 }
 
