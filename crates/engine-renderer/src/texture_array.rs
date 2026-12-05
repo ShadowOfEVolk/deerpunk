@@ -53,6 +53,14 @@ pub enum TextureRole {
 }
 
 impl TextureRole {
+    /// Every texture set pool, in slot-array order.
+    pub const ALL: [TextureRole; 4] = [
+        TextureRole::Albedo,
+        TextureRole::Normal,
+        TextureRole::Orm,
+        TextureRole::Emissive,
+    ];
+
     /// Array a material texture property uploads into, by PBR convention:
     /// `_NormalMap` and `_ORMMap` are data arrays, `_EmissionMap` is the
     /// emissive color array; `_BaseMap` and any other property name are
@@ -119,6 +127,15 @@ pub enum TextureArrayError {
     /// Compressed dimensions must be whole 4×4 blocks (wgpu copies address
     /// whole blocks only); resize the source texture.
     BlockAlignment { width: u32, height: u32 },
+    /// The slot is not an uploaded layer (default texture, unknown, or
+    /// already released): there is nothing to rewrite.
+    UnknownSlot { slot: u32 },
+    /// The new dimensions differ from the uploaded slot's size class;
+    /// in-place updates cannot move a texture between classes.
+    SizeMismatch { slot: u32, width: u32, height: u32 },
+    /// The slot's class stores block-compressed data; in-place RGBA
+    /// rewrites are not supported for it.
+    CompressedSlot { slot: u32 },
 }
 
 impl std::fmt::Display for TextureArrayError {
@@ -159,6 +176,21 @@ impl std::fmt::Display for TextureArrayError {
             Self::BlockAlignment { width, height } => write!(
                 f,
                 "{width}x{height} is not a multiple of the 4×4 block size; resize the texture"
+            ),
+            Self::UnknownSlot { slot } => {
+                write!(f, "slot {slot:#x} is not an uploaded texture layer")
+            }
+            Self::SizeMismatch {
+                slot,
+                width,
+                height,
+            } => write!(
+                f,
+                "slot {slot:#x} was uploaded at another size; {width}x{height} does not fit in place"
+            ),
+            Self::CompressedSlot { slot } => write!(
+                f,
+                "slot {slot:#x} stores block-compressed data; in-place RGBA updates are not supported"
             ),
         }
     }
@@ -681,6 +713,81 @@ impl TextureArrayPool {
         Ok(pack_slot(class as u32, layer))
     }
 
+    /// Overwrite an uploaded slot's pixels in place: same size class, same
+    /// layer, full mip chain regenerated on the CPU. The slot keeps its
+    /// identity — materials keep sampling the same layer with the same
+    /// filter flag, only the bytes change. RGBA8 classes only; compressed
+    /// payloads have no CPU-side decode to rebuild the chain from.
+    pub fn rewrite_rgba(
+        &mut self,
+        queue: &wgpu::Queue,
+        slot: MeshTexture,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), TextureArrayError> {
+        let raw = slot.0 & !FILTER_LINEAR_BIT;
+        if raw == MeshTexture::WHITE.0 {
+            return Err(TextureArrayError::UnknownSlot { slot: raw });
+        }
+        let class = self
+            .classes
+            .get_mut(slot_class(raw) as usize)
+            .ok_or(TextureArrayError::UnknownSlot { slot: raw })?;
+        let layer = slot_layer(raw);
+        if layer >= class.used || class.free.contains(&layer) {
+            return Err(TextureArrayError::UnknownSlot { slot: raw });
+        }
+        if class.compressed.is_some() {
+            return Err(TextureArrayError::CompressedSlot { slot: raw });
+        }
+        if class.width != width || class.height != height {
+            return Err(TextureArrayError::SizeMismatch {
+                slot: raw,
+                width,
+                height,
+            });
+        }
+        assert_eq!(
+            pixels.len(),
+            (width as usize) * (height as usize) * 4,
+            "{}: {width}x{height} rewrite needs {} bytes, got {}",
+            self.label,
+            (width as usize) * (height as usize) * 4,
+            pixels.len()
+        );
+        for (mip_level, (w, h, data)) in
+            crate::renderer::build_rgba_mipmap_chain(pixels, width, height)
+                .into_iter()
+                .enumerate()
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &class.texture,
+                    mip_level: mip_level as u32,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * w),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        Ok(())
+    }
+
     /// Grow the class array to twice the layers and copy every live layer
     /// (all mip levels) over on the GPU. No CPU copy of the pixels is kept.
     /// The class itself stays in place: live layers keep their numbers, and
@@ -845,8 +952,10 @@ fn layer_chain_bytes(compressed: Option<CompressedFormat>, width: u32, height: u
 mod tests {
     use super::{
         layer_chain_bytes, pack_slot, slot_class, slot_layer, validate_compressed_levels,
-        with_linear_filter, TextureArrayPool, FILTER_LINEAR_BIT, LAYER_MASK, MAX_SIZE_CLASSES,
+        with_linear_filter, TextureArrayError, TextureArrayPool, FILTER_LINEAR_BIT, LAYER_MASK,
+        MAX_SIZE_CLASSES,
     };
+    use deerpunk_engine_common::MeshTexture;
     use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 
     #[test]
@@ -1228,5 +1337,129 @@ mod tests {
                 assert_eq!(got, source, "level {level} row {row}");
             }
         }
+    }
+
+    /// `rewrite_rgba` lands the new pixels byte-exact in every mip level of
+    /// the same layer, keeps the slot identity, and refuses the default
+    /// slot, unknown slots, size changes and released layers.
+    #[test]
+    fn rewrite_rgba_updates_layer_in_place() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                ..Default::default()
+            }))
+            .ok()
+        else {
+            eprintln!("texture_array::rewrite_rgba_updates_layer_in_place: no GPU adapter, skipped");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("test device");
+        let mut pool = TextureArrayPool::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            "test",
+            [255; 4],
+        );
+        const SIZE: u32 = 8;
+        let initial: Vec<u8> = (0..(SIZE * SIZE * 4) as usize).map(|i| (i * 7 + 3) as u8).collect();
+        let slot = pool
+            .upload(&device, &queue, SIZE, SIZE, &initial)
+            .expect("upload");
+        let (class, layer) = (slot_class(slot.0), slot_layer(slot.0));
+
+        let updated: Vec<u8> = (0..(SIZE * SIZE * 4) as usize)
+            .map(|i| (i * 13 + 200) as u8)
+            .collect();
+        pool.rewrite_rgba(&queue, slot, SIZE, SIZE, &updated)
+            .expect("rewrite");
+        // The slot identity is untouched: same class, same layer.
+        assert_eq!(slot_class(slot.0), class);
+        assert_eq!(slot_layer(slot.0), layer);
+
+        // Every mip level of the layer holds the rewritten chain, byte-exact.
+        let expected = crate::renderer::build_rgba_mipmap_chain(&updated, SIZE, SIZE);
+        let pitch = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("rewrite readback"),
+        });
+        let readback: Vec<wgpu::Buffer> = expected
+            .iter()
+            .enumerate()
+            .map(|(level, (_, h, _))| {
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rewrite roundback"),
+                    size: u64::from(pitch) * u64::from(*h),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &pool.classes[class as usize].texture,
+                        mip_level: level as u32,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(pitch),
+                            rows_per_image: Some(*h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: (SIZE >> level).max(1),
+                        height: *h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                buffer
+            })
+            .collect();
+        queue.submit([encoder.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        for (level, (w, h, data)) in expected.iter().enumerate() {
+            let slice = readback[level].slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.try_recv().expect("map done").expect("map ok");
+            let bytes = slice.get_mapped_range().expect("mapped");
+            for (row, source) in data.chunks_exact((*w as usize) * 4).enumerate() {
+                let got = &bytes[row * pitch as usize..row * pitch as usize + source.len()];
+                assert_eq!(got, source, "mip {level} row {row}");
+            }
+        }
+
+        // Refusals: the default slot, unknown slots, size changes…
+        assert!(matches!(
+            pool.rewrite_rgba(&queue, MeshTexture::WHITE, SIZE, SIZE, &updated),
+            Err(TextureArrayError::UnknownSlot { .. })
+        ));
+        assert!(matches!(
+            pool.rewrite_rgba(&queue, MeshTexture(0xbeef), SIZE, SIZE, &updated),
+            Err(TextureArrayError::UnknownSlot { .. })
+        ));
+        assert!(matches!(
+            pool.rewrite_rgba(&queue, slot, SIZE, SIZE + 1, &updated),
+            Err(TextureArrayError::SizeMismatch { .. })
+        ));
+        // …and a released layer is no longer rewritable.
+        assert!(pool.release_layer(slot));
+        assert!(matches!(
+            pool.rewrite_rgba(&queue, slot, SIZE, SIZE, &updated),
+            Err(TextureArrayError::UnknownSlot { .. })
+        ));
     }
 }

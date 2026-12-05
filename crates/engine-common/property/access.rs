@@ -115,13 +115,14 @@ fn write_memory_from_desc(
     let PropertyStorage::Memory {
         component_id,
         offset,
+        size,
         wire,
         ..
     } = storage
     else {
         return false;
     };
-    write_memory(world, entity, *component_id, *offset, *wire, value)
+    write_memory(world, entity, *component_id, *offset, *size, *wire, value)
 }
 
 /// All fields on `component_name` marked [`FieldFlags::SAVE`].
@@ -156,12 +157,33 @@ fn write_memory(
     entity: EntityId,
     component_id: crate::world::ComponentId,
     offset: u32,
+    size: u32,
     wire: WireKind,
     value: &FieldValue,
 ) -> bool {
     match wire {
         WireKind::Vec3 | WireKind::Quat | WireKind::U8 | WireKind::U16 | WireKind::U32 => {
-            field_apply::apply_memory_at(world, entity, component_id, offset, wire, value)
+            field_apply::apply_memory_at(world, entity, component_id, offset, size, wire, value)
+        }
+        WireKind::Bytes => {
+            let FieldValue::Bytes(b) = value else {
+                return false;
+            };
+            let n = (size as usize).min(b.len());
+            if !world.has(entity, component_id) {
+                return false;
+            }
+            let ptr = world.get_raw(entity, component_id);
+            if ptr.is_null() {
+                return false;
+            }
+            unsafe {
+                let p = ptr.add(offset as usize) as *mut u8;
+                std::ptr::copy_nonoverlapping(b.as_ptr(), p, n);
+                std::ptr::write_bytes(p.add(n), 0, size as usize - n);
+            }
+            world.mark_changed(entity, component_id);
+            true
         }
         WireKind::I32 => {
             let FieldValue::U32(v) = value else {

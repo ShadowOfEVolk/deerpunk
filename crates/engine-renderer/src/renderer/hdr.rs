@@ -675,6 +675,13 @@ impl super::Renderer {
         let key = 0.18 * (2.0f32).powf(self.hdr.exposure_compensation);
         self.hdr.target_exposure =
             (key / self.hdr.lum_log_avg.exp()).clamp(EXPOSURE_MIN, EXPOSURE_MAX);
+        log::trace!(
+            "[autoexp] lum_avg={:.4} key={:.4} target={:.3} exposure={:.3}",
+            self.hdr.lum_log_avg.exp(),
+            key,
+            self.hdr.target_exposure,
+            self.hdr.exposure
+        );
         if self.hdr.exposure_override.is_some() {
             return;
         }

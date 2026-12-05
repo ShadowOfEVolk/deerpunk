@@ -31,12 +31,13 @@ pub fn read_field(world: &World, entity: EntityId, field: PropertyId) -> Option<
             .or(Some(FieldValue::PrefabDefault)),
         PropertyStorage::Memory {
             offset,
+            size,
             wire,
             component,
             ..
         } => {
             let cid = world.component_lookup(component)?;
-            read_memory_field(world, entity, cid, *offset, *wire)
+            read_memory_field(world, entity, cid, *offset, *size, *wire)
         }
     }
 }
@@ -144,6 +145,7 @@ pub fn apply_field_ex(
             PropertyStorage::Memory {
                 component,
                 offset,
+                size,
                 wire,
                 ..
             },
@@ -153,7 +155,7 @@ pub fn apply_field_ex(
                 log::warn!("[net] apply_field: unknown component \"{component}\" on this world");
                 return false;
             };
-            apply_memory_field(world, entity, cid, *offset, *wire, value)
+            apply_memory_field(world, entity, cid, *offset, *size, *wire, value)
         }
         _ => {
             log::warn!("[net] apply_field mismatch field={field:?} value={value:?}");
@@ -167,6 +169,7 @@ fn read_memory_field(
     entity: EntityId,
     component_id: crate::world::ComponentId,
     offset: u32,
+    size: u32,
     wire: WireKind,
 ) -> Option<FieldValue> {
     if !world.has(entity, component_id) {
@@ -194,6 +197,12 @@ fn read_memory_field(
             }
             Some(FieldValue::Quat(arr))
         }
+        WireKind::Bytes => {
+            let n = (size as usize).min(255);
+            Some(FieldValue::Bytes(unsafe {
+                std::slice::from_raw_parts(p as *const u8, n).to_vec()
+            }))
+        }
         _ => None,
     }
 }
@@ -203,10 +212,11 @@ pub fn apply_memory_at(
     entity: EntityId,
     component_id: crate::world::ComponentId,
     offset: u32,
+    size: u32,
     wire: WireKind,
     value: &FieldValue,
 ) -> bool {
-    let ok = apply_memory_field(world, entity, component_id, offset, wire, value);
+    let ok = apply_memory_field(world, entity, component_id, offset, size, wire, value);
     if ok {
         super::prefab_rep::mark_replication_dirty(entity);
     }
@@ -218,6 +228,7 @@ fn apply_memory_field(
     entity: EntityId,
     component_id: crate::world::ComponentId,
     offset: u32,
+    size: u32,
     wire: WireKind,
     value: &FieldValue,
 ) -> bool {
@@ -271,8 +282,41 @@ fn apply_memory_field(
             };
             write_pod_u8(world, entity, component_id, offset, *v as u8)
         }
+        WireKind::Bytes => {
+            let FieldValue::Bytes(b) = value else {
+                return false;
+            };
+            write_bytes(world, entity, component_id, offset, size, b)
+        }
         _ => false,
     }
+}
+
+/// Copy `bytes` into the field's inline span (`size` bytes), zero-padding the
+/// tail — short names keep a stable NUL-terminated representation.
+fn write_bytes(
+    world: &World,
+    entity: EntityId,
+    component_id: crate::world::ComponentId,
+    offset: u32,
+    size: u32,
+    bytes: &[u8],
+) -> bool {
+    if !world.has(entity, component_id) {
+        return false;
+    }
+    let ptr = world.get_raw(entity, component_id);
+    if ptr.is_null() {
+        return false;
+    }
+    let n = (size as usize).min(bytes.len());
+    unsafe {
+        let p = ptr.add(offset as usize) as *mut u8;
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, n);
+        std::ptr::write_bytes(p.add(n), 0, size as usize - n);
+    }
+    world.mark_changed(entity, component_id);
+    true
 }
 
 fn write_pod_u32(
@@ -523,6 +567,7 @@ mod tests {
             mesh_ent,
             mesh_id,
             layer_offset,
+            4,
             WireKind::U32,
             &FieldValue::U32(7),
         );
@@ -539,6 +584,7 @@ mod tests {
             mesh_ent,
             mesh_id,
             layer_offset,
+            4,
             WireKind::U32,
             &FieldValue::U32(7),
         );

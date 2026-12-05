@@ -15,7 +15,6 @@
 pub enum ForwardPass {
     UploadPrep,
     Sky,
-    ClearHdr,
     Sprites3d,
     /// Transparent stream ordering: the active `r_transparent_sort` strategy
     /// assigns every transparent persistent geo its command position for this
@@ -123,7 +122,6 @@ impl ForwardPass {
         match self {
             ForwardPass::UploadPrep => "upload_prep",
             ForwardPass::Sky => "sky",
-            ForwardPass::ClearHdr => "clear_hdr",
             ForwardPass::Sprites3d => "sprites_3d",
             ForwardPass::TransparentSort => "transparent_sort",
             ForwardPass::CullCompute => "cull_compute",

@@ -88,7 +88,7 @@ struct VsOut {
     @location(4) view_depth: f32,
 };
 
-#include "inc/mesh_clip.wgsl"
+#include "internal://shaders/inc/mesh_clip.wgsl"
 
 /// Weighted blend of the four joint palettes. The loader packs weights
 /// normalized to sum 1, so bind pose (identity palettes) leaves vertices

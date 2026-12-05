@@ -270,6 +270,19 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 
 ---
 
+## `v1:textures`
+
+**Source:** `crates/engine-host/engine_api/textures.rs`  
+**Scope:** server, client
+
+| Method | Purpose |
+|--------|---------|
+| `update_texture` | Rewrite a texture's pixels by URI, in place (`uri`, RGBA8 bytes, `w`, `h`) |
+
+For runtime-owned textures (lightstyle animation, light toggles, dimmers): every material referencing the URI picks up the new pixels on the next frame — the slot identity and its filter flag stay untouched. The size must match the uploaded slot; a URI never uploaded before is materialized from the call's bytes, so the call also works before the first frame.
+
+---
+
 ## `v1:physics`
 
 **Source:** `crates/engine-host/engine_methoddb.rs`  

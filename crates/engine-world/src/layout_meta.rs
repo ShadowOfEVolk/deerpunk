@@ -35,6 +35,9 @@ pub enum WireKind {
     Quat = 9,
     /// Heap / indirect (size in layout is pointer width; patch via gamelib hook).
     Indirect = 10,
+    /// Inline fixed-size byte array (`FieldMeta.size` bytes; short strings,
+    /// names, ids). Wire: `u8 len (≤255)` + bytes; JSON: UTF-8 string.
+    Bytes = 11,
 }
 
 impl WireKind {
@@ -51,6 +54,7 @@ impl WireKind {
             8 => Self::Vec3,
             9 => Self::Quat,
             10 => Self::Indirect,
+            11 => Self::Bytes,
             _ => return None,
         })
     }
@@ -423,6 +427,7 @@ fn wire_to_json_schema(f: &FieldMeta) -> Value {
             json!({ "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 })
         }
         WireKind::Indirect => json!({ "type": "string", "description": "indirect / handle" }),
+        WireKind::Bytes => json!({ "type": "string", "description": "inline byte array (fixed size)" }),
         WireKind::Void => json!({}),
     };
     if let Some(o) = ty.as_object() {

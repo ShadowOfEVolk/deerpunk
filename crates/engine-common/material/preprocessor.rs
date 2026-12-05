@@ -260,7 +260,13 @@ fn expand_includes(
     if !is_root {
         return expand_includes_inner(source, define_set, base, &mut state, false);
     }
-    if base.is_none() && source.lines().any(|l| l.trim().starts_with("#include")) {
+    // A base is only needed for file-relative includes; `internal://` targets
+    // resolve against the embedded asset table and need no base.
+    if base.is_none()
+        && source.lines().any(|l| {
+            parse_include_path(l.trim()).is_some_and(|p| !p.starts_with("internal://"))
+        })
+    {
         return Err(ShaderError::IncludeNoBase);
     }
     expand_includes_inner(source, define_set, base, &mut state, true)

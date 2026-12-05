@@ -226,11 +226,19 @@ impl MaterialStore {
             .collect();
         rows.sort_unstable();
         rows.dedup();
-        let textures: Vec<(TextureRole, MeshTexture)> = self
+        let mut textures: Vec<(TextureRole, MeshTexture)> = self
             .slot_refs
             .keys()
             .map(|&(role, raw)| (role, MeshTexture(raw)))
             .collect();
+        // URI-cache slots without a referencing material (seeded by
+        // `update_texture_uri`, or left behind by a failed create) are
+        // freed too.
+        for (&(role, _), &slot) in &self.texture_by_uri {
+            textures.push((role, slot));
+        }
+        textures.sort_by_key(|&(role, slot)| (role as u32, slot.0));
+        textures.dedup();
         self.entries.clear();
         self.by_path.clear();
         self.by_hash.clear();
@@ -571,6 +579,88 @@ impl MaterialStore {
         }
         crate::upload_log::material(&format!("handle:{}", handle.0), id);
         id
+    }
+
+    /// Full-texture replace keyed by resource URI (gamelib
+    /// `v1:textures:update_texture`): rewrite the pixels of every slot the
+    /// URI is already uploaded under, in place. The slot keys stay valid —
+    /// materials keep sampling the same array layer with the same filter
+    /// flag, so every material referencing the URI picks up the new pixels
+    /// on the next frame.
+    ///
+    /// A URI the store has never uploaded is materialized now, in every
+    /// texture-set role: the API is keyed by URI alone and cannot know
+    /// which texture property a later material will reference it with. The
+    /// per-role uploads are one-time (later calls take the rewrite path);
+    /// a role whose pool refuses the upload logs the error and is retried
+    /// on the next call.
+    ///
+    /// `pixels` — `width * height * 4` RGBA8 bytes. Resizing an
+    /// already-uploaded URI is an error (v1 rewrites in place only).
+    pub fn update_texture_uri(
+        &mut self,
+        uri: &str,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        renderer: &mut crate::renderer::Renderer,
+    ) -> Result<(), String> {
+        // Same normalization the GPU texture resolver applies, so both paths
+        // key the URI cache identically.
+        let uri = deerpunk_engine_common::resource::fallback_name_to_texgen_uri(uri)
+            .unwrap_or(uri);
+        let expected = (width as usize) * (height as usize) * 4;
+        if pixels.len() != expected {
+            return Err(format!(
+                "'{uri}': {width}x{height} needs {expected} RGBA bytes, got {}",
+                pixels.len()
+            ));
+        }
+        let mut rewritten = 0;
+        let mut seeded = 0;
+        let mut last_error = None;
+        for role in TextureRole::ALL {
+            let cached = self.texture_by_uri.get(&(role, uri.to_string())).copied();
+            let result = match cached {
+                Some(slot) => {
+                    rewritten += 1;
+                    log::trace!(
+                        "[renderer] update_texture: rewriting {role:?} slot {:#x} (class {} layer {})",
+                        slot.0,
+                        slot.0 >> 16,
+                        slot.0 & 0x7FFF
+                    );
+                    renderer.rewrite_texture_slot(role, slot, width, height, pixels)
+                }
+                None => {
+                    let slot = renderer.upload_texture_for(role, pixels, width, height);
+                    if slot == MeshTexture::WHITE {
+                        Err(format!("{role:?} pool refused the upload (see the renderer log)"))
+                    } else {
+                        seeded += 1;
+                        self.texture_by_uri.insert((role, uri.to_string()), slot);
+                        Ok(())
+                    }
+                }
+            };
+            match result {
+                Ok(()) => {}
+                Err(err) => last_error = Some(err),
+            }
+        }
+        log::trace!(
+            "[renderer] update_texture '{uri}' {width}x{height}: {rewritten} rewritten, {seeded} seeded"
+        );
+        if rewritten + seeded == 0 {
+            return Err(format!(
+                "update_texture '{uri}': no texture pool took the {width}x{height} update: {}",
+                last_error.unwrap_or_default()
+            ));
+        }
+        if let Some(err) = last_error {
+            return Err(format!("update_texture '{uri}': partially applied: {err}"));
+        }
+        Ok(())
     }
 
     /// Update a texture property on an existing material by name.
@@ -1237,5 +1327,23 @@ fn fs_main() -> @location(0) vec4<f32> {
             .create_runtime(&asset("texgen://b"), &mut shaders, &mut resolver)
             .unwrap();
         assert_eq!(store.get(plain).unwrap().emissive, MeshTexture::WHITE);
+    }
+
+    /// A URI-cache slot no material references (seeded by
+    /// `update_texture_uri`, or left behind by a failed create) is still
+    /// returned by the full teardown, so its array layer is freed.
+    #[test]
+    fn reset_reclaim_reports_cached_but_unreferenced_slots() {
+        let mut store = MaterialStore::new();
+        store.texture_by_uri.insert(
+            (TextureRole::Orm, "bsp://m.bsp#lightstyles".to_string()),
+            MeshTexture(0x0001_0005),
+        );
+        let reclaim = store.reset_reclaim();
+        assert_eq!(
+            reclaim.textures,
+            vec![(TextureRole::Orm, MeshTexture(0x0001_0005))],
+            "the cached slot is freed even though no material references it"
+        );
     }
 }

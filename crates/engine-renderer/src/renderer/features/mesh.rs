@@ -168,6 +168,7 @@ fn begin_geometry_pass<'a>(
     label: &'static str,
     color: &'a wgpu::TextureView,
     depth: &'a wgpu::TextureView,
+    color_load: wgpu::LoadOp<wgpu::Color>,
     depth_load: wgpu::LoadOp<f32>,
 ) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -177,7 +178,7 @@ fn begin_geometry_pass<'a>(
             depth_slice: None,
             resolve_target: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Load,
+                load: color_load,
                 store: wgpu::StoreOp::Store,
             },
         })],
@@ -1091,10 +1092,30 @@ impl Renderer {
             ctx.draw_acc.note_pass();
         }
         crate::bind_log::begin_pass();
+        // The color clear moved here from the removed ClearHdr pass: when
+        // the camera declares a color clear and the sky did not already
+        // clear (the sky pass clears to the scene clear color itself), the
+        // first HDR writer clears to black in place. wgpu 30 has no
+        // LoadOp::None for color attachments — Clear(black) is the
+        // cheapest valid load.
+        let color_load = if !depth_only
+            && ctx.snapshot.color_load
+                == deerpunk_engine_common::components::ColorLoad::Clear
+            && !(self.sky.draws_sky() && ctx.snapshot.sky.is_some())
+        {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        } else {
+            wgpu::LoadOp::Load
+        };
         let mut pass = match color {
-            PassColor::Hdr(color_view) => {
-                begin_geometry_pass(encoder, label, color_view, depth_view, depth_load)
-            }
+            PassColor::Hdr(color_view) => begin_geometry_pass(
+                encoder,
+                label,
+                color_view,
+                depth_view,
+                color_load,
+                depth_load,
+            ),
             PassColor::Gbuffer { normal, albedo } => {
                 begin_gbuffer_pass(encoder, label, normal, albedo, depth_view, depth_load)
             }

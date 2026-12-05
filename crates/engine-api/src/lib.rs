@@ -22,6 +22,7 @@ pub mod resources;
 pub mod scene;
 pub mod schedule;
 pub mod server;
+pub mod textures;
 pub mod ui;
 pub mod version;
 pub mod world;
@@ -66,6 +67,7 @@ pub struct EngineApi {
     pub scene: scene::SceneApi,
     pub audio: audio::AudioApi,
     pub materials: materials::MaterialsApi,
+    pub textures: textures::TexturesApi,
     pub bone_buffer: bone_buffer::BoneBufferApi,
     pub anim: anim::AnimApi,
     pub mesh: mesh::MeshApi,
@@ -114,6 +116,7 @@ impl EngineApi {
             scene: scene::SceneApi::new(ctx, resolver),
             audio: audio::AudioApi::new(ctx, resolver),
             materials: materials::MaterialsApi::new(ctx, resolver),
+            textures: textures::TexturesApi::new(ctx, resolver),
             bone_buffer: bone_buffer::BoneBufferApi::new(ctx, resolver),
             anim: anim::AnimApi::new(ctx, resolver),
             mesh: mesh::MeshApi::new(ctx, resolver),

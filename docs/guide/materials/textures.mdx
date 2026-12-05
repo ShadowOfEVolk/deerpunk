@@ -107,8 +107,13 @@ Rules the pools live by:
 |---|---|---|
 | `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). The CPU builds the mip chain. The atlas-baked-in-memory path — ohmyblock uploads its block atlas this way. |
 | `MaterialStore` texture URI | any ResourceManager URI | Loaded through a gamelib loader or from disk; the store caches slots by `(role, URI)` so the same texture serves several materials. |
+| `v1:textures:update_texture` | URI + RGBA8 bytes + `w`, `h` | Rewrites an already-uploaded URI's pixels **in place**: same slot, same size class. |
 
 Materials can also point at `slot:N` directly, which is how a gamelib-built atlas lands in a `.mat.json`-authored material without a file.
+
+### In-place updates
+
+`api.textures.update_texture(uri, w, h, rgba)` replaces the pixels of a URI the gamelib owns (lightstyle animation, toggles, dimmers): the slot identity — class, layer, filter flag — is untouched, so every material referencing the URI shows the new bytes on the next frame with no handle or slot bookkeeping. The size must match the uploaded slot (resizing is a v1 error), the payload is `w * h * 4` RGBA8 bytes, and the mip chain is rebuilt on the CPU like any RGBA upload. A URI never uploaded before is materialized from the call's bytes right away, so the call also works before the first frame.
 
 ## KTX2 mip chains
 
@@ -137,6 +142,7 @@ Lightmap references are texture properties pointing into map assets through a ga
 - [`crates/engine-gltf/src/ktx2.rs`](../../../crates/engine-gltf/src/ktx2.rs) — the KTX2 reader
 - [`crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl) — the binding arrays and sample helpers
 - [`crates/engine-host/engine_api/renderer.rs`](../../../crates/engine-host/engine_api/renderer.rs) — `upload_texture_raw`, `reload_shaders`
+- [`crates/engine-host/engine_api/textures.rs`](../../../crates/engine-host/engine_api/textures.rs) — `v1:textures:update_texture`
 
 ## Related pages
 

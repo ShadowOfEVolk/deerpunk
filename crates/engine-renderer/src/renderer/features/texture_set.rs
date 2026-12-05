@@ -67,6 +67,22 @@ impl Renderer {
         }
     }
 
+    /// Rewrite an uploaded slot's pixels in place (RGBA8 classes only).
+    /// Same size class and layer: the slot identity — and the filter flag
+    /// materials carry in it — is untouched, only the bytes change.
+    pub(crate) fn rewrite_texture_slot(
+        &mut self,
+        role: TextureRole,
+        slot: MeshTexture,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        self.textures[role as usize]
+            .rewrite_rgba(&self.gpu.queue, slot, width, height, pixels)
+            .map_err(|err| format!("{role:?} slot {:#x}: {err}", slot.0))
+    }
+
     /// Upload a GPU block-compressed texture (pre-baked mip chain, no CPU
     /// decode) into the array of one [`TextureRole`]. The colour space
     /// follows the role: the albedo pool is sRGB, normal / ORM pools are

@@ -37,6 +37,22 @@ const FILES: &[(&str, &str)] = &[
         "shaders/inc/gbuffer.wgsl",
         include_str!("../assets/internal/shaders/inc/gbuffer.wgsl"),
     ),
+    (
+        "shaders/inc/color_space.wgsl",
+        include_str!("../assets/internal/shaders/inc/color_space.wgsl"),
+    ),
+    (
+        "shaders/inc/mesh_vertex.wgsl",
+        include_str!("../assets/internal/shaders/inc/mesh_vertex.wgsl"),
+    ),
+    (
+        "shaders/inc/mesh_clip.wgsl",
+        include_str!("../assets/internal/shaders/inc/mesh_clip.wgsl"),
+    ),
+    (
+        "shaders/ui.wgsl",
+        include_str!("../assets/internal/shaders/ui.wgsl"),
+    ),
 ];
 
 /// Normalize `internal://` path: forward slashes, no leading `/`.

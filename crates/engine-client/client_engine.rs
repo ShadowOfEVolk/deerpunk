@@ -2156,6 +2156,19 @@ impl ClientEngine {
         )
     }
 
+    /// Rewrite a gamelib-owned texture in place, keyed by its resource URI
+    /// (see [`MaterialStore::update_texture_uri`]).
+    pub fn update_texture_uri(
+        &mut self,
+        uri: &str,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> Result<(), String> {
+        self.material_store
+            .update_texture_uri(uri, width, height, pixels, &mut self.renderer)
+    }
+
     /// Create a GPU material from a loaded [`MaterialAsset`] that came from
     /// `path` (a resource URI): keyed by that path first.
     pub fn load_material_from_file(
@@ -2259,6 +2272,24 @@ fn with_audio_assets<R>(
     }
 }
 
+/// Load the UI shader. The UI shader is engine-owned boilerplate — its bind
+/// groups and the per-draw `draw_translation` contract are part of the
+/// renderer's UI pass — so the embedded `internal://shaders/ui.wgsl` is the
+/// default. A gamedir may still override it with its own `shaders/ui.wgsl`
+/// (loaded from disk, includes resolving relative to that directory).
+fn load_ui_shader(rm: &ResourceManager, shader_dir: &Path, defines: &[String]) -> String {
+    let override_path = shader_dir.join("ui.wgsl");
+    if override_path.exists() {
+        return load_wgsl_required(rm, shader_dir, "ui", defines);
+    }
+    let source = deerpunk_engine_common::resource::internal_asset("shaders/ui.wgsl")
+        .expect("internal ui shader (shaders/ui.wgsl) missing from the embedded assets");
+    match ShaderPreprocessor::process_at(source, defines, None) {
+        Ok(processed) => processed.wgsl,
+        Err(err) => panic!("Failed to preprocess internal ui shader: {err}"),
+    }
+}
+
 fn load_wgsl_required(
     rm: &ResourceManager,
     shader_dir: &Path,
@@ -2305,7 +2336,7 @@ fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> Shader
     let shader_dir = Path::new(&shader_dir);
     let no_defines: &[String] = &[];
 
-    let ui = load_wgsl_required(rm, shader_dir, "ui", no_defines);
+    let ui = load_ui_shader(rm, shader_dir, no_defines);
 
     ShaderSources {
         sprite: load_wgsl_required(rm, shader_dir, "sprite", no_defines),

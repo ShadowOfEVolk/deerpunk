@@ -72,6 +72,12 @@ pub(crate) struct Sky {
 }
 
 impl Sky {
+    /// `r_drawsky` — the sky/cloud passes are skipped when off; the HDR mesh
+    /// pass then clears its own color attachment.
+    pub(crate) fn draws_sky(&self) -> bool {
+        self.draw_sky
+    }
+
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let sky_globals_bg_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -354,34 +360,6 @@ impl Renderer {
     }
 
     /// Frame-graph pass `clear_hdr`: the no-sky fallback clear (the sky pass
-    /// clears to the scene clear color itself when it runs).
-    fn clear_hdr_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
-        let snapshot = ctx.snapshot;
-        let view = ctx.hdr_view;
-        ctx.draw_acc.note_pass();
-        let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clear hdr"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: snapshot.clear[0] as f64,
-                        g: snapshot.clear[1] as f64,
-                        b: snapshot.clear[2] as f64,
-                        a: snapshot.clear[3] as f64,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        drop(pass);
-    }
 
     pub(crate) fn build_sky_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
         let shader = self
@@ -575,17 +553,10 @@ impl RenderFeature for Sky {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::SKY;
 
     fn enabled(pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
-        let sky_ready = r.sky.draw_sky && ctx.snapshot.sky.is_some();
+        // Only the sky itself: the HDR mesh pass clears its own color
+        // attachment (black) when the camera declares a color clear.
         match pass {
-            ForwardPass::Sky => sky_ready,
-            ForwardPass::ClearHdr => {
-                // Clear only when this camera declares a color clear AND sky
-                // did not already clear (the sky pass clears to the scene
-                // clear color itself).
-                ctx.snapshot.color_load
-                    == deerpunk_engine_common::components::ColorLoad::Clear
-                    && !sky_ready
-            }
+            ForwardPass::Sky => r.sky.draw_sky && ctx.snapshot.sky.is_some(),
             _ => false,
         }
     }
@@ -599,7 +570,6 @@ impl RenderFeature for Sky {
     ) {
         match pass {
             ForwardPass::Sky => r.sky_pass(ctx, enc),
-            ForwardPass::ClearHdr => r.clear_hdr_pass(ctx, enc),
             _ => unreachable!("Sky encodes only its declared passes"),
         }
     }

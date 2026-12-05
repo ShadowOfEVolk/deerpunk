@@ -12,6 +12,9 @@ pub enum FieldValue {
     Quat([f32; 4]),
     /// UTF-8 string (mesh URI, material URI, …), max 255 bytes on wire (except mesh tag encoding).
     Str(String),
+    /// Inline fixed-size byte array (`WireKind::Bytes`): short strings, names.
+    /// Wire: `u8 len (≤255)` + bytes; decoded unpadded — apply zero-pads.
+    Bytes(Vec<u8>),
     /// Marker: apply whole component from local prefab (no payload).
     PrefabDefault,
     U32(u32),
@@ -32,6 +35,11 @@ impl FieldValue {
             }
             Self::Str(s) => {
                 let b = s.as_bytes();
+                let n = b.len().min(255);
+                out.push(n as u8);
+                out.extend_from_slice(&b[..n]);
+            }
+            Self::Bytes(b) => {
                 let n = b.len().min(255);
                 out.push(n as u8);
                 out.extend_from_slice(&b[..n]);
@@ -78,6 +86,10 @@ fn decode_wire(wire: crate::layout_meta::WireKind, data: &mut Cursor<'_>) -> Opt
             ])))
         }
         WireKind::Indirect => Some(FieldValue::Str(data.string()?)),
+        WireKind::Bytes => {
+            let n = data.u8()? as usize;
+            Some(FieldValue::Bytes(data.take(n)?.to_vec()))
+        }
         WireKind::Void => Some(FieldValue::PrefabDefault),
         _ => None,
     }

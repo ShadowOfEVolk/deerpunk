@@ -169,7 +169,6 @@ pub(crate) mod decls {
 
     pub(crate) const SKY: &[PassDecl] = &[
         PassDecl::camera(P::Sky, cam_pass::SKY, &[], "render/sky"),
-        PassDecl::camera(P::ClearHdr, 0, &[P::Sky], "render/clear_hdr"),
     ];
 
     pub(crate) const SPRITES: &[PassDecl] = &[PassDecl::camera(
@@ -385,7 +384,6 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     entry(FeatureId::TerrainSplat, None),
     entry(FeatureId::GpuCull, None),
     pass_entry(FeatureId::Sky, decls::SKY[0]),
-    pass_entry(FeatureId::Sky, decls::SKY[1]),
     pass_entry(FeatureId::Sprites, decls::SPRITES[0]),
     pass_entry(FeatureId::Transparent, decls::TRANSPARENT[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_CULL[0]),
@@ -488,10 +486,9 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 30] = [
+        let expected: [ForwardPass; 29] = [
             ForwardPass::UploadPrep,
             ForwardPass::Sky,
-            ForwardPass::ClearHdr,
             ForwardPass::Sprites3d,
             ForwardPass::TransparentSort,
             ForwardPass::CullCompute,

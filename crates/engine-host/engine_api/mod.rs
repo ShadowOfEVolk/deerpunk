@@ -13,6 +13,7 @@ pub mod renderer;
 pub mod resources;
 pub mod resources_load;
 pub mod schedule;
+pub mod textures;
 #[cfg(any(feature = "client", feature = "full"))]
 pub mod ui;
 pub mod world;

@@ -64,7 +64,7 @@ struct VsOut {
     @location(4) view_depth: f32,
 };
 
-#include "inc/mesh_clip.wgsl"
+#include "internal://shaders/inc/mesh_clip.wgsl"
 
 @vertex
 fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {

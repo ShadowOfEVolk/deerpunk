@@ -170,6 +170,8 @@ api.materials.set_texture(material_handle, "_BaseMap", slot);
 
 Because `set_texture` invalidates the GPU row, every entity sharing the handle shows the new texture on the next frame. The draw itself reads `material_data.y` for per-draw aux (crack stage, reveal spawn time) — that value comes from the scene slot, not from the material.
 
+To rewrite the *pixels* of an already-uploaded URI instead of swapping slots (lightstyle animation, light toggles), use `api.textures.update_texture` — see [Textures](./textures.mdx#in-place-updates).
+
 ## Hot reload
 
 There is no file watcher. Two triggers re-read WGSL from disk:

@@ -103,6 +103,15 @@ fn write_field(
                 unsafe { *(p.add(i * 4) as *mut f32) = n };
             }
         }
+        WireKind::Bytes => {
+            let s = value.as_str().ok_or("bytes field (want string)")?;
+            let src = s.as_bytes();
+            let n = (field.size as usize).min(src.len());
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), p as *mut u8, n);
+                std::ptr::write_bytes((p as *mut u8).add(n), 0, field.size as usize - n);
+            }
+        }
         WireKind::Indirect | WireKind::Void => {}
     }
     Ok(())

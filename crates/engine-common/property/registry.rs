@@ -16,6 +16,9 @@ pub enum PropertyStorage {
         component_id: ComponentId,
         offset: u32,
         wire: WireKind,
+        /// Full field size in bytes (array kinds like [`WireKind::Bytes`]
+        /// read/write this span; scalars ignore it).
+        size: u32,
     },
     WholeComponent {
         component: String,
@@ -135,6 +138,7 @@ impl PropertyRegistry {
                 component_id,
                 offset: field.offset,
                 wire: field.wire,
+                size: field.size,
             },
         };
 
