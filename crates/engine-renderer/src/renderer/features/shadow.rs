@@ -78,7 +78,9 @@ const LIGHT_NEAR_FRACTION: f32 = 0.03;
 /// (`Renderer::scene_sun_dir`); `None` while the sun is off. `radius` is the
 /// cascade's shadowed half-size (world units) around `camera_pos`; the ortho
 /// box is a square of that half-size whose centre snaps to whole shadow
-/// texels in light space. The depth planes scale with the radius: `near` is
+/// texels in light space on all three light axes (depth included), so the
+/// camera only moves the frame in whole-texel steps. The depth planes scale
+/// with the radius: `near` is
 /// a small positive fraction of it and `far` covers the shadowed sphere's
 /// diameter on both sides of the eye distance, so every caster that can
 /// shadow the sphere falls inside the depth range.
@@ -118,9 +120,14 @@ pub(crate) fn sun_light_frame(
     // anchored at the world origin (fine at the scales this map covers).
     let fx = focus.dot(right);
     let fy = focus.dot(up);
+    // The depth axis snaps too: an unquantized eye component would let the
+    // frame slide every frame, and a cached raster only reproduces this
+    // frame's texels when the whole eye matches.
+    let fz = focus.dot(forward);
     let sx = (fx / world_per_texel).round() * world_per_texel;
     let sy = (fy / world_per_texel).round() * world_per_texel;
-    let centre = focus + right * (sx - fx) + up * (sy - fy);
+    let sz = (fz / world_per_texel).round() * world_per_texel;
+    let centre = focus + right * (sx - fx) + up * (sy - fy) + forward * (sz - fz);
 
     let dist = LIGHT_EYE_DIST * radius;
     let eye = centre + sun * dist;
@@ -247,12 +254,12 @@ pub(crate) enum CascadeDecision {
 /// What a cascade's depth layer was last rastered with.
 #[derive(Clone, Copy, Debug)]
 struct CascadeCache {
-    /// The light frame of that raster. An identical `view_proj` maps every
-    /// world point to the same texels (ortho, deterministic raster), so
-    /// equality means the cached layer is exactly what this frame would
-    /// produce. The eye is allowed to slide along the light axis without
-    /// changing `view_proj` — depth-only, and both sides of the receiver
-    /// comparison shift together, so the sampled result is unchanged.
+    /// The light frame of that raster. The frame is compared as a whole:
+    /// `view_proj` is rotation-only (the eye translation lives outside it,
+    /// in the receiver clip form `view_proj * (p - eye)`), so two frames
+    /// sharing a matrix but not the quantized eye raster different texel
+    /// windows. Equality therefore means the cached layer reproduces this
+    /// frame's texels exactly, and any camera-driven eye step re-rasters.
     frame: LightFrame,
 }
 
@@ -601,24 +608,60 @@ mod tests {
     #[test]
     fn sub_texel_camera_motion_is_a_noop() {
         let frame = sun_light_frame(SUN, CAM, RADIUS, SIZE).expect("valid sun");
-        // |δ| components stay far under half a texel along any axis.
+        // |δ| components stay far under half a texel along any axis,
+        // including along the sun (the depth axis).
         let moved = sun_light_frame(SUN, [CAM[0] + 0.004, CAM[1], CAM[2] - 0.003], RADIUS, SIZE)
             .expect("valid sun");
-        // The texel grid does not move: the matrices are identical. (The eye
-        // may slide along the light axis — depth only, no texel alignment.)
-        assert_eq!(frame.view_proj, moved.view_proj);
-        let sun = vec3(SUN[0], SUN[1], SUN[2]).normalize();
-        let delta = [
-            moved.eye[0] - frame.eye[0],
-            moved.eye[1] - frame.eye[1],
-            moved.eye[2] - frame.eye[2],
-        ];
-        // |δ|²·sin²(θ) to the light axis; f32 evaluation of the snap leaves
-        // ~1e-6 of noise on eye components of magnitude a few units.
-        let dot = delta[0] * sun.x + delta[1] * sun.y + delta[2] * sun.z;
-        let cross =
-            (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2] - dot * dot).abs();
-        assert!(cross < 1e-9, "eye moved off the light axis by {cross}");
+        // The texel grid does not move: the whole frame (rotation matrix and
+        // fully quantized eye) is bit-identical, so the scheduler keeps the
+        // cached layer instead of re-rastering.
+        assert_eq!(frame, moved);
+    }
+
+    /// The camera crosses a texel snap: `view_proj` (rotation-only) stays
+    /// put, but the quantized eye steps one texel — the cascade must
+    /// re-raster in the same frame. Regression for the schedule ignoring
+    /// eye-only frame changes, which let the cached raster slide under the
+    /// receiver frame and made the map crawl on camera pans.
+    #[test]
+    fn texel_snap_crossing_rerasters_same_frame() {
+        let frame = sun_light_frame(SUN, CAM, RADIUS, SIZE).expect("valid sun");
+        let texel = frame.world_per_texel;
+        let (right, _) = basis([SUN[0], SUN[1], SUN[2]]);
+        let moved = sun_light_frame(
+            SUN,
+            [
+                CAM[0] + right.x * texel,
+                CAM[1] + right.y * texel,
+                CAM[2] + right.z * texel,
+            ],
+            RADIUS,
+            SIZE,
+        )
+        .expect("valid sun");
+        assert_eq!(frame.view_proj, moved.view_proj, "matrix is rotation-only");
+        assert_ne!(frame.eye, moved.eye, "the snap crossed a texel");
+
+        let mut sched = ShadowScheduler::new(0);
+        sched.begin_frame(0); // decision frame 1: cold start
+        assert_eq!(
+            sched.decide(2, &frame, false, true),
+            CascadeDecision::Render
+        );
+        sched.begin_frame(0); // frame 2: cascade 2's refresh slot
+        assert_eq!(
+            sched.decide(2, &frame, false, true),
+            CascadeDecision::Render
+        );
+        sched.begin_frame(0); // frame 3: unchanged, skipped
+        assert_eq!(sched.decide(2, &frame, false, true), CascadeDecision::Skip);
+        sched.begin_frame(0); // frame 4: not due, but the snap moved
+        assert_eq!(
+            sched.decide(2, &moved, false, true),
+            CascadeDecision::Render
+        );
+        sched.begin_frame(0); // frame 5: the new frame is cached, skipped
+        assert_eq!(sched.decide(2, &moved, false, true), CascadeDecision::Skip);
     }
 
     #[test]
