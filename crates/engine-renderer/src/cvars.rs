@@ -153,6 +153,48 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_ddgi",
+    "0",
+    "Dynamic diffuse global illumination (0/1): an axis-aligned DDGI probe grid in WORLD UNITS (Majercik et al. 2021-style irradiance + mean-distance octahedral cards) traced against the scene depth every frame and blended with temporal hysteresis. Replaces the sky-dome ambient term of shaders that include internal://shaders/inc/ddgi.wgsl (r_ssil then stays off). All geometry cvars below are world units — games at other scales retune them.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_spacing",
+    "1.0",
+    "Probe spacing in world units (r_ddgi). Grid min corner = r_ddgi_origin, probe count per axis = r_ddgi_dims; probe centers sit at origin + (i+0.5)*spacing. Applies from the next frame (no rebuild needed for spacing/origin).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_dims",
+    "8 8 8",
+    "Probe count per axis (r_ddgi): 'nx ny nz' world-space probe grid, clamped 1..32 per axis. Changing it rebuilds the probe atlases from the next frame.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_origin",
+    "0 0 0",
+    "Grid min corner in world units (r_ddgi): 'x y z' — the first probe center sits half a spacing inside.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_rays",
+    "2",
+    "Trace rays per card texel (r_ddgi, clamped 1..8): each of the 64 inner card texels marches this many random rays against the scene depth per frame.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_hysteresis",
+    "0.85",
+    "Temporal blend factor (r_ddgi): 0 = replace every frame, 0.85 (default) = the classic DDGI convergence smoothness, 0.99 = maximum smoothing (slow to follow moving lights).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ddgi_intensity",
+    "1.0",
+    "Indirect strength multiplier (r_ddgi): scales the traced irradiance before blending.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_render_scale",
     "1",
     "3D scene render scale as a fraction of the output size (clamped 0.25..1 when used; 0.5 = half width and height). Scene targets (HDR, depth, HiZ) render scaled, the tonemap upscales to the surface, UI/HUD stay native. Applies from the next frame.",

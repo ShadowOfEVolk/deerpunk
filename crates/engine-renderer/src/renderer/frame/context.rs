@@ -76,6 +76,10 @@ pub struct FrameResources {
     pub bloom: BloomInput,
     /// A debug view took the tonemap slot this frame: the tonemap pass skips.
     pub tonemap_replaced: bool,
+    /// The DDGI feature's uniform was written this frame (the feature holds
+    /// three registry entries and the executor runs `prepare` at each; the
+    /// guard keeps one write and one frame-index step per frame).
+    pub ddgi_uniform_ready: bool,
     /// Group-1 mesh bind group, refreshed and published by the texture-set
     /// provider's `prepare` (the mesh passes bind it).
     pub texture_set: Option<wgpu::BindGroup>,

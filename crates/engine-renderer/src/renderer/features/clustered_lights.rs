@@ -1396,6 +1396,12 @@ impl ClusteredLights {
         self.buffers_version
     }
 
+    /// Lights uploaded into the frame's cluster storage prefix (what the
+    /// trace's direct-light loop may iterate; the DDGI uniform consumes it).
+    pub(crate) fn light_count(&self) -> u32 {
+        self.assign.uploaded_lights
+    }
+
     /// Size the range buffers for `size` scene pixels (`tiles_x * tiles_y *
     /// slices` `(offset, count)` pairs per ring slot). No-op while they
     /// match; a reallocation bumps [`Self::buffers_version`], which rebuilds

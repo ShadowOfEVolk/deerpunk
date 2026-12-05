@@ -2245,9 +2245,11 @@ impl Renderer {
     }
 
     /// Rebuild the lights bind groups when the shadow map identity moved
-    /// (enabled flag, size, layer count) or the ambient occlusion texture
-    /// did (flag, scene size). Called where a mesh pass binds group 2; a
-    /// version compare keeps steady-state frames free.
+    /// (enabled flag, size, layer count), the ambient occlusion texture
+    /// did (flag, scene size), the cluster buffers moved (scene size) or
+    /// the DDGI atlas did (`r_ddgi_dims` change / first enable). Called
+    /// where a mesh pass binds group 2; a version compare keeps
+    /// steady-state frames free.
     fn ensure_lights_bind_groups(&mut self) {
         let ao_generation = self.ao.generation();
         if self.lights_bgs_version
@@ -2255,6 +2257,7 @@ impl Renderer {
                 self.shadow_map_version,
                 ao_generation,
                 self.clustered.buffers_version(),
+                self.ddgi.version(),
             )
         {
             return;
@@ -2317,6 +2320,22 @@ impl Renderer {
                             binding: 8,
                             resource: self.clustered.grid_bufs()[i].as_entire_binding(),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 9,
+                            resource: wgpu::BindingResource::TextureView(self.ddgi.sample_irr_view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 10,
+                            resource: wgpu::BindingResource::TextureView(self.ddgi.sample_dist_view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 11,
+                            resource: self.ddgi.uniform_buf(i).as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 12,
+                            resource: wgpu::BindingResource::Sampler(self.ddgi.linear_sampler()),
+                        }
                     ],
                 });
             // Caster twin: never binds the live map (see the field doc).
@@ -2363,6 +2382,22 @@ impl Renderer {
                                 binding: 8,
                                 resource: self.clustered.grid_bufs()[i].as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: wgpu::BindingResource::TextureView(self.ddgi.sample_irr_view()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 10,
+                                resource: wgpu::BindingResource::TextureView(self.ddgi.sample_dist_view()),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 11,
+                                resource: self.ddgi.uniform_buf(i).as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 12,
+                                resource: wgpu::BindingResource::Sampler(self.ddgi.linear_sampler()),
+                            },
                         ],
                     });
         }
@@ -2370,6 +2405,7 @@ impl Renderer {
             self.shadow_map_version,
             ao_generation,
             self.clustered.buffers_version(),
+            self.ddgi.version(),
         );
     }
 

@@ -1053,12 +1053,17 @@ impl RenderFeature for Ssilvb {
             // wrote and the G-buffer normals+albedo — all primary-camera
             // artifacts of the geometry prepass. The denoise pass shares the
             // trace's preconditions (it runs over the trace's raw output).
+            // DDGI (`r_ddgi 1`) estimates the same indirect light from the
+            // probe grid, so both features never run together.
             ForwardPass::SsilTrace | ForwardPass::SsilDenoise => {
-                r.ssil.enabled && ctx.depth_prepass_ran && ctx.res.gbuffer.is_some()
+                r.ssil.enabled
+                    && !r.ddgi.is_enabled()
+                    && ctx.depth_prepass_ran
+                    && ctx.res.gbuffer.is_some()
             }
             // The composite and the debug view only run over a denoised
             // output published this frame.
-            ForwardPass::SsilApply => ctx.res.ssil.is_some(),
+            ForwardPass::SsilApply => !r.ddgi.is_enabled() && ctx.res.ssil.is_some(),
             ForwardPass::SsilDebug => {
                 r.ssil.debug_mode != 0
                     && ctx.res.ssil.is_some()

@@ -161,6 +161,7 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
         | FeatureId::Hiz | FeatureId::Ao | FeatureId::Ssil | FeatureId::Particles
         | FeatureId::Debug | FeatureId::Bloom | FeatureId::Post | FeatureId::LightMarkers
         | FeatureId::Hud | FeatureId::Surfaces => {}
+        FeatureId::Ddgi => Ddgi::prepare(r, ctx),
     }
 }
 
@@ -189,6 +190,7 @@ fn dispatch_enabled(
         FeatureId::Hiz => Hiz::enabled(pass, r, ctx),
         FeatureId::Ao => AmbientOcclusion::enabled(pass, r, ctx),
         FeatureId::Ssil => Ssilvb::enabled(pass, r, ctx),
+        FeatureId::Ddgi => Ddgi::enabled(pass, r, ctx),
         FeatureId::Particles => Particles::enabled(pass, r, ctx),
         FeatureId::Debug => DebugLines::enabled(pass, r, ctx),
         FeatureId::Bloom => Bloom::enabled(pass, r, ctx),
@@ -226,6 +228,7 @@ fn dispatch_encode(
         FeatureId::Hiz => Hiz::encode(pass, r, ctx, enc, token),
         FeatureId::Ao => AmbientOcclusion::encode(pass, r, ctx, enc, token),
         FeatureId::Ssil => Ssilvb::encode(pass, r, ctx, enc, token),
+        FeatureId::Ddgi => Ddgi::encode(pass, r, ctx, enc, token),
         FeatureId::Particles => Particles::encode(pass, r, ctx, enc, token),
         FeatureId::Debug => DebugLines::encode(pass, r, ctx, enc, token),
         FeatureId::Bloom => Bloom::encode(pass, r, ctx, enc, token),
@@ -368,9 +371,9 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        // graph + frame headers, a cam total, 17 camera rows, a post total,
+        // graph + frame headers, a cam total, 20 camera rows, a post total,
         // 10 post rows.
-        assert_eq!(lines.len(), 31, "{lines:?}");
+        assert_eq!(lines.len(), 34, "{lines:?}");
         assert!(
             lines.iter().any(|l| l.contains("ambient_occlusion")),
             "{lines:?}"

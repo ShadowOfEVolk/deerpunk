@@ -15,6 +15,7 @@
 #include "internal://shaders/inc/shadow.wgsl"
 #include "internal://shaders/inc/ao.wgsl"
 #include "internal://shaders/inc/clustered_lights.wgsl"
+#include "internal://shaders/inc/ddgi.wgsl"
 
 const PI: f32 = 3.14159265359;
 const INV_PI: f32 = 0.31830988618;
@@ -213,7 +214,17 @@ fn shade_surface(
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let alpha = roughness * roughness;
-    var color = sky_ambient(n, v, albedo, f0, roughness, metallic, orm.r) * screen_ao(position);
+    // Indirect light: with `r_ddgi 1` the probe grid replaces the sky-dome
+    // ambient (the probes' miss term already carries it — no double count)
+    // and its occlusion (their distance cards carry it, so screen_ao stays
+    // out); the term is irradiance/π, i.e. a white diffuse surface's
+    // radiance. SSIL (`r_ssil`) never runs while DDGI is on.
+    var color: vec3<f32>;
+    if (ddgi.dims.w == 1u) {
+        color = ddgi_indirect(world_pos, n) * (1.0 - metallic) * albedo;
+    } else {
+        color = sky_ambient(n, v, albedo, f0, roughness, metallic, orm.r) * screen_ao(position);
+    }
 
     let sun = lights_u.sun_dir;
     if (sun.w > 0.0) {

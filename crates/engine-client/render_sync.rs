@@ -8,6 +8,26 @@ use deerpunk_engine_common::world::World;
 use crate::client_engine::{ClientEngine, DebugDrawBuf};
 use crate::{entity_debug, phys_debug};
 
+/// Vector cvar values (`"8 8 8"`): whitespace-separated, one float per
+/// component. `None` on a missing/wrong-shaped value (the caller's default
+/// applies — a malformed cvar string never takes down the frame).
+fn parse_vec3_f32(s: &str) -> Option<[f32; 3]> {
+    let tokens: Vec<_> = s.split_whitespace().collect();
+    if tokens.len() != 3 {
+        return None;
+    }
+    Some([
+        tokens[0].parse().ok()?,
+        tokens[1].parse().ok()?,
+        tokens[2].parse().ok()?,
+    ])
+}
+
+fn parse_vec3_u32(s: &str) -> Option<[u32; 3]> {
+    let f = parse_vec3_f32(s)?;
+    Some(f.map(|x| x.round().max(0.0) as u32))
+}
+
 pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     client.set_transform_audit(cvar.get_bool_or("cl_xf_audit", false));
     client.set_transform_fullwalk(cvar.get_bool_or("cl_xf_fullwalk", false));
@@ -56,6 +76,21 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_ssil_thickness(cvar.get_f32_or("r_ssil_thickness", 0.5));
     r.set_ssil_scale(cvar.get_f32_or("r_ssil_scale", 1.0));
     r.set_ssil_debug(cvar.get_f32_or("r_ssil_debug", 0.0).round().max(0.0) as u32);
+    r.set_ddgi(cvar.get_bool_or("r_ddgi", false));
+    r.set_ddgi_spacing(cvar.get_f32_or("r_ddgi_spacing", 1.0));
+    let dims = cvar
+        .get_string("r_ddgi_dims")
+        .and_then(|s| parse_vec3_u32(&s))
+        .unwrap_or([8, 8, 8]);
+    r.set_ddgi_dims(dims[0], dims[1], dims[2]);
+    let origin = cvar
+        .get_string("r_ddgi_origin")
+        .and_then(|s| parse_vec3_f32(&s))
+        .unwrap_or([0.0; 3]);
+    r.set_ddgi_origin(origin);
+    r.set_ddgi_rays(cvar.get_f32_or("r_ddgi_rays", 2.0).round().max(1.0) as u32);
+    r.set_ddgi_hysteresis(cvar.get_f32_or("r_ddgi_hysteresis", 0.85));
+    r.set_ddgi_intensity(cvar.get_f32_or("r_ddgi_intensity", 1.0));
     r.set_render_scale(cvar.get_f32_or("r_render_scale", 1.0));
     r.set_shadows(cvar.get_bool_or("r_shadows", false));
     r.set_shadow_size(cvar.get_f32_or("r_shadow_size", 2048.0).round() as u32);

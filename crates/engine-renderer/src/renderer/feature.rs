@@ -28,8 +28,9 @@ use crate::render_graph::ForwardPass;
 pub(crate) use self::ids::FeatureId;
 
 use crate::renderer::features::{
-    ao, bloom, clustered_lights, debug, depth_targets, gpu_cull, hiz, hud, light_markers, mesh,
-    particles, post, prep, sky, sprites, ssil, surface, terrain_splat, texture_set, transparent,
+    ao, bloom, clustered_lights, ddgi, debug, depth_targets, gpu_cull, hiz, hud, light_markers,
+    mesh, particles, post, prep, sky, sprites, ssil, surface, terrain_splat, texture_set,
+    transparent,
 };
 
 pub mod ids {
@@ -50,6 +51,7 @@ pub mod ids {
         Hiz,
         Ao,
         Ssil,
+        Ddgi,
         Particles,
         Debug,
         Bloom,
@@ -291,6 +293,40 @@ pub(crate) mod decls {
         SSIL_DEBUG[0],
     ];
 
+    /// DDGI trace: marches the probe grid's rays against the scene depth
+    /// (needs the prepass depth + normals and the lit frame the cluster
+    /// lights the mesh pass's assignment just uploaded).
+    pub(crate) const DDGI_TRACE: &[PassDecl] = &[PassDecl::camera_primary(
+        P::DdgiTrace,
+        cam_pass::MESH,
+        &[P::GeometryPrepass, P::HizBuild, P::Mesh],
+        "render/ddgi_trace",
+    )];
+    /// DDGI blend: hysteresis lerp of the persistent atlas toward the trace
+    /// output, through the DDGI energy clamp.
+    pub(crate) const DDGI_BLEND: &[PassDecl] = &[PassDecl::camera_primary(
+        P::DdgiBlend,
+        cam_pass::MESH,
+        &[P::DdgiTrace],
+        "render/ddgi_blend",
+    )];
+    /// DDGI border: copies the blend output into the persistent atlas and
+    /// fills the card borders from the neighbour cards.
+    pub(crate) const DDGI_BORDER: &[PassDecl] = &[PassDecl::camera_primary(
+        P::DdgiBorder,
+        cam_pass::MESH,
+        &[P::DdgiBlend],
+        "render/ddgi_border",
+    )];
+
+    /// The DDGI feature's passes in its own frame order (trace → blend →
+    /// border, all in the camera phase after the SSIL slot).
+    pub(crate) const DDGI: &[PassDecl] = &[
+        DDGI_TRACE[0],
+        DDGI_BLEND[0],
+        DDGI_BORDER[0],
+    ];
+
     pub(crate) const PARTICLES: &[PassDecl] = &[PassDecl::camera_primary(
         P::Particles,
         cam_pass::MESH,
@@ -363,6 +399,9 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Ssil, decls::SSIL_TRACE[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_DENOISE[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_APPLY[0]),
+    pass_entry(FeatureId::Ddgi, decls::DDGI_TRACE[0]),
+    pass_entry(FeatureId::Ddgi, decls::DDGI_BLEND[0]),
+    pass_entry(FeatureId::Ddgi, decls::DDGI_BORDER[0]),
     pass_entry(FeatureId::Particles, decls::PARTICLES[0]),
     pass_entry(FeatureId::Debug, decls::DEBUG[0]),
     pass_entry(FeatureId::Bloom, decls::BLOOM[0]),
@@ -401,6 +440,7 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         FeatureId::Hiz => <hiz::Hiz as RenderFeature>::DECLS,
         FeatureId::Ao => <ao::AmbientOcclusion as RenderFeature>::DECLS,
         FeatureId::Ssil => <ssil::Ssilvb as RenderFeature>::DECLS,
+        FeatureId::Ddgi => <ddgi::Ddgi as RenderFeature>::DECLS,
         FeatureId::Particles => <particles::Particles as RenderFeature>::DECLS,
         FeatureId::Debug => <debug::DebugLines as RenderFeature>::DECLS,
         FeatureId::Bloom => <bloom::Bloom as RenderFeature>::DECLS,
@@ -448,7 +488,7 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 27] = [
+        let expected: [ForwardPass; 30] = [
             ForwardPass::UploadPrep,
             ForwardPass::Sky,
             ForwardPass::ClearHdr,
@@ -464,6 +504,9 @@ mod tests {
             ForwardPass::SsilTrace,
             ForwardPass::SsilDenoise,
             ForwardPass::SsilApply,
+            ForwardPass::DdgiTrace,
+            ForwardPass::DdgiBlend,
+            ForwardPass::DdgiBorder,
             ForwardPass::Particles,
             ForwardPass::Debug,
             ForwardPass::Bloom,

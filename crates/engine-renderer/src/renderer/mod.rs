@@ -608,9 +608,9 @@ pub struct Renderer {
     /// Bumped whenever the bind-group-visible shadow state changed (enabled
     /// flag or the depth array); the lights bind groups cache it.
     shadow_map_version: u64,
-    /// `(shadow_map_version, ambient occlusion generation, cluster buffer
-    /// version)` the lights bind groups were built at.
-    lights_bgs_version: (u64, u64, u64),
+    /// `(shadow map version, ambient occlusion generation, cluster buffer
+    /// version, DDGI atlas version)` the lights bind groups were built at.
+    lights_bgs_version: (u64, u64, u64, u64),
     /// Comparison sampler (LessEqual, linear, clamp-to-edge) receivers
     /// PCF/PCSS through.
     shadow_sampler: wgpu::Sampler,
@@ -719,6 +719,11 @@ pub struct Renderer {
     /// Screen-space indirect lighting with visibility bitmask
     /// (`features/ssil.rs`, `r_ssil`).
     ssil: features::ssil::Ssilvb,
+
+    /// Dynamic diffuse GI feature (`features/ddgi.rs`, `r_ddgi*`): the
+    /// probe-grid atlases the lights bind group carries (group 2 bindings
+    /// 9-12) and the three trace/blend/border passes.
+    ddgi: features::ddgi::Ddgi,
 
     shaders: ShaderSources,
 
@@ -1169,6 +1174,48 @@ impl Renderer {
                     },
                     count: None,
                 },
+                // DDGI probe atlas (`internal://shaders/inc/ddgi.wgsl`):
+                // irradiance + mean-distance atlases, the grid uniform and a
+                // reserved sampler. Same opt-in rule as the entries above.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
+                            features::ddgi::DdgiUniform,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         // The shadow map starts absent: bind groups go to the dummy view until
@@ -1260,6 +1307,10 @@ impl Renderer {
         // placeholders and are recreated for the real scene size on the
         // first light upload (the provider's `prepare`).
         let clustered = features::clustered_lights::ClusteredLights::new(device);
+        // DDGI feature: the lights bind groups (below and the mesh-side
+        // rebuild) carry its atlas views + uniform + sampler (bindings 9-12),
+        // so it exists before them.
+        let ddgi = features::ddgi::Ddgi::new(device);
         let mut lights_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
         let mut lights_bgs = Vec::with_capacity(FRAME_RING_SLOTS);
         for (i, uniform_buf) in shadow_uniform_bufs
@@ -1313,6 +1364,22 @@ impl Renderer {
                         binding: 8,
                         resource: clustered.grid_bufs()[i].as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(ddgi.sample_irr_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(ddgi.sample_dist_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: ddgi.uniform_buf(i).as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::Sampler(ddgi.linear_sampler()),
+                    },
                 ],
             });
             lights_bufs.push(lights_buf);
@@ -1358,6 +1425,22 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: clustered.grid_bufs()[i].as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(ddgi.sample_irr_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(ddgi.sample_dist_view()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: ddgi.uniform_buf(i).as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::Sampler(ddgi.linear_sampler()),
                     },
                 ],
             })
@@ -1748,6 +1831,7 @@ impl Renderer {
             lights_bufs,
             lights_bgs,
             lights_caster_bgs,
+            ddgi,
             clustered,
             lights_bg_layout,
             shadows: false,
@@ -1760,7 +1844,7 @@ impl Renderer {
             shadow_scheduler: features::shadow::ShadowScheduler::new(0),
             shadow_map: None,
             shadow_map_version: 0,
-            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX),
+            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
             shadow_sampler,
             shadow_dummy_view,
             shadow_view_bufs,

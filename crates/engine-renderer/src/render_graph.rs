@@ -70,6 +70,18 @@ pub enum ForwardPass {
     /// after the trace, so bloom and the exposure probe meter the indirect
     /// light. Skipped without a trace this frame.
     SsilApply,
+    /// Dynamic diffuse GI (DDGI, `r_ddgi 1`, primary camera only): the
+    /// probe-grid trace — each card texel marches its random rays against
+    /// the scene depth, summing the clustered lights and the previous
+    /// atlas at hits (infinite bounces), the scene ambient on misses.
+    DdgiTrace,
+    /// DDGI blend: hysteresis lerp of the persistent atlas toward the trace
+    /// output through the DDGI energy clamp, into the blend scratch.
+    DdgiBlend,
+    /// DDGI border: copies the scratch into the persistent atlas and fills
+    /// the card borders from the neighbour cards, completing the atlas the
+    /// mesh pass samples.
+    DdgiBorder,
     Particles,
     Debug,
     /// `r_gbuffer_debug` — the chosen G-buffer target drawn into the
@@ -124,6 +136,9 @@ impl ForwardPass {
             ForwardPass::SsilTrace => "ssil_trace",
             ForwardPass::SsilDenoise => "ssil_denoise",
             ForwardPass::SsilApply => "ssil_apply",
+            ForwardPass::DdgiTrace => "ddgi_trace",
+            ForwardPass::DdgiBlend => "ddgi_blend",
+            ForwardPass::DdgiBorder => "ddgi_border",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
             ForwardPass::GbufferDebug => "gbuffer_debug",
@@ -144,10 +159,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 27] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 30] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 27] {
-    let mut out = [ForwardPass::UploadPrep; 27];
+const fn forward_passes() -> [ForwardPass; 30] {
+    let mut out = [ForwardPass::UploadPrep; 30];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {
