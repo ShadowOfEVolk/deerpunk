@@ -45,7 +45,7 @@ struct LightsUniform {
 #include "internal://shaders/inc/material_data.wgsl"
 
 #@prop _BaseMap texture2d white
-#@prop _NormalMap texture2d white
+#@prop _NormalMap texture2d normal
 #@prop _ORMMap texture2d white
 #@prop _EmissionMap texture2d white
 #@prop _Roughness float 0.5

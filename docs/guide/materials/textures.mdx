@@ -97,6 +97,7 @@ Rules the pools live by:
 - Classes start at 16 layers and **double** when full, copying live layers on the GPU; the cap is the device's `max_texture_array_layers`. A 9th distinct size is a typed error, not a panic.
 - **Layers are never released** — a slot stays valid for the renderer's lifetime, so a texture can be dropped without invalidating anyone.
 - Class 0 is the 1×1 default class; its layer 0 is the pool default (white albedo, flat normal `128,128,255`, white ORM, white emissive) and is what slot 0 means everywhere.
+- A shader's `#@prop _Name texture2d <name>` default resolves through the `texgen` presets — one meaning per name (`white`, `black`, `normal`, `orm`), so an absent `_NormalMap` declares `texture2d normal` (the flat normal) rather than `white`: a white normal map would tilt every normal through the derivative-built TBN frame.
 - The linear-filter flag rides in bit 15 of the slot, set per material by `#@shader filter=linear`; the class and layer stay readable beneath it.
 - Shaders index the binding arrays non-uniformly (the class id is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` / `sample_emissive` from `texture_set.wgsl` instead of raw `textureSample`.
 
