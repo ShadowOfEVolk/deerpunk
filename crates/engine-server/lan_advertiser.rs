@@ -18,6 +18,12 @@ deerpunk_engine_common::cvar_def!(
     "Server name shown in LAN browser.",
     ARCHIVE
 );
+deerpunk_engine_common::cvar_def!(
+    "net_lan_advertise",
+    "0",
+    "Public server visibility: 1 binds the game UDP port and answers LAN discovery, 0 keeps the listen server loopback-only (no sockets bound). Read when the server enables; changing it needs a listen restart. ARCHIVE.",
+    ARCHIVE
+);
 
 const ADVERTISE_INTERVAL: Duration = Duration::from_millis(1500);
 

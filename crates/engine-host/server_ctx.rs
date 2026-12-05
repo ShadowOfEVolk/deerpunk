@@ -176,19 +176,30 @@ impl ServerThreadCtx {
         }
         if on {
             if !self.engine.network.is_listening() {
-                let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
-                let addr = format!("0.0.0.0:{port}")
-                    .parse()
-                    .unwrap_or_else(|_| ([0, 0, 0, 0], net::DEFAULT_PORT).into());
-                match connect_auth::load_or_create_private_key(&self.gamedir) {
-                    Ok(key) => {
-                        if let Err(e) = self.engine.network.listen(addr, key) {
-                            log::error!("[net] auto-listen failed: {e}");
-                        } else {
-                            self.start_lan_advertiser(port);
+                if !self.public_net_enabled() {
+                    // Loopback-only listen (net_lan_advertise 0): local
+                    // clients are served over the in-process loopback
+                    // channel, so no UDP socket is bound and LAN discovery
+                    // stays off by design. A remote `connect` fails with the
+                    // client's connect-challenge timeout, not a hang.
+                    log::info!(
+                        "[net] loopback-only listen: net_lan_advertise 0 (no public socket, no LAN advertise)"
+                    );
+                } else {
+                    let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
+                    let addr = format!("0.0.0.0:{port}")
+                        .parse()
+                        .unwrap_or_else(|_| ([0, 0, 0, 0], net::DEFAULT_PORT).into());
+                    match connect_auth::load_or_create_private_key(&self.gamedir) {
+                        Ok(key) => {
+                            if let Err(e) = self.engine.network.listen(addr, key) {
+                                log::error!("[net] auto-listen failed: {e}");
+                            } else {
+                                self.start_lan_advertiser(port);
+                            }
                         }
+                        Err(e) => log::error!("[net] netcode.key: {e}"),
                     }
-                    Err(e) => log::error!("[net] netcode.key: {e}"),
                 }
             }
         } else {
@@ -247,6 +258,13 @@ impl ServerThreadCtx {
     /// AOI radius (`sv_aoi_radius`); `<= 0` disables distance gating.
     fn aoi_radius(&self) -> f32 {
         self.cvar.get_f32_or("sv_aoi_radius", 64.0)
+    }
+
+    /// Public server visibility (`net_lan_advertise`). Read when the server
+    /// enables, so flipping the cvar needs `net_disconnect` + `listen` (or a
+    /// restart) to take effect.
+    fn public_net_enabled(&self) -> bool {
+        self.cvar.get_bool_or("net_lan_advertise", false)
     }
 
     /// Overload warning shared by per-tick and catch-up checks (5s throttle,
@@ -332,8 +350,10 @@ impl ServerThreadCtx {
     }
 
     /// Server-side net console commands (the main host forwards `listen` /
-    /// `net_disconnect` here when a client host owns the console).
+    /// `net_disconnect` here when a client host owns the console). Commands
+    /// the sim thread does not own go back to the queue for the main host.
     fn drain_pending_net_cmds(&mut self) {
+        let mut unowned = Vec::new();
         for cmd in crate::net_console::take_pending() {
             match cmd {
                 crate::net_console::PendingNetCmd::Listen(port_opt) => {
@@ -349,8 +369,11 @@ impl ServerThreadCtx {
                     self.engine.lan_advertiser = None;
                     println!("[net] net_disconnect (server)");
                 }
-                _ => {}
+                other => unowned.push(other),
             }
+        }
+        if !unowned.is_empty() {
+            crate::net_console::requeue_pending(unowned);
         }
     }
 

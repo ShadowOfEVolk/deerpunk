@@ -24,6 +24,13 @@ pub(crate) fn take_pending() -> Vec<PendingNetCmd> {
     std::mem::take(&mut *PENDING.lock().unwrap())
 }
 
+/// Put commands back that this thread must not handle. The sim thread only
+/// owns `listen` / `net_disconnect`; without this its per-tick drain (which
+/// races the main host's) would silently swallow `connect` / `lan_*`.
+pub(crate) fn requeue_pending(cmds: Vec<PendingNetCmd>) {
+    PENDING.lock().unwrap().extend(cmds);
+}
+
 static PENDING: Mutex<Vec<PendingNetCmd>> = Mutex::new(Vec::new());
 
 pub fn register_commands(cmd: &mut crate::cmd::CmdSystem) {
