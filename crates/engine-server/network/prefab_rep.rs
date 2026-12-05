@@ -834,4 +834,117 @@ mod dirty_delta_tests {
             "unfiltered slot gets stream.in"
         );
     }
+
+    /// CharacterController move state flows through the generic hot-field
+    /// path: the pawn delta carries velocity (`Vec3`) and grounded (`U32`)
+    /// raw, and rewriting the same state emits nothing.
+    #[test]
+    fn character_controller_hot_fields_flow_as_deltas() {
+        use deerpunk_engine_common::physics::CharacterController;
+
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let (velocity, grounded) = {
+            let reg = PropertyRegistry::global().lock().unwrap();
+            (
+                reg.resolve_path("CharacterController.velocity")
+                    .expect("velocity property registered"),
+                reg.resolve_path("CharacterController.grounded")
+                    .expect("grounded property registered"),
+            )
+        };
+
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+
+        let cc_id = world.component_init::<CharacterController>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let pawn = world.spawn();
+        let mut ne = NetworkEntity::from_paths(&[velocity, grounded], &[]);
+        ne.set_prefab("test_ent");
+        world.set(pawn, ne_id, ne);
+        world.set(pawn, cc_id, CharacterController::default());
+
+        // Spawn: stream.in carries the initial move state.
+        let packets = rep.snapshot(&world);
+        assert_eq!(packets.len(), 1, "pawn binds with one stream.in");
+        let stream_in = StreamInRpc::decode(&packets[0][1..]).expect("decode stream.in");
+        assert_eq!(stream_in.hot.len(), 2, "velocity + grounded in baseline");
+
+        // No writes since spawn: no packets.
+        assert!(rep.tick(&world).is_empty(), "no changes → no packets");
+
+        // Server move tick: velocity + grounded change → one two-field delta.
+        let mut cc = CharacterController::default();
+        cc.velocity = [6.0, -1.0, 0.5];
+        cc.grounded = 1;
+        world.set(pawn, cc_id, cc);
+        let packets = rep.tick(&world);
+        assert_eq!(packets.len(), 1, "one update batch packet");
+        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..]).expect("decode batch");
+        assert_eq!(batch.updates.len(), 1, "only the pawn");
+        let fields = &batch.updates[0].fields;
+        assert_eq!(fields.len(), 2, "velocity + grounded changed together");
+        assert_eq!(fields[0].0, velocity);
+        match &fields[0].1 {
+            FieldValue::Vec3(v) => assert_eq!(v, &[6.0, -1.0, 0.5]),
+            other => panic!("expected Vec3 velocity, got {other:?}"),
+        }
+        assert_eq!(fields[1].0, grounded);
+        match &fields[1].1 {
+            FieldValue::U32(g) => assert_eq!(*g, 1),
+            other => panic!("expected U32 grounded, got {other:?}"),
+        }
+
+        // Rewriting the same state emits nothing (grounded equality, vel epsilon).
+        world.set(pawn, cc_id, cc);
+        assert!(
+            rep.tick(&world).is_empty(),
+            "unchanged move state → no delta"
+        );
+    }
+
+    /// An entity whose hot list names CharacterController fields but which
+    /// has no such component skips the fields silently — spawn baseline stays
+    /// empty and no delta ever fires.
+    #[test]
+    fn character_controller_fields_skip_without_component() {
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let (velocity, grounded) = {
+            let reg = PropertyRegistry::global().lock().unwrap();
+            (
+                reg.resolve_path("CharacterController.velocity")
+                    .expect("velocity property registered"),
+                reg.resolve_path("CharacterController.grounded")
+                    .expect("grounded property registered"),
+            )
+        };
+
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+
+        let ne_id = world.component_init::<NetworkEntity>();
+        let ghost = world.spawn();
+        let mut ne = NetworkEntity::from_paths(&[velocity, grounded], &[]);
+        ne.set_prefab("test_ent");
+        world.set(ghost, ne_id, ne);
+
+        // Bind: the hot snapshot skips the missing component.
+        let packets = rep.snapshot(&world);
+        assert_eq!(packets.len(), 1, "ghost binds with one stream.in");
+        let stream_in = StreamInRpc::decode(&packets[0][1..]).expect("decode stream.in");
+        assert!(
+            stream_in.hot.is_empty(),
+            "missing component → no hot values"
+        );
+        assert!(
+            rep.tick(&world).is_empty(),
+            "nothing to send without the component"
+        );
+    }
 }

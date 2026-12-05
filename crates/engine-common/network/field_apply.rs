@@ -247,8 +247,9 @@ fn apply_memory_field(
                 });
                 return true;
             }
-            write_pod_f32x3(world, entity, component_id, offset, v);
-            true
+            // Missing component reports false like the other POD writers —
+            // the caller decides whether that is fatal.
+            write_pod_f32x3(world, entity, component_id, offset, v)
         }
         WireKind::Quat => {
             let FieldValue::Quat(v) = value else {
@@ -401,13 +402,13 @@ fn write_pod_f32x3(
     component_id: crate::world::ComponentId,
     offset: u32,
     v: &[f32; 3],
-) {
+) -> bool {
     if !world.has(entity, component_id) {
-        return;
+        return false;
     }
     let ptr = world.get_raw(entity, component_id);
     if ptr.is_null() {
-        return;
+        return false;
     }
     unsafe {
         let p = ptr.add(offset as usize);
@@ -417,13 +418,14 @@ fn write_pod_f32x3(
             *(p.add(8) as *const f32),
         ];
         if old == *v {
-            return;
+            return true;
         }
         *(p as *mut f32) = v[0];
         *(p.add(4) as *mut f32) = v[1];
         *(p.add(8) as *mut f32) = v[2];
     }
     world.mark_changed(entity, component_id);
+    true
 }
 
 fn read_draw_material_uri(world: &World, entity: EntityId) -> Option<String> {
@@ -590,5 +592,74 @@ mod tests {
         );
         assert!(ok);
         assert!(changed_entities(&world, q_mesh).is_empty());
+    }
+
+    /// CharacterController hot fields flow through the generic memory path:
+    /// velocity/grounded patch at their layout offsets and the prefab-authored
+    /// hull fields (radius/flags, …) survive untouched. An entity without the
+    /// component skips the field like any other optional net field.
+    #[test]
+    fn character_controller_hot_fields_patch_move_state_only() {
+        use crate::physics::CharacterController;
+
+        let world = World::new();
+        let cid = world.component_init::<CharacterController>();
+        let pristine = CharacterController::default();
+        let ent = world.spawn();
+        world.set(ent, cid, pristine);
+
+        let velocity = PropertyId::CHARACTER_CONTROLLER_VELOCITY;
+        let grounded = PropertyId::CHARACTER_CONTROLLER_GROUNDED;
+
+        // Server-side collector input: read_field returns the current values.
+        match read_field(&world, ent, velocity) {
+            Some(FieldValue::Vec3(v)) => assert_eq!(v, [0.0, 0.0, 0.0]),
+            other => panic!("expected Vec3 velocity, got {other:?}"),
+        }
+
+        let ok = apply_field_ex(
+            &world,
+            None,
+            None,
+            None,
+            ent,
+            velocity,
+            &FieldValue::Vec3([7.0, -8.0, 9.5]),
+        );
+        assert!(ok);
+        let ok = apply_field_ex(&world, None, None, None, ent, grounded, &FieldValue::U32(1));
+        assert!(ok);
+
+        let cc = world.get::<CharacterController>(ent, cid).unwrap();
+        assert_eq!(cc.velocity, [7.0, -8.0, 9.5]);
+        assert_eq!(cc.grounded, 1);
+        assert_eq!(cc.radius, pristine.radius);
+        assert_eq!(cc.half_height, pristine.half_height);
+        assert_eq!(cc.step_height, pristine.step_height);
+        assert_eq!(cc.max_slope_deg, pristine.max_slope_deg);
+        assert_eq!(cc.flags, pristine.flags);
+
+        // The patched values read back for the next hot snapshot.
+        match read_field(&world, ent, velocity) {
+            Some(FieldValue::Vec3(v)) => assert_eq!(v, [7.0, -8.0, 9.5]),
+            other => panic!("expected Vec3 velocity, got {other:?}"),
+        }
+        match read_field(&world, ent, grounded) {
+            Some(FieldValue::U32(g)) => assert_eq!(g, 1),
+            other => panic!("expected U32 grounded, got {other:?}"),
+        }
+
+        // Missing component: skipped, not fatal.
+        let bare = world.spawn();
+        assert!(read_field(&world, bare, velocity).is_none());
+        assert!(!apply_field_ex(
+            &world,
+            None,
+            None,
+            None,
+            bare,
+            velocity,
+            &FieldValue::Vec3([0.0, 0.0, 0.0]),
+        ));
     }
 }

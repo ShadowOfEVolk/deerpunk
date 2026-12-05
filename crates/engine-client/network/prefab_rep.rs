@@ -433,6 +433,11 @@ impl ClientPrefabReplication {
         // The local pawn keeps prediction: its pose must apply in place
         // (no interpolation lag on the view entity).
         let is_view = Some(entity) == self.view_entity();
+        // Prediction owns the pawn's pose only while `cl_predict` is on;
+        // with prediction off the pawn position interpolates like any
+        // entity (smooth server-follow). View rotation is never
+        // interpolated — view angles are client-owned (instant mlook).
+        let prediction_owns = is_view && client.local_sim.should_skip_transform_pos(entity);
         for (path, value) in fields {
             if matches!(value, FieldValue::PrefabDefault) {
                 continue;
@@ -445,7 +450,8 @@ impl ClientPrefabReplication {
                 }
                 continue;
             }
-            if let Some((field, val)) = interp_capture(*path, value).filter(|_| !is_view) {
+            if let Some((field, val)) = interp_capture(*path, value).filter(|_| !is_view || (!prediction_owns && *path != NetFieldId::TRANSFORM_ROTATION))
+            {
                 let handle = crate::network::interp::ensure_handle(world, entity);
                 if handle != 0 {
                     if stream_in {

@@ -45,6 +45,46 @@ pub fn transform_component_layout() -> LayoutMeta {
     }
 }
 
+/// [`CharacterController`] net fields. Only the per-tick server move state
+/// replicates field-level; the hull parameters are prefab-authored and travel
+/// as the whole-component cold property (`PropertyId::CHARACTER_CONTROLLER`).
+pub fn character_controller_layout() -> LayoutMeta {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use crate::physics::CharacterController;
+
+    LayoutMeta {
+        name: "CharacterController".into(),
+        size: size_of::<CharacterController>() as u32,
+        align: align_of::<CharacterController>() as u32,
+        role: ComponentRole::Replicated,
+        fields: vec![
+            FieldMeta {
+                id: 0,
+                name: "velocity".into(),
+                offset: offset_of!(CharacterController, velocity) as u32,
+                size: 12,
+                align: 4,
+                wire: WireKind::Vec3,
+                // Raw server value: the client rewinds to it and replays
+                // pending usercmds — interpolation would corrupt the replay.
+                flags: FieldFlags::REPLICATE_HOT,
+                doc: Some("Gameplay velocity (units/sec), server-authoritative".into()),
+            },
+            FieldMeta {
+                id: 1,
+                name: "grounded".into(),
+                offset: offset_of!(CharacterController, grounded) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::REPLICATE_HOT,
+                doc: Some("Ground contact (1 = on ground), physics writeback".into()),
+            },
+        ],
+    }
+}
+
 pub fn draw_material_layout() -> LayoutMeta {
     use std::mem::{align_of, offset_of, size_of};
 
@@ -112,6 +152,29 @@ mod tests {
         // Vec3 (12) + align Quat to 16 → rotation at 16, scale at 32 on typical targets.
         assert_eq!(rot.offset, 16);
         assert_eq!(scale.offset, 32);
+    }
+
+    #[test]
+    fn character_controller_layout_offsets() {
+        use std::mem::{offset_of, size_of};
+
+        use crate::physics::CharacterController;
+
+        let meta = character_controller_layout();
+        assert_eq!(meta.size as usize, size_of::<CharacterController>());
+        let vel = meta.field("velocity").expect("velocity");
+        let grounded = meta.field("grounded").expect("grounded");
+        assert_eq!(vel.offset, offset_of!(CharacterController, velocity) as u32);
+        assert_eq!(
+            grounded.offset,
+            offset_of!(CharacterController, grounded) as u32
+        );
+        // Server move state replicates raw: hot, never interpolated (the
+        // client rewinds and replays usercmds from these values).
+        for f in [vel, grounded] {
+            assert!(f.flags.contains(FieldFlags::REPLICATE_HOT));
+            assert!(!f.flags.contains(FieldFlags::INTERPOLATE));
+        }
     }
 
     #[test]

@@ -17,6 +17,10 @@ impl PropertyId {
     pub const MESH3D: Self = Self(15);
     pub const MESH3D_MESH: Self = Self(18);
     pub const DRAW_MATERIAL_URI: Self = Self(22);
+    /// Hot move state replicated per tick (server-authoritative prediction
+    /// rewind input); see [`crate::layout_meta::character_controller_layout`].
+    pub const CHARACTER_CONTROLLER_VELOCITY: Self = Self(23);
+    pub const CHARACTER_CONTROLLER_GROUNDED: Self = Self(24);
 
     #[inline]
     pub const fn from_u32(v: u32) -> Self {

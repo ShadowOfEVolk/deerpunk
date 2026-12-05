@@ -565,7 +565,13 @@ impl ClientEngine {
     /// `now - cl_interp` into `TransformComponent` (local pawn excluded —
     /// prediction owns it).
     fn sample_net_interp(&mut self) {
-        let exclude = self.rep.view_entity();
+        // The local pawn is excluded only while prediction owns it
+        // (`cl_predict` + pawn bound); with prediction off it interpolates
+        // like any entity — smooth server-follow without a client sim.
+        let exclude = self
+            .rep
+            .view_entity()
+            .filter(|_| self.local_sim.skip_repl_transform);
         if self.net_interp_query.is_none() {
             let ne_id = self.world.component_init::<NetworkEntity>();
             let tc_id = self.world.component_init::<TransformComponent>();

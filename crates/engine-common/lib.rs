@@ -47,9 +47,10 @@ pub use transform::Transform;
 pub mod util;
 
 pub use layout_meta::{
-    decode as decode_layout_meta, draw_material_layout, encode as encode_layout_meta,
-    layout_to_json_schema, mesh3d_layout, transform_component_layout, ComponentRole, FieldFlags,
-    FieldId, FieldMeta, LayoutDescribe, LayoutMeta, LayoutMetaRegistry, WireKind,
+    character_controller_layout, decode as decode_layout_meta, draw_material_layout,
+    encode as encode_layout_meta, layout_to_json_schema, mesh3d_layout, transform_component_layout,
+    ComponentRole, FieldFlags, FieldId, FieldMeta, LayoutDescribe, LayoutMeta, LayoutMetaRegistry,
+    WireKind,
 };
 pub use material::{
     DrawMaterial, GpuMaterialIndex, MaterialAsset, MaterialHandle, PropertyValueSer, SceneLighting,

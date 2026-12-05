@@ -73,9 +73,9 @@ impl PropertyRegistry {
             next_id: 32,
         };
         r.register_well_known();
-        use crate::layout_meta::transform_component_layout;
+        use crate::layout_meta::{character_controller_layout, transform_component_layout};
         let placeholder: ComponentId = 0;
-        for layout in [transform_component_layout()] {
+        for layout in [transform_component_layout(), character_controller_layout()] {
             r.register_layout(placeholder, &layout);
         }
         r
@@ -162,6 +162,8 @@ impl PropertyRegistry {
             "TransformComponent.scale" => PropertyId::TRANSFORM_SCALE,
             "Mesh3D.uri" => PropertyId::MESH3D_MESH,
             "DrawMaterial.uri" => PropertyId::DRAW_MATERIAL_URI,
+            "CharacterController.velocity" => PropertyId::CHARACTER_CONTROLLER_VELOCITY,
+            "CharacterController.grounded" => PropertyId::CHARACTER_CONTROLLER_GROUNDED,
             _ => {
                 let id = PropertyId(self.next_id);
                 self.next_id += 1;
@@ -222,7 +224,10 @@ pub fn sync_properties_from_layout(component_id: ComponentId, layout: &LayoutMet
 
 /// Engine builtins at world init.
 pub fn register_engine_layout_properties(world: &World) {
-    use crate::layout_meta::{draw_material_layout, mesh3d_layout, transform_component_layout};
+    use crate::layout_meta::{
+        character_controller_layout, draw_material_layout, mesh3d_layout,
+        transform_component_layout,
+    };
 
     let t_id = world.component_init::<crate::components::TransformComponent>();
     let layout = transform_component_layout();
@@ -238,6 +243,65 @@ pub fn register_engine_layout_properties(world: &World) {
     let layout = draw_material_layout();
     let _ = world.layout_registry().register(mat_id, layout.clone());
     sync_properties_from_layout(mat_id, &layout);
+
+    let cc_id = world.component_init::<crate::physics::CharacterController>();
+    let layout = character_controller_layout();
+    let _ = world.layout_registry().register(cc_id, layout.clone());
+    sync_properties_from_layout(cc_id, &layout);
 }
 
 use crate::material::DrawMaterial;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout_meta::WireKind;
+    use crate::network::field_path::{Cursor, FieldValue};
+
+    /// The two CharacterController move-state paths resolve to the stable
+    /// exported ids with hot-only flags (no interpolation: the client rewinds
+    /// and replays prediction from the raw server values).
+    #[test]
+    fn character_controller_paths_resolve_to_stable_ids() {
+        let reg = PropertyRegistry::new();
+        let velocity = reg
+            .resolve_path("CharacterController.velocity")
+            .expect("velocity path registered");
+        let grounded = reg
+            .resolve_path("CharacterController.grounded")
+            .expect("grounded path registered");
+        assert_eq!(velocity, PropertyId::CHARACTER_CONTROLLER_VELOCITY);
+        assert_eq!(grounded, PropertyId::CHARACTER_CONTROLLER_GROUNDED);
+        assert_eq!(reg.wire_kind(velocity), Some(WireKind::Vec3));
+        assert_eq!(reg.wire_kind(grounded), Some(WireKind::U32));
+        for id in [velocity, grounded] {
+            let flags = reg.get(id).expect("descriptor").flags;
+            assert!(flags.contains(FieldFlags::REPLICATE_HOT));
+            assert!(!flags.contains(FieldFlags::INTERPOLATE));
+        }
+    }
+
+    /// Wire roundtrip for the CharacterController hot values; decode resolves
+    /// the value shape from the registry descriptor (Memory wire kind).
+    #[test]
+    fn character_controller_wire_roundtrip() {
+        let velocity = PropertyId::CHARACTER_CONTROLLER_VELOCITY;
+        let grounded = PropertyId::CHARACTER_CONTROLLER_GROUNDED;
+
+        let mut buf = Vec::new();
+        FieldValue::Vec3([1.5, -2.0, 3.25]).encode(&mut buf);
+        let decoded = FieldValue::decode(velocity, &mut Cursor::new(&buf)).expect("decode vec3");
+        match decoded {
+            FieldValue::Vec3(v) => assert_eq!(v, [1.5, -2.0, 3.25]),
+            other => panic!("expected Vec3, got {other:?}"),
+        }
+
+        let mut buf = Vec::new();
+        FieldValue::U32(1).encode(&mut buf);
+        let decoded = FieldValue::decode(grounded, &mut Cursor::new(&buf)).expect("decode u32");
+        match decoded {
+            FieldValue::U32(g) => assert_eq!(g, 1),
+            other => panic!("expected U32, got {other:?}"),
+        }
+    }
+}
