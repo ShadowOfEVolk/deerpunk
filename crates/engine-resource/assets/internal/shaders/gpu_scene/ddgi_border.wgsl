@@ -107,7 +107,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     var sum_irr = vec3<f32>(0.0);
-    var sum_dist = 0.0;
+    var sum_dist = vec2<f32>(0.0);
     var samples = 0.0;
 
     if (mirror_x) {
@@ -115,7 +115,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = vec3<u32>(u32(clamp(i32(i) + sx, 0, i32(dims.x) - 1)), j, k);
         let base = ddgi_card_origin(c) + ddgi_face_texel(fuv_x) + vec2<i32>(1, 1);
         sum_irr += textureLoad(scratch_irr, base, 0).rgb;
-        sum_dist += textureLoad(scratch_dist, base, 0).r;
+        sum_dist += textureLoad(scratch_dist, base, 0).rg;
         samples += 1.0;
     }
     if (mirror_y) {
@@ -123,10 +123,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let c = vec3<u32>(i, u32(clamp(i32(j) + sy, 0, i32(dims.y) - 1)), k);
         let base = ddgi_card_origin(c) + ddgi_face_texel(fuv_y) + vec2<i32>(1, 1);
         sum_irr += textureLoad(scratch_irr, base, 0).rgb;
-        sum_dist += textureLoad(scratch_dist, base, 0).r;
+        sum_dist += textureLoad(scratch_dist, base, 0).rg;
         samples += 1.0;
     }
 
     textureStore(hist_irr_out, texel, vec4<f32>(sum_irr / samples, 1.0));
-    textureStore(hist_dist_out, texel, vec4<f32>(sum_dist / samples, 0.0, 0.0, 1.0));
+    // rg = the neighbour texels' (mean distance, variance) averaged.
+    textureStore(hist_dist_out, texel, vec4<f32>(sum_dist / samples, 0.0, 1.0));
 }

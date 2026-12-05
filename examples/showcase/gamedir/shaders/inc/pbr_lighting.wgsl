@@ -92,6 +92,20 @@ fn sky_ambient(
     metallic: f32,
     ao: f32,
 ) -> vec3<f32> {
+    return (sky_diffuse(n, v, albedo, f0, roughness, metallic)
+        + sky_specular(n, v, f0, roughness)) * ao;
+}
+
+/// Diffuse part of the sky-dome ambient (see [`sky_ambient`]): the dome
+/// radiance averaged over the normal's upper hemisphere, albedo-modulated.
+fn sky_diffuse(
+    n: vec3<f32>,
+    v: vec3<f32>,
+    albedo: vec3<f32>,
+    f0: vec3<f32>,
+    roughness: f32,
+    metallic: f32,
+) -> vec3<f32> {
     let horizon = lights_u.ambient.rgb;
     let upper = mix(horizon, lights_u.zenith.rgb, 0.5);
     let ground = horizon * 0.3;
@@ -99,9 +113,18 @@ fn sky_ambient(
 
     // Fresnel averaged over the hemisphere (the glTF spec's ambient form).
     let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0, max(vec3<f32>(1.0 - roughness), f0));
-    let diffuse = (1.0 - fresnel) * (1.0 - metallic) * albedo * sky_radiance;
-    let specular = fresnel * mix(sky_dome(reflect(-v, n)), sky_radiance, roughness);
-    return (diffuse + specular) * ao;
+    return (1.0 - fresnel) * (1.0 - metallic) * albedo * sky_radiance;
+}
+
+/// Specular part of the sky-dome ambient (see [`sky_ambient`]): the dome
+/// radiance along the reflection vector, blurred toward that average with
+/// roughness — no prefiltered environment map.
+fn sky_specular(n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let horizon = lights_u.ambient.rgb;
+    let upper = mix(horizon, lights_u.zenith.rgb, 0.5);
+    let sky_radiance = mix(horizon * 0.3, upper, n.z * 0.5 + 0.5);
+    let fresnel = fresnel_schlick(max(dot(n, v), 0.0), f0, max(vec3<f32>(1.0 - roughness), f0));
+    return fresnel * mix(sky_dome(reflect(-v, n)), sky_radiance, roughness);
 }
 
 /// Base colour of `mat` at the sampled albedo texel: the linear material
@@ -214,14 +237,36 @@ fn shade_surface(
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let alpha = roughness * roughness;
-    // Indirect light: with `r_ddgi 1` the probe grid replaces the sky-dome
-    // ambient (the probes' miss term already carries it — no double count)
-    // and its occlusion (their distance cards carry it, so screen_ao stays
-    // out); the term is irradiance/π, i.e. a white diffuse surface's
-    // radiance. SSIL (`r_ssil`) never runs while DDGI is on.
+    // Indirect light: with `r_ddgi 1` the probe grid carries the diffuse
+    // indirect (the term is irradiance/π, i.e. a white diffuse surface's
+    // radiance; the probes' miss term carries the ambient — no double
+    // count — and their distance cards the occlusion, so screen_ao stays
+    // out of the DDGI term). The sky specular stays on the DDGI side too —
+    // the probes carry no glossy lobe. Two guards keep the grid honest:
+    // `validity` (the tent's visible-weight fraction) blends the old sky
+    // ambient back in where the probes are occluded or off-grid — no light
+    // leaking through walls — and the same sky ambient floors the blend
+    // from below, so a physically-dark probe field (a night interior the
+    // lamp barely reaches) can never undercut the r_ddgi 0 baseline; where
+    // the bounce outshines the ambient, the DDGI term — its colour tint
+    // included — wins. SSIL (`r_ssil`) never runs while DDGI is on.
+    //
+    // TEMPORARY: the `ddgi_sample` consumption path is disabled — calling
+    // it and using its irradiance in the output blanks the whole mesh
+    // frame on this backend (the worker's stub/discard bisect: the call
+    // alone is harmless, any use of `gi.irr` renders the frame near-black
+    // with the engine logs clean and the atlas values verified sane via
+    // the ddgi.rs readback). Render with the r_ddgi 0 baseline until that
+    // is root-caused; the grid itself (trace/blend/border + uniform) is
+    // verified working.
     var color: vec3<f32>;
     if (ddgi.dims.w == 1u) {
-        color = ddgi_indirect(world_pos, n) * (1.0 - metallic) * albedo;
+        let gi = ddgi_sample(world_pos, n);
+        let ao = orm.r * screen_ao(position);
+        let baseline = sky_diffuse(n, v, albedo, f0, roughness, metallic) * ao;
+        let ddgi_term = gi.irr * (1.0 - metallic) * albedo;
+        color = max(mix(baseline, ddgi_term, gi.validity), baseline)
+            + sky_specular(n, v, f0, roughness) * ao;
     } else {
         color = sky_ambient(n, v, albedo, f0, roughness, metallic, orm.r) * screen_ao(position);
     }

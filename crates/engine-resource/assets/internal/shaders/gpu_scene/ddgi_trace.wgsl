@@ -45,6 +45,8 @@ struct DdgiUniform {
     screen: vec4<f32>,
     ambient: vec4<f32>,
     proj: mat4x4<f32>,
+    // Its inverse: clip -> camera-relative world (the depth reconstruction).
+    inv_proj: mat4x4<f32>,
 };
 
 // Mirrors `ClusterLightGpu` in `inc/clustered_lights.wgsl` (the frame's
@@ -66,11 +68,15 @@ struct ClusterLightGpu {
 @group(0) @binding(5) var ddgi_dist_prev: texture_2d<f32>;
 @group(0) @binding(6) var traced_irr_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var traced_dist_out: texture_storage_2d<rgba16float, write>;
+// The geometry prepass's albedo target: rgb = linear base colour,
+// a = metallic (`inc/gbuffer.wgsl`) — the hit surfaces' real diffuse
+// albedo, so the probe field carries the scene's colour.
+@group(0) @binding(8) var gbuffer_albedo: texture_2d<f32>;
 
 /// clip → camera-relative world position (the `p.xyz / p.w` of the inverse,
 /// same convention as `ssil_trace.wgsl`).
 fn reconstruct_rel(clip: vec4<f32>) -> vec3<f32> {
-    let p = u.proj * clip;
+    let p = u.inv_proj * clip;
     return p.xyz / p.w;
 }
 
@@ -189,23 +195,50 @@ fn ddgi_sample_card_irr(irr_tex: texture_2d<f32>, base: vec2<i32>, uv: vec2<f32>
         + textureLoad(irr_tex, vec2<i32>(ta.x, tb.y), 0).rgb * w01
         + textureLoad(irr_tex, tb, 0).rgb * w11;
 }
-
-/// Mean ray-hit distance of the texel `uv`'s direction (nearest texel).
-fn ddgi_mean_dist(dist_tex: texture_2d<f32>, base: vec2<i32>, uv: vec2<f32>) -> f32 {
-    let t = clamp(vec2<i32>(floor(uv * DDGI_FACE_F)), vec2<i32>(0), vec2<i32>(i32(DDGI_FACE) - 1));
-    return textureLoad(dist_tex, base + t + vec2<i32>(1, 1), 0).r;
+/// Bilinear (mean ray-hit distance, variance) at octahedral uv inside the
+/// card at `base` — the same clamped footprint as `ddgi_sample_card_irr`,
+/// over the distance card's `r`/`g`.
+fn ddgi_sample_card_dist(dist_tex: texture_2d<f32>, base: vec2<i32>, uv: vec2<f32>) -> vec2<f32> {
+    let p = uv * DDGI_FACE_F - 0.5;
+    let t0 = vec2<i32>(floor(p));
+    let f = p - vec2<f32>(t0);
+    let a = clamp(t0, vec2<i32>(-1), vec2<i32>(i32(DDGI_FACE)));
+    let b = clamp(t0 + vec2<i32>(1, 1), vec2<i32>(-1), vec2<i32>(i32(DDGI_FACE)));
+    let ta = base + a + vec2<i32>(1, 1);
+    let tb = base + b + vec2<i32>(1, 1);
+    let w00 = (1.0 - f.x) * (1.0 - f.y);
+    let w10 = f.x * (1.0 - f.y);
+    let w01 = (1.0 - f.x) * f.y;
+    let w11 = f.x * f.y;
+    return textureLoad(dist_tex, ta, 0).rg * w00
+        + textureLoad(dist_tex, vec2<i32>(tb.x, ta.y), 0).rg * w10
+        + textureLoad(dist_tex, vec2<i32>(ta.x, tb.y), 0).rg * w01
+        + textureLoad(dist_tex, tb, 0).rg * w11;
 }
 
-/// Indirect irradiance at `world_pos` (absolute) with normal `n` from the
-/// persistent atlas — the mirror of `ddgi_indirect` in `inc/ddgi.wgsl`
-/// (tent kernel over the 3³ probe neighbourhood, Chebyshev backface
-/// visibility, 1/d² falloff), returning irradiance/π.
-fn ddgi_prev_irradiance(irr_tex: texture_2d<f32>, dist_tex: texture_2d<f32>, world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
-    let g = (world_pos - u.origin.xyz) / max(u.spacing.xyz, vec3<f32>(1e-4));
+/// One probe-tent lookup of the persistent atlas at `world_pos` (absolute)
+/// with normal `n` — the mirror of `ddgi_sample` in `inc/ddgi.wgsl` (tent
+/// kernel over the 3³ probe neighbourhood, Chebyshev backface visibility,
+/// 1/d² falloff, surface bias): `irr` = irradiance/π, `validity` = the
+/// visible-weight fraction of the tent.
+struct DdgiPrevSample {
+    irr: vec3<f32>,
+    validity: f32,
+}
+
+fn ddgi_prev_sample(irr_tex: texture_2d<f32>, dist_tex: texture_2d<f32>, world_pos: vec3<f32>, n: vec3<f32>) -> DdgiPrevSample {
+    // The surface bias of `ddgi_sample` in `inc/ddgi.wgsl`: query off the
+    // surface along the normal so the Chebyshev test doesn't trade
+    // visibility with the surface's own distance cards.
+    let spacing = min(u.spacing.x, min(u.spacing.y, u.spacing.z));
+    let probe_origin = world_pos + n * (0.2 * spacing);
+    let g = (probe_origin - u.origin.xyz) / max(u.spacing.xyz, vec3<f32>(1e-4));
     let cell = vec3<i32>(floor(g));
     let dims = vec3<i32>(vec3<u32>(u.dims.xyz));
+    let irr_uv = ddgi_oct_encode(n);
     var sum = vec3<f32>(0.0);
     var sum_w = 0.0;
+    var sum_vis = 0.0;
     for (var k = -1; k <= 1; k++) {
         for (var j = -1; j <= 1; j++) {
             for (var i = -1; i <= 1; i++) {
@@ -219,32 +252,43 @@ fn ddgi_prev_irradiance(irr_tex: texture_2d<f32>, dist_tex: texture_2d<f32>, wor
                 }
                 let c = clamp(c_raw, vec3<i32>(0), dims - vec3<i32>(1, 1, 1));
                 let center = u.origin.xyz + (vec3<f32>(vec3<u32>(c)) + vec3<f32>(0.5)) * u.spacing.xyz;
-                let to_probe = center - world_pos;
+                let to_probe = center - probe_origin;
                 let dist = length(to_probe);
                 if (dist <= 1e-4) {
                     continue;
                 }
-                let dir_from_probe = -to_probe / dist;
                 let base = ddgi_card_origin(vec3<u32>(c));
-                let mean_dist = ddgi_mean_dist(dist_tex, base, ddgi_oct_encode(dir_from_probe));
-                let variance = mean_dist * mean_dist;
-                var cheb = variance / max(variance + (dist - mean_dist) * (dist - mean_dist), 1e-6);
+                let depth = ddgi_sample_card_dist(dist_tex, base, ddgi_oct_encode(-to_probe / dist));
+                let mean_dist = depth.x;
+                let variance = max(depth.y, 0.0);
                 let dot_n = dot(n, to_probe / dist);
+                let test_dist = 0.95 * dist;
+                var cheb_raw = 1.0;
+                if (test_dist > mean_dist) {
+                    let v = test_dist - mean_dist;
+                    cheb_raw = variance / max(variance + v * v, 1e-8);
+                }
+                var cheb = max(cheb_raw * cheb_raw * cheb_raw, 0.05);
                 cheb = select(cheb * cheb, cheb, dot_n >= 0.0);
                 let tilt = max(dot_n + 0.2, 0.0);
-                var w = cheb * tilt * tilt / max(dist * dist, 1e-8);
+                let weight_base = tilt * tilt * w_tent / max(dist * dist, 1e-8);
+                let w = weight_base * cheb;
                 if (w <= 0.0) {
                     continue;
                 }
-                sum += ddgi_sample_card_irr(irr_tex, base, ddgi_oct_encode(dir_from_probe)) * w;
+                sum += ddgi_sample_card_irr(irr_tex, base, irr_uv) * w;
+                sum_vis += weight_base * select(cheb_raw * cheb_raw, cheb_raw, dot_n >= 0.0);
                 sum_w += w;
             }
         }
     }
     if (sum_w <= 1e-6) {
-        return vec3<f32>(0.0);
+        return DdgiPrevSample(vec3<f32>(0.0), 0.0);
     }
-    return sum / sum_w * (1.0 / DDGI_PI);
+    return DdgiPrevSample(
+        sum / sum_w * (1.0 / DDGI_PI),
+        clamp(sum_vis / sum_w, 0.0, 1.0),
+    );
 }
 
 /// Direct-light irradiance at `pos` (absolute world) with normal `n`: the
@@ -321,16 +365,27 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var sum_radiance = vec3<f32>(0.0);
     var sum_dist = 0.0;
+    var sum_dist2 = 0.0;
     var sum_cos = 0.0;
+    // TEMPORARY debug: the raw depth and the reconstructed-surface distance
+    // at the first march step of texel (45, 365) (probe (4,4,4), inner
+    // texel (4,4)), exposed through the distance card's spare channels for
+    // the atlas dump.
+    var debug_depth = 0.0;
+    var debug_surf = 0.0;
 
     for (var r = 0u; r < rays; r += 1u) {
         let r1 = ddgi_rand(seed, r * 2u);
         let r2 = ddgi_rand(seed, r * 2u + 1u);
-        // Uniform over the sphere (the cards cover it in full).
-        let z = 1.0 - 2.0 * r1;
-        let radius = sqrt(max(1.0 - z * z, 0.0));
-        let phi = 2.0 * DDGI_PI * r2;
-        let dir = vec3<f32>(radius * cos(phi), radius * sin(phi), z);
+        // Jitter within the texel's own footprint (± half a texel in oct
+        // uv, clamped into the face): each texel measures the radiance of
+        // its own solid angle — the 1-tap irradiance the runtime sampler
+        // reads at the shading normal's octant. Rays spread over the whole
+        // sphere would leave a texel's cone unsampled (a wall fills ~1% of
+        // the sphere) and the card would carry almost nothing but ambient.
+        let jitter_uv = clamp(texel_uv + (vec2<f32>(r1, r2) - 0.5) / DDGI_FACE_F,
+            vec2<f32>(0.0), vec2<f32>(1.0));
+        let dir = ddgi_oct_decode(jitter_uv);
 
         var radiance = u.ambient.rgb;
         var hit_dist = max_dist;
@@ -346,7 +401,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 continue;
             }
             let ndc = clip.xy / clip.w;
-            let ray_z = clip.z / clip.w;
             let uv = vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
             if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
                 continue;
@@ -357,19 +411,44 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (depth >= 1.0) {
                 continue;
             }
-            if (ray_z > depth) {
-                // The ray point is behind the scene surface: snap to it and
-                // shade the hit.
-                let hit_rel = reconstruct_rel(uv_to_clip(uv, depth));
-                let hit_abs = hit_rel + u.camera_pos.xyz;
+            // The ray passed the surface: the depth-reconstructed surface
+            // point lies against the ray direction from the march point.
+            // World-space test — unlike a `clip.z / clip.w`-vs-buffer
+            // comparison this makes no assumption about the depth range
+            // convention, and the hit snaps to the surface exactly.
+            let surf_rel = reconstruct_rel(uv_to_clip(uv, depth));
+            // `inv_proj` is the inverse of the world-space view-projection
+            // (`snapshot.inv_view_proj` = `(P·V(eye))⁻¹`), so this yields
+            // the hit's ABSOLUTE world position — the camera-relative ray
+            // point is compared against it in absolute terms.
+            if (s == 0u && r == 0u && texel.x == 45i && texel.y == 365i) {
+                debug_depth = depth;
+                debug_surf = distance(surf_rel, center);
+            }
+            if (dot(point_abs - surf_rel, dir) > 0.0) {
+                // The ray point is behind the scene surface: shade the hit.
+                let hit_abs = surf_rel;
                 let hit_texel = sample_texel;
                 let n_hit = surface_world_normal(hit_texel, uv, depth);
                 let direct = ddgi_direct_irradiance(hit_abs, n_hit);
-                let prev = ddgi_prev_irradiance(ddgi_irr_prev, ddgi_dist_prev, hit_abs, n_hit);
+                let prev_s = ddgi_prev_sample(ddgi_irr_prev, ddgi_dist_prev, hit_abs, n_hit);
+                // Where the probe tent around the hit is occluded or off
+                // the grid the estimate collapses toward black; hold it at
+                // the scene ambient (the same E/π a uniform ambient field
+                // of radiance `u.ambient` carries) so the probe field keeps
+                // the ambient the mesh shaders blend back at low validity.
+                let prev = mix(u.ambient.rgb, prev_s.irr, prev_s.validity);
+                // Diffuse albedo of the hit surface: the G-buffer's linear
+                // base colour with its metallic factored out (a =
+                // metallic). A zero store — background, or a surface drawn
+                // by a shader without a G-buffer output — keeps the
+                // constant stand-in.
+                let albedo_store = textureLoad(gbuffer_albedo, hit_texel, 0);
+                let hit_albedo = mix(vec3<f32>(DDGI_HIT_ALBEDO), albedo_store.rgb * (1.0 - albedo_store.a),
+                    select(vec3<f32>(0.0), vec3<f32>(1.0), dot(albedo_store.rgb, albedo_store.rgb) > 0.0));
                 // Outgoing diffuse radiance of the hit: albedo/π ×
-                // irradiance, with `ddgi_prev_irradiance` already divided
-                // by π.
-                radiance = (direct + prev * DDGI_PI) * (DDGI_HIT_ALBEDO / DDGI_PI);
+                // irradiance, with `prev` already divided by π.
+                radiance = (direct + prev * DDGI_PI) * (hit_albedo / DDGI_PI);
                 hit_dist = distance(hit_abs, center);
                 break;
             }
@@ -378,6 +457,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cos_rt = max(dot(dir, texel_dir), 0.0);
         sum_radiance += radiance * cos_rt;
         sum_dist += hit_dist * cos_rt;
+        sum_dist2 += hit_dist * hit_dist * cos_rt;
         sum_cos += cos_rt;
     }
 
@@ -386,6 +466,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let norm = max(sum_cos, 1e-6);
     let irradiance = sum_radiance * (DDGI_PI / norm) * u.settings.y;
     let mean_dist = sum_dist / norm;
+    // Variance of the hit distances, what the Chebyshev visibility test
+    // reads: near 0 for a texel whose rays all hit at one depth (a hard
+    // occluder test), large where hits and misses mix.
+    let variance = max(sum_dist2 / norm - mean_dist * mean_dist, 0.0);
     textureStore(traced_irr_out, texel, vec4<f32>(irradiance, 1.0));
-    textureStore(traced_dist_out, texel, vec4<f32>(mean_dist, 0.0, 0.0, 1.0));
+    textureStore(traced_dist_out, texel, vec4<f32>(mean_dist, variance, debug_depth, debug_surf));
 }

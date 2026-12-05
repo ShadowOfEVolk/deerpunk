@@ -8,7 +8,8 @@
 //! other unit scales retune the three cvars, nothing is hardwired to meters.
 //!
 //! Every probe stores two 8x8-octahedral cards plus a 1-texel border
-//! (10x10 texels per card) of irradiance and mean ray-hit distance. One
+//! (10x10 texels per card) of irradiance and mean ray-hit distance plus
+//! its variance (the Chebyshev visibility test reads mean and variance). One
 //! v1 simplification: the same thread marches all K rays (`r_ddgi_rays`,
 //! 1..8) of its texel and writes both cards — no atomic accumulation.
 //!
@@ -31,9 +32,11 @@
 //!
 //! The mesh path samples the persistent atlas through the lights bind
 //! group (group 2, bindings 9-12, `internal://shaders/inc/ddgi.wgsl`):
-//! gamedir shaders call `ddgi_indirect(world_pos, n)` in place of the
-//! sky-dome ambient. `r_ssil` stays off while DDGI is on (both estimate the
-//! same indirect light); the SSIL passes gate on it in `features/ssil.rs`.
+//! gamedir shaders call `ddgi_sample(world_pos, n)` in place of the
+//! sky-dome ambient (its `validity` blends the old ambient back in where
+//! the probe tent is occluded). `r_ssil` stays off while DDGI is on (both
+//! estimate the same indirect light); the SSIL passes gate on it in
+//! `features/ssil.rs`.
 //!
 //! The two blend-state atlases are multi-frame STATE, not ring slots: their
 //! contents persist between frames and are overwritten (not ringed) each
@@ -113,8 +116,23 @@ pub(crate) struct DdgiUniform {
     pub ambient: [f32; 4],
     /// The mesh-clip matrix: `clip = proj * (world_pos - camera_pos)`.
     pub proj: [[f32; 4]; 4],
+    /// Its inverse: clip → camera-relative world space (the ray march's
+    /// depth reconstruction).
+    pub inv_proj: [[f32; 4]; 4],
 }
-const _: () = assert!(size_of::<DdgiUniform>() == 192);
+const _: () = assert!(size_of::<DdgiUniform>() == 256);
+
+/// f16 (IEEE 754 half) → f32, for the atlas debug readback.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = f32::from(h >> 15) * -2.0 + 1.0;
+    let exp = (h >> 10) & 0x1f;
+    let frac = f32::from(h & 0x3ff);
+    match exp {
+        0 => sign * frac * 2.0f32.powi(-24),
+        31 => sign * f32::INFINITY,
+        e => sign * (1.0 + frac / 1024.0) * 2.0f32.powi(i32::from(e) - 15),
+    }
+}
 
 impl DdgiUniform {
     #[allow(clippy::too_many_arguments)] // one line per uniform field
@@ -132,6 +150,7 @@ impl DdgiUniform {
         scene_width: u32,
         scene_height: u32,
         ambient: [f32; 4],
+        inv_view_proj: [[f32; 4]; 4],
         rays: u32,
     ) -> Self {
         let w = scene_width.max(1) as f32;
@@ -146,6 +165,7 @@ impl DdgiUniform {
             screen: [w, h, 1.0 / w, 1.0 / h],
             ambient,
             proj: view_proj,
+            inv_proj: inv_view_proj,
         }
     }
 }
@@ -201,7 +221,8 @@ impl DdgiAtlas {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             })
         };
@@ -349,6 +370,7 @@ impl DdgiPipelines {
                 entry(5, tex_filterable),
                 entry(6, storage_write_rgba16),
                 entry(7, storage_write_rgba16),
+                entry(8, tex_filterable),
             ],
         );
         // Blend: trace output + history in, scratch out, uniform.
@@ -440,6 +462,13 @@ pub(crate) struct Ddgi {
     /// Per frame-ring slot: the shared grid uniform (written in `prepare`,
     /// read by the trace, the blend, the border and the mesh sampling).
     uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    /// Debug readback: staging buffers for one card row of both history
+    /// atlases plus the copy-enqueued flag (see `ddgi_border_pass`).
+    debug_irr_buf: wgpu::Buffer,
+    debug_dist_buf: wgpu::Buffer,
+    debug_pending: bool,
+    /// TEMPORARY: enables the once-per-second atlas readback logging.
+    debug_readback: bool,
     pipelines: DdgiPipelines,
 }
 
@@ -477,6 +506,16 @@ impl Ddgi {
                 mapped_at_creation: false,
             })
         });
+        let debug_staging = |label: &'static str| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                // One card row: 10 rgba16f texels = 80 bytes, padded to the
+                // 256-byte copy alignment.
+                size: 1024,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        };
         Self {
             enabled: false,
             spacing: DEFAULT_SPACING,
@@ -492,6 +531,10 @@ impl Ddgi {
             dummy_dist_view,
             linear_sampler,
             uniform_bufs,
+            debug_irr_buf: debug_staging("ddgi debug staging irr"),
+            debug_dist_buf: debug_staging("ddgi debug staging dist"),
+            debug_pending: false,
+            debug_readback: false,
             pipelines: DdgiPipelines::new(device),
         }
     }
@@ -617,6 +660,59 @@ impl Ddgi {
     /// each). Everything lands before the frame's command buffer, so the
     /// mesh pass reads the same values the trace encodes with.
     fn write_uniform(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
+        // Debug readback (enqueued by the border pass last frame): log one
+        // card row of both history atlases.
+        if r.ddgi.debug_pending {
+            r.ddgi.debug_pending = false;
+            let _ = r.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            for (name, buf) in [
+                ("irr", &r.ddgi.debug_irr_buf),
+                ("dist", &r.ddgi.debug_dist_buf),
+            ] {
+                let slice = buf.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+                let _ = r.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                if rx.try_recv() != Ok(Ok(())) {
+                    continue;
+                }
+                let data = match slice.get_mapped_range() {
+                    Ok(data) => data,
+                    Err(_) => {
+                        buf.unmap();
+                        continue;
+                    }
+                };
+                // The copy wrote two rows: row 0 at bytes 0..80, row 1 at
+                // 256..336 (the 256-byte copy stride).
+                let mut texels: Vec<String> = Vec::new();
+                for row in 0..2usize {
+                    texels.push("|".into());
+                    for t in 0..CARD_TEXELS as usize {
+                        let base = row * 256 + t * 8;
+                        let c = &data[base..base + 8];
+                        let halves = [
+                            u16::from_le_bytes([c[0], c[1]]),
+                            u16::from_le_bytes([c[2], c[3]]),
+                            u16::from_le_bytes([c[4], c[5]]),
+                            u16::from_le_bytes([c[6], c[7]]),
+                        ];
+                        texels.push(format!(
+                            "{:.3}/{:.3}/{:.3}/{:.3}",
+                            f16_to_f32(halves[0]),
+                            f16_to_f32(halves[1]),
+                            f16_to_f32(halves[2]),
+                            f16_to_f32(halves[3])
+                        ));
+                    }
+                }
+                log::info!("[ddgi] atlas {name} rows: {}", texels.join(" "));
+                drop(data);
+                buf.unmap();
+            }
+        }
         if ctx.res.ddgi_uniform_ready {
             return;
         }
@@ -638,6 +734,7 @@ impl Ddgi {
             scene_w,
             scene_h,
             r.scene_ambient(),
+            ctx.snapshot.inv_view_proj,
             r.ddgi.rays,
         );
         r.gpu
@@ -668,11 +765,33 @@ impl Renderer {
             .expect("the DDGI trace is gated on the frame's G-buffer slot")
             .normal
             .clone();
+        let gbuffer_albedo = ctx
+            .res
+            .gbuffer
+            .as_ref()
+            .expect("the DDGI trace is gated on the frame's G-buffer slot")
+            .albedo
+            .clone();
         let Renderer { gpu, ddgi, clustered, .. } = self;
         let atlas = ddgi
             .atlas
             .as_ref()
             .expect("the DDGI atlas exists while the grid is enabled");
+        // Once a second: whether the trace actually dispatches, and with
+        // what — the headless capture loops have no other visibility into
+        // the pass's live state.
+        if ddgi.frame_index % 60 == 0 {
+            log::info!(
+                "[ddgi] trace dispatch {}x{} texels, dims {:?}, spacing {:.2}, intensity {:.2}, lights {}, frame {}",
+                atlas.width,
+                atlas.height,
+                ddgi.dims,
+                ddgi.spacing,
+                ddgi.intensity,
+                clustered.light_count(),
+                ddgi.frame_index,
+            );
+        }
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ddgi trace bg"),
             layout: &ddgi.pipelines.layout_trace,
@@ -712,6 +831,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&atlas.traced_dist_write),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&gbuffer_albedo),
                 },
             ],
         });
@@ -845,6 +968,58 @@ impl Renderer {
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(groups(atlas.width), groups(atlas.height), 1);
         drop(pass);
+
+        // Debug readback: once a second, copy one card row of the
+        // grid-centre probe from both history atlases to staging (read back
+        // and logged in `write_uniform` next frame) — the headless capture
+        // loops have no other window into the field.
+        // TEMPORARY debug instrumentation: remove with the atlas dump once
+        // the field's ground truth is established.
+        if ddgi.frame_index % 60 == 0 && !ddgi.debug_pending && ddgi.debug_readback {
+            let c = [ddgi.dims[0] / 2, ddgi.dims[1] / 2, ddgi.dims[2] / 2];
+            let origin = wgpu::Origin3d {
+                x: c[0] * CARD_TEXELS,
+                y: (c[1] + c[2] * ddgi.dims[1]) * CARD_TEXELS + 4,
+                z: 0,
+            };
+            let layout = wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: None,
+            };
+            let extent = wgpu::Extent3d {
+                width: CARD_TEXELS,
+                height: 2,
+                depth_or_array_layers: 1,
+            };
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atlas._state_irr[HISTORY_SLOT],
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &ddgi.debug_irr_buf,
+                    layout,
+                },
+                extent,
+            );
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &atlas._state_dist[HISTORY_SLOT],
+                    mip_level: 0,
+                    origin,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &ddgi.debug_dist_buf,
+                    layout,
+                },
+                extent,
+            );
+            ddgi.debug_pending = true;
+        }
     }
 
     /// `r_ddgi` — dynamic diffuse global illumination (DDGI probe grid).
