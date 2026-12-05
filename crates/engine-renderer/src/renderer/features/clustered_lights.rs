@@ -77,6 +77,7 @@ pub const MAX_CLUSTER_TILES: u32 = 32768;
 pub const FALLBACK_NEAR: f32 = 0.1;
 pub const FALLBACK_FAR: f32 = 1024.0;
 
+use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
@@ -383,11 +384,15 @@ fn light_clusters(
             // Nothing of this slab is on screen.
             continue;
         }
-        // NDC [-1, 1] → scene pixels → tiles, inclusive bounds.
+        // NDC [-1, 1] → scene pixels → tiles, inclusive bounds. The pixel
+        // space is the fragment stage's `@builtin(position)` (`cluster_of`
+        // samples it directly), where ndc +y is the *top* row — the same
+        // viewport y flip `aabb_screen_rect` applies — so the y pair swaps
+        // under the mapping.
         let px_lo = (ndc_lo[0].max(-1.0) * 0.5 + 0.5) * viewport[0];
         let px_hi = (ndc_hi[0].max(-1.0) * 0.5 + 0.5) * viewport[0];
-        let py_lo = (ndc_lo[1].max(-1.0) * 0.5 + 0.5) * viewport[1];
-        let py_hi = (ndc_hi[1].max(-1.0) * 0.5 + 0.5) * viewport[1];
+        let py_lo = (0.5 - ndc_hi[1].min(1.0) * 0.5) * viewport[1];
+        let py_hi = (0.5 - ndc_lo[1].max(-1.0) * 0.5) * viewport[1];
         let tile = |lo: f32, hi: f32, tiles: u32| -> (u32, u32) {
             (
                 ((lo.max(0.0) as u32) / CLUSTER_TILE_PX).min(tiles - 1),
@@ -1130,6 +1135,12 @@ mod tests {
             light([0.0, 2.5, 0.0], 3.0),
             light([4.0, 8.0, -3.0], 5.0),
             light([0.5, 1.2, 0.0], 4.0),
+            // Lower and upper frustum edge: these only light their own
+            // clusters when the NDC → `@builtin(position)` mapping uses the
+            // same viewport y flip the WGSL sampler sees (regression for the
+            // build assigning edge lights to the mirrored tile rows).
+            light([4.0, 8.0, -3.4], 3.0),
+            light([-3.0, 6.0, 3.0], 2.0),
         ];
         for (light_idx, l) in cases.iter().enumerate() {
             let mut out = ClusterAssignment::default();
@@ -1177,10 +1188,12 @@ mod tests {
                             continue;
                         }
                         // The pixel → tile → cluster mapping of the WGSL
-                        // `cluster_of` (mirrored by
-                        // `cluster_formula_matches_wgsl`).
+                        // `cluster_of`: `@builtin(position)` coordinates,
+                        // where ndc +y is the top row (the same viewport
+                        // y flip `aabb_screen_rect` applies). Mirrored by
+                        // `cluster_formula_matches_wgsl`.
                         let px = (ndc[0] * 0.5 + 0.5) * 640.0;
-                        let py = (ndc[1] * 0.5 + 0.5) * 640.0;
+                        let py = (0.5 - ndc[1] * 0.5) * 640.0;
                         let tile_x = ((px.max(0.0) as u32) / CLUSTER_TILE_PX).min(grid.tiles_x - 1);
                         let tile_y = ((py.max(0.0) as u32) / CLUSTER_TILE_PX).min(grid.tiles_y - 1);
                         let cluster =
@@ -1272,5 +1285,267 @@ mod tests {
             near_far_from_mesh_clip(&identity),
             (FALLBACK_NEAR, FALLBACK_FAR)
         );
+    }
+}
+
+/// The clustered-lights provider: per-ring-slot light/index/range/grid
+/// buffers (group 2 bindings 5–8), the CPU assignment scratch and the
+/// overflow-warning throttle. Its `prepare` runs at the provider's registry
+/// position (after the geometry prepass, before the mesh pass binds the
+/// lights group) and fills the buffers for the current camera; the mesh
+/// passes consume them through the lights bind group
+/// ([`crate::renderer::Renderer::ensure_lights_bind_groups`] keys on
+/// [`Self::buffers_version`]).
+pub(crate) struct ClusteredLights {
+    /// The frame's light storage, the global index list, the per-cluster
+    /// ranges and the small grid uniform, per ring slot. Ranges/grid are
+    /// recreated with the scene size (`ensure_buffers`,
+    /// [`Self::buffers_version`] tells the bind-group rebuild).
+    lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    /// Scene size the current ranges/grid buffers are sized for
+    /// (`None` = the 1-tile placeholders from `new`).
+    buffers_size: Option<(u32, u32)>,
+    /// Bumped whenever the ranges/grid buffers move; the lights bind groups
+    /// cache it next to the shadow/AO versions.
+    buffers_version: u64,
+    /// CPU assignment scratch — cleared and refilled every frame, no
+    /// steady-state allocation.
+    assign: ClusterAssignment,
+    /// Light storage upload scratch (the capped light prefix, `write_buffer`
+    /// takes a byte slice of it).
+    light_scratch: Vec<crate::renderer::GpuPointLight>,
+    /// Last `truncated` warning time: one per second, not one per frame.
+    last_warn: Option<std::time::Instant>,
+}
+
+impl ClusteredLights {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        // Light storage and index list are fixed-capacity; the ranges/grid
+        // start as 1-tile placeholders and are recreated for the real scene
+        // size on the first light upload.
+        let lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster lights {slot}")),
+                size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuPointLight>())
+                    as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster indices {slot}")),
+                size: (MAX_CLUSTER_INDICES * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster ranges {slot}")),
+                size: (CLUSTER_SLICES as u64)
+                    .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster grid {slot}")),
+                size: std::mem::size_of::<crate::renderer::ClusterGridUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        Self {
+            lights_bufs,
+            indices_bufs,
+            ranges_bufs,
+            grid_bufs,
+            buffers_size: None,
+            buffers_version: 0,
+            assign: ClusterAssignment::default(),
+            light_scratch: Vec::new(),
+            last_warn: None,
+        }
+    }
+
+    /// Buffers the lights bind groups bind (mesh-side group-2 build).
+    pub(crate) fn lights_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+        &self.lights_bufs
+    }
+
+    pub(crate) fn indices_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+        &self.indices_bufs
+    }
+
+    pub(crate) fn ranges_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+        &self.ranges_bufs
+    }
+
+    pub(crate) fn grid_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+        &self.grid_bufs
+    }
+
+    /// Version the lights bind groups cache: bumped when the ranges/grid
+    /// buffers were recreated (scene-size change).
+    pub(crate) fn buffers_version(&self) -> u64 {
+        self.buffers_version
+    }
+
+    /// Size the range buffers for `size` scene pixels (`tiles_x * tiles_y *
+    /// slices` `(offset, count)` pairs per ring slot). No-op while they
+    /// match; a reallocation bumps [`Self::buffers_version`], which rebuilds
+    /// the lights bind groups before the next mesh pass binds them. The
+    /// fixed-capacity light/index/grid buffers never move.
+    fn ensure_buffers(&mut self, device: &wgpu::Device, size: (u32, u32)) {
+        if self.buffers_size == Some(size) {
+            return;
+        }
+        let (tiles_x, tiles_y) = ClusterGrid::tile_counts([size.0, size.1]);
+        let ranges_size = ((tiles_x * tiles_y * CLUSTER_SLICES) as u64)
+            .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64);
+        for slot in 0..FRAME_RING_SLOTS {
+            // Plain reassignment, no `destroy()`: bind groups built earlier
+            // in the frame (the sun-shadow pass binds group 2 before the
+            // first light upload) still reference the old buffers, and a
+            // destroyed buffer fails their submit. Dropping defers the free
+            // until the last bind group is gone.
+            self.ranges_bufs[slot] =
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&format!("cluster ranges {slot}")),
+                    size: ranges_size.max(std::mem::size_of::<[u32; 2]>() as u64),
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+        }
+        self.buffers_size = Some(size);
+        self.buffers_version += 1;
+    }
+
+    /// One `truncated` warning per second, with the numbers that hit the
+    /// caps and the uncapped pair the cap is sized against.
+    fn warn_overflow(&mut self, indices: usize, lights: &[PointLightDraw]) {
+        let now = std::time::Instant::now();
+        if self
+            .last_warn
+            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_warn = Some(now);
+        log::warn!(
+            "clustered lights truncated: {} lights, {} indices against caps {}/{} — the frame shades a prefix of its lights",
+            lights.len(),
+            indices,
+            MAX_CLUSTER_LIGHTS,
+            MAX_CLUSTER_INDICES,
+        );
+        for line in overflow_report(&self.assign, lights) {
+            log::warn!("{}", line);
+        }
+    }
+}
+
+impl RenderFeature for ClusteredLights {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::CLUSTERED_LIGHTS;
+
+    fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
+        // Only cameras that run the mesh passes consume the cluster data.
+        if ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0 {
+            return;
+        }
+        let (scene_w, scene_h) = r.scene_size();
+        let ring = r.frame_ring();
+        let (near, far) = near_far_from_mesh_clip(&ctx.snapshot.view_proj);
+        let started = std::time::Instant::now();
+        let cluster = &mut r.clustered;
+        {
+            let device = &r.gpu.device;
+            cluster.ensure_buffers(device, (scene_w, scene_h));
+        }
+        assign(
+            &ctx.snapshot.point_lights,
+            &ctx.snapshot.view_proj,
+            ctx.snapshot.camera_pos,
+            [scene_w, scene_h],
+            near,
+            far,
+            &mut cluster.assign,
+        );
+        ctx.prof.cluster_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let uploaded_lights = cluster.assign.uploaded_lights;
+        let indices_len = cluster.assign.indices.len();
+        let truncated = cluster.assign.truncated;
+        let grid = cluster.assign.grid;
+        let enabled = cluster.assign.enabled;
+        ctx.prof.cluster_lights = uploaded_lights;
+        ctx.prof.cluster_indices = indices_len as u32;
+        if truncated {
+            cluster.warn_overflow(indices_len, &ctx.snapshot.point_lights);
+        }
+
+        // The grid uniform always goes up (it carries `enabled`); with no
+        // lights the stale storage stays unread.
+        let uniform = crate::renderer::ClusterGridUniform {
+            tiles_x: grid.tiles_x,
+            tiles_y: grid.tiles_y,
+            slices: CLUSTER_SLICES,
+            light_count: uploaded_lights,
+            near: grid.near,
+            slice_scale: grid.slice_scale(),
+            enabled: enabled as u32,
+            _pad: 0,
+        };
+        r.gpu.queue.write_buffer(
+            &cluster.grid_bufs[ring],
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
+        if !enabled {
+            return;
+        }
+        cluster.light_scratch.clear();
+        for light in &ctx.snapshot.point_lights[..uploaded_lights as usize] {
+            cluster.light_scratch.push(crate::renderer::GpuPointLight {
+                position: light.position,
+                range: light.range.max(1.0),
+                color: light.color,
+                intensity: light.intensity,
+            });
+        }
+        r.gpu.queue.write_buffer(
+            &cluster.lights_bufs[ring],
+            0,
+            bytemuck::cast_slice(&cluster.light_scratch),
+        );
+        r.gpu.queue.write_buffer(
+            &cluster.indices_bufs[ring],
+            0,
+            bytemuck::cast_slice(&cluster.assign.indices),
+        );
+        r.gpu.queue.write_buffer(
+            &cluster.ranges_bufs[ring],
+            0,
+            bytemuck::cast_slice(&cluster.assign.ranges),
+        );
+    }
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // No passes: the executor never asks.
+        false
+    }
+
+    fn encode(
+        _pass: ForwardPass,
+        _r: &mut Renderer,
+        _ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        // No passes: nothing to encode (the token proves the executor called).
     }
 }
