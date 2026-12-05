@@ -223,7 +223,6 @@ pub struct ShaderSources {
     pub luminance: String,
     pub bloom_threshold: String,
     pub bloom_blur: String,
-    pub grain: String,
     pub ui: String,
 }
 

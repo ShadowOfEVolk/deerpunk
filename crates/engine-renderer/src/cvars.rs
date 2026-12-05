@@ -339,24 +339,6 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
-    "r_grain",
-    "1",
-    "Enable film grain postfx (0/1).",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_grain_strength",
-    "0.025",
-    "Film grain strength.",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
-    "r_grain_downscale",
-    "3",
-    "Film grain noise tile scale.",
-    RENDERINFO
-);
-deerpunk_engine_common::cvar_def!(
     "r_cloud_speed",
     "0.04",
     "Procedural cloud wind speed (shader time scale).",

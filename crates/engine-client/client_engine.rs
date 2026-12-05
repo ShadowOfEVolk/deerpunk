@@ -2243,7 +2243,6 @@ impl ClientEngine {
             "luminance",
             "bloom_threshold",
             "bloom_blur",
-            "grain",
             "ui",
         ] {
             let path = shader_dir.join(format!("{name}.wgsl"));
@@ -2386,7 +2385,6 @@ fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> Shader
         luminance: load_wgsl_required(rm, shader_dir, "luminance", no_defines),
         bloom_threshold: load_wgsl_required(rm, shader_dir, "bloom_threshold", no_defines),
         bloom_blur: load_wgsl_required(rm, shader_dir, "bloom_blur", no_defines),
-        grain: load_wgsl_required(rm, shader_dir, "grain", no_defines),
         ui,
     }
 }
