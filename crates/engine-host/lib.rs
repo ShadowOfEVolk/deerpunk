@@ -22,6 +22,8 @@ pub mod fs;
 pub mod gameinfo;
 mod hooks;
 pub mod inspector;
+#[cfg(any(feature = "client", feature = "full"))]
+mod mem_report;
 mod mesh_components;
 mod mesh_upload;
 pub mod move_state;
@@ -436,6 +438,8 @@ impl Host {
         profile::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]
         demo_console::register_commands(&mut self.cmd);
+        #[cfg(any(feature = "client", feature = "full"))]
+        mem_report::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]
         screenshot::register_commands(&mut self.cmd);
         #[cfg(any(feature = "client", feature = "full"))]

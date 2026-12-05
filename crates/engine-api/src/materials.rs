@@ -28,6 +28,8 @@ pub struct MaterialsApi {
     reload_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
     /// Update a texture property on an existing material → 0 ok, -1 error.
     set_texture_fn: extern "C" fn(*mut u8, u32, *const u8, usize, u32) -> i32,
+    /// Drop one owner of a handle; the last owner frees the material.
+    release_fn: extern "C" fn(*mut u8, u32) -> i32,
 }
 
 unsafe impl Send for MaterialsApi {}
@@ -47,6 +49,7 @@ impl MaterialsApi {
             set_texture_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:materials:set_texture"))
             },
+            release_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:release")) },
         }
     }
 
@@ -106,5 +109,14 @@ impl MaterialsApi {
     pub fn set_texture(&self, handle: u32, prop_name: &str, slot: u32) -> i32 {
         let bytes = prop_name.as_bytes();
         (self.set_texture_fn)(self.ctx, handle, bytes.as_ptr(), bytes.len(), slot)
+    }
+
+    /// Drop one owner of a material handle (scene unload). The engine
+    /// refcounts handles: creating a material makes its creator the first
+    /// owner, and the last owner's release frees the material, its GPU row
+    /// and its texture slots. A handle still owned elsewhere stays alive.
+    /// Returns 0 when an owner was dropped, -1 for an unknown handle.
+    pub fn release(&self, handle: u32) -> i32 {
+        (self.release_fn)(self.ctx, handle)
     }
 }

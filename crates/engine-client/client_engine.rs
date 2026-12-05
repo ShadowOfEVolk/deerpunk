@@ -7,7 +7,7 @@ use deerpunk_engine_common::input::{
     Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
     KEY_RIGHT, KEY_RSHIFT,
 };
-use deerpunk_engine_common::material::ShaderPreprocessor;
+use deerpunk_engine_common::material::{MaterialHandle, ShaderPreprocessor};
 use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::resource::mesh::Mesh;
@@ -15,7 +15,7 @@ use deerpunk_engine_common::resource::{ResourceManager, ShaderSource, path_to_fi
 use deerpunk_engine_common::world::{QueryId, World};
 use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
-use deerpunk_engine_renderer::material_store::MaterialStore;
+use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
@@ -499,9 +499,32 @@ impl ClientEngine {
 
     /// Client-side prediction/render state (materials, mesh GPU refs). ECS cleared separately.
     pub fn reset_render_resources(&mut self) {
-        self.material_store.reset();
+        let reclaim = self.material_store.reset_reclaim();
         self.renderer.scene.clear();
         self.mesh_lifecycle_reset();
+        // GPU resources the emptied store no longer owns.
+        for row in reclaim.rows {
+            self.renderer.material_allocator.free_row(row);
+        }
+        for (role, slot) in reclaim.textures {
+            self.renderer.release_texture_slot(role, slot);
+        }
+    }
+
+    /// Drop one owner of a material handle (scene unload). When this was the
+    /// last owner, the store entry, its GPU SSBO row and its texture slots
+    /// are freed for reuse. Unknown / white handles are a no-op.
+    pub fn release_material(&mut self, handle: MaterialHandle) -> MaterialReleaseOutcome {
+        let outcome = self.material_store.release(handle);
+        if let MaterialReleaseOutcome::Freed(release) = &outcome {
+            if release.gpu_index != 0 {
+                self.renderer.material_allocator.free_row(release.gpu_index);
+            }
+            for (role, slot) in &release.textures {
+                self.renderer.release_texture_slot(*role, *slot);
+            }
+        }
+        outcome
     }
 
     /// Full client scene teardown: all ECS entities, stream state, mesh/material GPU caches.

@@ -31,6 +31,9 @@ pub struct MaterialAllocator {
     gpu_buf: wgpu::Buffer,
     dirty: bool,
     pub generation: u64,
+    /// Released row ids ([`Self::free_row`]) reused by the next upload.
+    /// Row 0 (the white default) is never in this list.
+    free: Vec<u32>,
 }
 
 impl MaterialAllocator {
@@ -48,6 +51,7 @@ impl MaterialAllocator {
             gpu_buf,
             dirty: false,
             generation: 0,
+            free: Vec::new(),
         };
 
         // Index 0 = white/default material (material_id 0 always valid).
@@ -69,8 +73,51 @@ impl MaterialAllocator {
     }
 
     /// Upload a raw GPU entry (used by MaterialStore).
-    /// No dedup — caller is responsible for dedup.
+    /// No dedup — caller is responsible for dedup. A released row
+    /// ([`Self::free_row`]) is reused in place.
     pub fn ensure_uploaded_raw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entry: &MaterialGpuEntry,
+    ) -> u32 {
+        if let Some(id) = self.free.pop() {
+            self.entries[id as usize] = *entry;
+            self.dirty = true;
+            return id;
+        }
+        self.upload_append(device, queue, entry)
+    }
+
+    /// Release a row for reuse. Row 0 (white) and unknown ids are refused;
+    /// a double release is a caller bug (`debug_assert`).
+    pub fn free_row(&mut self, id: u32) {
+        if id == MATERIAL_WHITE_ID || id as usize >= self.entries.len() {
+            return;
+        }
+        debug_assert!(
+            !self.free.contains(&id),
+            "material allocator: double free of row {id}"
+        );
+        if self.free.contains(&id) {
+            return;
+        }
+        self.free.push(id);
+    }
+
+    /// Released rows waiting for reuse.
+    pub fn free_row_count(&self) -> usize {
+        self.free.len()
+    }
+
+    /// Live rows (allocated minus released).
+    pub fn live_len(&self) -> usize {
+        self.entries.len() - self.free.len()
+    }
+
+    /// Append-only path of [`Self::ensure_uploaded_raw`] (grows the buffer,
+    /// pushes a new row).
+    fn upload_append(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

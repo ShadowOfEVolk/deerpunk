@@ -6,7 +6,11 @@
 //! tells the shader which layer to sample — the mesh pass binds one texture
 //! set for the whole pass instead of one bind group per material.
 //!
-//! Layers are never released: a slot stays valid for the renderer's lifetime.
+//! Layer lifetimes: a slot stays valid for the renderer's lifetime unless its
+//! owner releases it ([`TextureArrayPool::release_layer`]); a released layer
+//! is reused by the next upload of the same size class. Materials own their
+//! slots only while their refcount is alive ([`crate::material_store::MaterialStore`]),
+//! so a freed layer is never referenced by a live material.
 
 use std::collections::HashMap;
 
@@ -172,8 +176,13 @@ struct TextureClass {
     mip_level_count: u32,
     /// Array layers of `texture`; grows by doubling.
     capacity: u32,
-    /// Layers `[0, used)` hold an uploaded texture. Never shrinks.
+    /// High-water mark of allocated layers. `[0, used)` minus `free` hold an
+    /// uploaded texture.
     used: u32,
+    /// Released layers available to the next upload of this class
+    /// ([`TextureArrayPool::release_layer`]). A layer here is physically
+    /// allocated but holds no live texture; an upload overwrites it.
+    free: Vec<u32>,
     texture: wgpu::Texture,
     /// Whole array; bound into the texture set.
     array_view: wgpu::TextureView,
@@ -355,11 +364,7 @@ impl TextureArrayPool {
                 self.classes.len() - 1
             }
         };
-        if self.classes[class].used == self.classes[class].capacity {
-            self.grow_class(device, queue, class)?;
-        }
-        let layer = self.classes[class].used;
-        self.classes[class].used += 1;
+        let layer = self.acquire_layer(device, queue, class)?;
         let class_state = &self.classes[class];
         // Only the block-aligned prefix of the chain is writable (see
         // `compressed_mip_levels`); the file keeps the full chain.
@@ -419,9 +424,22 @@ impl TextureArrayPool {
         self.classes.len()
     }
 
-    /// Uploaded layers across all classes, defaults included.
+    /// Allocated layers across all classes (live + released), defaults included.
     pub fn layer_count(&self) -> usize {
         self.classes.iter().map(|c| c.used as usize).sum()
+    }
+
+    /// Live layers (allocated minus released) across all classes.
+    pub fn live_layer_count(&self) -> usize {
+        self.classes
+            .iter()
+            .map(|c| (c.used - c.free.len() as u32) as usize)
+            .sum()
+    }
+
+    /// Released layers waiting for reuse.
+    pub fn released_layer_count(&self) -> usize {
+        self.classes.iter().map(|c| c.free.len()).sum()
     }
 
     /// Bytes reserved by the array textures (every layer and mip level,
@@ -526,6 +544,7 @@ impl TextureArrayPool {
             mip_level_count,
             capacity: layers,
             used: 0,
+            free: Vec::new(),
             texture,
             array_view,
             layer_views: HashMap::new(),
@@ -566,8 +585,59 @@ impl TextureArrayPool {
         (texture, array_view)
     }
 
-    /// Upload into the next free layer of `class`, growing the array when
-    /// full. The RGBA8 mip chain is generated on the CPU.
+    /// Layer to write next: a released layer when one is free, else the next
+    /// high-water slot (growing the array when full).
+    fn acquire_layer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        class: usize,
+    ) -> Result<u32, TextureArrayError> {
+        if let Some(layer) = self.classes[class].free.pop() {
+            return Ok(layer);
+        }
+        if self.classes[class].used == self.classes[class].capacity {
+            self.grow_class(device, queue, class)?;
+        }
+        let layer = self.classes[class].used;
+        self.classes[class].used += 1;
+        Ok(layer)
+    }
+
+    /// Release one slot's layer for reuse. `MeshTexture::WHITE` (the pool
+    /// default) and unknown/stale slots are refused; a double release is a
+    /// caller bug (`debug_assert`).
+    pub fn release_layer(&mut self, slot: MeshTexture) -> bool {
+        let raw = slot.0 & !FILTER_LINEAR_BIT;
+        if raw == MeshTexture::WHITE.0 {
+            return false;
+        }
+        let Some(class) = self.classes.get_mut(slot_class(raw) as usize) else {
+            return false;
+        };
+        let layer = slot_layer(raw);
+        if layer >= class.used {
+            return false;
+        }
+        debug_assert!(
+            !class.free.contains(&layer),
+            "{}: double release of layer {layer} in class {}",
+            self.label,
+            slot_class(raw)
+        );
+        if class.free.contains(&layer) {
+            return false;
+        }
+        // A cached single-layer view would outlive its texture content;
+        // consumers re-create it on next use.
+        class.layer_views.remove(&raw);
+        class.free.push(layer);
+        true
+    }
+
+    /// Upload into the next free layer of `class` (a released layer when one
+    /// exists), growing the array when full. The RGBA8 mip chain is generated
+    /// on the CPU.
     fn write_rgba_layer(
         &mut self,
         device: &wgpu::Device,
@@ -577,13 +647,8 @@ impl TextureArrayPool {
         height: u32,
         pixels: &[u8],
     ) -> Result<MeshTexture, TextureArrayError> {
-        if self.classes[class].used == self.classes[class].capacity {
-            self.grow_class(device, queue, class)?;
-        }
-        let class_index = class;
-        let class = &mut self.classes[class];
-        let layer = class.used;
-        class.used += 1;
+        let layer = self.acquire_layer(device, queue, class)?;
+        let class_state = &self.classes[class];
         for (mip_level, (w, h, data)) in
             crate::renderer::build_rgba_mipmap_chain(pixels, width, height)
                 .into_iter()
@@ -591,7 +656,7 @@ impl TextureArrayPool {
         {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &class.texture,
+                    texture: &class_state.texture,
                     mip_level: mip_level as u32,
                     origin: wgpu::Origin3d {
                         x: 0,
@@ -613,7 +678,7 @@ impl TextureArrayPool {
                 },
             );
         }
-        Ok(pack_slot(class_index as u32, layer))
+        Ok(pack_slot(class as u32, layer))
     }
 
     /// Grow the class array to twice the layers and copy every live layer

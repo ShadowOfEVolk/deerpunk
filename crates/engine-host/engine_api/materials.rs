@@ -7,6 +7,7 @@ use deerpunk_engine_macro as methoddb;
 use deerpunk_engine_common::material::{MaterialAsset, MaterialHandle, PropertyValueSer};
 use deerpunk_engine_common::resource::AssetId;
 use deerpunk_engine_common::MeshTexture;
+use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, SetTextureOutcome};
 
 /// Register a `.mat` / material URI in [`ResourceManager`] → [`AssetId`] (no GPU upload).
 pub(crate) fn materials_load_asset(host: &mut crate::Host, path: &str) -> u64 {
@@ -162,15 +163,45 @@ fn materials_set_texture(host: &mut crate::Host, handle: u32, prop_name: &str, s
         log::error!("[materials] set_texture: no client engine");
         return -1;
     };
-    if ce
+    match ce
         .material_store
         .set_texture(MaterialHandle(handle), prop_name, MeshTexture(slot))
     {
-        log::info!("[materials] set_texture handle={handle} {prop_name} -> slot={slot}");
-        0
-    } else {
-        log::error!("[materials] set_texture: bad handle={handle} or prop='{prop_name}'");
-        -1
+        SetTextureOutcome::Updated { freed } => {
+            if let Some((role, old)) = freed {
+                ce.renderer_mut().release_texture_slot(role, old);
+            }
+            log::info!("[materials] set_texture handle={handle} {prop_name} -> slot={slot}");
+            0
+        }
+        outcome @ (SetTextureOutcome::InvalidHandle | SetTextureOutcome::UnknownProp) => {
+            log::error!(
+                "[materials] set_texture: bad handle={handle} or prop='{prop_name}' ({outcome:?})"
+            );
+            -1
+        }
+    }
+}
+
+/// Release one owner of a material handle (scene unload). Frees the store
+/// entry, its GPU SSBO row and texture slots when this was the last owner.
+/// Returns 0 when an owner was dropped, -1 when the handle is unknown or
+/// there is no client engine.
+fn materials_release(host: &mut crate::Host, handle: u32) -> i32 {
+    let Some(ce) = host.client_engine.as_mut() else {
+        log::error!("[materials] release: no client engine");
+        return -1;
+    };
+    match ce.release_material(MaterialHandle(handle)) {
+        MaterialReleaseOutcome::Freed(_) => {
+            log::info!("[materials] released handle={handle}");
+            0
+        }
+        MaterialReleaseOutcome::StillOwned => 0,
+        MaterialReleaseOutcome::Unknown => {
+            log::warn!("[materials] release: unowned or unknown handle={handle}");
+            -1
+        }
     }
 }
 
@@ -217,5 +248,12 @@ impl crate::Host {
     #[methoddb::bind(name = "set_texture")]
     pub fn api_materials_set_texture(&mut self, handle: u32, prop_name: &str, slot: u32) -> i32 {
         materials_set_texture(self, handle, prop_name, slot)
+    }
+
+    /// Drop one owner of a material handle (scene unload) → 0 ok, -1 unknown.
+    /// The last owner frees the entry, its GPU row and its texture slots.
+    #[methoddb::bind(name = "release")]
+    pub fn api_materials_release(&mut self, handle: u32) -> i32 {
+        materials_release(self, handle)
     }
 }

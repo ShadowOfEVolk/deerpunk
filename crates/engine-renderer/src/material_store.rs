@@ -49,6 +49,9 @@ pub struct MaterialEntry {
     pub emission: [f32; 4],
     /// From shader `#@shader pass=...` (opaque vs transparent queue, etc.).
     pub render_pass: RenderPass,
+    /// Distinct `(role, raw slot)` pairs this material references (see
+    /// [`entry_texture_slots`]); drives the texture-slot refcounts.
+    texture_slots: Vec<(TextureRole, MeshTexture)>,
 }
 
 impl MaterialEntry {
@@ -68,6 +71,7 @@ impl MaterialEntry {
             roughness: 0.5,
             emission: [0.0; 4],
             render_pass: RenderPass::MeshOpaque,
+            texture_slots: Vec::new(),
         }
     }
 }
@@ -76,8 +80,9 @@ impl MaterialEntry {
 /// renderer's shared `MaterialAllocator` (the same table the renderer binds
 /// as the texture set's `materials` storage), so both paths read one table.
 pub struct MaterialStore {
-    /// Index = MaterialHandle - 1. Handle 0 = white/default.
-    entries: Vec<MaterialEntry>,
+    /// Index = MaterialHandle - 1. Handle 0 = white/default. `None` = a
+    /// released slot, reused by the next created material.
+    entries: Vec<Option<MaterialEntry>>,
     /// path → MaterialHandle (dedup by path).
     by_path: HashMap<String, MaterialHandle>,
     /// content hash → MaterialHandle (dedup by content).
@@ -86,6 +91,113 @@ pub struct MaterialStore {
     /// several roles (e.g. a grayscale map as both albedo and ORM), and each
     /// role is its own array.
     texture_by_uri: HashMap<(TextureRole, String), MeshTexture>,
+    /// Live owner count per material handle (see [`Self::retain`] /
+    /// [`Self::release`]). Every handle minted by a create path starts with
+    /// one owner.
+    refs: HashMap<u32, u32>,
+    /// Live referencing-material count per (role, raw slot); the slot may go
+    /// back to the texture pool when it reaches zero.
+    slot_refs: HashMap<(TextureRole, u32), u32>,
+}
+
+/// [`MaterialStore::set_texture`] result: why nothing was freed, or the slot
+/// the material no longer references (the caller frees it in the renderer,
+/// same as [`MaterialStore::release`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetTextureOutcome {
+    /// Unknown handle (white / already released).
+    InvalidHandle,
+    /// `prop_name` is not one of the four texture slots.
+    UnknownProp,
+    /// Updated; `Some` names the replaced slot to free.
+    Updated {
+        freed: Option<(TextureRole, MeshTexture)>,
+    },
+}
+
+/// Occupancy snapshot ([`MaterialStore::stats`]) for `memreport`.
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialStoreStats {
+    /// Live materials.
+    pub live: usize,
+    /// Allocated entry slots (live + released, awaiting reuse).
+    pub allocated: usize,
+    /// Dedup keys by path.
+    pub paths: usize,
+    /// Dedup keys by content hash.
+    pub content_hashes: usize,
+    /// `(role, uri)` → slot texture cache entries.
+    pub uri_cache: usize,
+    /// Sum of live owner refcounts.
+    pub owners: u32,
+}
+
+/// A material whose last owner released it: the GPU resources to free.
+#[derive(Debug, Default)]
+pub struct MaterialRelease {
+    /// Material SSBO row to free (`0` = none uploaded — white / never drawn).
+    pub gpu_index: u32,
+    /// Texture slots that lost their last referencing material; free them
+    /// with `Renderer::release_texture_slot`.
+    pub textures: Vec<(TextureRole, MeshTexture)>,
+}
+
+/// [`MaterialStore::release`] result.
+#[derive(Debug)]
+pub enum MaterialReleaseOutcome {
+    /// The last owner let go; free these GPU resources.
+    Freed(MaterialRelease),
+    /// An owner was dropped; other owners keep the material alive.
+    StillOwned,
+    /// No live material behind the handle (never existed / already freed).
+    Unknown,
+}
+
+/// Everything [`MaterialStore::reset_reclaim`] frees on a full teardown.
+#[derive(Debug, Default)]
+pub struct MaterialStoreReclaim {
+    /// All referenced texture slots, per role.
+    pub textures: Vec<(TextureRole, MeshTexture)>,
+    /// Uploaded material SSBO rows.
+    pub rows: Vec<u32>,
+}
+
+/// Raw slot value without the filter flag (the canonical slot key).
+fn raw_slot(slot: MeshTexture) -> u32 {
+    slot.0 & !FILTER_LINEAR_BIT
+}
+
+/// Distinct `(role, raw slot)` pairs one material references: the four
+/// convenience slots plus any texture property, deduplicated (the `_BaseMap`
+/// property and the `albedo` field are the same slot). Stored on the entry at
+/// creation and consulted again on release, so the refcount pairs always
+/// match.
+fn entry_texture_slots(
+    meta: &ShaderMeta,
+    props: &[PropertyValue],
+    entry: &MaterialEntry,
+) -> Vec<(TextureRole, MeshTexture)> {
+    use TextureRole as R;
+    let mut out: Vec<(TextureRole, MeshTexture)> = Vec::new();
+    let mut push = |role: R, slot: MeshTexture| {
+        let raw = raw_slot(slot);
+        if raw == MeshTexture::WHITE.0 {
+            return;
+        }
+        if !out.iter().any(|(r, s)| *r == role && raw_slot(*s) == raw) {
+            out.push((role, MeshTexture(raw)));
+        }
+    };
+    push(R::Albedo, entry.albedo);
+    push(R::Normal, entry.normal);
+    push(R::Orm, entry.orm);
+    push(R::Emissive, entry.emissive);
+    for (prop_meta, value) in meta.properties.iter().zip(props.iter()) {
+        if let PropertyValue::Texture(slot) = value {
+            push(R::from_prop_name(&prop_meta.name), *slot);
+        }
+    }
+    out
 }
 
 impl MaterialStore {
@@ -95,20 +207,42 @@ impl MaterialStore {
             by_path: HashMap::new(),
             by_hash: HashMap::new(),
             texture_by_uri: HashMap::new(),
+            refs: HashMap::new(),
+            slot_refs: HashMap::new(),
         }
     }
 
-    /// Drop all loaded materials (client disconnect / map teardown). Reload on next `load`.
-    pub fn reset(&mut self) {
+    /// Drop all loaded materials (client disconnect / map teardown) and
+    /// return every GPU resource the caller must free (texture slots and
+    /// material SSBO rows). Reload on next `load`; until then no handle is
+    /// valid.
+    pub fn reset_reclaim(&mut self) -> MaterialStoreReclaim {
+        let mut rows: Vec<u32> = self
+            .entries
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .filter(|e| e.gpu_index != 0)
+            .map(|e| e.gpu_index)
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let textures: Vec<(TextureRole, MeshTexture)> = self
+            .slot_refs
+            .keys()
+            .map(|&(role, raw)| (role, MeshTexture(raw)))
+            .collect();
         self.entries.clear();
         self.by_path.clear();
         self.by_hash.clear();
         self.texture_by_uri.clear();
+        self.refs.clear();
+        self.slot_refs.clear();
+        MaterialStoreReclaim { textures, rows }
     }
 
     /// After shader hot-reload: force GPU material rows to be re-uploaded.
     pub fn bump_shader_generations(&mut self) {
-        for entry in &mut self.entries {
+        for entry in self.entries.iter_mut().filter_map(|e| e.as_mut()) {
             if entry.shader == 0 {
                 continue;
             }
@@ -120,6 +254,73 @@ impl MaterialStore {
     /// Already-loaded `.mat` path (no disk read).
     pub fn handle_for_path(&self, path: &str) -> Option<MaterialHandle> {
         self.by_path.get(path).copied()
+    }
+
+    /// Register one owner of an existing handle (see [`Self::release`]).
+    /// Unknown / white / already-freed handles are refused (no-op), matching
+    /// the `get` behaviour.
+    pub fn retain(&mut self, handle: MaterialHandle) {
+        if handle.is_none() {
+            return;
+        }
+        let live = self
+            .entries
+            .get(handle.0 as usize - 1)
+            .map_or(false, |e| e.is_some());
+        if live {
+            *self.refs.entry(handle.0).or_insert(0) += 1;
+        }
+    }
+
+    /// Drop one owner of a handle. When the last owner lets go, the entry is
+    /// freed (its slot number is reused by later creations — a released
+    /// handle must not be used again, it resolves to white in the meantime)
+    /// and [`MaterialReleaseOutcome::Freed`] names the GPU resources to free.
+    /// Unknown / white / non-owned handles release nothing (`Unknown`).
+    pub fn release(&mut self, handle: MaterialHandle) -> MaterialReleaseOutcome {
+        if handle.is_none() {
+            return MaterialReleaseOutcome::Unknown;
+        }
+        let Some(count) = self.refs.get_mut(&handle.0) else {
+            return MaterialReleaseOutcome::Unknown;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return MaterialReleaseOutcome::StillOwned;
+        }
+        self.refs.remove(&handle.0);
+
+        let index = handle.0 as usize - 1;
+        let Some(entry) = self.entries.get_mut(index).and_then(|e| e.take()) else {
+            // No live entry behind an owned handle cannot happen (retain only
+            // counts live handles, and a freed entry removes its owners).
+            return MaterialReleaseOutcome::Unknown;
+        };
+        // Only one dedup key points at this handle per map, but a released
+        // handle's slot may be reused; drop stale keys now.
+        self.by_path.retain(|_, h| *h != handle);
+        self.by_hash.retain(|_, h| *h != handle);
+
+        let owned_slots = entry.texture_slots.clone();
+        let mut textures = Vec::new();
+        for (role, slot) in owned_slots {
+            if let Some(count) = self.slot_refs.get_mut(&(role, slot.0)) {
+                *count -= 1;
+                if *count == 0 {
+                    self.slot_refs.remove(&(role, slot.0));
+                    // Forget the URI cache entry so a later resolve of the
+                    // same URI uploads into a fresh (possibly reused) layer
+                    // instead of aliasing a freed one.
+                    self.texture_by_uri
+                        .retain(|&(r, _), s| !(r == role && raw_slot(*s) == slot.0));
+                    textures.push((role, slot));
+                }
+            }
+        }
+        MaterialReleaseOutcome::Freed(MaterialRelease {
+            gpu_index: entry.gpu_index,
+            textures,
+        })
     }
 
     /// Get or load a material by path. Dedup by path.
@@ -135,6 +336,7 @@ impl MaterialStore {
         tex_resolver: &mut dyn TextureResolver,
     ) -> Result<MaterialHandle, String> {
         if let Some(&h) = self.by_path.get(path) {
+            self.retain(h);
             return Ok(h);
         }
 
@@ -154,6 +356,7 @@ impl MaterialStore {
         tex_resolver: &mut dyn TextureResolver,
     ) -> Result<MaterialHandle, String> {
         if let Some(&h) = self.by_path.get(path) {
+            self.retain(h);
             return Ok(h);
         }
         let handle = self.create_by_content(asset, shaders, tex_resolver)?;
@@ -197,6 +400,7 @@ impl MaterialStore {
         shaders: &mut ShaderRegistry,
     ) -> Result<MaterialHandle, String> {
         if let Some(&h) = self.by_path.get(path) {
+            self.retain(h);
             return Ok(h);
         }
         let asset = MaterialAsset::from_json(source)
@@ -246,6 +450,7 @@ impl MaterialStore {
     ) -> Result<MaterialHandle, String> {
         let hash = material_asset_hash(asset);
         if let Some(&h) = self.by_hash.get(&hash) {
+            self.retain(h);
             return Ok(h);
         }
         let shader_id =
@@ -258,15 +463,30 @@ impl MaterialStore {
         // Resolve properties against shader schema.
         let props = resolve_properties(asset, &shader_meta, tex_resolver)?;
 
-        let handle = MaterialHandle(self.entries.len() as u32 + 1);
-        let mut entry = MaterialEntry::white();
+        let handle = MaterialHandle(match self.entries.iter().position(|e| e.is_none()) {
+            // A released slot is reused; its old handle must be gone.
+            Some(index) => {
+                self.entries[index] = Some(MaterialEntry::white());
+                index as u32 + 1
+            }
+            None => {
+                self.entries.push(Some(MaterialEntry::white()));
+                self.entries.len() as u32
+            }
+        });
+        let entry = self.entries[handle.0 as usize - 1].as_mut().unwrap();
         entry.shader = shader_id;
         entry.render_pass = shader_meta.pass.unwrap_or(RenderPass::MeshOpaque);
         entry.props = props;
-        fill_draw_fields(&mut entry, &shader_meta);
+        fill_draw_fields(entry, &shader_meta);
+        entry.texture_slots = entry_texture_slots(&shader_meta, &entry.props, entry);
+        let texture_slots = entry.texture_slots.clone();
 
-        self.entries.push(entry);
         self.by_hash.insert(hash, handle);
+        self.retain(handle);
+        for (role, slot) in texture_slots {
+            *self.slot_refs.entry((role, slot.0)).or_insert(0) += 1;
+        }
 
         crate::upload_log::material_created(&asset.shader, handle.0);
 
@@ -278,7 +498,9 @@ impl MaterialStore {
         if handle.is_none() {
             return None;
         }
-        self.entries.get(handle.0 as usize - 1)
+        self.entries
+            .get(handle.0 as usize - 1)
+            .and_then(|e| e.as_ref())
     }
 
     /// Get a material entry mutably.
@@ -286,7 +508,9 @@ impl MaterialStore {
         if handle.is_none() {
             return None;
         }
-        self.entries.get_mut(handle.0 as usize - 1)
+        self.entries
+            .get_mut(handle.0 as usize - 1)
+            .and_then(|e| e.as_mut())
     }
 
     /// Resolve a handle to its GPU material index. Uploads to the shared
@@ -313,7 +537,13 @@ impl MaterialStore {
         if handle.is_none() {
             return MATERIAL_WHITE_ID;
         }
-        let Some(entry) = self.entries.get_mut(handle.0 as usize - 1) else {
+        // A released handle resolves to the white default until its slot is
+        // reused (see `release`).
+        let Some(entry) = self
+            .entries
+            .get_mut(handle.0 as usize - 1)
+            .and_then(|e| e.as_mut())
+        else {
             return MATERIAL_WHITE_ID;
         };
         if entry.gpu_index != 0 {
@@ -348,19 +578,25 @@ impl MaterialStore {
     /// Sets the convenience field (`albedo`/`normal`/`orm`/`emissive`) and
     /// invalidates the GPU cache so the next `resolve_gpu` re-uploads with
     /// the new texture. All entities sharing this handle pick up the
-    /// change — no need to re-assign `DrawMaterial` per entity.
+    /// change — no need to re-assign `DrawMaterial` per entity. The slot
+    /// refcounts follow: a replaced slot may be freed, a newly referenced
+    /// one is retained.
     ///
     /// `prop_name` — one of `"_BaseMap"`, `"_NormalMap"`, `"_ORMMap"`,
     /// `"_EmissionMap"`.
-    /// Returns `false` if the handle is invalid or the prop name is unknown.
     pub fn set_texture(
         &mut self,
         handle: MaterialHandle,
         prop_name: &str,
         slot: MeshTexture,
-    ) -> bool {
-        let Some(entry) = self.entries.get_mut(handle.0 as usize - 1) else {
-            return false;
+    ) -> SetTextureOutcome {
+        let role = TextureRole::from_prop_name(prop_name);
+        let Some(entry) = self
+            .entries
+            .get_mut(handle.0 as usize - 1)
+            .and_then(|e| e.as_mut())
+        else {
+            return SetTextureOutcome::InvalidHandle;
         };
         // A replacement keeps the material's filtering: the flag lives in the slot.
         let current = match prop_name {
@@ -368,7 +604,7 @@ impl MaterialStore {
             "_NormalMap" => entry.normal,
             "_ORMMap" => entry.orm,
             "_EmissionMap" => entry.emissive,
-            _ => return false,
+            _ => return SetTextureOutcome::UnknownProp,
         };
         let slot = if current.0 & FILTER_LINEAR_BIT != 0 {
             with_linear_filter(slot)
@@ -380,17 +616,65 @@ impl MaterialStore {
             "_NormalMap" => entry.normal = slot,
             "_ORMMap" => entry.orm = slot,
             "_EmissionMap" => entry.emissive = slot,
-            _ => return false,
+            _ => return SetTextureOutcome::UnknownProp,
         }
         // Invalidate GPU cache — next resolve_gpu re-uploads.
         entry.gpu_index = 0;
         entry.generation = entry.generation.wrapping_add(1);
-        true
+
+        let old_raw = raw_slot(current);
+        let new_raw = raw_slot(slot);
+        if old_raw == new_raw {
+            return SetTextureOutcome::Updated { freed: None };
+        }
+        // Swap the stored pairing and the refcounts with it.
+        let position = entry
+            .texture_slots
+            .iter()
+            .position(|&(r, s)| r == role && s.0 == old_raw);
+        if let Some(position) = position {
+            entry.texture_slots.remove(position);
+        }
+        let mut freed = None;
+        if old_raw != MeshTexture::WHITE.0 {
+            if let Some(count) = self.slot_refs.get_mut(&(role, old_raw)) {
+                *count -= 1;
+                if *count == 0 {
+                    self.slot_refs.remove(&(role, old_raw));
+                    self.texture_by_uri
+                        .retain(|&(r, _), s| !(r == role && raw_slot(*s) == old_raw));
+                    freed = Some((role, MeshTexture(old_raw)));
+                }
+            }
+        }
+        if new_raw != MeshTexture::WHITE.0 {
+            let known = entry
+                .texture_slots
+                .iter()
+                .any(|&(r, s)| r == role && s.0 == new_raw);
+            if !known {
+                entry.texture_slots.push((role, MeshTexture(new_raw)));
+                *self.slot_refs.entry((role, new_raw)).or_insert(0) += 1;
+            }
+        }
+        SetTextureOutcome::Updated { freed }
     }
 
-    /// Number of loaded materials.
+    /// Number of live materials (allocated minus released).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.iter().filter(|e| e.is_some()).count()
+    }
+
+    /// Occupancy snapshot for `memreport` / leak diagnostics.
+    pub fn stats(&self) -> MaterialStoreStats {
+        MaterialStoreStats {
+            live: self.len(),
+            allocated: self.entries.len(),
+            paths: self.by_path.len(),
+            content_hashes: self.by_hash.len(),
+            uri_cache: self.texture_by_uri.len(),
+            owners: self.refs.values().sum(),
+        }
     }
 }
 
@@ -759,6 +1043,126 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(store.len(), 2);
     }
 
+    /// Releasing the last owner frees the entry; its entry slot number is
+    /// reused by the next creation (a released handle resolves to white).
+    #[test]
+    fn release_frees_the_entry_slot() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        let a = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+        let release = match store.release(a) {
+            MaterialReleaseOutcome::Freed(release) => release,
+            other => panic!("single-owner release frees, got {other:?}"),
+        };
+        assert_eq!(release.gpu_index, 0, "never resolved → no GPU row");
+        assert!(
+            store.get(a).is_none(),
+            "released material resolves to white"
+        );
+        assert_eq!(store.len(), 0);
+        assert_eq!(store.stats().allocated, 1, "the slot awaits reuse");
+
+        // The next creation reuses the freed slot number.
+        let d = store
+            .create_runtime(&asset("texgen://d"), &mut shaders, &mut resolver)
+            .unwrap();
+        assert_eq!(d, a, "freed entry slots are reused");
+    }
+
+    /// Texture-slot refcounts: two materials referencing one texture free it
+    /// only when the last of them goes; one owner release keeps it.
+    #[test]
+    fn shared_texture_slots_free_with_the_last_material() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        // Same albedo URI, different shaders → two materials, one slot.
+        let mut other_asset = asset("texgen://a");
+        other_asset.shader = "linear.wgsl".to_owned();
+        let a = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+        let other = store
+            .create_runtime(&other_asset, &mut shaders, &mut resolver)
+            .unwrap();
+        assert_ne!(a, other);
+        assert_eq!(
+            raw_slot(store.get(a).unwrap().albedo),
+            raw_slot(store.get(other).unwrap().albedo),
+            "both materials reference the same array layer"
+        );
+
+        // Content-dedup handles carry two owners: one release keeps them.
+        let a_again = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+        assert_eq!(a_again, a, "identical content reuses the handle");
+        assert!(
+            matches!(store.release(a), MaterialReleaseOutcome::StillOwned),
+            "a second owner holds the material alive"
+        );
+        assert_eq!(store.get(a_again).unwrap().albedo, MeshTexture(1));
+
+        let release = match store.release(a_again) {
+            MaterialReleaseOutcome::Freed(release) => release,
+            other => panic!("last owner frees, got {other:?}"),
+        };
+        assert!(
+            release.textures.is_empty(),
+            "`other` still references the slot: not freed yet"
+        );
+        // The last referencing material frees the slot.
+        let release = match store.release(other) {
+            MaterialReleaseOutcome::Freed(release) => release,
+            other => panic!("last owner frees, got {other:?}"),
+        };
+        assert!(
+            release
+                .textures
+                .contains(&(TextureRole::Albedo, MeshTexture(1)))
+                && release.textures.len() == 1,
+            "each reference is refcounted once per material"
+        );
+    }
+
+    /// Full teardown returns every referenced texture slot for GPU release.
+    #[test]
+    fn reset_reclaim_reports_all_referenced_slots() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+
+        let a = store
+            .create_runtime(&asset("texgen://a"), &mut shaders, &mut resolver)
+            .unwrap();
+        let b = store
+            .create_runtime(&asset("texgen://b"), &mut shaders, &mut resolver)
+            .unwrap();
+        store.retain(a);
+
+        let reclaim = store.reset_reclaim();
+        let mut slots: Vec<_> = reclaim
+            .textures
+            .iter()
+            .map(|&(role, slot)| (role, slot.0))
+            .collect();
+        slots.sort_by_key(|&(role, slot)| (role as u32, slot));
+        assert_eq!(
+            slots,
+            vec![(TextureRole::Albedo, 1), (TextureRole::Albedo, 2)],
+            "both referenced slots are returned (retained handle included)"
+        );
+        assert!(reclaim.rows.is_empty(), "nothing was resolved to GPU");
+        assert_eq!(store.len(), 0);
+        assert!(store.get(a).is_none());
+        assert!(store.get(b).is_none());
+    }
+
     /// `#@shader filter=linear` marks the texture slots of its materials, a
     /// nearest shader leaves them plain, and `set_texture` keeps the mark.
     #[test]
@@ -787,7 +1191,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             "nearest shader leaves the slot plain"
         );
 
-        assert!(store.set_texture(linear, "_BaseMap", MeshTexture(7)));
+        // `nearest` still references the old slot: nothing is freed yet.
+        assert!(matches!(
+            store.set_texture(linear, "_BaseMap", MeshTexture(7)),
+            SetTextureOutcome::Updated { freed: None },
+        ));
         let slot = store.get(linear).unwrap().albedo.0;
         assert_ne!(slot & FILTER_LINEAR_BIT, 0, "set_texture keeps the mark");
         assert_eq!(slot_layer(slot), 7);
@@ -819,7 +1227,10 @@ fn fs_main() -> @location(0) vec4<f32> {
         );
         assert_ne!(entry.albedo, entry.emissive);
 
-        assert!(store.set_texture(handle, "_EmissionMap", MeshTexture(9)));
+        assert!(matches!(
+            store.set_texture(handle, "_EmissionMap", MeshTexture(9)),
+            SetTextureOutcome::Updated { freed: Some(_) },
+        ));
         assert_eq!(store.get(handle).unwrap().emissive, MeshTexture(9));
 
         let plain = store

@@ -93,11 +93,14 @@
 //! (albedo / normal / ORM / emissive) and caches the pixels per URI, like
 //! any `file://` texture. The loader keeps nothing: its store is dropped as
 //! soon as the materials exist. Re-loading a scene file therefore re-decodes
-//! the glTF but re-uploads nothing (the engine dedups GPU uploads by
-//! `(role, uri)` and materials by content hash); a client scene flush drops
-//! the material handles and the next `load_scene` recreates them. After an
-//! engine-side `ResourceManager::evict` of a scene URI the engine cannot
-//! resolve that texture until the scene is loaded again. When the occlusion
+//! the glTF but re-uploads nothing while the engine-side caches still hold
+//! the textures (the engine dedups GPU uploads by `(role, uri)` and
+//! materials by content hash). The scene owns the material handles it
+//! created: [`unload_scene`] releases them, and a release by the last owner
+//! frees the material, its GPU row and its texture-array layers for reuse by
+//! the next scene. After an engine-side `ResourceManager::evict` of a scene
+//! URI the engine cannot resolve that texture until the scene is loaded
+//! again. When the occlusion
 //! and metallicRoughness textures are the same image and all factors are
 //! neutral, the source is referenced directly under the ORM role instead of
 //! composing a duplicate. Because the arrays group textures by size (at
@@ -186,12 +189,16 @@ const SUPPORTED_REQUIRED: &[&str] = &[
 
 /// One loaded glTF scene: the root entity plus every entity the loader
 /// spawned (nodes, per-primitive children). `unload_scene` destroys the
-/// whole subtree and frees the scene's bone palettes and animation
-/// resources.
+/// whole subtree, frees the scene's bone palettes and animation resources
+/// and releases the scene's engine materials (the last owner frees the
+/// material, its GPU row and its texture slots).
 #[derive(Clone)]
 pub struct GltfScene {
     pub root: EntityId,
     pub entities: Vec<EntityId>,
+    /// Engine material handles the scene created (static and skinned
+    /// variants, deduplicated). Released with the scene.
+    pub materials: Vec<MaterialHandle>,
     /// Host bone-buffer handles, one per parsed skin that a skinned node
     /// uses (`0` = the skin has no skinned entity). Identity palettes: the
     /// scene renders its bind pose until an animation runtime writes poses.
@@ -413,6 +420,26 @@ struct EnginePhase {
     spawned: Vec<EntityId>,
     /// Parsed node index → entity (parents predate children).
     node_entities: Vec<EntityId>,
+}
+
+impl EnginePhase {
+    /// Every material handle the load created (static + skinned variants),
+    /// deduplicated — the scene releases them on unload / rollback. Several
+    /// glTF materials can content-dedup onto one handle; each is released
+    /// once.
+    fn scene_materials(&self) -> Vec<MaterialHandle> {
+        let mut out = Vec::new();
+        for handle in self
+            .material_handles
+            .iter()
+            .chain(self.skinned_material_handles.iter())
+        {
+            if !handle.is_none() && !out.contains(handle) {
+                out.push(*handle);
+            }
+        }
+        out
+    }
 }
 
 /// Engine stages only run after the CPU half finished and materials setup
@@ -937,9 +964,11 @@ impl SceneLoad {
                     let engine = self.engine.take().expect(ENGINE_STAGE_PANIC);
                     self.parsed = None;
                     self.phase = Phase::Finished;
+                    let materials = engine.scene_materials();
                     self.outcome = Outcome::Scene(GltfScene {
                         root: engine.root,
                         entities: engine.spawned,
+                        materials,
                         bone_buffers: engine.skin_bone_buffers,
                         animations: engine
                             .skin_animations
@@ -1232,13 +1261,15 @@ impl SceneLoad {
     }
 
     /// Destroy the partial scene (spawned entities + root) when an engine
-    /// stage fails or the load is aborted, and free the allocated bone
-    /// palettes. No entity references the uploaded meshes yet, so the
-    /// registry sweep reclaims them; created material handles cannot be
-    /// released and stay in the engine caches until process end (same as
-    /// the blocking loader's rollback).
+    /// stage fails or the load is aborted: free the allocated bone palettes
+    /// and release every material created so far (the loader owns them, so
+    /// even a hash-dedup hit against another scene's material only drops one
+    /// reference).
     fn destroy_partial(&mut self, api: &EngineApi) {
         if let Some(engine) = self.engine.take() {
+            for handle in engine.scene_materials() {
+                api.materials.release(handle.0);
+            }
             for skin in &engine.skin_animations {
                 free_skin_animations(api, skin);
             }
@@ -1267,12 +1298,14 @@ impl Drop for SceneLoad {
     }
 }
 
-/// Destroy every entity of a [`load_scene`] result. Mesh GPU memory is
-/// reclaimed by the engine's registry sweep; materials and textures stay in
-/// the engine's caches for the process (see the crate doc). Safe to call
-/// once per loaded scene, and safe **after a client scene flush**
-/// (`flush_client_scene`): every entity is checked with `is_alive` before
-/// `destroy`, so entities the engine already destroyed are skipped.
+/// Destroy every entity of a [`load_scene`] result and release the scene's
+/// engine resources: materials (the last owner frees the material, its GPU
+/// SSBO row and its texture slots for reuse), bone palettes and animation
+/// resources. Mesh GPU memory is reclaimed by the engine's registry sweep
+/// once the entities are gone. Safe to call once per loaded scene, and safe
+/// **after a client scene flush** (`flush_client_scene`): every entity is
+/// checked with `is_alive` before `destroy`, so entities the engine already
+/// destroyed are skipped.
 pub fn unload_scene(api: &EngineApi, scene: &GltfScene) {
     for entity in scene.entities.iter().rev() {
         if api.client_world.is_alive(*entity) {
@@ -1281,6 +1314,9 @@ pub fn unload_scene(api: &EngineApi, scene: &GltfScene) {
     }
     if api.client_world.is_alive(scene.root) {
         api.client_world.destroy(scene.root);
+    }
+    for handle in &scene.materials {
+        api.materials.release(handle.0);
     }
     for handle in scene.bone_buffers.iter().copied().filter(|h| *h != 0) {
         api.bone_buffer.free(handle);

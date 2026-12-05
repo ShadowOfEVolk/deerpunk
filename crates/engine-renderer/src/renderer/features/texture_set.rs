@@ -126,6 +126,29 @@ impl Renderer {
             })
     }
 
+    /// Release one texture slot's layer for reuse. The caller must guarantee
+    /// no live material references the slot (`MaterialStore::release` /
+    /// `set_texture` decide that). `false` for the white default and unknown
+    /// or already-released slots.
+    pub fn release_texture_slot(&mut self, role: TextureRole, slot: MeshTexture) -> bool {
+        self.textures[role as usize].release_layer(slot)
+    }
+
+    /// `(allocated, live, released, classes)` per [`TextureRole`] order
+    /// (albedo, normal, ORM, emissive), for `memreport` / leak diagnostics.
+    pub fn texture_pool_layers(&self) -> [(usize, usize, usize, usize); 4] {
+        let mut out = [(0usize, 0usize, 0usize, 0usize); 4];
+        for (i, pool) in self.textures.iter().enumerate() {
+            out[i] = (
+                pool.layer_count(),
+                pool.live_layer_count(),
+                pool.released_layer_count(),
+                pool.class_count(),
+            );
+        }
+        out
+    }
+
     /// `texture_2d` view of one slot's layer, for pipelines that sample a
     /// single texture (particles). `None` when the slot was never uploaded.
     pub(in crate::renderer) fn texture_layer_view(
