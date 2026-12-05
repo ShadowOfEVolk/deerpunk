@@ -60,7 +60,9 @@ pub trait PhysicsBackend: Send {
         None
     }
 
-    /// Swept capsule (centered `capsule_z`) along unit `dir` up to `max_dist`.
+    /// Swept player hull (cylinder envelope, flat bottom — see the backend
+    /// impl; the name predates the cylinder switch) along unit `dir` up to
+    /// `max_dist`.
     /// `exclude_entity` skips that rigid body (0 = none).
     fn cast_capsule(
         &mut self,

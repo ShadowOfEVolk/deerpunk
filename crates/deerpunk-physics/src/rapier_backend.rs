@@ -1062,8 +1062,18 @@ impl PhysicsBackend for RapierPhysicsBackend {
         }
         d /= dlen;
 
-        let shape = SharedShape::capsule_z(half_height, radius);
-        let pose = Pose::from_parts(Vec3::from_array(center), Quat::IDENTITY);
+        // Player sweep hull: a cylinder, not a capsule. HL-style pmove needs a
+        // flat bottom to rest on step treads — a capsule's round bottom
+        // tangent-lands on tread edges, reports slope-like corner normals and
+        // reads as airborne. Same envelope as the old capsule: total height
+        // 2 * (half_height + radius). Rapier cylinders are Y-aligned; the cast
+        // pose rotates the shape onto world Z (the sweep direction stays
+        // world-space). ABI keeps the `cast_capsule` name and parameters.
+        let shape = SharedShape::cylinder(half_height + radius, radius);
+        let pose = Pose::from_parts(
+            Vec3::from_array(center),
+            Quat::from_rotation_x(core::f32::consts::FRAC_PI_2),
+        );
         let exclude = if exclude_entity != 0 {
             self.world.body_map.get(&exclude_entity).copied()
         } else {
