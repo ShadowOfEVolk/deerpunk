@@ -10,8 +10,8 @@
 >
 	<!-- Full-window scrim under the menu (see #backdrop in the stylesheet). -->
 	<div id="backdrop"/>
-	<!-- Left-aligned, vertically centered column. The footer is a sibling so it
-	     can pin to the screen edges independent of the panel. -->
+	<!-- Left column: header, status, scene list. The loading UI lives in its
+	     own full-screen document (loading_screen.rml). -->
 	<div id="root" class="shell">
 		<div id="header">
 			<div id="overline">DEERPUNK · RENDER SHOWCASE</div>
@@ -19,39 +19,28 @@
 			<p id="subtitle">Pick a scene to load. Esc returns here.</p>
 		</div>
 		<p id="status"/>
-		<!-- Time of day: label + active preset come from TestMenu.set_tod;
-		     each button runs the console `tod` command. -->
-		<div id="tod">
-			<div id="tod-caption">
-				<span id="tod-overline">TIME OF DAY</span>
-				<span id="tod-label"/>
-			</div>
-			<div class="tod-row">
-				<button class="tod-btn" id="tod-dawn" onclick="cmd('tod dawn')">Dawn</button>
-				<button class="tod-btn" id="tod-morning" onclick="cmd('tod morning')">Morning</button>
-				<button class="tod-btn" id="tod-day" onclick="cmd('tod day')">Day</button>
-				<button class="tod-btn" id="tod-evening" onclick="cmd('tod evening')">Evening</button>
-				<button class="tod-btn" id="tod-sunset" onclick="cmd('tod sunset')">Sunset</button>
-				<button class="tod-btn" id="tod-night" onclick="cmd('tod night')">Night</button>
-			</div>
-			<div class="tod-row">
-				<button class="tod-btn" onclick="cmd('tod random')">Random</button>
-				<button class="tod-btn" onclick="cmd('tod -')">-1 h</button>
-				<button class="tod-btn" onclick="cmd('tod +')">+1 h</button>
-			</div>
-		</div>
 		<div id="test-list"/>
-		<!-- Hidden until TestMenu.begin_load swaps it in for the list. -->
-		<div id="loading">
-			<div id="load-name"/>
-			<div id="load-file"/>
-			<div id="load-track">
-				<div id="load-fill"/>
-			</div>
-			<div id="load-row">
-				<span id="load-stage"/>
-				<span id="load-pct"/>
-			</div>
+	</div>
+	<!-- Time of day: compact widget pinned to the bottom-right corner, above
+	     the footer band. Label + active preset come from TestMenu.set_tod;
+	     each button runs the console `tod` command. -->
+	<div id="tod">
+		<div id="tod-caption">
+			<span id="tod-overline">TIME OF DAY</span>
+			<span id="tod-label"/>
+		</div>
+		<div class="tod-row">
+			<button class="tod-btn" id="tod-dawn" onclick="cmd('tod dawn')">Dawn</button>
+			<button class="tod-btn" id="tod-morning" onclick="cmd('tod morning')">Morn</button>
+			<button class="tod-btn" id="tod-day" onclick="cmd('tod day')">Day</button>
+			<button class="tod-btn" id="tod-evening" onclick="cmd('tod evening')">Eve</button>
+			<button class="tod-btn" id="tod-sunset" onclick="cmd('tod sunset')">Sunset</button>
+			<button class="tod-btn" id="tod-night" onclick="cmd('tod night')">Night</button>
+		</div>
+		<div class="tod-row">
+			<button class="tod-btn" onclick="cmd('tod random')">Random</button>
+			<button class="tod-btn" onclick="cmd('tod -')">-1 h</button>
+			<button class="tod-btn" onclick="cmd('tod +')">+1 h</button>
 		</div>
 	</div>
 	<div id="footer">

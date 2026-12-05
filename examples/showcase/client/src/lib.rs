@@ -35,6 +35,9 @@ use crate::scenes::TestScene;
 
 /// RmlUi document under `gamedir/ui/widgets/<name>.rml`.
 const MENU_DOC: &str = "main_menu";
+/// Full-screen loading document shown while a staged scene load runs (the
+/// menu is hidden then; see [`begin_load`] / [`end_load`]).
+const LOADING_DOC: &str = "loading_screen";
 /// Listen-server world name. The showcase server treats any name as an empty
 /// map (no terrain, nothing spawned server-side).
 const SHOWCASE_MAP: &str = "showcase";
@@ -337,9 +340,9 @@ const DEFAULT_FOV_Y: f32 = 75.0_f32.to_radians();
 /// slow item can overshoot the budget).
 const LOAD_BUDGET: Duration = Duration::from_millis(8);
 
-/// Frames between selecting a test and opening its staged load: the menu
-/// gets a presented frame to show its loading panel first (it stays visible
-/// during the load).
+/// Frames between selecting a test and opening its staged load: the loading
+/// screen gets a presented frame before the load's budget starts spending
+/// (it stays visible for the whole load).
 const LOAD_DELAY_FRAMES: u8 = 2;
 
 /// A staged scene load the client drives a few milliseconds per frame, plus
@@ -384,7 +387,10 @@ impl Default for ClientState {
             camera_id: 0,
             cam_entity: 0,
             cam: FlyCam::new([0.0, 0.0, 1.7], 0.0, 0.0),
-            menu_visible: true,
+            // The document loads hidden; `menu_visible` must start `false` or
+            // the first-frame `set_menu(true)` becomes a cached-flag no-op
+            // and the menu never shows.
+            menu_visible: false,
             menu_pending: true,
             esc_was_down: false,
             join_started: false,
@@ -443,19 +449,24 @@ fn lua_str(text: &str) -> String {
     quoted
 }
 
-/// Switch the menu to its loading state for a test (`TestMenu.begin_load`).
-fn begin_load(api: &EngineApi, entry: &TestScene) {
+/// Show the loading screen for a test and hide the menu behind it
+/// (`LoadingScreen.begin_load`). Document visibility is engine state, so the
+/// swap happens here; the Lua side only fills the card.
+fn begin_load(api: &EngineApi, st: &mut ClientState, entry: &TestScene) {
     run_lua(
         api,
         format!(
-            "if TestMenu then TestMenu.begin_load({}, {}) end",
+            "if LoadingScreen then LoadingScreen.begin_load({}, {}) end",
             lua_str(entry.name),
             lua_str(entry.file)
         ),
     );
+    let _ = api.ui.show(LOADING_DOC);
+    set_menu(api, st, false);
 }
 
-/// Loading progress for the menu (`TestMenu.set_progress`), label per stage.
+/// Loading progress for the loading screen (`LoadingScreen.set_progress`),
+/// label per stage.
 fn set_progress(api: &EngineApi, progress: LoadProgress) {
     let label = match progress.stage {
         LoadStage::Buffers => "Reading geometry".to_owned(),
@@ -468,24 +479,34 @@ fn set_progress(api: &EngineApi, progress: LoadProgress) {
     run_lua(
         api,
         format!(
-            "if TestMenu then TestMenu.set_progress({}, {}) end",
+            "if LoadingScreen then LoadingScreen.set_progress({}, {}) end",
             progress.fraction(),
             lua_str(&label)
         ),
     );
 }
 
-/// Finish the menu's loading state (`TestMenu.end_load`); `error_text` is
-/// shown when `ok` is false.
-fn end_load(api: &EngineApi, ok: bool, error_text: &str) {
+/// End the loading screen: hide the document and return to the menu. A
+/// successful load stays in the scene (menu stays hidden); a failure shows
+/// the menu again with the error on its status line.
+fn end_load(api: &EngineApi, st: &mut ClientState, ok: bool, error_text: &str) {
+    let _ = api.ui.hide(LOADING_DOC);
     run_lua(
         api,
-        format!(
-            "if TestMenu then TestMenu.end_load({}, {}) end",
-            ok,
-            lua_str(error_text)
-        ),
+        "if LoadingScreen then LoadingScreen.end_load() end".to_owned(),
     );
+    if ok {
+        set_menu(api, st, false);
+    } else {
+        run_lua(
+            api,
+            format!(
+                "if TestMenu then TestMenu.set_status({}) end",
+                lua_str(error_text)
+            ),
+        );
+        set_menu(api, st, true);
+    }
 }
 
 /// Push the test list into the menu Lua model (`TestMenu.set_tests`).
@@ -574,7 +595,7 @@ fn select_test(api: &EngineApi, st: &mut ClientState, entry: &'static TestScene)
     st.selected = Some(entry);
     st.pending = true;
     st.load_countdown = LOAD_DELAY_FRAMES;
-    begin_load(api, entry);
+    begin_load(api, st, entry);
 }
 
 /// Drop an in-flight staged load, destroying whatever of the scene already
@@ -621,8 +642,8 @@ fn open_pending_load(api: &EngineApi, st: &mut ClientState) {
         }
         Err(e) => {
             log::error!("[showcase-cl] test '{}' load failed: {e:?}", entry.name);
-            // Keep the menu open; the list stays usable for another pick.
-            end_load(api, false, &short_error(&e));
+            // Back to the menu; the list stays usable for another pick.
+            end_load(api, st, false, &short_error(&e));
         }
     }
 }
@@ -656,19 +677,18 @@ fn drive_load(api: &EngineApi, st: &mut ClientState) {
             );
             st.current = Some(scene);
             st.load = None;
-            end_load(api, true, "");
-            set_menu(api, st, false);
+            end_load(api, st, true, "");
         }
         Some(Err(e)) => {
             let name = st.selected.map(|e| e.name).unwrap_or("?");
             log::error!("[showcase-cl] test '{name}' load failed: {e:?}");
             st.load = None;
-            end_load(api, false, &short_error(&e));
+            end_load(api, st, false, &short_error(&e));
         }
     }
 }
 
-/// Short single-line text for `TestMenu.end_load` failures.
+/// Short single-line load-failure text for the menu's status line.
 fn short_error(error: &GltfError) -> String {
     const MAX_CHARS: usize = 160;
     let text = error.to_string();
@@ -1102,6 +1122,7 @@ pub extern "C" fn client_init(data: ClientInitData) {
     register_cmds(api);
     register_cvars(api);
     let _ = api.ui.load(MENU_DOC);
+    let _ = api.ui.load(LOADING_DOC);
     let _ = api.renderer.set_procedural_sky(true);
     STATE.with(|cell| cell.borrow_mut().api = Some(api));
     log::info!("[showcase-cl] init OK");
@@ -1114,10 +1135,15 @@ pub extern "C" fn client_frame(delta_time: f32) {
             return;
         };
 
-        // First frame: the engine UI is up — show the menu.
+        // First frame: the engine UI is up — show the menu. A `test` command
+        // from the command line may already have started a load (the loading
+        // screen owns the screen then); set_menu no-ops in that case and the
+        // buffered list/tod land when the menu is shown again.
         if st.menu_pending {
             st.menu_pending = false;
-            let _ = api.ui.show(MENU_DOC);
+            if !st.pending {
+                set_menu(api, st, true);
+            }
             push_tests(api);
             push_tod(api, read_tod_hour(api));
             sync_mlook(api, st.menu_visible);
@@ -1130,19 +1156,28 @@ pub extern "C" fn client_frame(delta_time: f32) {
         if st.flushed {
             st.flushed = false;
             unload_current(api, st);
-            set_menu(api, st, true);
+            // A pending load (one was in flight, or one was selected) keeps
+            // the loading screen up and just restarts through begin_load;
+            // otherwise the menu owns the screen again.
             if st.pending {
                 if let Some(entry) = st.selected {
-                    begin_load(api, entry);
+                    begin_load(api, st, entry);
                 }
+            } else {
+                let _ = api.ui.hide(LOADING_DOC);
+                run_lua(api, "if LoadingScreen then LoadingScreen.end_load() end".to_owned());
+                set_menu(api, st, true);
             }
         }
 
-        // Esc toggles the menu while a test is selected or loaded.
+        // Esc toggles the menu while a test is selected or loaded; while a
+        // staged load runs the loading screen owns the screen, so Esc is
+        // left alone (the load either finishes into the scene or fails back
+        // into the menu).
         let esc = api.input.is_key_down(KEY_ESCAPE as u32);
         let esc_edge = esc && !st.esc_was_down;
         st.esc_was_down = esc;
-        if esc_edge && st.selected.is_some() {
+        if esc_edge && st.selected.is_some() && st.load.is_none() {
             set_menu(api, st, !st.menu_visible);
         }
 

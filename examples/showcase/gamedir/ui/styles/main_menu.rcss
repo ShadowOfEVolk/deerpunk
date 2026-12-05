@@ -1,8 +1,8 @@
-/* Showcase main menu — minimalist dark overlay: a left-aligned, vertically
-   centered column of dimmed panels (each block carries a semi-transparent
-   dark fill so text stays legible over the live scene), a single accent
-   (#7fb3e0), a full-window scrim that keeps the paused scene visible, and a
-   loading panel with a progress bar. Fonts: LatoLatin is loaded by the
+/* Showcase main menu — minimalist dark overlay. One left column (header,
+   status, scene list), a time-of-day widget pinned to the bottom-right
+   corner, and a footer band (hints left, quit right). Single accent
+   (#7fb3e0); panels and buttons carry solid dark fills so nothing reads as
+   gray-on-gray over the live scene. Fonts: LatoLatin is loaded by the
    engine from ui/fonts (see engine-ui `load_default_fonts`).
 
    The engine's RmlUi loads no default element rules, so display and margins
@@ -12,7 +12,7 @@
 body {
 	display: block;
 	/* The document body does not auto-size to the window; absolute children
-	   (#root, #footer) need a real containing block. */
+	   (#root, #tod, #footer) need a real containing block. */
 	width: 100%;
 	height: 100%;
 	font-family: LatoLatin;
@@ -21,10 +21,10 @@ body {
 }
 
 /* Full-window scrim behind the menu. It is the first child of body, so it
-   paints under #root and #footer, and `fixed` sizes it from the window
-   instead of the body box. Darker under the menu column, lighter to the
-   right where the scene stays visible; strong enough that the ghost
-   buttons still read over a sunlit frame. */
+   paints under everything else, and `fixed` sizes it from the window
+   instead of the body box. Solid translucent dark: the engine's RmlUi does
+   not parse `linear-gradient`, so the old gradient scrim silently dropped
+   and left the menu on the raw scene. */
 #backdrop {
 	display: block;
 	position: fixed;
@@ -32,32 +32,31 @@ body {
 	top: 0;
 	right: 0;
 	bottom: 0;
-	background-image: linear-gradient(90deg, rgba(8, 10, 14, 0.86) 0%, rgba(8, 10, 14, 0.72) 45%, rgba(8, 10, 14, 0.42) 100%);
+	background-color: rgba(8, 10, 14, 0.74);
 }
 
-/* Panel: one left-aligned column. It stops above the footer band, and the
-   scene list is a flex slot that fills whatever is left, so the column can
-   never collide with the footer or overflow the window. Top of the column
-   sits below the renderer HUD (`r_speeds` prints top-left and would cover
-   the header on small windows). */
+/* One left-aligned column. Anchored to the window (the top sits below the
+   renderer HUD, `r_speeds` prints top-left), it stops above the footer
+   band, and the scene list is a flex slot that fills whatever is left, so
+   the column can never collide with the footer or overflow the window. */
 #root.shell {
 	display: flex;
 	flex-direction: column;
 	justify-content: flex-start;
 	position: absolute;
-	left: 72dp;
-	top: 264dp;
-	bottom: 88dp;
+	left: 64dp;
+	top: 28%;
+	bottom: 104dp;
 	width: 520dp;
 }
 
-/* Header: dimmed panel over the scene; the 4dp accent bar is the wider
-   left border, text sits 18dp off the panel edge. */
+/* Header: the 4dp accent bar is the wider left border; text sits 18dp off
+   the panel edge. */
 #header {
 	display: block;
-	padding: 12dp 18dp;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	padding: 14dp 18dp 16dp 18dp;
+	background-color: #10141b;
+	border: 1dp #323845;
 	border-left: 4dp #7fb3e0;
 	border-radius: 4dp;
 }
@@ -72,7 +71,7 @@ body {
 #menu-title {
 	display: block;
 	margin: 8dp 0 0 0;
-	font-size: 40dp;
+	font-size: 38dp;
 	font-weight: bold;
 	color: #e8e8ee;
 }
@@ -80,96 +79,34 @@ body {
 #subtitle {
 	display: block;
 	margin: 6dp 0 0 0;
-	font-size: 15dp;
+	font-size: 14dp;
 	color: #9aa0ad;
 }
 
 /* One-line status under the header; display is toggled by TestMenu.set_status. */
 #status {
 	display: none;
-	margin: 16dp 0 0 0;
+	margin: 12dp 0 0 0;
 	padding: 8dp 14dp;
 	font-size: 14dp;
 	color: #e07f7f;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	background-color: #171115;
+	border: 1dp #4b3238;
 	border-radius: 4dp;
 }
 
-/* Time of day: a dimmed panel holding two compact rows of ghost buttons
-   above the scene list; the active preset carries the accent border
-   (toggled by TestMenu.set_tod). The buttons keep their light ghost fill:
-   composited over the panel it reads as a raised chip on a dim surface. */
-#tod {
-	display: block;
-	margin: 20dp 0 0 0;
-	padding: 12dp 14dp;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
-	border-radius: 4dp;
-}
-
-#tod-caption {
-	display: flex;
-	align-items: baseline;
-	justify-content: space-between;
-}
-
-#tod-overline {
-	display: inline-block;
-	font-size: 12dp;
-	letter-spacing: 2dp;
-	color: #7fb3e0;
-}
-
-#tod-label {
-	display: inline-block;
-	font-size: 13dp;
-	color: #9aa0ad;
-}
-
-.tod-row {
-	display: flex;
-	margin-top: 8dp;
-}
-
-.tod-btn {
-	display: inline-block;
-	margin-right: 6dp;
-	padding: 5dp 12dp;
-	font-size: 13dp;
-	color: #c8ccd6;
-	background-color: rgba(255, 255, 255, 0.07);
-	border: 1dp #3a3f4b;
-	border-radius: 4dp;
-	cursor: pointer;
-}
-
-.tod-btn:hover {
-	background-color: rgba(255, 255, 255, 0.12);
-	border: 1dp #7fb3e0;
-}
-
-.tod-btn.active {
-	color: #7fb3e0;
-	border: 1dp #7fb3e0;
-}
-
-/* Scene list: one compact card per row. It is the flexible slot of the
-   shell column: grows to the space left under the header/tod panels and
-   scrolls (wheel) when the rows exceed it, so a long list can never push
-   content into the footer band or off the window. The loading panel gets
-   the identical flex slot, so begin_load swaps without reflowing the
-   header. min-height must be 0 for the flex item to shrink below its
-   content (the flexbox automatic minimum). */
+/* Scene list: one compact single-line row per test (name and file on one
+   line, chevron at the right edge). It is the flexible slot of the shell
+   column: grows to the space left under the header and only scrolls (wheel)
+   when the rows genuinely exceed it, so a long list can never push content
+   into the footer band or off the window, and a short list shows no
+   scrollbar at all. min-height must be 0 for the flex item to shrink below
+   its content (the flexbox automatic minimum). */
 #test-list {
 	display: block;
-	margin: 28dp 0 0 0;
+	margin: 12dp 0 0 0;
 	flex: 1 1 auto;
 	min-height: 0dp;
-	/* On tall windows the flex slot would regrow to fill the column; cap
-	   it (percentage of the shell) so the list stays a compact viewport. */
-	max-height: 45%;
 	overflow-y: auto;
 }
 
@@ -178,15 +115,15 @@ body {
 	align-items: center;
 	justify-content: space-between;
 	margin-bottom: 6dp;
-	padding: 6dp 14dp;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	padding: 9dp 14dp;
+	background-color: #161b24;
+	border: 1dp #323845;
 	border-radius: 4dp;
 	cursor: pointer;
 }
 
 .test-row:hover {
-	background-color: rgba(255, 255, 255, 0.10);
+	background-color: #212a38;
 	border: 1dp #7fb3e0;
 }
 
@@ -194,18 +131,20 @@ body {
 	display: block;
 }
 
+/* Single-line row: name and file on one baseline, the chevron at the right
+   edge — the row stays one line tall no matter how long the path is. */
 .test-name {
-	display: block;
+	display: inline-block;
 	font-size: 15dp;
 	font-weight: bold;
 	color: #f2f2f6;
 }
 
 .test-file {
-	display: block;
-	margin-top: 2dp;
+	display: inline-block;
+	margin-left: 10dp;
 	font-size: 12dp;
-	color: #9aa0ad;
+	color: #767d8a;
 }
 
 /* Right side of a row: optional note and the chevron, vertically centered. */
@@ -227,138 +166,138 @@ body {
 	color: #9aa0ad;
 }
 
-/* Empty list: same dimmed card so the placeholder reads like the rows. */
+/* Empty list: same card so the placeholder reads like the rows. */
 .test-empty {
 	display: block;
 	padding: 10dp 14dp;
 	font-size: 13dp;
 	color: #9aa0ad;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	background-color: #161b24;
+	border: 1dp #323845;
 	border-radius: 4dp;
 }
 
-/* Loading panel: swaps in for the list at the same flexible slot, with the
-   same clipping: in a cramped slot (small window) the progress detail
-   scrolls instead of sliding under the footer. */
-#loading {
-	display: none;
-	margin: 28dp 0 0 0;
-	flex: 1 1 auto;
-	min-height: 0dp;
-	overflow-y: auto;
-	padding: 14dp 18dp;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+/* Time of day: a compact widget pinned to the bottom-right corner, above
+   the footer band (the footer keeps the hints and the quit button). Two
+   rows of solid chips; the active preset carries the accent (toggled by
+   TestMenu.set_tod). */
+#tod {
+	display: block;
+	position: absolute;
+	right: 24dp;
+	bottom: 104dp;
+	padding: 10dp 12dp 12dp 12dp;
+	background-color: #10141b;
+	border: 1dp #323845;
 	border-radius: 4dp;
 }
 
-#load-name {
-	display: block;
-	font-size: 24dp;
-	font-weight: bold;
-	color: #f2f2f6;
-}
-
-#load-file {
-	display: block;
-	margin-top: 4dp;
-	font-size: 13dp;
-	color: #9aa0ad;
-}
-
-#load-track {
-	display: block;
-	height: 6dp;
-	margin-top: 20dp;
-	background-color: rgba(255, 255, 255, 0.10);
-	border-radius: 3dp;
-}
-
-/* Width is set per update by TestMenu.set_progress (e.g. "53%"). */
-#load-fill {
-	display: block;
-	height: 6dp;
-	width: 0%;
-	background-color: #7fb3e0;
-	border-radius: 3dp;
-}
-
-#load-row {
+#tod-caption {
 	display: flex;
+	align-items: baseline;
 	justify-content: space-between;
-	margin-top: 10dp;
 }
 
-#load-stage {
+#tod-overline {
 	display: inline-block;
-	font-size: 13dp;
-	color: #9aa0ad;
-}
-
-#load-pct {
-	display: inline-block;
-	font-size: 13dp;
+	font-size: 11dp;
+	letter-spacing: 2dp;
 	color: #7fb3e0;
 }
 
-/* Footer pinned to the bottom of the screen, independent of the panel. */
+#tod-label {
+	display: inline-block;
+	font-size: 12dp;
+	color: #9aa0ad;
+}
+
+.tod-row {
+	display: flex;
+	margin-top: 8dp;
+}
+
+.tod-btn {
+	display: inline-block;
+	margin-right: 6dp;
+	padding: 5dp 10dp;
+	font-size: 12dp;
+	color: #c8ccd6;
+	background-color: #1d232e;
+	border: 1dp #323845;
+	border-radius: 4dp;
+	cursor: pointer;
+}
+
+.tod-btn:hover {
+	background-color: #262f3e;
+	border: 1dp #7fb3e0;
+}
+
+.tod-btn.active {
+	color: #10141b;
+	background-color: #7fb3e0;
+	border: 1dp #7fb3e0;
+}
+
+/* Footer pinned to the bottom of the screen, independent of the column. */
 #footer {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
 	position: absolute;
-	left: 72dp;
-	right: 72dp;
-	bottom: 40dp;
+	left: 64dp;
+	right: 64dp;
+	bottom: 32dp;
 }
 
 #hints {
 	display: flex;
 	align-items: center;
-	padding: 8dp 12dp;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	padding: 7dp 12dp;
+	background-color: #10141b;
+	border: 1dp #323845;
 	border-radius: 4dp;
 }
 
 .key {
 	display: inline-block;
 	margin-right: 6dp;
-	padding: 3dp 8dp;
-	font-size: 12dp;
+	padding: 2dp 7dp;
+	font-size: 11dp;
 	color: #c8ccd6;
-	border: 1dp #3a3f4b;
+	background-color: #1d232e;
+	border: 1dp #323845;
 	border-radius: 3dp;
 }
 
 .hint-label {
 	display: inline-block;
 	margin-right: 6dp;
-	font-size: 13dp;
+	font-size: 12dp;
 	color: #7d838f;
 }
 
 .hint-dot {
 	display: inline-block;
 	margin-right: 14dp;
-	font-size: 13dp;
+	font-size: 12dp;
 	color: #7d838f;
 }
 
-/* Quit button: dimmed card like the other panels. */
+/* Quit button: solid card like the other panels. */
 #quit-btn {
 	display: inline-block;
-	padding: 10dp 24dp;
-	font-size: 15dp;
+	padding: 9dp 22dp;
+	font-size: 14dp;
 	color: #e8e8ee;
-	background-color: rgba(10, 14, 20, 0.62);
-	border: 1dp #3a3f4b;
+	background-color: #1d232e;
+	border: 1dp #323845;
 	border-radius: 4dp;
 	cursor: pointer;
 }
 
 #quit-btn:hover {
+	background-color: #262f3e;
 	border: 1dp #7fb3e0;
 }
 

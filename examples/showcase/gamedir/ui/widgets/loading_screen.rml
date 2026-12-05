@@ -1,0 +1,28 @@
+<rml>
+<head>
+	<title>deerpunk loading</title>
+	<link type="text/rcss" href="../styles/loading_screen.rcss"/>
+	<script type="text/lua" src="../scripts/loading_screen.lua"/>
+</head>
+<body
+	onload="LoadingScreen.init(document)"
+	onshow="LoadingScreen.on_show(document)"
+>
+	<!-- Opaque scrim: during a load there is no scene to keep visible. -->
+	<div id="backdrop"/>
+	<div id="loading-root">
+		<div id="load-card">
+			<div id="load-overline">LOADING</div>
+			<div id="load-name"/>
+			<div id="load-file"/>
+			<div id="load-track">
+				<div id="load-fill"/>
+			</div>
+			<div id="load-row">
+				<span id="load-stage"/>
+				<span id="load-pct"/>
+			</div>
+		</div>
+	</div>
+</body>
+</rml>

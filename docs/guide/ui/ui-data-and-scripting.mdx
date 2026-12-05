@@ -162,7 +162,7 @@ may not be loaded yet:
 ```rust
 // examples/showcase, client/src/lib.rs
 api.ui.lua_eval(&format!(
-    "if TestMenu then TestMenu.set_progress({}, {}) end",
+    "if LoadingScreen then LoadingScreen.set_progress({}, {}) end",
     progress.fraction(),
     lua_str(&label)
 ));

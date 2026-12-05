@@ -154,8 +154,9 @@ Clicks land in documents through RmlUi hit-testing; handlers run in Lua — see
 3. Picking a row runs `onclick="cmd('test <name>')"`. The queue lands in the engine console,
    which invokes the `test` command the gamelib registered — the menu never calls the
    gamelib directly.
-4. During the staged glTF load the gamelib streams progress back the same way:
-   `TestMenu.set_progress(0.42, 'Textures 214 / 405')` mutates DOM elements from Lua.
+4. During the staged glTF load the gamelib shows the `loading_screen` document, hides the
+   menu, and streams progress the same way:
+   `LoadingScreen.set_progress(0.42, 'Textures 214 / 405')` mutates DOM elements from Lua.
 5. Esc toggles `api.ui.show/hide` and flips relative mouse with it.
 
 ohmyblock's HUD is the data-model alternative: one `hud` model written as batched
