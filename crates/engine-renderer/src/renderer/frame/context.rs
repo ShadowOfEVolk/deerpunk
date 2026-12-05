@@ -1,4 +1,5 @@
-//! Per-frame encode context (snapshot + profiling + draw counters).
+//! Per-frame encode context (snapshot + profiling + draw counters) and the
+//! named cross-pass resource slots.
 
 use wgpu::TextureFormat;
 
@@ -27,4 +28,19 @@ pub struct FrameCtx<'a> {
     /// Ordinal of this camera in the frame's camera list (`0` = primary).
     /// Selects the camera's GPU-cull arena slot.
     pub camera: usize,
+    /// Sprite pipeline the frame was built with (sprites pass).
+    pub sprite_pipeline: wgpu::RenderPipeline,
+    /// HUD vertex transform, output-pixel space (hud pass).
+    pub hud_vp: [[f32; 4]; 4],
+    /// The depth prepass ran for this camera: the depth holds the opaque
+    /// stream (the mesh pass loads it) and the AO pass may run. Fresh per
+    /// camera — written by the geometry prepass, read by AO and the mesh pass.
+    pub depth_prepass_ran: bool,
+    /// The geometry prepass also wrote the G-buffer colour targets (primary
+    /// camera, `r_gbuffer 1`): the AO pass reads the normal target. Fresh per
+    /// camera.
+    pub gbuffer_prepass_ran: bool,
+    /// Named cross-pass slots (fresh every frame — no side channels cleared
+    /// at frame start, no mutable booleans on the renderer).
+    pub res: &'a mut FrameResources,
 }

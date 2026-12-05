@@ -1,48 +1,97 @@
-//! Auto-split from `encode_frame` (frame graph pass).
+//! Post phase: the debug views (declared passes, ordered before the
+//! tonemap), the tonemap/UI composite, and the LDR post chain + capture +
+//! UI composite pass. One feature — the old nested `pass_gbuffer_debug` /
+//! `pass_shadow_debug` calls inside the tonemap are now declared passes, and
+//! the surfaces/screen-sprite passes moved to the `Surfaces` feature.
 
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
 use deerpunk_engine_common::frame::{frame_height, frame_width};
 
-macro_rules! render_scope {
-    ($label:literal) => {
-        #[cfg(any(feature = "tracy", profiler_recorder))]
-        let _render_profile =
-            crate::profile_active().then(|| crate::gamelib_profile::zone_scope($label));
-    };
+/// The post-phase feature: the LDR post chain + its animation clock, the
+/// debug-view modes and passes, and the tonemap/UI composite.
+pub(crate) struct Post {
+    /// LDR post chain (ping-pong `post_fx/*.wgsl` passes) after tonemap.
+    chain: crate::postfx::PostFxChain,
+    /// Post-chain animation clock (time seconds; frame = floor(time * 30)).
+    chain_start: std::time::Instant,
+    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo: the tonemap slot
+    /// shows the chosen G-buffer target instead of the scene.
+    gbuffer_debug: u32,
+    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
+    /// layer the tonemap slot shows (clamped to `MAX_SHADOW_CASCADES`).
+    shadow_debug: u32,
+    /// G-buffer debug view (`r_gbuffer_debug`, `features/gbuffer.rs`): the
+    /// fullscreen pass that replaces the tonemap slot.
+    gbuffer_debug_view: crate::renderer::features::gbuffer::GbufferDebug,
+    /// Sun cascade debug view (`r_shadow_debug`, `features/shadow.rs`): the
+    /// fullscreen pass that replaces the tonemap slot with one cascade's
+    /// depth layer.
+    shadow_debug_view: crate::renderer::features::shadow::ShadowDebugView,
+}
+
+impl Post {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        tonemap_bg_layout: wgpu::BindGroupLayout,
+        post_fx_sources: Option<crate::postfx::PostChainSources>,
+    ) -> Self {
+        let mut chain = crate::postfx::PostFxChain::new(device, tonemap_bg_layout);
+        chain.set_sources(post_fx_sources);
+        Self {
+            chain,
+            chain_start: std::time::Instant::now(),
+            gbuffer_debug: 0,
+            shadow_debug: 0,
+            gbuffer_debug_view: crate::renderer::features::gbuffer::GbufferDebug::new(device),
+            shadow_debug_view: crate::renderer::features::shadow::ShadowDebugView::new(device),
+        }
+    }
+
+    /// The LDR post chain (read by the HUD/light-marker target routing and
+    /// the HDR resize path).
+    pub(crate) fn chain(&self) -> &crate::postfx::PostFxChain {
+        &self.chain
+    }
+
+    pub(crate) fn chain_mut(&mut self) -> &mut crate::postfx::PostFxChain {
+        &mut self.chain
+    }
+
+    /// `r_gbuffer_debug` setter (0 off, 1 normals, 2 albedo; clamped).
+    pub(crate) fn set_gbuffer_debug(&mut self, mode: u32) {
+        self.gbuffer_debug = mode.min(2);
+    }
+
+    /// `r_shadow_debug` setter (0 off, else the 1-based cascade; clamped —
+    /// values beyond the cascade count show nothing, the tonemap runs).
+    pub(crate) fn set_shadow_debug(&mut self, mode: u32) {
+        self.shadow_debug =
+            mode.min(crate::renderer::features::shadow::MAX_SHADOW_CASCADES as u32);
+    }
 }
 
 impl Renderer {
-    /// Tonemap HDR onto the post-chain LDR intermediate when a
-    /// `post_fx/chain.toml` manifest is loaded, otherwise straight onto the
-    /// surface (no-chain config state).
-    pub(crate) fn pass_tonemap(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if ctx.surface_view.is_none() {
-            return;
-        }
-        // Sub-timings for `r_speeds`; multiple cameras overwrite (last run wins).
-        ctx.prof.tonemap_ui = Default::default();
-        // Build chain pipelines before deciding the tonemap target: TonemapUi
-        // runs before PostFx in the pass list, so frame 1 must already know.
-        self.post_chain
+    /// The tonemap slot's destination: the output-sized LDR intermediate
+    /// while a post chain is loaded (the chain composites onto the surface
+    /// afterwards), else the surface itself. Shared by the tonemap and both
+    /// debug views so they all target the same slot.
+    fn post_tonemap_dst(&mut self, ctx: &FrameCtx<'_>) -> Option<(wgpu::TextureView, wgpu::TextureFormat)> {
+        ctx.surface_view?;
+        // Build chain pipelines before deciding the tonemap target: the
+        // post passes run in registry order, so frame 1 must already know.
+        self.post
+            .chain
             .ensure_loaded(&self.gpu.device, ctx.surface_format);
-        let chain_loaded = self.post_chain.is_loaded();
+        let chain_loaded = self.post.chain.is_loaded();
         let target_format = if chain_loaded {
             wgpu::TextureFormat::Rgba16Float
         } else {
             ctx.surface_format
         };
-        self.ensure_tonemap_pipeline(target_format);
-        render_scope!("tonemap_ui/chain");
-        let w = frame_width();
-        let h = frame_height();
-        // Arc-cheap clone: the debug pass below needs `&mut self` while the
-        // tonemap borrows HDR views from it.
         let dst_view_owned: wgpu::TextureView = if chain_loaded {
             self.hdr
                 .ldr_view
@@ -52,27 +101,197 @@ impl Renderer {
         } else {
             ctx.surface_view.unwrap().clone()
         };
+        Some((dst_view_owned, target_format))
+    }
+
+    /// Frame-graph pass `gbuffer_debug` (post phase, `r_gbuffer_debug`):
+    /// draw the chosen G-buffer target into the tonemap's destination
+    /// instead of the tonemapped scene (the LDR post chain still runs over
+    /// it). Skipped when this frame ran no geometry prepass — the tonemap
+    /// then runs unchanged.
+    fn gbuffer_debug_pass(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut PassEncoder<'_>,
+        dst_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        let (w, h) = (frame_width(), frame_height());
+        let gbuffer = ctx
+            .res
+            .gbuffer
+            .as_ref()
+            .expect("gbuffer debug gated on the frame's G-buffer slot");
+        let mode = self.post.gbuffer_debug;
+        self.post.gbuffer_debug_view.ensure_pipeline(&self.gpu.device, format);
+        let debug = &self.post.gbuffer_debug_view;
+        let pipeline = debug
+            .pipeline
+            .as_ref()
+            .expect("pipeline ensured above")
+            .clone();
+        let src = if mode == crate::renderer::features::gbuffer::DEBUG_ALBEDO {
+            &gbuffer.albedo
+        } else {
+            &gbuffer.normal
+        };
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("gbuffer debug bg"),
+                layout: &debug.bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&debug.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: debug.uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+        self.gpu.queue.write_buffer(
+            &debug.uniform_buf,
+            0,
+            bytemuck::bytes_of(&crate::renderer::features::gbuffer::DebugUniform {
+                screen: [w as f32, h as f32],
+                mode,
+                _pad: 0,
+            }),
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gbuffer debug"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        // The tonemap skips: the debug view took its slot.
+        ctx.res.tonemap_replaced = true;
+        ctx.prof.tonemap_ui.chain_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Frame-graph pass `shadow_debug` (post phase, `r_shadow_debug`): draw
+    /// one sun cascade's depth layer into the tonemap's destination the same
+    /// way. Skipped when this frame ran no sun shadow pass (or the cascade
+    /// index is beyond the map) — the tonemap then runs unchanged.
+    fn shadow_debug_pass(
+        &mut self,
+        ctx: &mut FrameCtx<'_>,
+        encoder: &mut PassEncoder<'_>,
+        dst_view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        let (w, h) = (frame_width(), frame_height());
+        let layer_views = ctx
+            .res
+            .shadow_debug_views
+            .as_ref()
+            .expect("shadow debug gated on the frame's cascade views");
+        let mode = self.post.shadow_debug;
+        let src = layer_views
+            .get((mode - 1) as usize)
+            .expect("shadow debug gated on the cascade index");
+        let map_size = self.shadow_map.as_ref().map_or(0, |map| map.size);
+        self.post.shadow_debug_view.ensure_pipeline(&self.gpu.device, format);
+        let debug = &self.post.shadow_debug_view;
+        let pipeline = debug
+            .pipeline
+            .as_ref()
+            .expect("pipeline ensured above")
+            .clone();
+        self.gpu.queue.write_buffer(
+            &debug.uniform_buf,
+            0,
+            bytemuck::bytes_of(&crate::renderer::features::shadow::ShadowDebugUniform {
+                screen: [w as f32, h as f32],
+                map_size: [map_size as f32; 2],
+            }),
+        );
+        let bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("shadow debug bg"),
+                layout: &debug.bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: debug.uniform_buf.as_entire_binding(),
+                    },
+                ],
+            });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("shadow debug view"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        // The tonemap skips: the debug view took its slot.
+        ctx.res.tonemap_replaced = true;
+        ctx.prof.tonemap_ui.chain_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
+    }
+
+    /// Frame-graph pass `tonemap_ui` (post phase): tonemap HDR onto the
+    /// post-chain LDR intermediate when a `post_fx/chain.toml` manifest is
+    /// loaded, otherwise straight onto the surface (no-chain config state).
+    /// Skipped when a debug view took the slot this frame.
+    fn tonemap_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        // Sub-timings for `r_speeds`; multiple cameras overwrite (last run wins).
+        ctx.prof.tonemap_ui = Default::default();
+        let (dst_view_owned, target_format) = self
+            .post_tonemap_dst(ctx)
+            .expect("tonemap gated on the surface being present");
+        self.ensure_tonemap_pipeline(target_format);
+        let w = frame_width();
+        let h = frame_height();
         let dst_view = &dst_view_owned;
-        // `r_gbuffer_debug`: show the chosen G-buffer target instead of the
-        // tonemapped scene (the LDR post chain still runs over it). Falls
-        // back to the tonemap when this frame ran no geometry prepass.
-        if self.gbuffer_debug != 0
-            && self.pass_gbuffer_debug(encoder, dst_view, w, h, target_format)
-        {
-            ctx.prof.tonemap_ui.chain_ms = lap_ms(ctx.lap);
-            return;
-        }
-        // `r_shadow_debug`: show one sun cascade's depth layer the same way.
-        if self.shadow_debug != 0 && self.pass_shadow_debug(encoder, dst_view, w, h, target_format)
-        {
-            ctx.prof.tonemap_ui.chain_ms = lap_ms(ctx.lap);
-            return;
-        }
         let hdr_view_ref = self.hdr.view.as_ref().expect("HDR texture not initialized");
         let exposure = self.hdr.exposure;
         let tonemap_mode = self.hdr.tonemap_mode;
         let pipeline = self.hdr.tonemap_pipeline.as_ref().unwrap().clone();
-        let (bloom_view, bloom_intensity) = self.bloom.tonemap_input();
+        // The bloom chain's output, published by the bloom pass.
+        let (bloom_view, bloom_intensity) = match &ctx.res.bloom.view {
+            Some(view) => (Some(view), ctx.res.bloom.intensity),
+            None => (None, 0.0),
+        };
         self.postfx.encode_tonemap_chain(
             &self.gpu.device,
             &self.gpu.queue,
@@ -93,23 +312,21 @@ impl Renderer {
             ctx.snapshot.camera_pos,
             Some(ctx.prof),
         );
-        ctx.prof.tonemap_ui.chain_ms = lap_ms(ctx.lap);
+        ctx.prof.tonemap_ui.chain_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// Run the LDR post chain (ping-pong `post_fx/*.wgsl` passes) onto the
-    /// surface, then the one-shot capture copy and the UI composite. The VHS
-    /// look applies to the scene only — RmlUi draws on top, crisp.
-    pub(crate) fn pass_postfx(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    /// Frame-graph pass `post_fx` (post phase): the LDR post chain
+    /// (ping-pong `post_fx/*.wgsl` passes) onto the surface, then the
+    /// one-shot capture copy and the UI composite. The VHS look applies to
+    /// the scene only — RmlUi draws on top, crisp. The surface RT passes
+    /// (`surfaces`, `screen_sprites`) are declared passes that follow this
+    /// one in the registry.
+    fn postfx_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let Some(surface_view) = ctx.surface_view else {
             return;
         };
-        render_scope!("tonemap_ui/postfx");
 
-        if self.post_chain.is_loaded() {
+        if self.post.chain().is_loaded() {
             let w = frame_width();
             let h = frame_height();
             let ldr_view = self
@@ -117,11 +334,11 @@ impl Renderer {
                 .ldr_view
                 .as_ref()
                 .expect("LDR texture not initialized");
-            let time = self.post_chain_start.elapsed().as_secs_f32();
+            let time = self.post.chain_start.elapsed().as_secs_f32();
             // riteg's iFrame advances at the 30 fps authoring rate regardless
             // of render fps, so the tape model plays at real-time speed.
             let frame = (time * 30.0).floor();
-            self.post_chain.encode(
+            self.post.chain_mut().encode(
                 &self.gpu.device,
                 &self.gpu.queue,
                 encoder,
@@ -133,17 +350,15 @@ impl Renderer {
                 frame,
             );
         }
-        ctx.prof.tonemap_ui.post_ms = lap_ms(ctx.lap);
+        ctx.prof.tonemap_ui.post_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
 
         // One-shot capture: the surface holds the (post-processed) scene and no
         // UI has been drawn yet.
-        render_scope!("tonemap_ui/capture");
         let capture_at = std::time::Instant::now();
         self.encode_capture_copy(encoder);
         ctx.prof.tonemap_ui.capture_ms = capture_at.elapsed().as_secs_f32() * 1000.0;
 
         // UI overlay (RmlUi geometry) on LDR surface
-        render_scope!("tonemap_ui/ui");
         if let Some(ui) = self.pending_ui.as_ref() {
             let upload = std::mem::take(&mut self.ui_upload);
             let device = &self.gpu.device;
@@ -159,16 +374,59 @@ impl Renderer {
                 upload,
                 Some(ctx.prof),
             );
-            lap_ms(ctx.lap);
-        } else {
-            lap_ms(ctx.lap);
         }
+    }
+}
 
-        // Surface offscreen passes: pending surface frames render into their
-        // own RTs (screen-independent), then screen sprites draw topmost
-        // above the UI composite (cursor-item layer).
-        render_scope!("surface/render");
-        self.pass_surfaces(ctx, encoder);
-        self.pass_screen_sprites(ctx, encoder);
+impl RenderFeature for Post {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::POST;
+
+    fn enabled(pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
+        match pass {
+            // The debug views replace the tonemap slot: first come first
+            // served in declaration order (G-buffer before shadow, as
+            // before), and the tonemap skips when one took the slot.
+            ForwardPass::GbufferDebug => {
+                r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some()
+            }
+            ForwardPass::ShadowDebug => {
+                r.post.shadow_debug != 0
+                    && !ctx.res.tonemap_replaced
+                    && ctx
+                        .res
+                        .shadow_debug_views
+                        .as_ref()
+                        .is_some_and(|views| views.len() >= r.post.shadow_debug as usize)
+            }
+            ForwardPass::TonemapUi => {
+                ctx.surface_view.is_some() && !ctx.res.tonemap_replaced
+            }
+            ForwardPass::PostFx => ctx.surface_view.is_some(),
+            _ => false,
+        }
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        match pass {
+            ForwardPass::GbufferDebug | ForwardPass::ShadowDebug => {
+                let Some((dst_view, format)) = r.post_tonemap_dst(ctx) else {
+                    return;
+                };
+                if pass == ForwardPass::GbufferDebug {
+                    r.gbuffer_debug_pass(ctx, enc, &dst_view, format);
+                } else {
+                    r.shadow_debug_pass(ctx, enc, &dst_view, format);
+                }
+            }
+            ForwardPass::TonemapUi => r.tonemap_pass(ctx, enc),
+            ForwardPass::PostFx => r.postfx_pass(ctx, enc),
+            _ => unreachable!("Post encodes only its declared passes"),
+        }
     }
 }

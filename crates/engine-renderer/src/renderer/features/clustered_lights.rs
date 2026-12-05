@@ -77,6 +77,10 @@ pub const MAX_CLUSTER_TILES: u32 = 32768;
 pub const FALLBACK_NEAR: f32 = 0.1;
 pub const FALLBACK_FAR: f32 = 1024.0;
 
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer};
 use crate::snapshot::PointLightDraw;
 
 /// Screen-space cluster grid of one camera frame. `tiles_x * tiles_y *

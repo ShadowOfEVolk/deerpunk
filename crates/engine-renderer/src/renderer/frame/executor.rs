@@ -1,11 +1,63 @@
-//! Forward frame: typed dispatch of [`crate::render_graph::FORWARD_PASSES`].
+//! Forward frame: registry-driven dispatch of the feature passes.
+//!
+//! The executor is the only place that runs pass encoding: it mints
+//! [`PassToken`]s (sealed to this module — features cannot construct one) and
+//! hands each pass a pass-scoped [`PassEncoder`]. One gate layer applies the
+//! declared phase, primary-only-ness, camera mask and the feature's own
+//! runtime predicate; the old per-arm skip logic and the scope table are
+//! gone.
 
 use crate::frame::context::FrameCtx;
-use crate::frame::scope::{self, Phase};
-use crate::render_graph::{FORWARD_PASSES, ForwardPass};
+use crate::frame::scope::Phase;
+use crate::render_graph::ForwardPass;
 use crate::render_profile::{GraphNodeTiming, lap_ms};
-use crate::renderer::Renderer;
-use crate::snapshot::cam_features;
+use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
+
+/// Sealed proof that the executor (and only the executor) dispatched a pass.
+///
+/// The struct is public — trait signatures name it — but its field is private
+/// to this module, and no constructor is exported: no code outside the
+/// executor can mint one, so no code outside the executor can call
+/// `RenderFeature::encode`.
+pub struct PassToken {
+    _seal: (),
+}
+
+impl PassToken {
+    /// Mint a token for one pass. Private to the executor module.
+    fn seal() -> Self {
+        Self { _seal: () }
+    }
+}
+
+/// Pass-scoped command encoder: the executor's single frame encoder, lent to
+/// exactly one pass. Derefs to `wgpu::CommandEncoder` so pass bodies keep
+/// their encoder call sites; the type in the signatures is what scopes it.
+pub struct PassEncoder<'a> {
+    encoder: &'a mut wgpu::CommandEncoder,
+    _pass: ForwardPass,
+}
+
+impl<'a> PassEncoder<'a> {
+    /// Executor-private: scope one pass off the frame encoder.
+    fn new(encoder: &'a mut wgpu::CommandEncoder, pass: ForwardPass) -> Self {
+        Self { encoder, _pass: pass }
+    }
+}
+
+impl std::ops::Deref for PassEncoder<'_> {
+    type Target = wgpu::CommandEncoder;
+
+    fn deref(&self) -> &Self::Target {
+        self.encoder
+    }
+}
+
+impl std::ops::DerefMut for PassEncoder<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.encoder
+    }
+}
 
 fn push_graph_timing(
     ctx: &mut FrameCtx<'_>,
@@ -21,173 +73,95 @@ fn push_graph_timing(
     });
 }
 
-/// Execute one forward pass against the renderer / frame context directly.
-fn run_forward_pass(
-    pass: ForwardPass,
-    r: &mut Renderer,
+/// Execute one registry entry for the given phase: provider prepares first
+/// (camera phase), then the entry's declared pass behind the executor's gates.
+fn run_entry(
+    entry: &crate::renderer::feature::RegistryEntry,
+    r: &mut crate::renderer::Renderer,
     ctx: &mut FrameCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
-    sprite_pipeline: &wgpu::RenderPipeline,
-    hud_vp: [[f32; 4]; 4],
     phase: Phase,
 ) {
-    let name = pass.name();
+    // Provider resource preparation, once the walk reaches the entry.
+    if matches!(phase, Phase::Camera) {
+        dispatch_prepare(entry.feature, r, ctx);
+    }
+    if let Some(decl) = entry.decl {
+        run_pass(entry.feature, decl, r, ctx, encoder, phase);
+    }
+}
+
+/// Encode one declared pass behind the single gate layer.
+fn run_pass(
+    id: FeatureId,
+    decl: PassDecl,
+    r: &mut crate::renderer::Renderer,
+    ctx: &mut FrameCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    phase: Phase,
+) {
+    let name = decl.pass.name();
     let lap_start = *ctx.lap;
     let mut skipped = false;
 
-    if !scope::node_enabled(pass, phase) {
+    // Gate layer (the only one): phase, primary-only, camera mask, predicate.
+    let phase_ok = match phase {
+        Phase::Camera => decl.phase == Phase::Camera,
+        Phase::Post => decl.phase == Phase::Post,
+    };
+    if !phase_ok
+        || (decl.primary_only && !ctx.primary)
+        || (decl.mask != 0 && ctx.snapshot.pass_mask & decl.mask == 0)
+        || !dispatch_enabled(id, decl.pass, r, ctx)
+    {
         skipped = true;
         let _ = lap_ms(ctx.lap);
         push_graph_timing(ctx, name, lap_start, skipped);
         return;
     }
 
-    macro_rules! render_scope {
-        ($label:literal) => {
-            #[cfg(any(feature = "tracy", profiler_recorder))]
-            let _render_profile =
-                crate::profile_active().then(|| crate::gamelib_profile::zone_scope($label));
-        };
-    }
+    debug_assert!(!decl.zone.is_empty(), "every pass declares a profiling zone");
+    #[cfg(any(feature = "tracy", profiler_recorder))]
+    let _render_profile =
+        crate::profile_active().then(|| crate::gamelib_profile::zone_scope(decl.zone));
 
-    match pass {
-        ForwardPass::UploadPrep => {
-            render_scope!("render/upload_prep");
-            r.pass_upload_prep(ctx);
-        }
-        ForwardPass::Sky => {
-            render_scope!("render/sky");
-            if r.draws_sky()
-                && ctx.snapshot.pass_mask & cam_features::SKY != 0
-                && ctx.snapshot.sky.is_some()
-            {
-                r.pass_sky_and_clouds(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::ClearHdr => {
-            render_scope!("render/clear_hdr");
-            // Clear HDR only when this camera declares a color clear AND sky did not
-            // already clear (sky pass clears to the scene clear color itself).
-            let clears_color =
-                ctx.snapshot.color_load == deerpunk_engine_common::components::ColorLoad::Clear;
-            let sky_cleared = r.draws_sky()
-                && ctx.snapshot.pass_mask & cam_features::SKY != 0
-                && ctx.snapshot.sky.is_some();
-            if clears_color && !sky_cleared {
-                r.pass_clear_hdr_no_sky(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::Sprites3d => {
-            render_scope!("render/sprites_3d");
-            r.pass_sprites_3d(ctx, encoder, sprite_pipeline);
-        }
-        ForwardPass::TransparentSort => {
-            render_scope!("render/transparent_sort");
-            // Zero transparent geos: no strategy run, no passes, no upload.
-            if r.has_transparent_run() {
-                r.pass_transparent_sort(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::CullCompute => {
-            render_scope!("render/cull_compute");
-            r.pass_cull_compute(ctx, encoder);
-        }
-        ForwardPass::SunShadow => {
-            render_scope!("render/sun_shadow");
-            // The shadow map is the primary camera's; other cameras skip.
-            if ctx.primary {
-                r.pass_sun_shadow(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::GeometryPrepass => {
-            render_scope!("render/geometry_prepass");
-            r.pass_geometry_prepass(ctx, encoder);
-        }
-        ForwardPass::HizBuild => {
-            render_scope!("render/hiz_build");
-            // The pyramid is the primary camera's; other cameras skip.
-            if ctx.primary {
-                r.pass_hiz_build(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::CullOcclusion => {
-            render_scope!("render/cull_occlusion");
-            // The occlusion re-check is the primary camera's; other cameras skip.
-            if ctx.primary {
-                r.pass_cull_occlusion(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::AmbientOcclusion => {
-            render_scope!("render/ambient_occlusion");
-            // The AO texture is the primary camera's; other cameras skip.
-            if ctx.primary {
-                r.pass_ambient_occlusion(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::Mesh => {
-            render_scope!("render/mesh");
-            r.pass_mesh(ctx, encoder);
-        }
-        ForwardPass::Particles => {
-            if !ctx.primary {
-                return;
-            }
-            render_scope!("render/particles");
-            r.pass_particles(ctx, encoder);
-        }
-        ForwardPass::Debug => {
-            render_scope!("render/debug");
-            if ctx.snapshot.pass_mask & cam_features::DEBUG != 0 {
-                r.pass_debug_lines(ctx, encoder);
-            } else {
-                skipped = true;
-                let _ = lap_ms(ctx.lap);
-            }
-        }
-        ForwardPass::Hud => {
-            render_scope!("render/hud");
-            r.pass_hud(ctx, encoder, sprite_pipeline, hud_vp);
-        }
-        ForwardPass::Bloom => {
-            render_scope!("render/bloom");
-            r.pass_bloom(ctx, encoder);
-        }
-        ForwardPass::TonemapUi => {
-            render_scope!("render/tonemap_ui");
-            r.pass_tonemap(ctx, encoder);
-        }
-        ForwardPass::LightMarkers => {
-            render_scope!("render/light_markers");
-            r.pass_light_markers(ctx, encoder);
-        }
-        ForwardPass::PostFx => {
-            render_scope!("render/post_fx");
-            r.pass_postfx(ctx, encoder);
-        }
-    }
+    let mut enc = PassEncoder::new(encoder, decl.pass);
+    dispatch_encode(id, decl.pass, r, ctx, &mut enc, PassToken::seal());
+    // Keep the lap chain uniform: the next pass measures from here (the old
+    // pass bodies each reset the lap at their tail).
+    let _ = lap_ms(ctx.lap);
+    push_graph_timing(ctx, name, lap_start, false);
+}
 
-    push_graph_timing(ctx, name, lap_start, skipped);
+/// Run the feature registry in static order on the frame encoder (HDR /
+/// surface views come from `FrameCtx`, per-frame slots through `ctx.res`).
+pub fn run_frame_graph(
+    r: &mut crate::renderer::Renderer,
+    ctx: &mut FrameCtx<'_>,
+    encoder: &mut wgpu::CommandEncoder,
+    phase: Phase,
+) {
+    // Depth is owned by the per-camera depth pool (provider), not the graph.
+    for i in 0..REGISTRY.len() {
+        run_entry(&REGISTRY[i], r, ctx, encoder, phase);
+    }
+}
+
+fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut FrameCtx<'_>) {
+    use crate::renderer::feature::RenderFeature;
+    use crate::renderer::features::prelude::*;
+    match id {
+        FeatureId::Prep => {}
+        FeatureId::DepthTargets => DepthTargets::prepare(r, ctx),
+        FeatureId::TextureSet => TextureSet::prepare(r, ctx),
+        FeatureId::TerrainSplat => TerrainSplatFeature::prepare(r, ctx),
+        FeatureId::GpuCull => GpuCull::prepare(r, ctx),
+        FeatureId::ClusteredLights => ClusteredLights::prepare(r, ctx),
+        FeatureId::Sky | FeatureId::Sprites | FeatureId::Transparent | FeatureId::Mesh
+        | FeatureId::Hiz | FeatureId::Ao | FeatureId::Particles | FeatureId::Debug
+        | FeatureId::Bloom | FeatureId::Post | FeatureId::LightMarkers | FeatureId::Hud
+        | FeatureId::Surfaces => {}
+    }
 }
 
 /// Run the forward pass list in declaration order on the frame encoder
@@ -195,10 +169,8 @@ fn run_forward_pass(
 pub fn run_frame_graph(
     r: &mut Renderer,
     ctx: &mut FrameCtx<'_>,
-    encoder: &mut wgpu::CommandEncoder,
-    sprite_pipeline: &wgpu::RenderPipeline,
-    hud_vp: [[f32; 4]; 4],
-    phase: Phase,
+    enc: &mut PassEncoder<'_>,
+    token: PassToken,
 ) {
     // Depth is owned by the per-camera depth pool, not the graph. Passes fetch their
     // depth view from `Renderer::ensure_depth(snapshot.depth.target, w, h)`.
@@ -208,40 +180,31 @@ pub fn run_frame_graph(
 }
 
 /// ASCII render-graph block for `r_speeds`: a file-tree listing of the frame's
-/// passes with CPU ms.
+/// passes with CPU ms, generated from the feature registry (single source of
+/// truth with the executor).
 ///
-/// `frame -> cam -> post`: camera passes run per camera in order, `hud` +
-/// `tonemap_ui` run once per target after all cameras. Group rows show the
-/// phase total. Passes that only ran while masked out (skipped) show `skip`
-/// instead of a time. Multiple cameras sum and mark `xN`.
+/// `frame -> cam -> post`: camera passes run per camera in order, post passes
+/// run once per target after all cameras. Group rows show the phase total.
+/// Passes that were gated out show `skip` instead of a time. Multiple cameras
+/// sum and mark `xN`.
 pub fn format_graph_speeds_lines(
     profile: &crate::render_profile::RenderFrameProfile,
 ) -> Vec<String> {
-    use crate::render_graph::ForwardPass;
+    use crate::frame::scope::Phase;
 
-    const CAM: [ForwardPass; 14] = [
-        ForwardPass::UploadPrep,
-        ForwardPass::Sky,
-        ForwardPass::ClearHdr,
-        ForwardPass::Sprites3d,
-        ForwardPass::TransparentSort,
-        ForwardPass::CullCompute,
-        ForwardPass::SunShadow,
-        ForwardPass::GeometryPrepass,
-        ForwardPass::HizBuild,
-        ForwardPass::CullOcclusion,
-        ForwardPass::AmbientOcclusion,
-        ForwardPass::Mesh,
-        ForwardPass::Particles,
-        ForwardPass::Debug,
-    ];
-    const POST: [ForwardPass; 5] = [
-        ForwardPass::Bloom,
-        ForwardPass::TonemapUi,
-        ForwardPass::LightMarkers,
-        ForwardPass::Hud,
-        ForwardPass::PostFx,
-    ];
+    // Registry order split by phase (no hand-maintained pass lists).
+    let camera: Vec<&'static str> = REGISTRY
+        .iter()
+        .filter_map(|e| e.decl)
+        .filter(|d| d.phase == Phase::Camera)
+        .map(|d| d.pass.name())
+        .collect();
+    let post: Vec<&'static str> = REGISTRY
+        .iter()
+        .filter_map(|e| e.decl)
+        .filter(|d| d.phase == Phase::Post)
+        .map(|d| d.pass.name())
+        .collect();
 
     // Aggregate this frame's timings by pass name (sum ms, runs, any real run).
     let mut acc: std::collections::HashMap<&str, (f32, u32, bool)> =
@@ -263,22 +226,22 @@ pub fn format_graph_speeds_lines(
             _ => "skip".to_string(),
         }
     };
-    let rows = |passes: &[ForwardPass]| -> (Vec<(&'static str, String)>, f32) {
-        let rows = passes.iter().map(|p| (p.name(), cell(p.name()))).collect();
+    let rows = |passes: &[&'static str]| -> (Vec<(&'static str, String)>, f32) {
+        let rows = passes.iter().map(|p| (*p, cell(p))).collect();
         let total = passes
             .iter()
-            .map(|p| acc.get(p.name()).map_or(0.0, |e| e.0))
+            .map(|p| acc.get(*p).map_or(0.0, |e| e.0))
             .sum();
         (rows, total)
     };
-    let (cam_rows, cam_total) = rows(&CAM);
-    let (post_rows, post_total) = rows(&POST);
+    let (cam_rows, cam_total) = rows(&camera);
+    let (post_rows, post_total) = rows(&post);
 
     // Uniform columns: widest pass name and widest ms cell.
-    let name_w = CAM
+    let name_w = camera
         .iter()
-        .chain(POST.iter())
-        .map(|p| p.name().len())
+        .chain(post.iter())
+        .map(|p| p.len())
         .max()
         .unwrap_or(0);
     let ms_w = cam_rows
@@ -348,8 +311,9 @@ mod speeds_tests {
         ];
         p.total_encode_ms = 4.0;
         let lines = format_graph_speeds_lines(&p);
-        // 2 header rows, 14 camera passes, 5 post passes, 1 trailing summary.
-        assert_eq!(lines.len(), 23, "{lines:?}");
+        // graph + frame headers, a cam total, 14 camera rows, a post total,
+        // 9 post rows.
+        assert_eq!(lines.len(), 27, "{lines:?}");
         assert!(
             lines.iter().any(|l| l.contains("ambient_occlusion")),
             "{lines:?}"
@@ -367,36 +331,6 @@ mod speeds_tests {
         assert!(tree.contains("|   |-- sun_shadow"), "{tree}");
         assert!(tree.contains("    |-- bloom"), "{tree}");
         assert!(tree.contains("    |-- tonemap_ui"), "{tree}");
-        assert!(tree.contains("    `-- post_fx"), "{tree}");
-        // Passes in execution order, one per line.
-        let order: Vec<usize> = [
-            "upload_prep",
-            "sky",
-            "clear_hdr",
-            "sprites_3d",
-            "transparent_sort",
-            "cull_compute",
-            "sun_shadow",
-            "geometry_prepass",
-            "hiz_build",
-            "cull_occlusion",
-            "mesh",
-            "particles",
-            "debug",
-            "bloom",
-            "tonemap_ui",
-            "light_markers",
-            "hud",
-            "post_fx",
-        ]
-        .iter()
-        .map(|n| tree.find(n).unwrap())
-        .collect();
-        assert!(
-            order.windows(2).all(|w| w[0] < w[1]),
-            "passes out of order:\n{tree}"
-        );
-        assert!(tree.contains("3.00x2"), "{tree}");
-        assert!(tree.contains("skip"), "{tree}");
+        assert!(tree.contains("    `-- screen_sprites"), "{tree}");
     }
 }

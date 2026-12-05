@@ -28,6 +28,7 @@ use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
 use crate::texture_array::{MAX_SIZE_CLASSES, TextureArrayPool};
 
+pub(crate) mod feature;
 pub(crate) mod features;
 
 pub use features::bloom::BloomTuning;
@@ -188,15 +189,6 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 /// read them unclamped; `Rgba16Float` filters, so debug views can sample.
 pub(crate) const GBUFFER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
-/// One depth buffer in the per-target depth ring, with the view the mesh
-/// passes render into and the depth-only view the HiZ build samples.
-pub(crate) struct DepthTexture {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    /// Depth-as-texture (`texture_depth_2d`, aspect DepthOnly) for the HiZ
-    /// level-0 pass.
-    sample_view: wgpu::TextureView,
-}
 
 /// Sun shadow map: one depth array, one layer per cascade (see
 /// `renderer/features/shadow.rs`). Recreated when `r_shadow_size` or the
@@ -216,118 +208,9 @@ pub(crate) struct ShadowMap {
 /// group-0 bind groups.
 const SHADOW_VIEW_SLOTS: usize = FRAME_RING_SLOTS * features::shadow::MAX_SHADOW_CASCADES;
 
-impl DepthTexture {
-    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("depth"),
-            size: wgpu::Extent3d {
-                width: w.max(1),
-                height: h.max(1),
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("depth_sample"),
-            format: Some(DEPTH_FORMAT),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            usage: None,
-            aspect: wgpu::TextureAspect::DepthOnly,
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: None,
-        });
-        Self {
-            texture,
-            view,
-            sample_view,
-        }
-    }
-}
 
-/// One depth buffer per frame-ring slot for a target id: the frame's depth
-/// prepass writes slot [`Renderer::frame_ring`], the mesh pass and the HiZ
-/// build read the same slot; the next frame uses the other one.
-pub(crate) struct DepthRing {
-    slots: [DepthTexture; FRAME_RING_SLOTS],
-}
 
-impl DepthRing {
-    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        Self {
-            slots: per_slot(|_| DepthTexture::new(device, w, h)),
-        }
-    }
-}
 
-/// The two colour targets of the geometry prepass for one ring slot, sized
-/// with the depth they ring next to. The G-buffer normal is the no-G-buffer
-/// marker: the pass clears both targets to zero, and `0,0,0` as a normal
-/// tells the AO pass (and the phase-2 SSIL) to fall back to the normal
-/// reconstructed from depth.
-pub(crate) struct GbufferTarget {
-    normal_texture: wgpu::Texture,
-    normal_view: wgpu::TextureView,
-    albedo_texture: wgpu::Texture,
-    albedo_view: wgpu::TextureView,
-}
-
-impl GbufferTarget {
-    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        let make = |label: &str| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: w.max(1),
-                    height: h.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: GBUFFER_FORMAT,
-                // TEXTURE_BINDING: the AO pass and the `r_gbuffer_debug`
-                // view sample the same views the pass renders into.
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            (texture, view)
-        };
-        let (normal_texture, normal_view) = make("gbuffer normal");
-        let (albedo_texture, albedo_view) = make("gbuffer albedo");
-        Self {
-            normal_texture,
-            normal_view,
-            albedo_texture,
-            albedo_view,
-        }
-    }
-}
-
-/// The geometry prepass's colour targets, one set per frame-ring slot for a
-/// target id, allocated only for primary cameras (the only ones the AO pass
-/// and the debug view read through). Recreated with the depth ring on a
-/// scene-size change.
-pub(crate) struct GbufferRing {
-    slots: [GbufferTarget; FRAME_RING_SLOTS],
-}
-
-impl GbufferRing {
-    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        Self {
-            slots: per_slot(|_| GbufferTarget::new(device, w, h)),
-        }
-    }
-}
 
 pub struct ShaderSources {
     pub sprite: String,
@@ -667,9 +550,10 @@ pub struct Renderer {
     mesh_pipeline_layout: wgpu::PipelineLayout,
     /// Group 1 of every mesh pipeline: material SSBO + one texture array per size class.
     texture_set_bg_layout: wgpu::BindGroupLayout,
-    /// Rebuilt when a texture array or the material SSBO is recreated (`texture_set_key`).
-    texture_set_bg: Option<wgpu::BindGroup>,
-    texture_set_key: Option<(u64, u64, u64, u64, u64)>,
+    /// Group-1 mesh bind group provider (`features/texture_set.rs`): the
+    /// bind group + the generation key it was built at, refreshed by the
+    /// provider's `prepare` and published into `FrameCtx::res`.
+    texture_set: features::texture_set::TextureSet,
     /// Texture arrays indexed by `TextureRole as usize`.
     textures: [TextureArrayPool; 4],
     /// Stand-in array view for size classes no pool has created yet.
@@ -754,53 +638,20 @@ pub struct Renderer {
     /// Receiver uniform per ring slot (all cascades), group 2 / binding 3.
     shadow_uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
 
-    /// Clustered forward lights (group 2, bindings 5–8,
-    /// `internal://shaders/inc/clustered_lights.wgsl`), per ring slot: the
-    /// frame's light storage, the global index list, the per-cluster ranges
-    /// and the small grid uniform. Ranges/grid are recreated with the scene
-    /// size (`ensure_cluster_buffers`, `cluster_buffers_version` tells the
-    /// bind-group rebuild).
-    cluster_lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    cluster_indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    cluster_ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    cluster_grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    /// Scene size the current ranges/grid buffers are sized for
-    /// (`None` = the 1-tile placeholders from `new`).
-    cluster_buffers_size: Option<(u32, u32)>,
-    /// Bumped whenever `cluster_ranges_bufs` / `cluster_grid_bufs` move; the
-    /// lights bind groups cache it next to the shadow/AO versions.
-    cluster_buffers_version: u64,
-    /// CPU assignment scratch — cleared and refilled every frame, no
-    /// steady-state allocation (`features/clustered_lights.rs`).
-    cluster_assign: features::clustered_lights::ClusterAssignment,
-    /// Light storage upload scratch (the capped light prefix, `write_buffer`
-    /// takes a byte slice of it).
-    cluster_light_scratch: Vec<crate::renderer::GpuPointLight>,
-    /// Last `truncated` warning time: one per second, not one per frame.
-    cluster_last_warn: Option<std::time::Instant>,
+    /// Clustered forward lights provider (`features/clustered_lights.rs`,
+    /// group 2 bindings 5–8): per-ring-slot light/index/range/grid buffers,
+    /// the CPU assignment scratch and the per-frame `prepare` that fills
+    /// them. The lights bind groups cache `buffers_version`.
+    clustered: features::clustered_lights::ClusteredLights,
 
     sky: features::sky::Sky,
 
-    debug_globals_buf: wgpu::Buffer,
-    debug_globals_bg: wgpu::BindGroup,
-    debug_pipeline_layout: wgpu::PipelineLayout,
+    /// Debug lines feature (`features/debug.rs`).
+    debug_lines: features::debug::DebugLines,
 
-    // Debug lines: visible (depth ≤) + occluded (depth >, dim fragment).
-    debug_pipeline: Option<wgpu::RenderPipeline>,
-    debug_pipeline_occluded: Option<wgpu::RenderPipeline>,
-    debug_vertex_buf: wgpu::Buffer,
-
-    // Light source markers (`r_show_light_sources`): post-phase billboards
-    // over the tonemapped output, one per scene point light.
-    show_light_sources: bool,
-    light_marker_instances: Vec<crate::debug_draw::LightMarkerGpu>,
-    light_marker_vbuf: wgpu::Buffer,
-    light_marker_vbuf_capacity: usize,
-    light_marker_globals_buf: wgpu::Buffer,
-    light_marker_globals_bg: wgpu::BindGroup,
-    light_marker_pipeline_layout: wgpu::PipelineLayout,
-    light_marker_pipeline: Option<wgpu::RenderPipeline>,
-    light_marker_pipeline_format: Option<wgpu::TextureFormat>,
+    /// Light source markers feature (`features/light_markers.rs`,
+    /// `r_show_light_sources`).
+    light_markers: features::light_markers::LightMarkers,
 
     globals_buf: wgpu::Buffer,
     instance_buf: wgpu::Buffer,
@@ -815,18 +666,9 @@ pub struct Renderer {
     map_bg: wgpu::BindGroup,
     map_texture: Option<(wgpu::Texture, u32, u32)>,
 
-    // Native particles: one static quad + one persistent instance arena.
-    particle_quad_vbuf: wgpu::Buffer,
-    particle_quad_ibuf: wgpu::Buffer,
-    particle_arena: features::particle_arena::ParticleArena,
-    particle_view_buf: wgpu::Buffer,
-    particle_view_bg_layout: wgpu::BindGroupLayout,
-    particle_view_bg: wgpu::BindGroup,
-    particle_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
-    /// Particle `tex_uri` → texture slot (`None` = known unresolvable).
-    particle_tex_slots: HashMap<Arc<str>, Option<crate::MeshTexture>>,
-    /// Per-slot `texture_2d` bind groups for particles; rebuilt when a texture array is.
-    particle_texture_bgs: HashMap<crate::MeshTexture, wgpu::BindGroup>,
+    /// Native particles feature (`features/particles.rs`): one static quad +
+    /// one persistent instance arena + the pass's pipelines/buffers.
+    particles: features::particles::Particles,
 
     sprite_texture: wgpu::Texture,
     atlas: HashMap<usize, SpriteSlot>,
@@ -861,60 +703,25 @@ pub struct Renderer {
     readback_rx: Option<std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
     readback_mapped: [bool; 2],
 
-    /// Per-target depth ring, keyed by `DepthTargetId`. Cameras sharing a target
-    /// id share one depth ring; different ids get separate depth rings (so an
-    /// overlay camera with its own near plane never corrupts the world depth).
-    depth_pool:
-        std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, DepthRing>,
-    /// Geometry-prepass colour targets, keyed by the primary camera's
-    /// `DepthTargetId` (only primary cameras allocate: the AO pass and the
-    /// debug view are the only readers). Recreated with the depth ring on a
-    /// scene-size change.
-    gbuffer_pool:
-        std::collections::HashMap<deerpunk_engine_common::components::DepthTargetId, GbufferRing>,
-    /// `r_gbuffer` — the depth prepass of the primary camera also renders
-    /// world normals + albedo (1, engine default) or stays depth-only
-    /// (0: today's occluder prepass, the A/B cost baseline).
-    gbuffer: bool,
-    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo: the tonemap pass
-    /// shows the chosen G-buffer target instead of the scene.
-    gbuffer_debug: u32,
-    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
-    /// layer the tonemap slot shows (clamped to `MAX_SHADOW_CASCADES`).
-    shadow_debug: u32,
-    /// The sun shadow pass's per-cascade layer views of this frame for the
-    /// debug view (`None` = no shadow pass ran, the tonemap runs unchanged).
-    /// Cleared in `encode_compose`, set by `pass_sun_shadow`.
-    shadow_debug_views: Option<Vec<wgpu::TextureView>>,
-    /// The primary camera's G-buffer views of this frame, for the debug view
-    /// in the post phase (`None` = no geometry prepass ran, the tonemap runs
-    /// unchanged). Cleared in `encode_compose`, set by the geometry prepass.
-    gbuffer_debug_views: Option<(wgpu::TextureView, wgpu::TextureView)>,
-    /// The geometry prepass wrote the G-buffer for this camera: the AO pass
-    /// may read the current ring slot's normal target. Reset by
-    /// `pass_upload_prep` next to `depth_prepass_ran`.
-    gbuffer_prepass_ran: bool,
+    /// Depth + G-buffer target provider (`features/depth_targets.rs`): the
+    /// per-target depth rings and the geometry-prepass colour targets.
+    /// `prepare` publishes the current camera's depth views into
+    /// `FrameCtx::res`; the geometry prepass publishes the G-buffer views.
+    depth_targets: features::depth_targets::DepthTargets,
     /// Same-frame occluder depth pyramids + the passes that build them
     /// (primary camera only).
     hiz: crate::renderer::features::hiz::Hiz,
 
     hdr: hdr::Hdr,
     postfx: crate::postfx::PostFx,
-    /// LDR post chain (ping-pong `post_fx/*.wgsl` passes) after tonemap.
-    post_chain: crate::postfx::PostFxChain,
-    /// Post-chain animation clock (time seconds; frame = floor(time * 30)).
-    post_chain_start: std::time::Instant,
+    /// Post-phase feature (`features/post.rs`): the LDR post chain and its
+    /// animation clock, the debug-view modes + passes, and the tonemap/UI
+    /// composite pass.
+    post: features::post::Post,
     /// Progressive bloom chain + auto-exposure probe host (`features/bloom.rs`).
     bloom: features::bloom::Bloom,
     /// Screen-space ambient occlusion (`features/ao.rs`).
     ao: features::ao::AmbientOcclusion,
-    /// G-buffer debug view (`r_gbuffer_debug`, `features/gbuffer.rs`): the
-    /// fullscreen pass the tonemap slot swaps in to show a G-buffer target.
-    gbuffer_debug_view: features::gbuffer::GbufferDebug,
-    /// Sun cascade debug view (`r_shadow_debug`, `features/shadow.rs`): the
-    /// fullscreen pass the tonemap slot swaps in to show one cascade's depth
-    /// layer.
-    shadow_debug_view: features::shadow::ShadowDebugView,
 
     shaders: ShaderSources,
 
@@ -934,15 +741,17 @@ pub struct Renderer {
     pub scene: crate::gpu_scene::GpuScene,
     /// What the last `upload_prep` sync uploaded (`r_speeds`).
     scene_upload_stats: SceneUploadStats,
-    /// Per-frame draw plan over the persistent geos (see
-    /// [`crate::renderer::features::gpu_cull::CommandGroups`]). Rebuilt in
-    /// `upload_prep` when the scene epoch moved.
-    cull_groups: crate::renderer::features::gpu_cull::CommandGroups,
-    /// GPU cull: compute pipeline + command arenas per camera ring slot.
+    /// GPU cull: compute pipeline + command arenas per camera ring slot, plus
+    /// the per-frame draw plan over the persistent geos (see
+    /// [`crate::renderer::features::gpu_cull::CommandGroups`]; rebuilt by the
+    /// provider's `prepare` when the scene epoch moved).
     gpu_cull: crate::renderer::features::gpu_cull::GpuCull,
     /// Transparent stream ordering: the `r_transparent_sort` strategy
     /// dispatcher + per-frame item scratch (`renderer/features/transparent.rs`).
     transparent_sort: crate::renderer::features::transparent::TransparentSort,
+    /// Mesh-pass feature flags (`features/mesh.rs`): `r_drawtransparent`,
+    /// `r_occlusion`, `r_gbuffer`.
+    mesh_feature: crate::renderer::features::mesh::MeshFeature,
     /// Depth-only mesh pipelines of the occlusion prepass, keyed by
     /// `(shader, skinned vertex, cull)`; fragment stages survive only where
     /// they `discard` (see `Renderer::build_depth_mesh_pipeline`).
@@ -961,16 +770,8 @@ pub struct Renderer {
     /// Same for the geometry prepass: the splat WGSL never writes the G-buffer
     /// outputs, so the two targets ride along write-masked off.
     terrain_splat_gbuffer_pipeline: Option<wgpu::RenderPipeline>,
-    /// `depth_prepass` ran for this camera: the view uniform is uploaded and
-    /// the depth already holds the opaque stream (the mesh pass loads it).
-    /// Reset by `pass_upload_prep`, the first pass of every camera.
-    depth_prepass_ran: bool,
     /// `upload_prep` already ran for this frame (multi-camera).
     upload_prepped: bool,
-    /// `r_drawtransparent` — alpha-blended mesh stream.
-    draw_transparent: bool,
-    /// `r_occlusion` — HiZ cull after the depth prepass (off = prepass only).
-    occlusion: bool,
     /// Inspector asset inventory (textures / arrays / meshes). Materials rebuilt on query.
     asset_meta: HashMap<u64, AssetEntry>,
     next_mesh_asset_id: u32,
@@ -1450,45 +1251,11 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         });
-        // Clustered forward light buffers (bindings 5–8): light storage and
+        // Clustered forward light provider (bindings 5–8): light storage and
         // index list are fixed-capacity; the ranges/grid start as 1-tile
         // placeholders and are recreated for the real scene size on the
-        // first light upload (`ensure_cluster_buffers`).
-        let cluster_lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("cluster lights {slot}")),
-                size: (features::clustered_lights::MAX_CLUSTER_LIGHTS
-                    * std::mem::size_of::<GpuPointLight>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let cluster_indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("cluster indices {slot}")),
-                size: (features::clustered_lights::MAX_CLUSTER_INDICES * std::mem::size_of::<u32>())
-                    as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let cluster_ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("cluster ranges {slot}")),
-                size: (features::clustered_lights::CLUSTER_SLICES as u64)
-                    .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        let cluster_grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(&format!("cluster grid {slot}")),
-                size: std::mem::size_of::<ClusterGridUniform>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        // first light upload (the provider's `prepare`).
+        let clustered = features::clustered_lights::ClusteredLights::new(device);
         let mut lights_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
         let mut lights_bgs = Vec::with_capacity(FRAME_RING_SLOTS);
         for (i, uniform_buf) in shadow_uniform_bufs
@@ -1718,86 +1485,11 @@ impl Renderer {
         });
         let sky = features::sky::Sky::new(device);
 
-        let debug_globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("debug view globals"),
-            size: size_of::<DebugViewUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let debug_globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("debug view globals bg"),
-            layout: sky.globals_layout(),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &debug_globals_buf,
-                    offset: 0,
-                    size: None,
-                }),
-            }],
-        });
-        let debug_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("debug pipeline layout"),
-                bind_group_layouts: &[Some(sky.globals_layout())],
-                immediate_size: 0,
-            });
+        let debug_lines = features::debug::DebugLines::new(device, sky.globals_layout());
 
         let hdr = hdr::Hdr::new(device);
 
-        let debug_vb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("debug vertices"),
-            size: 4 * 1024 * 1024, // 4MB — enough for circles on many wheels
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let light_marker_globals_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("light marker globals layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-        let light_marker_globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light marker globals"),
-            size: std::mem::size_of::<features::light_markers::LightMarkerGlobals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let light_marker_globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("light marker globals bg"),
-            layout: &light_marker_globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &light_marker_globals_buf,
-                    offset: 0,
-                    size: None,
-                }),
-            }],
-        });
-        let light_marker_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("light marker pipeline layout"),
-                bind_group_layouts: &[Some(&light_marker_globals_layout)],
-                immediate_size: 0,
-            });
-        let light_marker_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("light marker instances"),
-            size: (features::light_markers::LIGHT_MARKER_INSTANCES_INIT
-                * std::mem::size_of::<crate::debug_draw::LightMarkerGpu>())
-                as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let light_markers = features::light_markers::LightMarkers::new(device);
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pipeline layout"),
@@ -2044,15 +1736,14 @@ impl Renderer {
         mesh_allocators.push(Box::new(crate::mesh_allocator::SlabMeshAllocator::new()));
         let ui_pass = crate::ui_pass::UiPass::new(device, shaders.ui.clone());
         let postfx = crate::postfx::PostFx::new(device, queue, hdr.tonemap_bg_layout.clone());
-        let mut post_chain = crate::postfx::PostFxChain::new(device, hdr.tonemap_bg_layout.clone());
-        post_chain.set_sources(shaders.post_fx.clone());
+        let post = features::post::Post::new(device, hdr.tonemap_bg_layout.clone(), shaders.post_fx.clone());
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         let bloom = features::bloom::Bloom::new(device);
         let ao = features::ao::AmbientOcclusion::new(device, queue);
-        let gbuffer_debug_view = features::gbuffer::GbufferDebug::new(device);
-        let shadow_debug_view = features::shadow::ShadowDebugView::new(device);
+        let depth_targets = features::depth_targets::DepthTargets::new();
+        let mesh_feature = crate::renderer::features::mesh::MeshFeature::new();
         Self {
             gpu,
             frame_meshes: std::ptr::null(),
@@ -2084,8 +1775,7 @@ impl Renderer {
             terrain_families: Default::default(),
             mesh_pipeline_layout,
             texture_set_bg_layout,
-            texture_set_bg: None,
-            texture_set_key: None,
+            texture_set,
             textures,
             texture_unused_view,
             shader_mesh_pipelines: HashMap::new(),
@@ -2096,15 +1786,7 @@ impl Renderer {
             lights_bufs,
             lights_bgs,
             lights_caster_bgs,
-            cluster_lights_bufs,
-            cluster_indices_bufs,
-            cluster_ranges_bufs,
-            cluster_grid_bufs,
-            cluster_buffers_size: None,
-            cluster_buffers_version: 0,
-            cluster_assign: features::clustered_lights::ClusterAssignment::default(),
-            cluster_light_scratch: Vec::new(),
-            cluster_last_warn: None,
+            clustered,
             lights_bg_layout,
             shadows: false,
             shadow_size: 2048,
@@ -2126,23 +1808,8 @@ impl Renderer {
 
             sky,
 
-            debug_globals_buf,
-            debug_globals_bg,
-            debug_pipeline_layout,
-
-            debug_pipeline: None,
-            debug_pipeline_occluded: None,
-            debug_vertex_buf: debug_vb,
-
-            show_light_sources: false,
-            light_marker_instances: Vec::new(),
-            light_marker_vbuf,
-            light_marker_vbuf_capacity: features::light_markers::LIGHT_MARKER_INSTANCES_INIT,
-            light_marker_globals_buf,
-            light_marker_globals_bg,
-            light_marker_pipeline_layout,
-            light_marker_pipeline: None,
-            light_marker_pipeline_format: None,
+            debug_lines,
+            light_markers,
 
             globals_buf,
             instance_buf,
@@ -2155,15 +1822,7 @@ impl Renderer {
             map_bg,
             map_texture: None,
 
-            particle_quad_vbuf,
-            particle_quad_ibuf,
-            particle_arena,
-            particle_view_buf,
-            particle_view_bg_layout,
-            particle_view_bg,
-            particle_pipelines: HashMap::new(),
-            particle_tex_slots: HashMap::new(),
-            particle_texture_bgs: HashMap::new(),
+            particles,
             sprite_texture,
             atlas: HashMap::new(),
             free_cells: (0..SPRITE_CELLS).collect(),
@@ -2180,15 +1839,12 @@ impl Renderer {
             readback_idx: 0,
             readback_rx: None,
             readback_mapped: [false; 2],
-            depth_pool: std::collections::HashMap::new(),
+            depth_targets,
             hdr,
             postfx,
-            post_chain,
-            post_chain_start: std::time::Instant::now(),
+            post,
             bloom,
             ao,
-            gbuffer_debug_view,
-            shadow_debug_view,
             ao_dummy_view,
 
             shaders,
@@ -2203,26 +1859,16 @@ impl Renderer {
             mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool::default(),
             scene: crate::gpu_scene::GpuScene::new(),
             scene_upload_stats: SceneUploadStats::default(),
-            cull_groups: crate::renderer::features::gpu_cull::CommandGroups::default(),
             gpu_cull,
             transparent_sort,
+            mesh_feature,
             depth_mesh_pipelines: HashMap::new(),
             shadow_mesh_pipelines: HashMap::new(),
             gbuffer_mesh_pipelines: HashMap::new(),
             terrain_splat_depth_pipeline: None,
             terrain_splat_gbuffer_pipeline: None,
-            depth_prepass_ran: false,
-            gbuffer_pool: std::collections::HashMap::new(),
-            gbuffer: true,
-            gbuffer_debug: 0,
-            shadow_debug: 0,
-            shadow_debug_views: None,
-            gbuffer_debug_views: None,
-            gbuffer_prepass_ran: false,
-            hiz,
             upload_prepped: false,
-            draw_transparent: true,
-            occlusion: true,
+            hiz,
             asset_meta: HashMap::new(),
             next_mesh_asset_id: 1,
 
@@ -2397,61 +2043,6 @@ impl Renderer {
     }
 
     /// Ensure (and return a clone of) the depth view of the current ring slot
-    /// for a given target id, sized to the frame. First use of a target id
-    /// allocates both ring slots; subsequent cameras with the same id share
-    /// the slot. Different ids get separate rings (so an overlay camera with
-    /// its own near plane never corrupts the world depth). Returns a cloned
-    /// `TextureView` (Arc-cheap) so callers avoid `&self` borrow conflicts.
-    pub(crate) fn ensure_depth(
-        &mut self,
-        target: deerpunk_engine_common::components::DepthTargetId,
-        w: u32,
-        h: u32,
-    ) -> wgpu::TextureView {
-        let ring = self.frame_ring();
-        let needs = match self.depth_pool.get(&target) {
-            Some(d) => d
-                .slots
-                .iter()
-                .any(|s| s.texture.width() != w || s.texture.height() != h),
-            None => true,
-        };
-        if needs {
-            let ring = DepthRing::new(&self.gpu.device, w, h);
-            self.depth_pool.insert(target, ring);
-        }
-        self.depth_pool.get(&target).unwrap().slots[ring]
-            .view
-            .clone()
-    }
-
-    /// Ensure (and return clones of) the geometry-prepass colour targets of
-    /// the current ring slot for a target id, sized like
-    /// [`Self::ensure_depth`] — the two rings recreate on the same scene-size
-    /// change. Only primary cameras call this (`r_gbuffer 1`): secondary
-    /// cameras run a depth-only prepass, and the G-buffer's only readers
-    /// (the AO pass, the debug view) are primary-only too.
-    pub(crate) fn ensure_gbuffer(
-        &mut self,
-        target: deerpunk_engine_common::components::DepthTargetId,
-        w: u32,
-        h: u32,
-    ) -> (wgpu::TextureView, wgpu::TextureView) {
-        let ring = self.frame_ring();
-        let needs = match self.gbuffer_pool.get(&target) {
-            Some(g) => g
-                .slots
-                .iter()
-                .any(|s| s.normal_texture.width() != w || s.normal_texture.height() != h),
-            None => true,
-        };
-        if needs {
-            let ring = GbufferRing::new(&self.gpu.device, w, h);
-            self.gbuffer_pool.insert(target, ring);
-        }
-        let slot = &self.gbuffer_pool.get(&target).unwrap().slots[ring];
-        (slot.normal_view.clone(), slot.albedo_view.clone())
-    }
 
     /// Adapter name + backend for `r_speeds` (e.g. `Apple M2 Pro [metal]`).
     pub fn adapter_label(&self) -> String {
@@ -2490,17 +2081,7 @@ impl Renderer {
         }
         targets += texture_bytes(&self.hdr.lum_tex_256);
         targets += self.bloom.chain_texture_bytes();
-        for d in self.depth_pool.values() {
-            for slot in &d.slots {
-                targets += texture_bytes(&slot.texture);
-            }
-        }
-        for g in self.gbuffer_pool.values() {
-            for slot in &g.slots {
-                targets += texture_bytes(&slot.normal_texture);
-                targets += texture_bytes(&slot.albedo_texture);
-            }
-        }
+        targets += self.depth_targets.vram_targets_bytes();
         // Scene buffers exist (and only then) after the first `sync_gpu`.
         let scene = if self.scene.generation() > 0 {
             self.scene.meta_buffer().size() + self.scene.geo_buffer().size()
@@ -2789,9 +2370,9 @@ impl Renderer {
         }
         self.ensure_scene_targets();
         // Drop all per-target depth textures so they recreate at the new size on next use.
-        self.depth_pool.clear();
+        self.depth_targets.clear_depth();
         self.postfx.invalidate_size();
-        self.post_chain.invalidate_size();
+        self.post.chain_mut().invalidate_size();
         self.offscreen = None;
         self.benchmark_target = None;
     }
@@ -2924,13 +2505,12 @@ impl Renderer {
         self.terrain_splat_pipelines.clear();
         self.terrain_splat_depth_pipeline = None;
         self.sky.clear_pipelines();
-        self.debug_pipeline = None;
-        self.debug_pipeline_occluded = None;
+        self.debug_lines.clear_pipelines();
         self.hdr.tonemap_pipeline = None;
         self.hdr.tonemap_pipeline_format = None;
         self.hdr.lum_pipeline = None;
         self.bloom.invalidate();
-        self.post_chain.set_sources(self.shaders.post_fx.clone());
+        self.post.chain_mut().set_sources(self.shaders.post_fx.clone());
     }
 
     pub fn set_godrays(&mut self, enabled: bool, strength: f32, decay: f32, density: f32) {
@@ -3788,7 +3368,9 @@ impl Renderer {
         shared: &SharedTexture,
         shaders: &ShaderRegistry,
     ) {
-        self.ensure_depth(snapshot.depth.target, shared.width, shared.height);
+        // The depth provider's `prepare` sizes the depth ring to the scene
+        // before any pass runs; the shared target is expected at scene size
+        // (render passes need matching attachment sizes).
         let mut encoder = self.encode_frame(snapshot, &shared.view, TEX_FORMAT, None, shaders);
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
@@ -4077,52 +3659,3 @@ const _: () = {
     assert!(Shape::Circle as u32 == 2);
 };
 
-#[cfg(test)]
-mod gbuffer_ring_tests {
-    use super::*;
-
-    /// A headless adapter for GPU tests; `None` on machines without one.
-    fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            ..Default::default()
-        }))
-        .ok()?;
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
-    }
-
-    /// The geometry prepass's colour targets: the G-buffer format, the
-    /// requested size, and the usages both readers (AO pass, debug view) and
-    /// the render pass need. One slot per frame-ring slot. Skipped without a
-    /// GPU adapter.
-    #[test]
-    fn gbuffer_ring_targets_match_scene_size() {
-        let Some((device, _queue)) = headless_device() else {
-            eprintln!("gbuffer_ring_targets_match_scene_size: no GPU adapter, skipped");
-            return;
-        };
-        let ring = GbufferRing::new(&device, 320, 200);
-        assert_eq!(ring.slots.len(), FRAME_RING_SLOTS);
-        for slot in &ring.slots {
-            for (tex, name) in [
-                (&slot.normal_texture, "normal"),
-                (&slot.albedo_texture, "albedo"),
-            ] {
-                assert_eq!(tex.format(), GBUFFER_FORMAT, "{name}");
-                assert_eq!(tex.width(), 320, "{name}");
-                assert_eq!(tex.height(), 200, "{name}");
-                let usage = tex.usage();
-                assert!(
-                    usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT),
-                    "{name}"
-                );
-                assert!(
-                    usage.contains(wgpu::TextureUsages::TEXTURE_BINDING),
-                    "{name}"
-                );
-            }
-        }
-    }
-}

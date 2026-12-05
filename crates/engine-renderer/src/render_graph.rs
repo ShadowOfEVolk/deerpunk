@@ -1,13 +1,16 @@
 //! Typed forward render graph: the frame's ordered pass list.
 //!
-//! The graph is a static list of [`ForwardPass`] values executed in declaration
-//! order on one frame encoder (see `crate::frame::executor::run_frame_graph`).
-//! There is no resource plumbing: depth is owned by the per-camera depth pool
-//! (`Renderer::ensure_depth(target_id, w, h)`), and HDR / surface views are read
-//! from `FrameCtx` by the passes that need them.
+//! The list is not maintained here by hand: [`FORWARD_PASSES`] is flattened
+//! from the feature registry ([`crate::renderer::feature::REGISTRY`]), which
+//! is the single source of truth for pass order. The registry order satisfies
+//! every declared `needs` edge (asserted at startup and by a unit test), and
+//! the executor walks the registry directly. Passes execute in declaration
+//! order on one frame encoder (wgpu implicit sync is sufficient at this pass
+//! count); there is no resource plumbing: depth is owned by the per-camera
+//! depth pool ([`crate::renderer::feature`] providers publish views through
+//! `FrameCtx` slots), and HDR / surface views are read from `FrameCtx`.
 
-/// One pass in the forward frame. Dispatch is a typed match in
-/// `crate::frame::executor`, not a boxed closure.
+/// One pass in the forward frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardPass {
     UploadPrep,
@@ -54,6 +57,12 @@ pub enum ForwardPass {
     Mesh,
     Particles,
     Debug,
+    /// `r_gbuffer_debug` — the chosen G-buffer target drawn into the
+    /// tonemap's destination instead of the tonemapped scene. Post phase,
+    /// before the tonemap (which skips when the view took its slot).
+    GbufferDebug,
+    /// `r_shadow_debug` — one sun cascade's depth layer drawn the same way.
+    ShadowDebug,
     /// Progressive bloom chain + auto-exposure luminance probe: HDR →
     /// prefilter → mip chain → additive tent upsample, plus the HDR → 256² →
     /// 64² log-luminance probe while `r_exposure` is automatic. Once per
@@ -69,9 +78,14 @@ pub enum ForwardPass {
     /// intermediate when a post chain composites it onto the surface, else
     /// straight onto the surface (after the tonemap cleared it).
     Hud,
-    /// LDR post chain (`gamedir/shaders/post_fx/chain.toml`), after tonemap,
-    /// before the UI composite so menus stay crisp.
+    /// LDR post chain (`gamedir/shaders/post_fx/chain.toml`) + the one-shot
+    /// capture copy + the UI composite, after tonemap.
     PostFx,
+    /// Pending RmlUi surface frames rendered into their offscreen RTs
+    /// (`surface_<id>`), after the UI composite.
+    Surfaces,
+    /// Screen sprites drawn topmost onto the surface, above the UI composite.
+    ScreenSprites,
 }
 
 impl ForwardPass {
@@ -91,36 +105,17 @@ impl ForwardPass {
             ForwardPass::Mesh => "mesh",
             ForwardPass::Particles => "particles",
             ForwardPass::Debug => "debug",
+            ForwardPass::GbufferDebug => "gbuffer_debug",
+            ForwardPass::ShadowDebug => "shadow_debug",
             ForwardPass::Bloom => "bloom",
-            ForwardPass::Hud => "hud",
             ForwardPass::TonemapUi => "tonemap_ui",
             ForwardPass::LightMarkers => "light_markers",
+            ForwardPass::Hud => "hud",
             ForwardPass::PostFx => "post_fx",
+            ForwardPass::Surfaces => "surfaces",
+            ForwardPass::ScreenSprites => "screen_sprites",
         }
     }
 }
 
-/// The forward frame (HDR → … → surface), in execution order. Static: every
-/// pass reads frame state through `FrameCtx`, so there is nothing to build or
-/// mutate per frame.
-pub const FORWARD_PASSES: [ForwardPass; 19] = [
-    ForwardPass::UploadPrep,
-    ForwardPass::Sky,
-    ForwardPass::ClearHdr,
-    ForwardPass::Sprites3d,
-    ForwardPass::TransparentSort,
-    ForwardPass::CullCompute,
-    ForwardPass::SunShadow,
-    ForwardPass::GeometryPrepass,
-    ForwardPass::HizBuild,
-    ForwardPass::CullOcclusion,
-    ForwardPass::AmbientOcclusion,
-    ForwardPass::Mesh,
-    ForwardPass::Particles,
-    ForwardPass::Debug,
-    ForwardPass::Bloom,
-    ForwardPass::TonemapUi,
-    ForwardPass::LightMarkers,
-    ForwardPass::Hud,
-    ForwardPass::PostFx,
-];
+use crate::renderer::feature::REGISTRY;

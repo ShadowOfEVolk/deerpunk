@@ -331,7 +331,7 @@ impl Renderer {
             layout: &hiz.pipelines.layout_level0,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
-                resource: wgpu::BindingResource::TextureView(depth),
+                resource: wgpu::BindingResource::TextureView(&depth),
             }],
         });
         for level in 0..pyramids.mips {

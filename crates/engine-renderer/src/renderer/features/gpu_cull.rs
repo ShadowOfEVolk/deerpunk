@@ -32,9 +32,14 @@ use std::sync::mpsc;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneGeoGpu, SceneMetaGpu};
+use crate::render_graph::ForwardPass;
 use crate::renderer::FRAME_RING_SLOTS;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
+use crate::renderer::Renderer;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -595,7 +600,8 @@ pub struct CullHiz<'a> {
 }
 
 /// GPU cull: command arenas per camera ring slot, the compute pipeline, and
-/// the plan side ([`CommandGroups`] stays with the caller).
+/// the per-frame draw plan over the persistent geos
+/// ([`CommandGroups`], rebuilt by this provider's `prepare`).
 pub struct GpuCull {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -612,6 +618,9 @@ pub struct GpuCull {
     /// Same, per shadow cascade (`shadow_ring_index` slots): cascades
     /// overwrite each other otherwise, and `r_speeds` sums them.
     last_shadow_stats: [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
+    /// Per-frame draw plan over the persistent geos (rebuilt when the scene
+    /// epoch moved; consumed by the transparent sort and every mesh pass).
+    plan: CommandGroups,
 }
 
 /// Flat arena slot: `camera * FRAME_RING_SLOTS + frame_ring`.
@@ -692,7 +701,14 @@ impl GpuCull {
             dummy_hiz_view: dummy_hiz.create_view(&Default::default()),
             last_stats: None,
             last_shadow_stats: std::array::from_fn(|_| None),
+            plan: CommandGroups::default(),
         }
+    }
+
+    /// The per-frame draw plan (read by the transparent sort and every mesh
+    /// pass; rebuilt by this provider's `prepare`).
+    pub(crate) fn plan(&self) -> &CommandGroups {
+        &self.plan
     }
 
     fn create_arena_buffer(device: &wgpu::Device, commands: u32) -> wgpu::Buffer {
@@ -1429,5 +1445,33 @@ mod tests {
         let mut plan = CommandGroups::default();
         plan.build(&mut scene);
         assert!(plan.run(STREAM_OPAQUE).is_empty() && plan.run(STREAM_TRANSPARENT).is_empty());
+    }
+}
+
+impl RenderFeature for GpuCull {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::GPU_CULL;
+
+    fn prepare(r: &mut Renderer, _ctx: &mut FrameCtx<'_>) {
+        // Per-frame draw plan over the geos. A rebuild writes each geo's
+        // command index into the mirror; sync it so the GPU `scene_geo`
+        // array matches the plan before this camera's cull dispatch. Stable
+        // scenes reuse the plan and queue nothing (the sync is then a no-op).
+        r.gpu_cull.plan.build(&mut r.scene);
+        r.scene_sync_and_bind();
+    }
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // No passes: the executor never asks.
+        false
+    }
+
+    fn encode(
+        _pass: ForwardPass,
+        _r: &mut Renderer,
+        _ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        // No passes: nothing to encode (the token proves the executor called).
     }
 }

@@ -75,16 +75,22 @@ The `load` callback returns a pointer the **gamelib owns**; the host never looks
 
 ## Adding a render pass
 
-The forward frame is a fixed, typed list — no dynamic graph construction. Adding a pass touches four places, all in `engine-renderer` plus one cvar readback:
+Every pass runs through the render feature registry — there is no hand-written
+dispatch to extend. A pass is a declared [`PassDecl`] on a [`RenderFeature`];
+the executor ([`crates/engine-renderer/src/renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs))
+walks the registry, applies the single gate layer (phase, primary-only,
+camera mask, the feature's own predicate) and encodes the pass behind a
+sealed [`PassToken`] that only the executor can mint — bypassing the graph
+from outside the executor does not compile.
 
 <Steps>
-1. Add a variant to `ForwardPass` and its `name()` in [`crates/engine-renderer/src/render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs). The `FORWARD_PASSES` array lists the execution order; insert the pass where its data dependencies are satisfied (see the current 15-pass order in the file).
-2. Add a match arm in `run_forward_pass` in [`crates/engine-renderer/src/renderer/frame/executor.rs`](../../../crates/engine-renderer/src/renderer/frame/executor.rs) calling your `pass_mything(ctx, encoder)` renderer method, wrapped in `render_scope!("render/mything")` so the zone shows up in tracy/puffin.
-3. Decide when it runs in `node_enabled` in [`crates/engine-renderer/src/renderer/frame/scope.rs`](../../../crates/engine-renderer/src/renderer/frame/scope.rs): camera-phase passes run once per camera, gated by the camera's `pass_mask` bit; `Post`-phase passes run once per target after all cameras.
-4. Gate it with a cvar: define `r_mything` with `cvar_def!("r_mything", "0", "…", RENDERINFO)` in [`crates/engine-renderer/src/cvars.rs`](../../../crates/engine-renderer/src/cvars.rs), read it every frame in `apply_renderer_cvars` in [`crates/engine-client/render_sync.rs`](../../../crates/engine-client/render_sync.rs), and store it on the renderer through a setter your pass checks. Cvars applied here take effect the next frame, no restart.
+1. Declare the pass in the feature's decls in [`crates/engine-renderer/src/renderer/feature.rs`](../../../crates/engine-renderer/src/renderer/feature.rs) (`decls` module): a `PassDecl { pass, phase, primary_only, mask, needs, zone }`. `needs` lists the passes whose frame artifacts this pass reads; the registry-order validation (`validate_registry`, a unit test plus a startup `debug_assert`) fails the build if the static order cannot satisfy them. Add the `ForwardPass` variant in [`render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs) if it is a new pass — `FORWARD_PASSES` is flattened from the registry, never maintained by hand.
+2. Register the entry in `REGISTRY` (same file) at the frame position the `needs` edges require: `pass_entry(FeatureId::…, decls::…)` for a pass, `entry(FeatureId::…, None)` for a resource provider whose `prepare` must run at that point.
+3. Implement the feature: a struct owning its subsystem state (a field on `Renderer`), `impl RenderFeature for …` with the per-pass `enabled` predicate (cvars + frame state read-only) and `encode` calling a **private** `impl Renderer` method in your feature module — private is what makes the pass uncalleable from outside. The encoder argument is a pass-scoped `PassEncoder`; per-frame artifacts go through the named `FrameCtx` / `FrameResources` slots (depth, G-buffer, HiZ, shadow views, bloom input, debug views), not through renderer flags or side channels.
+4. Gate it with a cvar: define `r_mything` with `cvar_def!("r_mything", "0", "…", RENDERINFO)` in [`crates/engine-renderer/src/cvars.rs`](../../../crates/engine-renderer/src/cvars.rs), read it every frame in `apply_renderer_cvars` in [`crates/engine-client/render_sync.rs`](../../../crates/engine-client/render_sync.rs), and route it through the feature's own setter (`Renderer::set_mything` delegates to the feature struct). Cvars applied here take effect the next frame, no restart.
 </Steps>
 
-Nothing else needs wiring: the executor pushes a `GraphNodeTiming` per pass, so the new pass appears in the `r_speeds 2` graph listing and in the `facts` render rows on its own. Model the renderer method on an existing feature module under [`crates/engine-renderer/src/renderer/features/`](../../../crates/engine-renderer/src/renderer/features) — `post.rs` (tonemap/postfx) shows the pass-with-cvar pattern end to end.
+Nothing else needs wiring: the executor pushes a `GraphNodeTiming` per pass, the `r_speeds` graph tree and the camera-mask semantics are generated from the same registry, and the pass appears in the `r_speeds 2` listing and the `facts` render rows on its own. Model the feature on an existing module under [`crates/engine-renderer/src/renderer/features/`](../../../crates/engine-renderer/src/renderer/features) — `bloom.rs` (one pass + cvar + published frame slot) is the smallest complete example; `mesh.rs` shows a multi-pass feature, `gpu_cull.rs` a resource provider with a `prepare` hook.
 
 ## Adding UI
 

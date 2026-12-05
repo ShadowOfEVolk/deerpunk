@@ -158,6 +158,7 @@ impl Renderer {
     ) -> Option<&wgpu::TextureView> {
         self.textures[role as usize].layer_view(slot.0)
     }
+}
 
     /// Pass-constant group 1 for mesh passes: material SSBO + texture arrays +
     /// sampler, shared by every draw of the pass. Valid until an array or the

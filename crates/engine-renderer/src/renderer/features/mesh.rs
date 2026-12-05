@@ -15,6 +15,9 @@ use crate::gpu_scene::{family_key, family_kind};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
 use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::clustered_lights;
 use crate::renderer::features::gpu_cull::{
     CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
@@ -508,7 +511,7 @@ impl Renderer {
                 _ => PARAM_SLOT_OPAQUE,
             };
             cull.encode(
-                encoder, groups, stream, &params, scene, arena_slot, None, param_slot,
+                encoder, &groups, stream, &params, scene, arena_slot, None, param_slot,
             );
         }
     }
@@ -555,7 +558,7 @@ impl Renderer {
         let cull = &mut self.gpu_cull;
         cull.encode(
             encoder,
-            opaque,
+            &opaque,
             STREAM_OPAQUE,
             &params,
             scene,

@@ -95,7 +95,7 @@ impl Renderer {
 
     /// Upload dirty scene rows and rebuild the group 0 bind groups after the
     /// scene buffers were (re)created.
-    fn scene_sync_and_bind(&mut self) {
+    pub(in crate::renderer) fn scene_sync_and_bind(&mut self) {
         self.scene.sync_gpu(&self.gpu.device, &self.gpu.queue);
         let generation = self.scene.generation();
         if self.mesh_globals_bgs_generation != generation {

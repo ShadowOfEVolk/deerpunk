@@ -7,6 +7,7 @@
 //! this pass uploads it verbatim and draws GPU billboards. No ECS entities,
 //! no per-group meshes or materials.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
 
@@ -14,7 +15,9 @@ use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
 
 use super::super::{DEPTH_FORMAT, MeshViewUniform, Renderer};
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::snapshot::{MeshTexture, RenderSnapshot};
 use crate::texture_array::TextureRole;
 

@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneSlot};
 use crate::renderer::features::gpu_cull::{
     CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT, ring_index,

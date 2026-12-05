@@ -23,6 +23,9 @@
 //! `queue.write_buffer` target.
 
 use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 
 /// `gpu_scene/ao_preprocess_depth.wgsl`, embedded for the pipeline and the
