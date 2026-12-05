@@ -1,3 +1,10 @@
+- Screen-space indirect lighting: `r_ssil 1` (in `gamedir/configs/autoexec.cfg`;
+  the engine default is off). One-bounce GI over the lit frame (visibility
+  bitmask, solis_3d port): the Cornell box night shot shows the red/green wall
+  bounce on the boxes' light-clamped faces, and bistro corners pick up colour
+  bleeding. Needs `r_gbuffer 1` (set in the same autoexec). `r_ssil_intensity`
+  scales the effect, `r_ssil_debug 1..3` shows radiance / visibility / ray
+  distance in the tonemap slot.
 # deerpunk showcase — renderer test scenes
 
 A minimal gamelib pair (client + server) with its own small gamedir, used to

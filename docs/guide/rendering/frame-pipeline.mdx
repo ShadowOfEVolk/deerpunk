@@ -3,6 +3,7 @@ description: "One rendered frame from sim tick to pixels: the host loop, extract
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { Fig } from '@/components/fig';
 
 # The frame on the GPU
 
@@ -75,45 +76,219 @@ list is the *primary*: it owns the depth pyramid that occlusion culling uses.
 
 ## Encode: the forward pass list
 
-`Renderer::encode_compose` creates **one command encoder** for the whole frame and runs
-the typed pass list `render_graph::FORWARD_PASSES` in declaration order. This is a fixed
-list, not a DAG scheduler: there is no resource plumbing, and every pass reads frame
-state through `FrameCtx`. The list runs twice — once per camera (`Phase::Camera`, gated
-by that camera's `pass_mask`), then once per render target (`Phase::Post`) for HUD and
-tonemap.
+`Renderer::encode_compose` creates **one command encoder** for the whole frame and walks
+the render feature registry once per camera (`Phase::Camera`, gated by that camera's
+`pass_mask`), then once per render target (`Phase::Post`) for the tonemap and UI tail.
+This is still not a DAG scheduler: there is no resource plumbing, and every pass reads
+frame state through `FrameCtx`. The source of truth is the hand-written table in
+[feature.rs](../../../crates/engine-renderer/src/renderer/feature.rs): each feature
+implements the `RenderFeature` trait and declares its passes as `PassDecl` consts —
+`{ pass, phase, primary_only, mask, needs, zone }` — in frame order, and `REGISTRY` lists
+the features in the order the executor walks. `render_graph::FORWARD_PASSES`, the
+published flat list, is a const-fn flattening of that registry (profiling and tests read
+it); the executor walks `REGISTRY` directly per phase.
 
-The per-camera phase runs, in declaration order: `upload_prep` (resolve new slots'
-meshes, upload dirty scene rows, rebuild bind groups after a buffer grew, flush the
-material SSBO, build the frame's draw plan); `sky` and `clear_hdr` fill the HDR target
-and `sprites_3d` draws billboard, map and font quads (instances sorted by their texture
-selection, one draw per contiguous texture run); `transparent_sort` assigns
-back-to-front command positions and `cull_compute` fills the camera's indirect command
-arena, frustum-only; `sun_shadow` renders the cascaded sun shadow map (primary camera
-only, `r_shadows 1` — one caster cull + depth-only pass per cascade whose sun frame or
-casters changed, staggered refreshes and cached layers for the rest, then the receiver
-uniform the lit mesh shaders sample); `geometry_prepass`, `hiz_build` and `cull_occlusion` produce and apply
-the same-frame occlusion verdict (primary camera only). The prepass is a *geometry*
-pass for the primary camera under `r_gbuffer 1`: beside the depth it renders two
-G-buffer colour targets — world-space normals with the normal map applied (+ roughness
-in the alpha) and linear albedo (+ metallic in the alpha), both cleared to zero —
-written by the gamedir shaders that opt in with a `DEERPUNK_GBUFFER` variant
+A single gate layer replaced the ad-hoc skip logic pass bodies used to carry. Before a
+pass encodes, the executor checks the declared gates: the phase being walked,
+`primary_only` (world-decoration passes run once per frame, not once per overlay
+camera), the camera's `pass_mask` against the pass bit, and the feature's `enabled`
+predicate — the cvars (`r_shadows`, `r_bloom`, `r_ao`, `r_occlusion`, ...) and emptiness
+checks like "no transparent geos". A pass gated out records a `skip` row in the
+`r_speeds 2` graph block: cheap, no encoder work.
+
+Five registry entries are *providers*: they declare no passes and exist only for their
+`prepare` hook, which the executor calls at the feature's registry position before
+moving on. `DepthTargets`, `TextureSet`, `TerrainSplat` and `GpuCull` run ahead of the
+camera passes; `ClusteredLights` sits between `geometry_prepass` and `hiz_build`.
+Providers publish into named `FrameResources` slots that passes read through
+`FrameCtx::res`: `depth` and `gbuffer` (the per-target rings), `hiz`, `bloom`,
+`texture_set`, `tonemap_replaced`, `shadow_debug_views`, `texture_arrays_rebuilt`. The
+`needs` edges are order declarations, not a scheduler: `validate_registry` runs as a
+debug assert in `Renderer::new` and three unit tests in feature.rs pin the graph (every
+pass exactly once, every `need` ordered earlier, the flattened list in sync), and the
+sealed `PassToken` means only the executor can encode a pass — a feature cannot step
+outside the graph.
+
+<Fig
+  label="CAMERA PHASE"
+  caption="Walked once per camera, gated by that camera's pass_mask; the primary-only passes run for the first camera only."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 262"
+    role="img"
+    aria-label="Camera phase walk order: the providers DepthTargets, TextureSet, TerrainSplat and GpuCull prepare just ahead of upload_prep; then sky with the clear_hdr fallback, sprites_3d and transparent_sort, cull_compute with the primary-only sun_shadow, the primary-only depth chain geometry_prepass, hiz_build, cull_occlusion and ambient_occlusion, then mesh, particles and debug. ClusteredLights' prepare sits between geometry_prepass and hiz_build."
+  >
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="16" y="24" width="214" height="64" />
+      <text class="dp-mono" x="123" y="48" text-anchor="middle">upload_prep</text>
+      <text class="dp-dim" x="123" y="66" text-anchor="middle">providers just ahead</text>
+      <text class="dp-dim dp-zonetag" x="123" y="104" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="254" y="24" width="214" height="64" />
+      <text class="dp-mono" x="361" y="48" text-anchor="middle">sky · clear_hdr</text>
+      <text class="dp-dim" x="361" y="66" text-anchor="middle">dome or fallback clear</text>
+      <text class="dp-dim dp-zonetag" x="361" y="104" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="492" y="24" width="214" height="64" />
+      <text class="dp-mono" x="599" y="48" text-anchor="middle">sprites_3d</text>
+      <text class="dp-dim" x="599" y="66" text-anchor="middle">then transparent_sort</text>
+      <text class="dp-dim dp-zonetag" x="599" y="104" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="730" y="24" width="214" height="64" />
+      <text class="dp-mono" x="837" y="48" text-anchor="middle">cull_compute</text>
+      <text class="dp-dim" x="837" y="66" text-anchor="middle">+ sun_shadow (primary)</text>
+      <text class="dp-dim dp-zonetag" x="837" y="104" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="232" y1="56" x2="252" y2="56" />
+    <line class="dp-arrow" x1="470" y1="56" x2="490" y2="56" />
+    <line class="dp-arrow" x1="708" y1="56" x2="728" y2="56" />
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="16" y="140" width="293" height="64" />
+      <text class="dp-mono" x="162" y="164" text-anchor="middle">geometry_prepass</text>
+      <text class="dp-dim" x="162" y="182" text-anchor="middle">hiz_build · cull_occlusion</text>
+      <text class="dp-dim" x="162" y="198" text-anchor="middle">ambient_occlusion — all primary</text>
+      <text class="dp-dim dp-zonetag" x="162" y="220" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="333" y="140" width="293" height="64" />
+      <text class="dp-mono" x="480" y="164" text-anchor="middle">mesh</text>
+      <text class="dp-dim" x="480" y="182" text-anchor="middle">one multi-draw per group</text>
+      <text class="dp-dim dp-zonetag" x="480" y="220" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="650" y="140" width="293" height="64" />
+      <text class="dp-mono" x="797" y="164" text-anchor="middle">particles · debug</text>
+      <text class="dp-dim" x="797" y="182" text-anchor="middle">particles primary</text>
+      <text class="dp-dim dp-zonetag" x="797" y="220" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="311" y1="172" x2="331" y2="172" />
+    <line class="dp-arrow" x1="628" y1="172" x2="648" y2="172" />
+    <path class="dp-arrow dp-flow" d="M 837 90 V 112 H 162 V 136" />
+    <text class="dp-dim" x="480" y="238" text-anchor="middle">Providers prepare at their registry positions — DepthTargets · TextureSet · TerrainSplat · GpuCull before upload_prep.</text>
+    <text class="dp-dim" x="480" y="256" text-anchor="middle">ClusteredLights' prepare sits between geometry_prepass and hiz_build.</text>
+  </svg>
+</Fig>
+
+<Fig
+  label="POST PHASE"
+  caption="Walked once per render target after the last camera — the tonemap and UI tail."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 960 130"
+    role="img"
+    aria-label="Post phase walk order: bloom builds the mip chain and the exposure probe, the gbuffer_debug and shadow_debug views can replace the tonemap slot, tonemap_ui applies exposure and FXAA, light_markers and hud draw onto the output, post_fx runs the chain, the capture copy and the RmlUi composite, and surfaces and screen_sprites finish above the UI."
+  >
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="16" y="28" width="138" height="72" />
+      <text class="dp-mono" x="85" y="54" text-anchor="middle">bloom</text>
+      <text class="dp-dim" x="85" y="72" text-anchor="middle">mip chain · probe</text>
+      <text class="dp-dim dp-zonetag" x="85" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="174" y="28" width="138" height="72" />
+      <text class="dp-mono" x="243" y="54" text-anchor="middle">debug views</text>
+      <text class="dp-dim" x="243" y="72" text-anchor="middle">gbuffer_debug</text>
+      <text class="dp-dim" x="243" y="88" text-anchor="middle">shadow_debug</text>
+      <text class="dp-dim dp-zonetag" x="243" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone dp-box--hot" x="332" y="28" width="138" height="72" />
+      <text class="dp-mono" x="401" y="54" text-anchor="middle">tonemap_ui</text>
+      <text class="dp-dim" x="401" y="72" text-anchor="middle">exposure · curve</text>
+      <text class="dp-dim" x="401" y="88" text-anchor="middle">bloom · rays · FXAA</text>
+      <text class="dp-dim dp-zonetag" x="401" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="490" y="28" width="138" height="72" />
+      <text class="dp-mono" x="559" y="54" text-anchor="middle">light_markers</text>
+      <text class="dp-dim" x="559" y="72" text-anchor="middle">+ hud sprites</text>
+      <text class="dp-dim dp-zonetag" x="559" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="648" y="28" width="138" height="72" />
+      <text class="dp-mono" x="717" y="54" text-anchor="middle">post_fx</text>
+      <text class="dp-dim" x="717" y="72" text-anchor="middle">chain · capture</text>
+      <text class="dp-dim" x="717" y="88" text-anchor="middle">RmlUi composite</text>
+      <text class="dp-dim dp-zonetag" x="717" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <g class="dp-zone--gpu">
+      <rect class="dp-box dp-box--zone" x="806" y="28" width="138" height="72" />
+      <text class="dp-mono" x="875" y="54" text-anchor="middle">surfaces</text>
+      <text class="dp-dim" x="875" y="72" text-anchor="middle">+ screen_sprites</text>
+      <text class="dp-dim dp-zonetag" x="875" y="118" text-anchor="middle">gpu</text>
+    </g>
+    <line class="dp-arrow" x1="156" y1="64" x2="172" y2="64" />
+    <line class="dp-arrow" x1="314" y1="64" x2="330" y2="64" />
+    <line class="dp-arrow" x1="472" y1="64" x2="488" y2="64" />
+    <line class="dp-arrow" x1="630" y1="64" x2="646" y2="64" />
+    <line class="dp-arrow" x1="788" y1="64" x2="804" y2="64" />
+  </svg>
+</Fig>
+
+`clear_hdr` carries `needs = [sky]` but runs only when the camera declares a color clear
+*and* the sky pass did not already clear it; the figures above are the registry walk
+order, not the declared dependency edges.
+
+The per-camera phase runs in registry order: `upload_prep` resolves new slots' meshes,
+uploads dirty scene rows and flushes the material SSBO — building the draw plan and
+rebuilding bind groups after a buffer grew are no longer its job; those are the
+`GpuCull` and `TextureSet` providers' `prepare` calls just ahead of it. `sky`
+(`cam_pass::SKY`) fills the HDR target with the scene clear color, the procedural sky
+dome and the cloud layer, and `clear_hdr` covers the no-sky fallback. `sprites_3d` draws
+billboard, map and font quads (instances sorted by their texture selection, one draw per
+contiguous texture run); `transparent_sort` assigns back-to-front command positions and
+`cull_compute` fills the camera's indirect command arena, frustum-only. `sun_shadow`
+renders the cascaded sun shadow map (primary camera only, `r_shadows 1` — one caster
+cull + depth-only pass per cascade whose sun frame or casters changed, staggered
+refreshes and cached layers for the rest, then the receiver uniform the lit mesh shaders
+sample). `geometry_prepass`, `hiz_build` and `cull_occlusion` produce and apply the
+same-frame occlusion verdict (all primary camera only). The prepass is a *geometry* pass
+for the primary camera under `r_gbuffer 1`: beside the depth it renders two G-buffer
+colour targets — world-space normals with the normal map applied (+ roughness in the
+alpha) and linear albedo (+ metallic in the alpha), both cleared to zero — written by
+the gamedir shaders that opt in with a `DEERPUNK_GBUFFER` variant
 ([authoring](../materials/shader-authoring.mdx)); every other camera, and `r_gbuffer 0`,
-keeps the pass depth-only. `ambient_occlusion` (primary
-camera only, `r_ao 1`) turns the prepass depth into a linear-distance mip chain, sweeps
-a visibility bitmask per pixel (Bevy's VBAO — with the G-buffer's true normals where
-the frame wrote them, depth-reconstructed ones everywhere else) and
-denoises it into the texture lit shaders read through
-`internal://shaders/inc/ao.wgsl`; then the draws — `mesh` issues
-one `multi_draw_indexed_indirect` per batch group, `particles` draws GPU billboards (their instance data uploads as dirty
-spans of the particle arena, so only the changed part of the pool is written),
-`debug` draws line primitives. The post phase runs once per render target: `bloom` builds the progressive bloom mip chain from the HDR target (13-tap prefilter with soft-knee threshold and firefly clamp, 13-tap downsamples, additively blended 9-tap tent upsamples; skipped under `r_bloom 0`) and, while `r_exposure` is automatic, encodes the two-step log-luminance probe (256² then 64²) whose readback steers eye adaptation a frame later; `hud` draws
-2D HUD instances in HDR, `tonemap_ui` applies exposure, composites bloom mip 0 (`r_bloom_intensity`), god rays and FXAA, and
-`post_fx` runs the gamedir LDR chain, records the screenshot capture, then composites
-RmlUi on top. Between tonemap and HUD, `light_markers` (`r_show_light_sources 1`)
-draws one screen-facing billboard per scene point light onto the tonemapped output —
-no depth test, so sources behind walls stay visible; with the cvar off the pass
-skips before any GPU work. After the graph, the same encoder records the gamelib UI, the host UI
-(console), the luminance readback, the deferred screenshot copy and the swapchain
+keeps the pass depth-only. The `ClusteredLights` provider's prepare sits between the
+prepass and the HiZ build (see [Clustered point lights](#clustered-point-lights)).
+`hiz_build` turns the prepass depth into the pyramid, `cull_occlusion` re-dispatches the
+opaque commands against it, and `ambient_occlusion` (primary camera only, `r_ao 1`)
+turns the prepass depth into a linear-distance mip chain, sweeps a visibility bitmask
+per pixel (Bevy's VBAO — with the G-buffer's true normals where the frame wrote them,
+depth-reconstructed ones everywhere else) and denoises it into the texture lit shaders
+read through `internal://shaders/inc/ao.wgsl`; then the draws — `mesh` issues one
+`multi_draw_indexed_indirect` per batch group, `particles` draws GPU billboards (their
+instance data uploads as dirty spans of the particle arena, so only the changed part of
+the pool is written), `debug` draws line primitives.
+
+The post phase runs once per render target, in registry order. `bloom` builds the
+progressive bloom mip chain from the HDR target (13-tap prefilter with soft-knee
+threshold and firefly clamp, 13-tap downsamples, additively blended 9-tap tent
+upsamples; skipped under `r_bloom 0` unless the auto-exposure probe needs it) and, while
+`r_exposure` is automatic, encodes the two-step log-luminance probe (256² then 64²)
+whose readback steers eye adaptation a frame later. The two debug views, when enabled,
+draw into the tonemap's destination and claim its slot: `gbuffer_debug`
+(`r_gbuffer_debug`) draws the chosen G-buffer target and `shadow_debug`
+(`r_shadow_debug`) draws one sun cascade's depth layer raw, both setting
+`tonemap_replaced` so `tonemap_ui` skips. `tonemap_ui` (needs `bloom`) applies exposure,
+composites bloom mip 0 (`r_bloom_intensity`), god rays and FXAA, writing to the
+output-sized LDR intermediate when a post chain is loaded, else straight to the surface.
+`light_markers` (`r_show_light_sources 1`) draws one screen-facing billboard per scene
+point light onto the tonemapped output — no depth test, so sources behind walls stay
+visible; with the cvar off the pass skips before any GPU work. `hud` (needs
+`tonemap_ui`) draws 2D HUD instances **at output resolution** — authored in output
+pixels, never into the scene-sized HDR — into that LDR intermediate when a post chain
+composites it, else straight onto the surface. `post_fx` (needs `tonemap_ui` and `hud`)
+runs the gamedir LDR chain, records the one-shot screenshot capture copy, then
+composites the RmlUi UI on top — all inside the pass. `surfaces` renders pending RmlUi
+surface frames into their offscreen render targets, and `screen_sprites` draws the
+frame's screen sprites topmost, above the UI composite.
+
+After the graph, the same encoder records only the luminance readback and the swapchain
 present.
 
 Details worth knowing:
@@ -121,11 +296,14 @@ Details worth knowing:
 - **Skips are cheap.** A pass whose inputs are missing (no sky, empty opaque run, no
   transparent geos, overlay camera without the DEBUG bit) logs `skip` in the
   `r_speeds 2` graph block instead of a time.
-- **Particles render once.** `pass_particles` returns on non-primary cameras; the frame
-  packed at extract time is drawn by the primary camera only.
+- **Particles render once — by declaration.** `particles` is a `primary_only` pass in
+  its `PassDecl`, like `sun_shadow`, `hiz_build`, `cull_occlusion` and
+  `ambient_occlusion`; the executor gates them out for every camera after the first, so
+  the frame packed at extract time is drawn by the primary camera only.
 - **Targets live outside the graph.** HDR color and the surface come from `FrameCtx`;
-  depth comes from a ring of two textures per depth target, so the HiZ build samples
-  the slot the prepass just wrote while the next frame's prepass writes the other. The
+  depth is owned by the `DepthTargets` provider — a ring of two textures per depth
+  target, published each camera through `FrameCtx::res` — so the HiZ build samples the
+  slot the prepass just wrote while the next frame's prepass writes the other. The
   G-buffer colour targets ring the same way (`r_gbuffer 1`, primary camera only) — the
   AO pass and the `r_gbuffer_debug` view read the slot the geometry prepass just wrote.
 
@@ -141,9 +319,11 @@ frame still reads.
 The legacy `LightsUniform` (group 2, binding 0) carries the sun, the sky ambient and
 the **nearest 32** of the frame's point lights — the cap ohmyblock's shaders still read.
 Scenes with more lamps than that (the Bistro exterior authors 102) light only through
-the **clustered** path: `prepare_mesh_frame` (`renderer/features/mesh.rs`) runs a pure
-CPU assignment (`renderer/features/clustered_lights.rs`, no compute pass, unit-tested)
-that buckets every frame light into a screen-space cluster grid, and mesh shaders that
+the **clustered** path: the `ClusteredLights` provider runs a pure CPU assignment
+(`renderer/features/clustered_lights.rs`, no compute pass, unit-tested) in its
+`prepare` hook — its registry position sits between `geometry_prepass` and `hiz_build`,
+gated on the camera's MESH bit — that buckets every frame light into a screen-space
+cluster grid, and mesh shaders that
 include `internal://shaders/inc/clustered_lights.wgsl` iterate the lights of their own
 pixel's cluster instead of the fixed array.
 
@@ -171,11 +351,13 @@ assignment (`cluster`).
 
 ## HDR in, LDR out
 
-Mesh, sky, sprite and HUD passes all render into one linear **HDR** target
+Mesh, sky and sprite passes render into one linear **HDR** target
 (`Rgba16Float`). `tonemap_ui` applies exposure (`r_exposure`, `-1` = auto), the tonemap
 curve (`r_tonemap`: passthrough, ACES, Reinhard, Hable), god rays and FXAA, and writes
 either the swapchain or — when a `post_fx` chain is loaded — the linear LDR intermediate
-the chain ping-pongs through. The swapchain format encodes the gamma; scene math stays
+the chain ping-pongs through. `hud` draws after the tonemap at output resolution, into
+that intermediate when the chain runs and otherwise straight onto the surface. The
+swapchain format encodes the gamma; scene math stays
 linear end to end. The lighting page covers this chain in detail:
 [Light, tonemap and post FX](lighting-and-post.mdx).
 
@@ -197,7 +379,8 @@ main thread after the wait.
 
 ## Where it lives in the source
 
-- Pass list and dispatch: [render_graph.rs](../../../crates/engine-renderer/src/render_graph.rs), [frame/executor.rs](../../../crates/engine-renderer/src/renderer/frame/executor.rs), [frame/scope.rs](../../../crates/engine-renderer/src/renderer/frame/scope.rs)
+- Render feature registry: [feature.rs](../../../crates/engine-renderer/src/renderer/feature.rs) — `PassDecl`, `REGISTRY` (single source of truth) and the drift tests — and the `RenderFeature` impls under [features/](../../../crates/engine-renderer/src/renderer/features/) (`prep.rs`, `sky.rs`, `mesh.rs`, `hiz.rs`, `bloom.rs`, `post.rs`, ...)
+- Pass list and dispatch: [render_graph.rs](../../../crates/engine-renderer/src/render_graph.rs) (the derived `FORWARD_PASSES`), [frame/executor.rs](../../../crates/engine-renderer/src/renderer/frame/executor.rs), [frame/scope.rs](../../../crates/engine-renderer/src/renderer/frame/scope.rs) (`Phase` and the mask-semantics tests)
 - Encode and submit tail: [renderer/mod.rs](../../../crates/engine-renderer/src/renderer/mod.rs) (`encode_compose`, `finish_surface_encoder`)
 - Extract and prepare: [render_extractor.rs](../../../crates/engine-client/render_extractor.rs), [client_engine.rs](../../../crates/engine-client/client_engine.rs), [snapshot.rs](../../../crates/engine-renderer/src/snapshot.rs)
 - Submit thread: [render_thread.rs](../../../crates/engine-client/render_thread.rs)

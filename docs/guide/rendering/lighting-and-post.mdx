@@ -44,7 +44,12 @@ the FXAA strength. Two cvars define the look:
 
 The destination depends on the post chain: with a chain loaded, tonemap writes the
 linear LDR intermediate (`Rgba16Float`) the chain starts from; without one, it writes
-the swapchain directly and the frame is done after UI.
+the swapchain directly. Either way the frame does not end here: the declared post tail
+runs after tonemap — `light_markers`, `hud`, `post_fx` (the gamedir chain, the capture
+copy, the RmlUi composite), then `surfaces` and `screen_sprites`. These passes and the
+debug-view passes (`gbuffer_debug` / `shadow_debug`, which replace the tonemap slot
+entirely under `r_gbuffer_debug` / `r_shadow_debug`) are declared in the graph's
+[forward pass list](frame-pipeline.mdx#encode-the-forward-pass-list).
 
 ## God rays, FXAA, bloom and grain
 
@@ -55,10 +60,17 @@ God rays and FXAA live **inside the tonemap pass** — they are not chain passes
   The tonemap shader also boosts toward golden hour when the sun elevation is low.
 - `r_aa` (default on) applies screen-space FXAA at the same stage.
 
-Bloom and film grain have engine cvars (`r_bloom*`, `r_grain*`) but are **not part of
-the runtime frame** — `postfx.rs` states this in its module doc. The authored look is
-expected to come from the gamedir's post chain; do not tune these cvars expecting a
-change.
+Bloom **is** part of the runtime frame: the post phase declares a `bloom` pass before
+`tonemap_ui` — HDR → prefilter → mip chain → additive tent upsample — and the tonemap
+composites its mip 0 into the HDR before god rays, curve and FXAA, scaled by
+`r_bloom_intensity`. `r_bloom 0` skips the chain. While `r_exposure` is automatic
+(`-1`), the same pass also runs the HDR → 256² → 64² log-luminance eye-adaptation
+probe, so turning bloom off does not turn auto-exposure off.
+
+Film grain is the remaining exception: the `r_grain*` cvars exist but no pass reads
+them, and the gamedir's `grain.wgsl` is loaded as a source the engine never wires into
+a pipeline — the `postfx.rs` module doc still holds, grain is not part of the runtime
+frame, and a gamedir that wants grain authors it in its `post_fx` chain.
 
 ## The `post_fx` chain
 
@@ -97,10 +109,12 @@ falls back to `clear_hdr` with its declared clear color.
 
 ## The `screenshot` command
 
-`screenshot [name]` queues a capture on the client renderer; the frame graph records a
-`copy_texture_to_buffer` right after the post chain and **before any UI pass**, so the
-PNG is the post-processed scene without menu or HUD (`capture.rs`). The host frame loop
-polls the readback and writes `{gamedir}/screenshots/<name>.png`; `name` is sanitized
+`screenshot [name]` queues a capture on the client renderer; the `post_fx` graph pass
+records the `copy_texture_to_buffer` after the post chain but before its RmlUi
+composite, so the PNG is the post-processed frame without the interface — engine HUD
+sprites, drawn by the `hud` pass just before, are in it (`capture.rs`). The host frame
+loop polls the readback and writes `{gamedir}/screenshots/<name>.png`; `name` is
+sanitized
 to `[A-Za-z0-9_-]` and defaults to a UTC timestamp. A capture that never lands is
 dropped with a warning after 2 s, so nothing hangs. Scripts use the same path — the
 headless `shot` statement rides the identical one-shot capture.
@@ -112,6 +126,40 @@ the interface.
 The shader-side bind layout and the material format are content topics — see the links
 below.
 
+## Screen-space indirect lighting (`r_ssil`)
+
+`r_ssil 1` adds one-bounce indirect lighting with a visibility bitmask
+(SSILVB, Therrien et al. 2023, ported from `eugenehp/solis_3d`). It is a
+`RenderFeature` (`features/ssil.rs`) with three passes between the mesh and
+particle passes of the primary camera, plus a post-phase debug view:
+
+1. `ssil_trace` (compute) — eight azimuthal slices around the direction to
+   the camera march eight exponentially-spaced samples each across the lit
+   HDR frame, rebuilding their camera-relative world positions from the depth
+   buffer. A 32-sector bitmask per slice marks the directions nearer hits
+   already claim, so every direction's light comes from its closest visible
+   emitter, weighted by Lambert's cosine law on both ends. All the math runs
+   in camera-relative world space: the mesh-clip matrix and its inverse move
+   between screen and world, and the normals come straight from the G-buffer.
+2. `ssil_denoise` (compute) — an edge-aware 3x3 blur over the raw radiance,
+   depth-gated like the AO denoiser (the march point-samples, so the raw
+   result speckles where emitters are small and far).
+3. `ssil_apply` (fullscreen, additive) — adds `radiance * albedo *
+   r_ssil_intensity` into the HDR target, so bloom and the exposure probe
+   meter the frame WITH the indirect light already in it.
+4. `ssil_debug` — the tonemap slot draws the trace output raw: 1 = indirect
+   radiance, 2 = sector visibility, 3 = ray distance.
+
+SSIL never modulates the direct light — ambient occlusion stays with `r_ao`
+(`features/ao.rs`), a separate pass over the same depth. `r_gbuffer 1` is
+required (no G-buffer means no albedo to multiply and no true normals; the
+passes then skip). `r_ssil_thickness` is the occluder thickness that lets
+light pass behind thin samples, `r_ssil_scale` shrinks the trace dispatch
+(the composite upsampled it), and `r_ssil_intensity` scales the added term —
+calibrated on the showcase Cornell box, where the red/green walls tint the
+boxes' light-clamped faces. With `r_ssil 0` every pass skips before encoding
+and the frame stays byte-identical to the feature being absent.
+
 ## Where it lives in the source
 
 - Tonemap, god rays, chain encode: [postfx.rs](../../../crates/engine-renderer/src/postfx.rs), [post.rs](../../../crates/engine-renderer/src/renderer/features/post.rs)
@@ -119,6 +167,7 @@ below.
 - Sky and clouds: [sky.rs](../../../crates/engine-renderer/src/renderer/features/sky.rs)
 - Chain loading: [client_engine.rs](../../../crates/engine-client/client_engine.rs) (`load_post_fx_chain`)
 - Capture: [capture.rs](../../../crates/engine-renderer/src/renderer/capture.rs), [screenshot.rs](../../../crates/engine-host/screenshot.rs)
+- SSILVB: [features/ssil.rs](../../../crates/engine-renderer/src/renderer/features/ssil.rs), shaders `gpu_scene/ssil_trace.wgsl`, `gpu_scene/ssil_denoise.wgsl`, `ssil_apply.wgsl`, `ssil_debug.wgsl`
 - Cvars: [cvars.rs](../../../crates/engine-renderer/src/cvars.rs)
 
 ## Related pages

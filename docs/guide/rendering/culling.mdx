@@ -3,6 +3,7 @@ description: "The GPU compute culling pass: a frustum dispatch per camera, Unrea
 ---
 
 import { Aside } from '@astrojs/starlight/components';
+import { Pipeline } from '@/components/fig';
 
 # Culling
 
@@ -10,7 +11,10 @@ Culling is a GPU compute pass, twice per camera: a frustum dispatch fills the in
 command arena, and the primary camera gets a second, occlusion dispatch of both
 streams against a depth pyramid built from the same frame's depth prepass. This page
 explains what each dispatch tests, why the verdict is exact, and how to read the
-counters.
+counters. Each dispatch is a declared graph pass with `needs` edges — `cull_compute`
+→ `geometry_prepass` → `hiz_build` → `cull_occlusion`, with the occlusion pass also
+declared `primary_only` — so the graph orders them exactly as below; the pass list
+lives in [The frame on the GPU](frame-pipeline.mdx).
 
 ## The frustum test clips what the shaders clip
 
@@ -28,6 +32,18 @@ side of the face's normal. Face `0` always draws; a chunk that submitted six fac
 can lose up to three of them from behind.
 
 ## Occlusion: Unreal-style, same frame
+
+<Pipeline
+  label="SAME-FRAME CULL"
+  caption="All five passes sit in one encoder: the occlusion verdict lands in the same frame — no latency."
+  stages={[
+    { id: 'cull', label: 'cull_compute', hint: 'Provisional opaque dispatch: frustum, face, hidden; counting disabled.', zone: 'gpu' },
+    { id: 'prepass', label: 'geometry_prepass', hint: 'Renders the opaque stream into the camera depth.', zone: 'gpu' },
+    { id: 'hiz', label: 'hiz_build', hint: 'Max-downsamples that depth into the pyramid.', zone: 'gpu' },
+    { id: 'occ', label: 'cull_occlusion', hint: 'Re-dispatches the run, rewriting commands in the arena.', zone: 'gpu' },
+    { id: 'mesh', label: 'mesh', hint: 'Issues indirect draws from the surviving commands.', zone: 'gpu' },
+  ]}
+/>
 
 The order inside one encode is the point. `cull_compute`'s primary-camera opaque
 dispatch is **provisional**: it writes visible commands with counting disabled so the

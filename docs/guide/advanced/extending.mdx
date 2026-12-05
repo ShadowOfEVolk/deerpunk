@@ -81,7 +81,7 @@ the executor ([`crates/engine-renderer/src/renderer/frame/executor.rs`](../../..
 walks the registry, applies the single gate layer (phase, primary-only,
 camera mask, the feature's own predicate) and encodes the pass behind a
 sealed [`PassToken`] that only the executor can mint — bypassing the graph
-from outside the executor does not compile.
+from outside the executor does not compile. The [frame pipeline](../rendering/frame-pipeline.mdx#encode-the-forward-pass-list) walks the full pass list as it encodes.
 
 <Steps>
 1. Declare the pass in the feature's decls in [`crates/engine-renderer/src/renderer/feature.rs`](../../../crates/engine-renderer/src/renderer/feature.rs) (`decls` module): a `PassDecl { pass, phase, primary_only, mask, needs, zone }`. `needs` lists the passes whose frame artifacts this pass reads; the registry-order validation (`validate_registry`, a unit test plus a startup `debug_assert`) fails the build if the static order cannot satisfy them. Add the `ForwardPass` variant in [`render_graph.rs`](../../../crates/engine-renderer/src/render_graph.rs) if it is a new pass — `FORWARD_PASSES` is flattened from the registry, never maintained by hand.
