@@ -10,7 +10,6 @@
 //! these tests pin the camera-mask semantics through it.
 
 use crate::render_graph::ForwardPass;
-use deerpunk_engine_common::components::cam_pass;
 use crate::renderer::feature::FeatureId;
 use crate::renderer::feature::decls_of;
 
@@ -39,6 +38,8 @@ mod tests {
         }
         decl.mask == 0 || mask & decl.mask != 0
     }
+
+    use deerpunk_engine_common::components::cam_pass;
 
     #[test]
     fn camera_runs_only_masked_passes() {

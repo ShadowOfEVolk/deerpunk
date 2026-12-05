@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use wgpu::util::DeviceExt;
 use std::sync::LazyLock;
 
 use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
@@ -69,23 +71,95 @@ pub(crate) const QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
 /// Instance capacity the renderer starts with; grows ×2 to fit the frame.
 pub(crate) const PARTICLE_INSTANCES_INIT: usize = 4096;
 
-impl Renderer {
-    pub(crate) fn pass_particles(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let frame = &ctx.snapshot.particles;
-        if frame.ranges.is_empty() || frame.instances.is_empty() {
-            let _ = lap_ms(ctx.lap);
-            return;
+/// The native-particles feature: the static quad buffers, the persistent
+/// instance arena, the view uniform + bind group, the format-keyed pipelines
+/// and the texture-slot/`texture_2d`-bind-group caches — moved off the
+/// renderer struct.
+pub(crate) struct Particles {
+    quad_vbuf: wgpu::Buffer,
+    quad_ibuf: wgpu::Buffer,
+    pub(crate) arena: super::particle_arena::ParticleArena,
+    view_buf: wgpu::Buffer,
+    view_bg_layout: wgpu::BindGroupLayout,
+    view_bg: wgpu::BindGroup,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    /// Particle `tex_uri` → texture slot (`None` = known unresolvable).
+    pub(crate) tex_slots: HashMap<Arc<str>, Option<crate::MeshTexture>>,
+    /// Per-slot `texture_2d` bind groups; cleared when a texture array is
+    /// rebuilt (the texture-set provider publishes that through
+    /// `FrameResources::texture_arrays_rebuilt`).
+    texture_bgs: HashMap<crate::MeshTexture, wgpu::BindGroup>,
+}
+
+impl Particles {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let quad_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle quad verts"),
+            contents: bytemuck::cast_slice(&QUAD_VERTS),
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let quad_ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("particle quad indices"),
+            contents: bytemuck::cast_slice(&QUAD_INDICES),
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+        });
+        let arena = super::particle_arena::ParticleArena::new(device, PARTICLE_INSTANCES_INIT);
+        let view_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("particle view"),
+            size: std::mem::size_of::<crate::renderer::MeshViewUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let view_bg_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle view bg layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let view_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle view bg"),
+            layout: &view_bg_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: view_buf.as_entire_binding(),
+            }],
+        });
+        Self {
+            quad_vbuf,
+            quad_ibuf,
+            arena,
+            view_buf,
+            view_bg_layout,
+            view_bg,
+            pipelines: HashMap::new(),
+            tex_slots: HashMap::new(),
+            texture_bgs: HashMap::new(),
         }
+    }
+}
+
+impl Renderer {
+    /// Frame-graph pass `particles` (primary camera only).
+    fn particles_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        let frame = &ctx.snapshot.particles;
 
         ctx.prof.particle_upload_bytes = self.sync_particles(ctx.snapshot);
-        // Clone (Arc-cheap): releases the `&mut self` borrow for ensure_depth.
         let pipeline = self.ensure_particle_pipeline(ctx.hdr_format).clone();
-        let (sw, sh) = self.scene_size();
-        let depth_view = self.ensure_depth(ctx.snapshot.depth.target, sw, sh);
+        let depth_view = ctx
+            .res
+            .depth
+            .as_ref()
+            .expect("depth provider prepare must run before the particles pass")
+            .view
+            .clone();
 
         ctx.draw_acc.note_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -115,15 +189,15 @@ impl Renderer {
         ctx.draw_acc.note_pipeline();
         pass.set_pipeline(&pipeline);
         ctx.draw_acc.note_bind();
-        pass.set_bind_group(0, &self.particle_view_bg, &[]);
+        pass.set_bind_group(0, &self.particles.view_bg, &[]);
         ctx.draw_acc.note_vertex_buffer();
-        pass.set_vertex_buffer(0, self.particle_quad_vbuf.slice(..));
+        pass.set_vertex_buffer(0, self.particles.quad_vbuf.slice(..));
         // Instance-step vertex data (slot 1): the pipeline requires it on
         // every draw; binding once here covers all ranges.
         ctx.draw_acc.note_vertex_buffer();
-        pass.set_vertex_buffer(1, self.particle_arena.buffer().slice(..));
+        pass.set_vertex_buffer(1, self.particles.arena.buffer().slice(..));
         ctx.draw_acc.note_index_buffer();
-        pass.set_index_buffer(self.particle_quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_index_buffer(self.particles.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
 
         let mut bound_uri: Option<Arc<str>> = None;
         for range in &frame.ranges {
@@ -136,7 +210,8 @@ impl Renderer {
             // Sync ran above, so every drawn range has its bucket in the
             // arena; draws address the bucket at its stable offset.
             let base = self
-                .particle_arena
+                .particles
+                .arena
                 .base(&range.tex_uri)
                 .expect("particle bucket missing after arena sync");
             if bound_uri.as_ref() != Some(&range.tex_uri) {
@@ -150,12 +225,10 @@ impl Renderer {
             // an instance range alone would read the wrong slab.
             let byte_lo = base as u64 * GPU_PARTICLE_STRIDE as u64;
             let byte_hi = byte_lo + range.len as u64 * GPU_PARTICLE_STRIDE as u64;
-            pass.set_vertex_buffer(1, self.particle_arena.buffer().slice(byte_lo..byte_hi));
+            pass.set_vertex_buffer(1, self.particles.arena.buffer().slice(byte_lo..byte_hi));
             ctx.draw_acc.note_draw_indexed(6 * range.len);
             pass.draw_indexed(0..6, 0, 0..range.len);
         }
-
-        let _ = lap_ms(ctx.lap);
     }
 
     /// Camera uniform for this frame + dirty-span instance upload: the
@@ -171,32 +244,33 @@ impl Renderer {
         };
         self.gpu
             .queue
-            .write_buffer(&self.particle_view_buf, 0, bytemuck::bytes_of(&view));
-        self.particle_arena
+            .write_buffer(&self.particles.view_buf, 0, bytemuck::bytes_of(&view));
+        self.particles
+            .arena
             .sync(&self.gpu.device, &self.gpu.queue, &snapshot.particles)
     }
 
     /// Bind group for a particle texture URI: the URI resolves to a mesh
     /// texture slot, whose albedo layer of the texture array is bound. Bind
-    /// groups are cached per slot in `particle_texture_bgs` and dropped
-    /// whenever the arrays are rebuilt
-    /// ([`Renderer::ensure_texture_set_bind_group`]). Unresolvable textures
-    /// are remembered as failed so a bad URI skips its ranges without
-    /// repeated warnings.
+    /// groups are cached per slot in `Particles::texture_bgs` and dropped
+    /// when a texture array was rebuilt (the texture-set provider publishes
+    /// that through `FrameResources::texture_arrays_rebuilt`, consumed at
+    /// the top of the pass). Unresolvable textures are remembered as failed
+    /// so a bad URI skips its ranges without repeated warnings.
     fn particle_texture_bg(&mut self, uri: &Arc<str>) -> Option<wgpu::BindGroup> {
-        if !self.particle_tex_slots.contains_key(uri) {
+        if !self.particles.tex_slots.contains_key(uri) {
             let slot = resolve_particle_slot(uri.as_ref());
             if slot.is_none() {
                 log::warn!(
                     "[particles] texture '{uri}' unknown to the renderer; skipping its ranges (call Renderer::register_particle_texture after upload)"
                 );
             }
-            self.particle_tex_slots.insert(Arc::clone(uri), slot);
+            self.particles.tex_slots.insert(Arc::clone(uri), slot);
         }
-        let Some(slot) = self.particle_tex_slots.get(uri).copied().flatten() else {
+        let Some(slot) = self.particles.tex_slots.get(uri).copied().flatten() else {
             return None;
         };
-        if let Some(bg) = self.particle_texture_bgs.get(&slot) {
+        if let Some(bg) = self.particles.texture_bgs.get(&slot) {
             return Some(bg.clone());
         }
         // Cloned so the pool borrow ends before the bind group enters the cache.
@@ -220,16 +294,16 @@ impl Renderer {
                     },
                 ],
             });
-        self.particle_texture_bgs.insert(slot, bg.clone());
+        self.particles.texture_bgs.insert(slot, bg.clone());
         Some(bg)
     }
 
     fn ensure_particle_pipeline(&mut self, format: wgpu::TextureFormat) -> &wgpu::RenderPipeline {
-        if !self.particle_pipelines.contains_key(&format) {
+        if !self.particles.pipelines.contains_key(&format) {
             let pipeline = self.build_particle_pipeline(format);
-            self.particle_pipelines.insert(format, pipeline);
+            self.particles.pipelines.insert(format, pipeline);
         }
-        self.particle_pipelines.get(&format).unwrap()
+        self.particles.pipelines.get(&format).unwrap()
     }
 
     fn build_particle_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -246,7 +320,7 @@ impl Renderer {
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("particle pipeline layout"),
                 bind_group_layouts: &[
-                    Some(&self.particle_view_bg_layout),
+                    Some(&self.particles.view_bg_layout),
                     Some(&self.tex_bg_layout),
                 ],
                 immediate_size: 0,
@@ -351,7 +425,7 @@ impl Renderer {
     /// Register a particle texture so `tex_uri` ranges can bind it. The client
     /// calls this after uploading the texture via the normal texture pipeline.
     pub fn register_particle_texture(&mut self, uri: &str, tex: MeshTexture) {
-        self.particle_tex_slots.insert(Arc::from(uri), Some(tex));
+        self.particles.tex_slots.insert(Arc::from(uri), Some(tex));
     }
 }
 
@@ -361,4 +435,34 @@ fn resolve_particle_slot(uri: &str) -> Option<MeshTexture> {
     uri.strip_prefix("slot:")
         .and_then(|rest| rest.parse::<u32>().ok())
         .map(MeshTexture)
+}
+
+impl RenderFeature for Particles {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::PARTICLES;
+
+    fn enabled(
+        _pass: ForwardPass,
+        _r: &Renderer,
+        ctx: &crate::frame::context::FrameCtx<'_>,
+    ) -> bool {
+        let frame = &ctx.snapshot.particles;
+        !frame.ranges.is_empty() && !frame.instances.is_empty()
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::Particles);
+        // A rebuilt texture array dropped the layer views the cached bind
+        // groups hold: start the cache over (the texture-set provider sets
+        // the flag when its rebuild happened).
+        if std::mem::take(&mut ctx.res.texture_arrays_rebuilt) {
+            r.particles.texture_bgs.clear();
+        }
+        r.particles_pass(ctx, enc);
+    }
 }

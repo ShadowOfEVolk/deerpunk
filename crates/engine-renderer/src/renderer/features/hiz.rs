@@ -22,6 +22,9 @@
 //! and the cull reads the same slot, ordered by the encoder.
 
 use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 
 /// `internal://shaders/gpu_scene/hiz_down.wgsl`, embedded for the pipelines
@@ -300,32 +303,24 @@ impl Hiz {
 }
 
 impl Renderer {
-    /// Rebuild the primary camera's HiZ pyramid from this frame's depth
-    /// prepass (ring slot `frame_ring`), one fragment pass per mip level.
-    /// Runs after `depth_prepass` and before `cull_occlusion`; the same
-    /// frame's occlusion re-check reads the result.
-    pub(crate) fn pass_hiz_build(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if !ctx.primary {
-            return;
-        }
+    /// Frame-graph pass `hiz_build` (primary camera only): rebuild the HiZ
+    /// pyramid from this frame's depth prepass (ring slot `frame_ring`), one
+    /// fragment pass per mip level. Runs after the geometry prepass and
+    /// before `cull_occlusion`; the same frame's occlusion re-check reads the
+    /// result — published into `FrameCtx::res.hiz` for it.
+    fn hiz_build_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let (w, h) = self.scene_size();
-        let target = ctx.snapshot.depth.target;
-        // Current depth slot: what this frame's depth prepass just wrote.
-        self.ensure_depth(target, w, h);
         let ring = self.frame_ring();
-        let Renderer {
-            gpu,
-            hiz,
-            depth_pool,
-            ..
-        } = self;
+        let depth = ctx
+            .res
+            .depth
+            .as_ref()
+            .expect("depth provider prepare must run before the hiz build")
+            .sample_view
+            .clone();
+        let Renderer { gpu, hiz, .. } = self;
         hiz.ensure(&gpu.device, w, h);
         let pyramids = hiz.pyramids.as_ref().expect("ensured above");
-        let depth = &depth_pool.get(&target).expect("ensured above").slots[ring].sample_view;
         let level0_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gpu_scene_hiz_level0_bg"),
             layout: &hiz.pipelines.layout_level0,
@@ -366,6 +361,34 @@ impl Renderer {
             }
             pass.draw(0..3, 0..1);
         }
+        // The occlusion re-check (same frame, later pass) binds this pyramid.
+        ctx.res.hiz = Some(crate::frame::context::HizBinding {
+            view: pyramids.full_views[ring].clone(),
+            dims: [pyramids.dims.0, pyramids.dims.1],
+            mips: pyramids.mips,
+            generation: pyramids.generation,
+        });
+    }
+}
+
+impl RenderFeature for Hiz {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::HIZ;
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // The pyramid rebuilds every frame for the primary camera; the
+        // occlusion re-check decides on its own whether to use it.
+        true
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::HizBuild);
+        r.hiz_build_pass(ctx, enc);
     }
 }
 

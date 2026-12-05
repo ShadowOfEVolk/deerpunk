@@ -5,7 +5,6 @@
 //! fullscreen pass (embedded WGSL, like the AO compute shaders); off is
 //! today's tonemap path with an unchanged pipeline selection.
 
-use crate::renderer::Renderer;
 
 /// `gbuffer_debug.wgsl`, embedded for the pipeline and the parse test.
 pub(crate) const GBUFFER_DEBUG_WGSL: &str =
@@ -18,19 +17,19 @@ pub(crate) const DEBUG_ALBEDO: u32 = 2;
 /// Mirrors `DebugUniform` of `gbuffer_debug.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct DebugUniform {
-    screen: [f32; 2],
-    mode: u32,
-    _pad: u32,
+pub(crate) struct DebugUniform {
+    pub(crate) screen: [f32; 2],
+    pub(crate) mode: u32,
+    pub(crate) _pad: u32,
 }
 
 /// Pipeline + bind resources of the debug view; built lazily (the target
 /// format is only known at first frame) and rebuilt on a format change.
 pub(crate) struct GbufferDebug {
-    bg_layout: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
-    linear_sampler: wgpu::Sampler,
-    pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) bg_layout: wgpu::BindGroupLayout,
+    pub(crate) uniform_buf: wgpu::Buffer,
+    pub(crate) linear_sampler: wgpu::Sampler,
+    pub(crate) pipeline: Option<wgpu::RenderPipeline>,
     pipeline_format: Option<wgpu::TextureFormat>,
 }
 
@@ -90,7 +89,7 @@ impl GbufferDebug {
         }
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub(crate) fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pipeline.is_some() && self.pipeline_format == Some(format) {
             return;
         }
@@ -134,85 +133,6 @@ impl GbufferDebug {
     }
 }
 
-impl Renderer {
-    /// Draw the chosen G-buffer target into the tonemap's destination.
-    /// `false` when this frame ran no geometry prepass (`r_gbuffer 0`, empty
-    /// opaque run): the caller falls back to the tonemap. Runs in the tonemap
-    /// slot, so the LDR post chain still processes the image after it.
-    pub(crate) fn pass_gbuffer_debug(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        dst_view: &wgpu::TextureView,
-        w: u32,
-        h: u32,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        let Some((normal, albedo)) = self.gbuffer_debug_views.as_ref() else {
-            return false;
-        };
-        let mode = self.gbuffer_debug;
-        self.gbuffer_debug_view
-            .ensure_pipeline(&self.gpu.device, format);
-        let debug = &self.gbuffer_debug_view;
-        let pipeline = debug
-            .pipeline
-            .as_ref()
-            .expect("pipeline ensured above")
-            .clone();
-        let src = if mode == DEBUG_ALBEDO { albedo } else { normal };
-        let bg = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gbuffer debug bg"),
-                layout: &debug.bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&debug.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: debug.uniform_buf.as_entire_binding(),
-                    },
-                ],
-            });
-        self.gpu.queue.write_buffer(
-            &debug.uniform_buf,
-            0,
-            bytemuck::bytes_of(&DebugUniform {
-                screen: [w as f32, h as f32],
-                mode,
-                _pad: 0,
-            }),
-        );
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("gbuffer debug"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        true
-    }
-}
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,289 @@
+//! Depth + G-buffer target provider: the per-camera depth ring and the
+//! geometry-prepass colour targets, keyed by `DepthTargetId`.
+//!
+//! Pool semantics (unchanged): one ring per target id, [`FRAME_RING_SLOTS`]
+//! slots each, recreated when the scene size moves; cameras sharing a target
+//! id share one ring. The provider's `prepare` ensures the current camera's
+//! depth and publishes the ring-slot views into `FrameCtx::res.depth` — the
+//! passes that render into (or sample) depth read the slot instead of calling
+//! into this module. The G-buffer targets stay lazy: the geometry prepass
+//! ensures them exactly where it did before (they are allocated only when it
+//! actually runs) and publishes `res.gbuffer` for the AO pass + debug view.
+
+use std::collections::HashMap;
+
+use deerpunk_engine_common::components::DepthTargetId;
+
+use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::frame::context::{DepthViews, FrameCtx, GbufferViews};
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::{DEPTH_FORMAT, FRAME_RING_SLOTS, GBUFFER_FORMAT, Renderer, per_slot};
+
+/// One depth buffer in the per-target depth ring, with the view the mesh
+/// passes render into and the depth-only view the HiZ build samples.
+struct DepthTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Depth-as-texture (`texture_depth_2d`, aspect DepthOnly) for the HiZ
+    /// level-0 pass.
+    sample_view: wgpu::TextureView,
+}
+
+impl DepthTexture {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("depth_sample"),
+            format: Some(DEPTH_FORMAT),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+        });
+        Self {
+            texture,
+            view,
+            sample_view,
+        }
+    }
+}
+
+/// One depth buffer per frame-ring slot for a target id: the frame's depth
+/// prepass writes slot `ring`, the mesh pass and the HiZ build read the same
+/// slot; the next frame uses the other one.
+struct DepthRing {
+    slots: [DepthTexture; FRAME_RING_SLOTS],
+}
+
+impl DepthRing {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            slots: per_slot(|_| DepthTexture::new(device, w, h)),
+        }
+    }
+}
+
+/// The two colour targets of the geometry prepass for one ring slot, sized
+/// with the depth they ring next to. The G-buffer normal is the no-G-buffer
+/// marker: the pass clears both targets to zero, and `0,0,0` as a normal
+/// tells the AO pass (and the phase-2 SSIL) to fall back to the normal
+/// reconstructed from depth.
+struct GbufferTarget {
+    normal_texture: wgpu::Texture,
+    normal_view: wgpu::TextureView,
+    albedo_texture: wgpu::Texture,
+    albedo_view: wgpu::TextureView,
+}
+
+impl GbufferTarget {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        let make = |label: &str| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: GBUFFER_FORMAT,
+                // TEXTURE_BINDING: the AO pass and the `r_gbuffer_debug`
+                // view sample the same views the pass renders into.
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            (texture, view)
+        };
+        let (normal_texture, normal_view) = make("gbuffer normal");
+        let (albedo_texture, albedo_view) = make("gbuffer albedo");
+        Self {
+            normal_texture,
+            normal_view,
+            albedo_texture,
+            albedo_view,
+        }
+    }
+}
+
+/// The geometry prepass's colour targets, one set per frame-ring slot for a
+/// target id, allocated only for primary cameras (the only ones the AO pass
+/// and the debug view read through). Recreated with the depth ring on a
+/// scene-size change.
+struct GbufferRing {
+    slots: [GbufferTarget; FRAME_RING_SLOTS],
+}
+
+impl GbufferRing {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        Self {
+            slots: per_slot(|_| GbufferTarget::new(device, w, h)),
+        }
+    }
+}
+
+/// The depth/G-buffer pools, owned by this provider feature (moved off the
+/// renderer struct; ring semantics unchanged).
+pub(crate) struct DepthTargets {
+    depth_pool: HashMap<DepthTargetId, DepthRing>,
+    gbuffer_pool: HashMap<DepthTargetId, GbufferRing>,
+}
+
+impl DepthTargets {
+    pub(crate) fn new() -> Self {
+        Self {
+            depth_pool: HashMap::new(),
+            gbuffer_pool: HashMap::new(),
+        }
+    }
+
+    /// Ensure (and return clones of) both depth views of the current ring
+    /// slot for a target id, sized to the frame. First use of a target id
+    /// allocates both ring slots; subsequent cameras with the same id share
+    /// the slot. Different ids get separate rings (so an overlay camera with
+    /// its own near plane never corrupts the world depth). Cloned views (Arc
+    /// cheap) so callers avoid borrow conflicts.
+    pub(crate) fn ensure_depth(
+        &mut self,
+        device: &wgpu::Device,
+        ring: usize,
+        target: DepthTargetId,
+        w: u32,
+        h: u32,
+    ) -> DepthViews {
+        let needs = match self.depth_pool.get(&target) {
+            Some(d) => d
+                .slots
+                .iter()
+                .any(|s| s.texture.width() != w || s.texture.height() != h),
+            None => true,
+        };
+        if needs {
+            let ring = DepthRing::new(device, w, h);
+            self.depth_pool.insert(target, ring);
+        }
+        let slot = &self.depth_pool.get(&target).unwrap().slots[ring];
+        DepthViews {
+            view: slot.view.clone(),
+            sample_view: slot.sample_view.clone(),
+        }
+    }
+
+    /// Ensure (and return clones of) the geometry-prepass colour targets of
+    /// the current ring slot for a target id, sized like [`Self::ensure_depth`]
+    /// — the two rings recreate on the same scene-size change. Only the
+    /// primary camera's geometry prepass calls this (`r_gbuffer 1`):
+    /// secondary cameras run a depth-only prepass, and the G-buffer's only
+    /// readers (the AO pass, the debug view) are primary-only too.
+    pub(crate) fn ensure_gbuffer(
+        &mut self,
+        device: &wgpu::Device,
+        ring: usize,
+        target: DepthTargetId,
+        w: u32,
+        h: u32,
+    ) -> GbufferViews {
+        let needs = match self.gbuffer_pool.get(&target) {
+            Some(g) => g
+                .slots
+                .iter()
+                .any(|s| s.normal_texture.width() != w || s.normal_texture.height() != h),
+            None => true,
+        };
+        if needs {
+            let ring = GbufferRing::new(device, w, h);
+            self.gbuffer_pool.insert(target, ring);
+        }
+        let slot = &self.gbuffer_pool.get(&target).unwrap().slots[ring];
+        GbufferViews {
+            normal: slot.normal_view.clone(),
+            albedo: slot.albedo_view.clone(),
+        }
+    }
+
+    /// Texture bytes of both pools (`r_speeds` VRAM report).
+    pub(crate) fn vram_targets_bytes(&self) -> u64 {
+        let tex_bytes = |tex: &wgpu::Texture| -> u64 {
+            let bpp = match tex.format() {
+                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm => 1,
+                wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => 2,
+                wgpu::TextureFormat::Rgba16Float => 8,
+                _ => 4,
+            };
+            let s = tex.size();
+            (s.width as u64) * (s.height as u64) * (s.depth_or_array_layers as u64) * bpp
+        };
+        let mut total = 0u64;
+        for ring in self.depth_pool.values() {
+            for slot in &ring.slots {
+                total += tex_bytes(&slot.texture);
+            }
+        }
+        for ring in self.gbuffer_pool.values() {
+            for slot in &ring.slots {
+                total += tex_bytes(&slot.normal_texture);
+                total += tex_bytes(&slot.albedo_texture);
+            }
+        }
+        total
+    }
+
+    /// Drop all per-target depth rings (framebuffer resize); they recreate
+    /// at the new size on next use. The G-buffer rings stay: their ensure
+    /// recreates them on the same scene-size change.
+    pub(crate) fn clear_depth(&mut self) {
+        self.depth_pool.clear();
+    }
+}
+
+impl RenderFeature for DepthTargets {
+    const DECLS: &'static [PassDecl] = &[];
+
+    fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
+        // The depth of this camera's ring slot, ready before any pass runs.
+        let target = ctx.snapshot.depth.target;
+        let (w, h) = r.scene_size();
+        let views = {
+            let device = &r.gpu.device;
+            let ring = r.frame_ring();
+            r.depth_targets.ensure_depth(device, ring, target, w, h)
+        };
+        ctx.res.depth = Some(views);
+    }
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // No passes: the executor never asks.
+        false
+    }
+
+    fn encode(
+        _pass: ForwardPass,
+        _r: &mut Renderer,
+        _ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        // No passes: nothing to encode (the token proves the executor called).
+    }
+}

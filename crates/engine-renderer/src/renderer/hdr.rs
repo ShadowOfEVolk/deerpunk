@@ -314,7 +314,7 @@ impl super::Renderer {
         // The tonemap bind group holds the HDR view, the chain's first bind
         // group the LDR view — both would sample the replaced texture.
         self.postfx.invalidate_tonemap_bind();
-        self.post_chain.invalidate_size();
+        self.post.chain_mut().invalidate_size();
 
         // Create 64x64 luminance texture (for auto-exposure readback)
         let lum_tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {

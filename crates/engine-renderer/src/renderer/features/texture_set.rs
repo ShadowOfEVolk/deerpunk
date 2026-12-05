@@ -9,6 +9,10 @@ use deerpunk_engine_common::MeshTexture;
 
 use super::super::Renderer;
 use crate::asset_inventory::{AssetEntry, AssetKind};
+use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::texture_array::TextureRole;
 
 /// Group 1 bindings, in `internal://shaders/inc/texture_set.wgsl` order.
@@ -160,76 +164,99 @@ impl Renderer {
     }
 }
 
-    /// Pass-constant group 1 for mesh passes: material SSBO + texture arrays +
-    /// sampler, shared by every draw of the pass. Valid until an array or the
-    /// material SSBO is recreated (then [`Self::ensure_texture_set_bind_group`]
-    /// rebuilds it before the next mesh pass).
-    pub(in crate::renderer) fn texture_set_bind_group(&self) -> &wgpu::BindGroup {
-        self.texture_set_bg.as_ref().expect(
-            "texture set bind group missing: the upload_prep pass must run before the mesh pass",
-        )
+/// The texture-set provider: the group-1 mesh bind group (material SSBO +
+/// one texture array per size class + samplers) and the generation key it
+/// was built at. The provider's `prepare` refreshes it after upload prep
+/// and publishes it into `FrameCtx::res.texture_set` for the mesh passes.
+pub(crate) struct TextureSet {
+    bg: Option<wgpu::BindGroup>,
+    key: Option<(u64, u64, u64, u64, u64)>,
+}
+
+impl TextureSet {
+    pub(crate) fn new() -> Self {
+        Self { bg: None, key: None }
+    }
+}
+
+impl RenderFeature for TextureSet {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TEXTURE_SET;
+
+    fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
+        let key = (
+            r.textures[0].generation(),
+            r.textures[1].generation(),
+            r.textures[2].generation(),
+            r.textures[3].generation(),
+            r.material_allocator.generation,
+        );
+        if r.texture_set.key != Some(key) {
+            // A binding array is one entry whose resource lists every class view.
+            let class_views: [Vec<&wgpu::TextureView>; 4] =
+                std::array::from_fn(|role| {
+                    r.textures[role].array_views(&r.texture_unused_view).collect()
+                });
+            let entries = [
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: r
+                        .material_allocator
+                        .gpu_buffer()
+                        .as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_ALBEDO_BINDING,
+                    resource: wgpu::BindingResource::TextureViewArray(&class_views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_NORMAL_BINDING,
+                    resource: wgpu::BindingResource::TextureViewArray(&class_views[1]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_ORM_BINDING,
+                    resource: wgpu::BindingResource::TextureViewArray(&class_views[2]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(&r.repeat_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_FILTERED_SAMPLER_BINDING,
+                    resource: wgpu::BindingResource::Sampler(&r.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: TEXTURE_SET_EMISSIVE_BINDING,
+                    resource: wgpu::BindingResource::TextureViewArray(&class_views[3]),
+                },
+            ];
+            r.texture_set.bg = Some(r.gpu.device.create_bind_group(
+                &wgpu::BindGroupDescriptor {
+                    label: Some("texture set bg"),
+                    layout: &r.texture_set_bg_layout,
+                    entries: &entries,
+                },
+            ));
+            r.texture_set.key = Some(key);
+            // Recreated arrays dropped the layer views those bind groups
+            // hold (the particle feature consumes this through the frame
+            // slots and clears its cache).
+            ctx.res.texture_arrays_rebuilt = true;
+        }
+        ctx.res.texture_set = r.texture_set.bg.clone();
     }
 
-    /// Rebuild the texture set bind group when an array texture or the
-    /// material SSBO was recreated since the last build.
-    pub(in crate::renderer) fn ensure_texture_set_bind_group(&mut self) {
-        let key = (
-            self.textures[0].generation(),
-            self.textures[1].generation(),
-            self.textures[2].generation(),
-            self.textures[3].generation(),
-            self.material_allocator.generation,
-        );
-        if self.texture_set_key == Some(key) {
-            return;
-        }
-        // A binding array is one entry whose resource lists every class view.
-        let class_views: [Vec<&wgpu::TextureView>; 4] = std::array::from_fn(|role| {
-            self.textures[role]
-                .array_views(&self.texture_unused_view)
-                .collect()
-        });
-        let entries = [
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: self.material_allocator.gpu_buffer().as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_ALBEDO_BINDING,
-                resource: wgpu::BindingResource::TextureViewArray(&class_views[0]),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_NORMAL_BINDING,
-                resource: wgpu::BindingResource::TextureViewArray(&class_views[1]),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_ORM_BINDING,
-                resource: wgpu::BindingResource::TextureViewArray(&class_views[2]),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_SAMPLER_BINDING,
-                resource: wgpu::BindingResource::Sampler(&self.repeat_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_FILTERED_SAMPLER_BINDING,
-                resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: TEXTURE_SET_EMISSIVE_BINDING,
-                resource: wgpu::BindingResource::TextureViewArray(&class_views[3]),
-            },
-        ];
-        self.texture_set_bg = Some(
-            self.gpu
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("texture set bg"),
-                    layout: &self.texture_set_bg_layout,
-                    entries: &entries,
-                }),
-        );
-        self.texture_set_key = Some(key);
-        // Recreated arrays dropped the layer views those bind groups hold.
-        self.particle_texture_bgs.clear();
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // No passes: the executor never asks.
+        false
+    }
+
+    fn encode(
+        _pass: ForwardPass,
+        _r: &mut Renderer,
+        _ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        // No passes: nothing to encode (the token proves the executor called).
     }
 }

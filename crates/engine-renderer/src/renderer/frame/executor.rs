@@ -164,18 +164,73 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
     }
 }
 
-/// Run the forward pass list in declaration order on the frame encoder
-/// (HDR / surface views come from `FrameCtx`).
-pub fn run_frame_graph(
-    r: &mut Renderer,
+fn dispatch_enabled(
+    id: FeatureId,
+    pass: ForwardPass,
+    r: &crate::renderer::Renderer,
+    ctx: &FrameCtx<'_>,
+) -> bool {
+    use crate::renderer::feature::RenderFeature;
+    use crate::renderer::features::prelude::*;
+    match id {
+        // Prep declares a pass, so it reaches this match; the pure providers
+        // below do not (no declared pass → `run_pass` is never called for
+        // them), their arm only keeps the match exhaustive.
+        FeatureId::Prep => Prep::enabled(pass, r, ctx),
+        FeatureId::DepthTargets
+        | FeatureId::TextureSet
+        | FeatureId::TerrainSplat
+        | FeatureId::GpuCull
+        | FeatureId::ClusteredLights => false,
+        FeatureId::Sky => Sky::enabled(pass, r, ctx),
+        FeatureId::Sprites => Sprites::enabled(pass, r, ctx),
+        FeatureId::Transparent => TransparentSort::enabled(pass, r, ctx),
+        FeatureId::Mesh => MeshFeature::enabled(pass, r, ctx),
+        FeatureId::Hiz => Hiz::enabled(pass, r, ctx),
+        FeatureId::Ao => AmbientOcclusion::enabled(pass, r, ctx),
+        FeatureId::Particles => Particles::enabled(pass, r, ctx),
+        FeatureId::Debug => DebugLines::enabled(pass, r, ctx),
+        FeatureId::Bloom => Bloom::enabled(pass, r, ctx),
+        FeatureId::Post => Post::enabled(pass, r, ctx),
+        FeatureId::LightMarkers => LightMarkers::enabled(pass, r, ctx),
+        FeatureId::Hud => Hud::enabled(pass, r, ctx),
+        FeatureId::Surfaces => Surfaces::enabled(pass, r, ctx),
+    }
+}
+
+fn dispatch_encode(
+    id: FeatureId,
+    pass: ForwardPass,
+    r: &mut crate::renderer::Renderer,
     ctx: &mut FrameCtx<'_>,
     enc: &mut PassEncoder<'_>,
     token: PassToken,
 ) {
-    // Depth is owned by the per-camera depth pool, not the graph. Passes fetch their
-    // depth view from `Renderer::ensure_depth(snapshot.depth.target, w, h)`.
-    for pass in FORWARD_PASSES {
-        run_forward_pass(pass, r, ctx, encoder, sprite_pipeline, hud_vp, phase);
+    use crate::renderer::feature::RenderFeature;
+    use crate::renderer::features::prelude::*;
+    match id {
+        // Prep declares a pass, so it reaches this match; the pure providers
+        // below do not (no declared pass → `run_pass` is never called for
+        // them), their arm only keeps the match exhaustive.
+        FeatureId::Prep => Prep::encode(pass, r, ctx, enc, token),
+        FeatureId::DepthTargets
+        | FeatureId::TextureSet
+        | FeatureId::TerrainSplat
+        | FeatureId::GpuCull
+        | FeatureId::ClusteredLights => {}
+        FeatureId::Sky => Sky::encode(pass, r, ctx, enc, token),
+        FeatureId::Sprites => Sprites::encode(pass, r, ctx, enc, token),
+        FeatureId::Transparent => TransparentSort::encode(pass, r, ctx, enc, token),
+        FeatureId::Mesh => MeshFeature::encode(pass, r, ctx, enc, token),
+        FeatureId::Hiz => Hiz::encode(pass, r, ctx, enc, token),
+        FeatureId::Ao => AmbientOcclusion::encode(pass, r, ctx, enc, token),
+        FeatureId::Particles => Particles::encode(pass, r, ctx, enc, token),
+        FeatureId::Debug => DebugLines::encode(pass, r, ctx, enc, token),
+        FeatureId::Bloom => Bloom::encode(pass, r, ctx, enc, token),
+        FeatureId::Post => Post::encode(pass, r, ctx, enc, token),
+        FeatureId::LightMarkers => LightMarkers::encode(pass, r, ctx, enc, token),
+        FeatureId::Hud => Hud::encode(pass, r, ctx, enc, token),
+        FeatureId::Surfaces => Surfaces::encode(pass, r, ctx, enc, token),
     }
 }
 

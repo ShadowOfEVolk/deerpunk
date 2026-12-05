@@ -44,3 +44,71 @@ pub struct FrameCtx<'a> {
     /// at frame start, no mutable booleans on the renderer).
     pub res: &'a mut FrameResources,
 }
+
+/// Cross-pass artifacts of one frame, published by the pass that produces
+/// them and consumed by the passes that read them. Created fresh by the
+/// encoder per frame, so nothing leaks between frames.
+///
+/// Two scopes live here: per-camera slots are overwritten by the next
+/// camera's producer (its consumers run before that), frame-scoped slots
+/// (debug views, bloom input) bridge the camera phase into the post phase.
+#[derive(Default)]
+pub struct FrameResources {
+    /// This camera's depth ring slot (provider-published, per camera).
+    pub depth: Option<DepthViews>,
+    /// The primary camera's G-buffer colour targets of this frame's geometry
+    /// prepass (published by the prepass; AO reads the normal, the debug view
+    /// samples either).
+    pub gbuffer: Option<GbufferViews>,
+    /// The sun shadow pass's per-cascade layer views of this frame (for the
+    /// `r_shadow_debug` view; `None` = no shadow pass ran).
+    pub shadow_debug_views: Option<Vec<wgpu::TextureView>>,
+    /// The HiZ pyramid the build pass produced, as the occlusion re-check
+    /// binds it (`None` = no pyramid this frame).
+    pub hiz: Option<HizBinding>,
+    /// Bloom chain output for the tonemap (`view: None` = the 1×1 black
+    /// dummy with intensity 0).
+    pub bloom: BloomInput,
+    /// A debug view took the tonemap slot this frame: the tonemap pass skips.
+    pub tonemap_replaced: bool,
+    /// Group-1 mesh bind group, refreshed and published by the texture-set
+    /// provider's `prepare` (the mesh passes bind it).
+    pub texture_set: Option<wgpu::BindGroup>,
+    /// A texture array was rebuilt this frame: layer views the particle
+    /// bind groups hold are gone (the particle feature consumes and clears
+    /// the flag).
+    pub texture_arrays_rebuilt: bool,
+}
+
+/// Depth views of one ring slot: the render-attachment view the mesh passes
+/// render into and the depth-as-texture view the HiZ level-0 pass samples.
+pub struct DepthViews {
+    pub view: wgpu::TextureView,
+    pub sample_view: wgpu::TextureView,
+}
+
+/// The two geometry-prepass colour targets (world normal + albedo).
+pub struct GbufferViews {
+    pub normal: wgpu::TextureView,
+    pub albedo: wgpu::TextureView,
+}
+
+/// The pyramid binding the occlusion re-check dispatches against.
+pub struct HizBinding {
+    pub view: wgpu::TextureView,
+    pub dims: [u32; 2],
+    pub mips: u32,
+    pub generation: u64,
+}
+
+/// What the tonemap composites over the scene (`None` view = bloom off: the
+/// engine binds a 1×1 black dummy with intensity 0).
+#[derive(Clone, Default)]
+pub struct BloomInput {
+    pub view: Option<wgpu::TextureView>,
+    pub intensity: f32,
+}
+
+impl BloomInput {
+    pub const OFF: Self = Self { view: None, intensity: 0.0 };
+}

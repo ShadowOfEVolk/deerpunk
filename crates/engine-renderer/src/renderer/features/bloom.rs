@@ -276,13 +276,12 @@ impl Renderer {
         }
     }
 
-    /// Bloom chain + auto-exposure probe for the surface target, after all
-    /// cameras rendered into the HDR target and before tonemap.
-    pub(crate) fn pass_bloom(
-        &mut self,
-        _ctx: &mut crate::frame::context::FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    /// Frame-graph pass `bloom` (post phase): chain + auto-exposure probe
+    /// for the surface target, after all cameras rendered into the HDR
+    /// target and before tonemap. The eye adaptation probe runs whenever
+    /// exposure is automatic, independent of the bloom cvar — the feature's
+    /// `enabled` predicate covers both.
+    fn bloom_pass(&mut self, ctx: &mut crate::frame::context::FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         // Eye adaptation probe runs whenever exposure is automatic,
         // independent of the bloom cvar.
         self.encode_lum_probe(encoder);
@@ -604,4 +603,35 @@ fn begin_bloom_pass<'a>(
         occlusion_query_set: None,
         multiview_mask: None,
     })
+}
+
+impl RenderFeature for Bloom {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::BLOOM;
+
+    fn enabled(_pass: ForwardPass, r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // The pass runs when the bloom chain has work OR the auto-exposure
+        // luminance probe does (manual exposure + bloom off skips entirely).
+        r.bloom.enabled
+            || (r.hdr.exposure_override.is_none() && !r.hdr.lum_readback_pending)
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::Bloom);
+        r.bloom_pass(ctx, enc);
+        // Publish the chain output for the tonemap slot (the tonemap binds
+        // the 1×1 black dummy with intensity 0 while this is `None`).
+        ctx.res.bloom = match (&r.bloom.chain, r.bloom.enabled) {
+            (Some(chain), true) => crate::frame::context::BloomInput {
+                view: Some(chain.views[0].clone()),
+                intensity: r.bloom.intensity,
+            },
+            _ => crate::frame::context::BloomInput::OFF,
+        };
+    }
 }

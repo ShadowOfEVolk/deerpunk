@@ -605,40 +605,29 @@ impl Renderer {
     /// linear-depth chain, visibility bitmasks, denoise — three compute
     /// dispatches over the depth the prepass just wrote, before the mesh
     /// pass reads the result.
-    pub(crate) fn pass_ambient_occlusion(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if !self.ao.enabled || !self.depth_prepass_ran {
-            return;
-        }
+    /// Frame-graph pass `ambient_occlusion` (primary camera only, `r_ao 1`):
+    /// linear-depth chain, visibility bitmasks, denoise — three compute
+    /// dispatches over the depth the prepass just wrote, before the mesh
+    /// pass reads the result. The depth sample view and the G-buffer normal
+    /// come from the frame slots (provider / geometry prepass).
+    fn ao_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let (width, height) = self.scene_size();
-        let target = ctx.snapshot.depth.target;
-        self.ensure_depth(target, width, height);
+        // What this frame's depth prepass wrote (depth-as-texture view).
+        let depth = ctx
+            .res
+            .depth
+            .as_ref()
+            .expect("depth provider prepare must run before the AO pass")
+            .sample_view
+            .clone();
         let ring = self.frame_ring();
         // The geometry prepass's normal target of this ring slot; without one
         // (`r_gbuffer 0`, or the prepass skipped) the 1×1 zero stand-in keeps
         // the pass on the depth-reconstructed normals.
-        let gbuffer_normal = if self.gbuffer_prepass_ran {
-            self.gbuffer_pool
-                .get(&target)
-                .map(|g| g.slots[ring].normal_view.clone())
-        } else {
-            None
-        };
-        let Renderer {
-            gpu,
-            ao,
-            depth_pool,
-            ..
-        } = self;
+        let gbuffer_normal = ctx.res.gbuffer.as_ref().map(|g| g.normal.clone());
+        let Renderer { gpu, ao, .. } = self;
         ao.ensure_targets(&gpu.device, width, height);
         let targets = ao.targets.as_ref().expect("ensured above");
-        // What this frame's depth prepass wrote (depth-as-texture view).
-        let depth = depth_pool.get(&target).expect("ensured above").slots[ring]
-            .sample_view
-            .clone();
         let gbuffer_normal = gbuffer_normal.unwrap_or_else(|| ao.gbuffer_off_view.clone());
 
         let uniform = AoUniform::new(
@@ -856,5 +845,26 @@ mod tests {
             (u.settings[1] - 0.25).abs() < 1e-3,
             "Bevy's default thickness"
         );
+    }
+}
+
+impl RenderFeature for AmbientOcclusion {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::AO;
+
+    fn enabled(_pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
+        // The AO texture is the primary camera's; it needs the depth (and,
+        // when available, the G-buffer normals) this frame's prepass wrote.
+        r.ao.enabled && ctx.depth_prepass_ran
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::AmbientOcclusion);
+        r.ao_pass(ctx, enc);
     }
 }

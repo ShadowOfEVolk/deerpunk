@@ -27,7 +27,7 @@ body {
    and left the menu on the raw scene. */
 #backdrop {
 	display: block;
-	position: fixed;
+	position: absolute;
 	left: 0;
 	top: 0;
 	right: 0;

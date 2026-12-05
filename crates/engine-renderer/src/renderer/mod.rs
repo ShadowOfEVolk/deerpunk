@@ -9,7 +9,6 @@
 //! - умеет два выхода: surface окна и offscreen + readback RGBA (headless).
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
@@ -23,7 +22,7 @@ use wgpu::util::DeviceExt;
 use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
-use crate::frame::context::FrameCtx;
+use crate::frame::context::{FrameCtx, FrameResources};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
 use crate::texture_array::{MAX_SIZE_CLASSES, TextureArrayPool};
@@ -409,7 +408,7 @@ pub struct SharedTexture {
 
 /// Rendered surface texture: the offscreen RT of one UI surface (`surface_<id>`)
 /// plus its sampling bind group. Keyed by surface id in
-/// [`Renderer::surface_textures`]; lives until the surface is destroyed or
+/// [`Surfaces::textures`]; lives until the surface is destroyed or
 /// resized, and its content persists between frames (redrawn only when a new
 /// surface frame arrives).
 pub struct SurfaceTexture {
@@ -506,14 +505,9 @@ pub struct Renderer {
     /// Upload `pending_ui` into GPU buffers on the next UI pass. Draw still runs after that.
     ui_upload: bool,
 
-    /// Pending surface frames: surface id → delta-merged `UiFrame`.
-    pending_surfaces: HashMap<u32, deerpunk_engine_common::ui_draw::UiFrame>,
-    /// Per-surface upload flag consumed by the surface pass (mirrors `ui_upload`).
-    surface_upload: HashMap<u32, bool>,
-    /// Rendered surface textures keyed by surface id. Populated by the
-    /// surface pass; sampled by the screen-sprite pass and handed to the
-    /// gamelib as texture handles ([`Renderer::surface_texture`]).
-    surface_textures: HashMap<u32, SurfaceTexture>,
+    /// UI-surface feature (`features/surface.rs`): pending surface frames,
+    /// their upload flags and the rendered surface textures.
+    surfaces: features::surface::Surfaces,
 
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     pipeline_layout: wgpu::PipelineLayout,
@@ -858,6 +852,13 @@ impl Renderer {
         instance: &wgpu::Instance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
     ) -> Self {
+        // The static frame order must satisfy every feature's declared
+        // `needs` edge (the unit test runs the same check in CI).
+        debug_assert_eq!(
+            crate::renderer::feature::validate_registry(),
+            Ok(()),
+            "render feature registry order violates a declared need"
+        );
         let gpu = crate::gpu::Gpu::new(instance, compatible_surface);
         let device = &gpu.device;
         let queue = &gpu.queue;
@@ -1295,19 +1296,19 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: cluster_lights_bufs[i].as_entire_binding(),
+                        resource: clustered.lights_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: cluster_indices_bufs[i].as_entire_binding(),
+                        resource: clustered.indices_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: cluster_ranges_bufs[i].as_entire_binding(),
+                        resource: clustered.ranges_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
-                        resource: cluster_grid_bufs[i].as_entire_binding(),
+                        resource: clustered.grid_bufs()[i].as_entire_binding(),
                     },
                 ],
             });
@@ -1341,19 +1342,19 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: cluster_lights_bufs[i].as_entire_binding(),
+                        resource: clustered.lights_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: cluster_indices_bufs[i].as_entire_binding(),
+                        resource: clustered.indices_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: cluster_ranges_bufs[i].as_entire_binding(),
+                        resource: clustered.ranges_bufs()[i].as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 8,
-                        resource: cluster_grid_bufs[i].as_entire_binding(),
+                        resource: clustered.grid_bufs()[i].as_entire_binding(),
                     },
                 ],
             })
@@ -1686,49 +1687,7 @@ impl Renderer {
             ],
         });
 
-        // Native particles: static quad + instance buffer + view uniform.
-        let particle_quad_vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("particle quad verts"),
-            contents: bytemuck::cast_slice(&features::particles::QUAD_VERTS),
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let particle_quad_ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("particle quad indices"),
-            contents: bytemuck::cast_slice(&features::particles::QUAD_INDICES),
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-        });
-        let particle_arena = features::particle_arena::ParticleArena::new(
-            device,
-            features::particles::PARTICLE_INSTANCES_INIT,
-        );
-        let particle_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("particle view"),
-            size: std::mem::size_of::<MeshViewUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let particle_view_bg_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("particle view bg layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
-        let particle_view_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("particle view bg"),
-            layout: &particle_view_bg_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: particle_view_buf.as_entire_binding(),
-            }],
-        });
+        let particles = features::particles::Particles::new(device);
 
         let mesh_pool = crate::mesh_allocator::MeshBufferPool::new();
         let mut mesh_allocators: Vec<Box<dyn crate::mesh_allocator::MeshAllocator>> = Vec::new();
@@ -1742,6 +1701,7 @@ impl Renderer {
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         let bloom = features::bloom::Bloom::new(device);
         let ao = features::ao::AmbientOcclusion::new(device, queue);
+        let texture_set = features::texture_set::TextureSet::new();
         let depth_targets = features::depth_targets::DepthTargets::new();
         let mesh_feature = crate::renderer::features::mesh::MeshFeature::new();
         Self {
@@ -1750,9 +1710,7 @@ impl Renderer {
             ui_pass,
             pending_ui: None,
             ui_upload: false,
-            pending_surfaces: HashMap::new(),
-            surface_upload: HashMap::new(),
-            surface_textures: HashMap::new(),
+            surfaces: features::surface::Surfaces::new(),
             pipelines: HashMap::new(),
             pipeline_layout,
             tex_bg_layout,
@@ -1935,38 +1893,6 @@ impl Renderer {
         let (sw, sh) = self.scene_size();
         let (ow, oh) = frame_size();
         self.ensure_hdr_texture(sw, sh, ow, oh);
-    }
-
-    /// Size the clustered-lights range buffers for `size` scene pixels
-    /// (`tiles_x * tiles_y * slices` `(offset, count)` pairs per ring slot).
-    /// No-op while they match; a reallocation bumps
-    /// [`Renderer::cluster_buffers_version`], which rebuilds the lights bind
-    /// groups before the next mesh pass binds them. The fixed-capacity
-    /// light/index/grid buffers never move.
-    fn ensure_cluster_buffers(&mut self, size: (u32, u32)) {
-        if self.cluster_buffers_size == Some(size) {
-            return;
-        }
-        let (tiles_x, tiles_y) =
-            features::clustered_lights::ClusterGrid::tile_counts([size.0, size.1]);
-        let ranges_size = ((tiles_x * tiles_y * features::clustered_lights::CLUSTER_SLICES) as u64)
-            .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64);
-        for slot in 0..FRAME_RING_SLOTS {
-            // Plain reassignment, no `destroy()`: bind groups built earlier
-            // in the frame (the sun-shadow pass binds group 2 before the
-            // first light upload) still reference the old buffers, and a
-            // destroyed buffer fails their submit. Dropping defers the free
-            // until the last bind group is gone.
-            self.cluster_ranges_bufs[slot] =
-                self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("cluster ranges {slot}")),
-                    size: ranges_size.max(std::mem::size_of::<[u32; 2]>() as u64),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-        }
-        self.cluster_buffers_size = Some(size);
-        self.cluster_buffers_version += 1;
     }
 
     pub fn defer_surface_submit(&self) -> bool {
@@ -2519,6 +2445,24 @@ impl Renderer {
         self.postfx.godray_density = density.clamp(0.2, 2.0);
     }
 
+    /// `r_show_light_sources` — light-marker billboards over the tonemapped
+    /// output (`features/light_markers.rs`).
+    pub fn set_show_light_sources(&mut self, enabled: bool) {
+        self.light_markers.set_enabled(enabled);
+    }
+
+    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo (the tonemap slot
+    /// shows the chosen G-buffer target; `features/post.rs`).
+    pub fn set_gbuffer_debug(&mut self, mode: u32) {
+        self.post.set_gbuffer_debug(mode);
+    }
+
+    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade the tonemap
+    /// slot shows raw (`features/post.rs`).
+    pub fn set_shadow_debug(&mut self, mode: u32) {
+        self.post.set_shadow_debug(mode);
+    }
+
     pub fn set_aa_strength(&mut self, strength: f32) {
         self.postfx.aa_strength = strength.clamp(0.0, 1.0);
     }
@@ -2832,11 +2776,8 @@ impl Renderer {
         // submit. The uniform ring keeps the previous frame's slot alive. Do not
         // `poll(wait_indefinitely)` here — that stalls the GPU for a full frame.
         self.upload_prepped = false;
-        // The debug views are set by this frame's primary geometry prepass /
-        // sun shadow pass; a frame without them must not sample the previous
-        // frame's targets.
-        self.gbuffer_debug_views = None;
-        self.shadow_debug_views = None;
+        // Cross-pass artifacts live in `FrameResources`, created fresh below —
+        // nothing carries over from the previous frame.
         self.frame_ring_slot = self.frame_ring_slot.wrapping_add(1) % FRAME_RING_SLOTS as u8;
         let frame_start = std::time::Instant::now();
         let mut lap = frame_start;
@@ -2888,10 +2829,8 @@ impl Renderer {
                 label: Some("frame encoder"),
             });
 
+        let mut res = FrameResources::default();
         for (cam_i, cam) in cameras.iter().enumerate() {
-            let phase = Phase::Camera {
-                pass_mask: cam.pass_mask,
-            };
             let mut frame_ctx = FrameCtx {
                 snapshot: cam,
                 hdr_view: view,
@@ -2904,14 +2843,17 @@ impl Renderer {
                 lap: &mut lap,
                 primary: cam_i == 0,
                 camera: cam_i,
+                sprite_pipeline: pipeline.clone(),
+                hud_vp,
+                depth_prepass_ran: false,
+                gbuffer_prepass_ran: false,
+                res: &mut res,
             };
             crate::frame::executor::run_frame_graph(
                 self,
                 &mut frame_ctx,
                 &mut encoder,
-                &pipeline,
-                hud_vp,
-                phase,
+                Phase::Camera,
             );
         }
         {
@@ -2927,13 +2869,16 @@ impl Renderer {
                 lap: &mut lap,
                 primary: false,
                 camera: 0,
+                sprite_pipeline: pipeline.clone(),
+                hud_vp,
+                depth_prepass_ran: false,
+                gbuffer_prepass_ran: false,
+                res: &mut res,
             };
             crate::frame::executor::run_frame_graph(
                 self,
                 &mut frame_ctx,
                 &mut encoder,
-                &pipeline,
-                hud_vp,
                 Phase::Post,
             );
         }
@@ -3439,6 +3384,7 @@ impl Renderer {
                 label: Some("frame encoder"),
             });
 
+        let mut res = FrameResources::default();
         let mut frame_ctx = FrameCtx {
             snapshot,
             hdr_view: view,
@@ -3451,17 +3397,18 @@ impl Renderer {
             lap: &mut lap,
             primary: true,
             camera: 0,
+            sprite_pipeline: pipeline.clone(),
+            hud_vp,
+            depth_prepass_ran: false,
+            gbuffer_prepass_ran: false,
+            res: &mut res,
         };
 
         crate::frame::executor::run_frame_graph(
             self,
             &mut frame_ctx,
             &mut encoder,
-            &pipeline,
-            hud_vp,
-            crate::frame::scope::Phase::Camera {
-                pass_mask: snapshot.pass_mask,
-            },
+            crate::frame::scope::Phase::Camera,
         );
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -3546,8 +3493,8 @@ impl Renderer {
     ) {
         match frame {
             Some(next) => {
-                let consumed = !self.surface_upload.get(&id).copied().unwrap_or(true);
-                match self.pending_surfaces.get_mut(&id) {
+                let consumed = !self.surfaces.upload.get(&id).copied().unwrap_or(true);
+                match self.surfaces.pending.get_mut(&id) {
                     // `surface_upload[id] == false` means the surface pass
                     // consumed the previous frame: its entries are already in
                     // the per-surface GPU caches, so `absorb_delta` retires
@@ -3555,10 +3502,10 @@ impl Renderer {
                     // actual delta.
                     Some(prev) => prev.absorb_delta(next, consumed),
                     None => {
-                        self.pending_surfaces.insert(id, next);
+                        self.surfaces.pending.insert(id, next);
                     }
                 }
-                self.surface_upload.insert(id, true);
+                self.surfaces.upload.insert(id, true);
             }
             None => self.destroy_surface(id),
         }
@@ -3566,16 +3513,16 @@ impl Renderer {
 
     /// Frees the surface's pending frame, RT, and GPU caches.
     pub fn destroy_surface(&mut self, id: u32) {
-        self.pending_surfaces.remove(&id);
-        self.surface_upload.remove(&id);
-        self.surface_textures.remove(&id);
+        self.surfaces.pending.remove(&id);
+        self.surfaces.upload.remove(&id);
+        self.surfaces.textures.remove(&id);
         self.ui_pass.release_surface(id);
     }
 
     /// Rendered surface texture by handle (surface id). `None` until the
     /// surface's first frame has been rendered into its RT.
     pub fn surface_texture(&self, id: u32) -> Option<&SurfaceTexture> {
-        self.surface_textures.get(&id)
+        self.surfaces.textures.get(&id)
     }
 
     /// Replaces the screen-sprite list drawn topmost after the UI composite.

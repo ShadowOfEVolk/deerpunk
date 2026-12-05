@@ -37,6 +37,9 @@ use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneSlot};
 use crate::renderer::features::gpu_cull::{
     CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT, ring_index,
 };
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::PassDecl;
+use crate::renderer::feature::RenderFeature;
 use crate::renderer::{FRAME_RING_SLOTS, Renderer};
 
 /// `internal://shaders/gpu_scene/transparent_sort.wgsl`, embedded for the
@@ -851,10 +854,11 @@ impl Renderer {
     /// run back-to-front (strategy per `r_transparent_sort`) before
     /// `cull_compute` reads the positions buffer. The GPU strategy encodes
     /// its compute passes here; the CPU strategy uploads the table.
-    pub(crate) fn pass_transparent_sort(
+    /// Frame-graph pass `transparent_sort` (camera phase, `cam_pass::MESH`).
+    fn transparent_sort_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut PassEncoder<'_>,
     ) {
         let geo_count = self.scene.persistent_geo_count() as u32;
         let ring_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
@@ -865,7 +869,7 @@ impl Renderer {
         let positions = self.gpu_cull.positions_buffer(ring_slot);
         let (ms, sorted) = self.transparent_sort.run(
             &self.scene,
-            &self.cull_groups,
+            self.gpu_cull.plan(),
             ctx.snapshot.camera_pos,
             ring_slot,
             arena_generation,
@@ -889,11 +893,6 @@ impl Renderer {
         self.transparent_sort.mode()
     }
 
-    /// The plan has a transparent run (the executor skips the sort pass when
-    /// it does not — zero transparent geos: no passes, no upload).
-    pub(crate) fn has_transparent_run(&self) -> bool {
-        !self.cull_groups.run(STREAM_TRANSPARENT).is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -1189,5 +1188,29 @@ mod tests {
         assert_eq!(normalize_mode(" cpu "), "cpu");
         assert_eq!(normalize_mode(""), "cpu");
         assert_eq!(normalize_mode("whatever"), "cpu");
+    }
+}
+
+impl crate::renderer::feature::RenderFeature for TransparentSort {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TRANSPARENT;
+
+    fn enabled(
+        _pass: ForwardPass,
+        r: &Renderer,
+        _ctx: &FrameCtx<'_>,
+    ) -> bool {
+        // Zero transparent geos: no strategy run, no passes, no upload.
+        !r.gpu_cull.plan().run(STREAM_TRANSPARENT).is_empty()
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::TransparentSort);
+        r.transparent_sort_pass(ctx, enc);
     }
 }

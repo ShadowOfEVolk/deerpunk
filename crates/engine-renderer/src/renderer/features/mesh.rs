@@ -18,7 +18,6 @@ use crate::render_profile::lap_ms;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::features::clustered_lights;
 use crate::renderer::features::gpu_cull::{
     CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
     PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT, ring_index, shadow_ring_index,
@@ -29,7 +28,7 @@ use crate::renderer::features::shadow::{
     cascade_radii, sun_light_frame,
 };
 use crate::renderer::{
-    ALBEDO_TEX_FORMAT, ClusterGridUniform, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight,
+    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight,
     LightsUniform, MAX_POINT_LIGHTS, Renderer, SHADOW_VIEW_SLOTS, ShadowMap,
     build_rgba_mipmap_chain, texture_mip_levels,
 };
@@ -459,17 +458,22 @@ impl Renderer {
     /// against this frame's depth-prepass pyramid (primary camera only). The
     /// command arena the mesh passes read is filled here, before any of them
     /// opens — the plan itself is built once per frame in `upload_prep`.
-    pub(crate) fn pass_cull_compute(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    /// Frame-graph pass `cull_compute` (camera phase, `cam_pass::MESH`):
+    /// GPU cull dispatches for this camera, one per non-empty stream run
+    /// (opaque, then transparent), each into the camera's arena ring slot.
+    /// Frustum-only — HiZ occlusion is the separate `cull_occlusion` pass
+    /// against this frame's depth-prepass pyramid (primary camera only). The
+    /// command arena the mesh passes read is filled here, before any of them
+    /// opens — the plan itself is built once per frame by the GPU-cull
+    /// provider's `prepare`.
+    fn cull_compute_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let geo_count = self.scene.persistent_geo_count() as u32;
-        if geo_count == 0 || self.cull_groups.groups().is_empty() {
+        let plan = self.gpu_cull.plan();
+        if geo_count == 0 || plan.groups().is_empty() {
             return;
         }
-        let opaque = self.cull_groups.run(STREAM_OPAQUE);
-        let transparent = self.cull_groups.run(STREAM_TRANSPARENT);
+        let opaque = plan.run(STREAM_OPAQUE);
+        let transparent = plan.run(STREAM_TRANSPARENT);
         if opaque.is_empty() && transparent.is_empty() {
             return;
         }
@@ -485,17 +489,27 @@ impl Renderer {
             geo_count,
             ..CullParams::zeroed()
         };
+        // Copied: the loop borrows `gpu_cull` mutably, the plan must not be
+        // borrowed across it.
+        let streams: Vec<(u32, Vec<CommandGroup>, u32)> = [STREAM_OPAQUE, STREAM_TRANSPARENT]
+            .into_iter()
+            .map(|stream| {
+                (
+                    stream,
+                    self.gpu_cull.plan().run(stream).to_vec(),
+                    self.gpu_cull.plan().run_base(stream),
+                )
+            })
+            .collect();
         let scene = &mut self.scene;
         let cull = &mut self.gpu_cull;
-        let plan = &self.cull_groups;
-        for stream in [STREAM_OPAQUE, STREAM_TRANSPARENT] {
-            let groups = plan.run(stream);
+        for (stream, groups, group_base) in streams {
             if groups.is_empty() {
                 continue;
             }
             let mut params = camera;
             params.stream = stream;
-            params.group_base = plan.run_base(stream);
+            params.group_base = group_base;
             // The primary camera's opaque run feeds the depth prepass: write
             // provisional commands (visible ones, no counting — the
             // occlusion re-check does the run's accounting), then
@@ -523,22 +537,22 @@ impl Renderer {
     /// provisional set is replaced by the occlusion-tested one before the
     /// mesh pass opens. Skipped without a pyramid (before the first
     /// `hiz_build`) or without an opaque run.
-    pub(crate) fn pass_cull_occlusion(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if !ctx.primary || !self.occlusion {
-            return;
-        }
-        let opaque = self.cull_groups.run(STREAM_OPAQUE);
+    /// Frame-graph pass `cull_occlusion` (primary camera only): re-check of
+    /// the opaque run against this frame's depth-prepass pyramid
+    /// (`hiz_build` ran earlier in the frame, so the verdict is exact — no
+    /// frame of latency). Re-dispatches into the same arena slot: every
+    /// command is rewritten, the prepass-drawn provisional set is replaced by
+    /// the occlusion-tested one before the mesh pass opens. Skipped without a
+    /// pyramid (before the first `hiz_build`) or without an opaque run.
+    fn cull_occlusion_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        // Copied: the encode below borrows `gpu_cull` mutably.
+        let opaque: Vec<CommandGroup> = self.gpu_cull.plan().run(STREAM_OPAQUE).to_vec();
         if opaque.is_empty() {
             return;
         }
         let frame_ring = self.frame_ring();
-        let Some((view, dims, mips, generation)) = self.hiz.cull_binding(frame_ring) else {
-            return;
-        };
+        let binding = ctx.res.hiz.as_ref().expect("hiz binding published by hiz_build");
+        let (view, dims, mips, generation) = (&binding.view, binding.dims, binding.mips, binding.generation);
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), frame_ring);
         let hiz = CullHiz { view, generation };
         let params = CullParams {
@@ -547,7 +561,7 @@ impl Renderer {
             layer_mask: ctx.snapshot.layer_mask,
             geo_count: self.scene.persistent_geo_count() as u32,
             stream: STREAM_OPAQUE,
-            group_base: self.cull_groups.run_base(STREAM_OPAQUE),
+            group_base: self.gpu_cull.plan().run_base(STREAM_OPAQUE),
             viewport_w: dims[0] as f32,
             viewport_h: dims[1] as f32,
             hiz_mips: mips,
@@ -582,14 +596,16 @@ impl Renderer {
     /// staggered refresh intervals as a safety net. The receiver uniform is
     /// written every frame either way — a skipped cascade's rows equal the
     /// cached layer's frame, so receivers sample consistent data.
-    pub(crate) fn pass_sun_shadow(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if !self.shadows || !ctx.primary {
-            return;
-        }
+    /// Frame-graph pass `sun_shadow` (primary camera only, `r_shadows 1`):
+    /// one texel-snapped ortho light frame per cascade, one caster cull
+    /// dispatch + depth-only render pass per cascade into its layer of the
+    /// depth array, then the receiver uniform all lit mesh fragments sample
+    /// through. Runs between the camera cull and the depth prepass;
+    /// everything below the shadows flag is skipped (with the receiver
+    /// uniform marked invalid so receivers stay sunlit) when the sun is off
+    /// or the scene has no casters — the scene's change set is consumed
+    /// every frame regardless, so the cascade caches stay honest.
+    fn sun_shadow_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let ring = self.frame_ring();
         let invalid = |r: &Renderer| {
             // Mark the map invalid for this ring: receivers must not sample a
@@ -606,7 +622,7 @@ impl Renderer {
         let changes = self.scene.consume_sync_changes();
         let sun = self.scene_sun_dir;
         let geo_count = self.scene.persistent_geo_count() as u32;
-        if sun[3] <= 0.0 || geo_count == 0 || self.cull_groups.groups().is_empty() {
+        if sun[3] <= 0.0 || geo_count == 0 || self.gpu_cull.plan().groups().is_empty() {
             // Caster changes this frame cannot be attributed to layers the
             // pass did not touch: drop the caches and start over next frame.
             if changes.epoch_changed {
@@ -687,9 +703,9 @@ impl Renderer {
         // Caster plan inputs: both stream runs' bases (the shadow dispatch
         // addresses commands by each geo's own stream) and the full group
         // list (the shadow pass issues opaque + transparent itself).
-        let opaque_base = self.cull_groups.run_base(STREAM_OPAQUE);
-        let transparent_base = self.cull_groups.run_base(STREAM_TRANSPARENT);
-        let groups = self.cull_groups.groups().to_vec();
+        let opaque_base = self.gpu_cull.plan().run_base(STREAM_OPAQUE);
+        let transparent_base = self.gpu_cull.plan().run_base(STREAM_TRANSPARENT);
+        let groups = self.gpu_cull.plan().groups().to_vec();
 
         let mut uniform = SunShadowUniform::from_frames(&frames, size, tan_half);
         uniform.set_radii(&radii);
@@ -774,18 +790,20 @@ impl Renderer {
         );
         // The post-phase cascade debug view samples these (`r_shadow_debug`);
         // nothing else reads the layer views after this frame's passes wrote
-        // them. `None` on the skipped paths above keeps the tonemap running.
-        self.shadow_debug_views = Some(layer_views);
+        // them. Leaving the slot `None` on the skipped paths above keeps the
+        // tonemap running.
+        ctx.res.shadow_debug_views = Some(layer_views);
         // Caster command count for `r_speeds` (one frame of readback delay).
         ctx.prof.mesh_stats.caster_commands = self.gpu_cull.last_shadow_visible_total();
     }
 
-    pub(crate) fn pass_mesh(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut wgpu::CommandEncoder) {
-        // 1. Nothing to draw: still close the mesh timer. The plan's group
-        //    counts are a function of the scene, not of the camera: an empty
-        //    scene draws nothing for every camera.
-        let opaque_groups = self.cull_groups.run(STREAM_OPAQUE).len();
-        let transparent_groups = self.cull_groups.run(STREAM_TRANSPARENT).len();
+    /// Frame-graph pass `mesh` (camera phase, `cam_pass::MESH`): the opaque
+    /// + transparent streams through the persistent-geo command arena.
+    fn mesh_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        // 1. The plan's group counts are a function of the scene, not of the
+        //    camera: an empty scene draws nothing for every camera.
+        let opaque_groups = self.gpu_cull.plan().run(STREAM_OPAQUE).len();
+        let transparent_groups = self.gpu_cull.plan().run(STREAM_TRANSPARENT).len();
         if opaque_groups + transparent_groups == 0 {
             ctx.prof.mesh_stats.draw_encode_ms = lap_ms(ctx.lap);
             return;
@@ -796,17 +814,20 @@ impl Renderer {
         //    Bone palettes of the frame's skinned slots go up here too. The
         //    depth prepass prepared the camera already when it ran (and wrote
         //    the opaque stream's depth — the flag also tells step 4 to load).
-        if !self.depth_prepass_ran {
+        if !ctx.depth_prepass_ran {
             self.prepare_mesh_frame(ctx);
         }
 
-        // 3. Depth target. The first depth-writing pass applied the camera
-        //    load; later passes load the result.
-        let depth_view = {
-            render_scope!("ensure_depth");
-            let (w, h) = self.scene_size();
-            self.ensure_depth(ctx.snapshot.depth.target, w, h)
-        };
+        // 3. Depth target. The depth provider's prepare sized this camera's
+        //    ring slot; the first depth-writing pass applied the camera load,
+        //    later passes load the result.
+        let depth_view = ctx
+            .res
+            .depth
+            .as_ref()
+            .expect("depth provider prepare must run before the mesh pass")
+            .view
+            .clone();
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
 
@@ -819,7 +840,7 @@ impl Renderer {
         let mut drew = false;
         if opaque_groups > 0 {
             render_scope!("encode_static_mesh_pass");
-            let opaque_depth_load = if self.depth_prepass_ran {
+            let opaque_depth_load = if ctx.depth_prepass_ran {
                 wgpu::LoadOp::Load
             } else {
                 depth_load
@@ -840,7 +861,7 @@ impl Renderer {
         }
 
         // 5. Transparent stream: blends over everything opaque.
-        if transparent_groups > 0 && self.draw_transparent {
+        if transparent_groups > 0 && self.mesh_feature.draw_transparent {
             render_scope!("encode_transparent_mesh_pass");
             let transparent_depth_load = if drew { wgpu::LoadOp::Load } else { depth_load };
             self.encode_group_stream_pass(
@@ -889,35 +910,58 @@ impl Renderer {
     /// targets would never be read (the AO pass and the debug view are
     /// primary-only) — and `r_gbuffer 0` turns the primary's pass back into
     /// the plain depth-only prepass as the A/B cost baseline.
-    pub(crate) fn pass_geometry_prepass(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if self.cull_groups.run(STREAM_OPAQUE).is_empty() {
+    /// Frame-graph pass `geometry_prepass` (camera phase, `cam_pass::MESH`):
+    /// occluder prepass over the opaque stream (Unreal-style: occluder depth
+    /// first, so `hiz_build` + `cull_occlusion` decide occlusion before the
+    /// mesh pass opens, and the mesh pass draws over the finished depth).
+    /// Applies the camera's depth load semantics — the camera's clear moves
+    /// here from the mesh pass. Also runs `prepare_mesh_frame` (the
+    /// depth-only vertex stages read the view uniform); `mesh` skips its own
+    /// prepare via the `depth_prepass_ran` slot. Skipped when the opaque run
+    /// is empty (no occluders, nothing to write).
+    ///
+    /// The primary camera's pass is a *geometry* pass under `r_gbuffer 1`:
+    /// the depth is joined by the two G-buffer colour targets (normals +
+    /// albedo, cleared to zero, written by the `DEERPUNK_GBUFFER` shader
+    /// variants). Secondary cameras keep the depth-only pass — their colour
+    /// targets would never be read (the AO pass and the debug view are
+    /// primary-only) — and `r_gbuffer 0` turns the primary's pass back into
+    /// the plain depth-only prepass as the A/B cost baseline.
+    fn geometry_prepass_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        if self.gpu_cull.plan().run(STREAM_OPAQUE).is_empty() {
             return;
         }
         self.prepare_mesh_frame(ctx);
-        self.depth_prepass_ran = true;
+        ctx.depth_prepass_ran = true;
 
-        let depth_view = {
-            render_scope!("ensure_depth");
-            let (w, h) = self.scene_size();
-            self.ensure_depth(ctx.snapshot.depth.target, w, h)
-        };
+        let depth_view = ctx
+            .res
+            .depth
+            .as_ref()
+            .expect("depth provider prepare must run before the geometry prepass")
+            .view
+            .clone();
         let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
         let ring = self.frame_ring();
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
         // No draw accounting either way (the mesh pass reports the scene's
         // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
-        if prepass_flavour(ctx.primary, self.gbuffer) == MeshPassFlavour::GeometryPrepass {
+        if prepass_flavour(ctx.primary, self.mesh_feature.gbuffer) == MeshPassFlavour::GeometryPrepass {
             let (w, h) = self.scene_size();
-            let (normal, albedo) = self.ensure_gbuffer(ctx.snapshot.depth.target, w, h);
-            // The post-phase debug view samples these; nothing else reads the
-            // views back after this frame's pass wrote them.
-            self.gbuffer_debug_views = Some((normal.clone(), albedo.clone()));
-            self.gbuffer_prepass_ran = true;
+            // The G-buffer targets are allocated exactly where the prepass
+            // runs (only the primary camera's geometry pass creates them);
+            // the views are published for the AO pass and the debug view.
+            let gbuffer = {
+                let device = &self.gpu.device;
+                let ring = self.frame_ring();
+                self.depth_targets
+                    .ensure_gbuffer(device, ring, ctx.snapshot.depth.target, w, h)
+            };
+            let normal = gbuffer.normal.clone();
+            let albedo = gbuffer.albedo.clone();
+            ctx.res.gbuffer = Some(gbuffer);
+            ctx.gbuffer_prepass_ran = true;
             self.encode_group_stream_pass(
                 ctx,
                 encoder,
@@ -1001,110 +1045,6 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.lights_bufs[ring], 0, bytemuck::bytes_of(&lights));
-        self.prepare_cluster_lights(ctx);
-    }
-
-    /// Clustered forward assignment + upload (group 2 bindings 5–8,
-    /// `internal://shaders/inc/clustered_lights.wgsl`): the frame's extracted
-    /// lights into their screen-space clusters. Shaders that include the file
-    /// iterate the pixel's cluster; the capped 32-light uniform above stays
-    /// for shaders that do not (ohmyblock). Cost and sizes land in `r_speeds`
-    /// (`lights n/idx`, `cluster` ms).
-    fn prepare_cluster_lights(&mut self, ctx: &mut FrameCtx<'_>) {
-        let (scene_w, scene_h) = self.scene_size();
-        self.ensure_cluster_buffers((scene_w, scene_h));
-        let (near, far) = clustered_lights::near_far_from_mesh_clip(&ctx.snapshot.view_proj);
-        render_scope!("cluster_lights");
-        let started = std::time::Instant::now();
-        clustered_lights::assign(
-            &ctx.snapshot.point_lights,
-            &ctx.snapshot.view_proj,
-            ctx.snapshot.camera_pos,
-            [scene_w, scene_h],
-            near,
-            far,
-            &mut self.cluster_assign,
-        );
-        ctx.prof.cluster_ms = started.elapsed().as_secs_f32() * 1000.0;
-        let uploaded_lights = self.cluster_assign.uploaded_lights;
-        let indices_len = self.cluster_assign.indices.len();
-        let truncated = self.cluster_assign.truncated;
-        let grid = self.cluster_assign.grid;
-        let enabled = self.cluster_assign.enabled;
-        ctx.prof.cluster_lights = uploaded_lights;
-        ctx.prof.cluster_indices = indices_len as u32;
-        if truncated {
-            self.warn_cluster_overflow(indices_len, &ctx.snapshot.point_lights);
-        }
-
-        // The grid uniform always goes up (it carries `enabled`); with no
-        // lights the stale storage stays unread.
-        let ring = self.frame_ring();
-        let uniform = ClusterGridUniform {
-            tiles_x: grid.tiles_x,
-            tiles_y: grid.tiles_y,
-            slices: clustered_lights::CLUSTER_SLICES,
-            light_count: uploaded_lights,
-            near: grid.near,
-            slice_scale: grid.slice_scale(),
-            enabled: enabled as u32,
-            _pad: 0,
-        };
-        self.gpu.queue.write_buffer(
-            &self.cluster_grid_bufs[ring],
-            0,
-            bytemuck::bytes_of(&uniform),
-        );
-        if !enabled {
-            return;
-        }
-        self.cluster_light_scratch.clear();
-        for light in &ctx.snapshot.point_lights[..uploaded_lights as usize] {
-            self.cluster_light_scratch.push(GpuPointLight {
-                position: light.position,
-                range: light.range.max(1.0),
-                color: light.color,
-                intensity: light.intensity,
-            });
-        }
-        self.gpu.queue.write_buffer(
-            &self.cluster_lights_bufs[ring],
-            0,
-            bytemuck::cast_slice(&self.cluster_light_scratch),
-        );
-        self.gpu.queue.write_buffer(
-            &self.cluster_indices_bufs[ring],
-            0,
-            bytemuck::cast_slice(&self.cluster_assign.indices),
-        );
-        self.gpu.queue.write_buffer(
-            &self.cluster_ranges_bufs[ring],
-            0,
-            bytemuck::cast_slice(&self.cluster_assign.ranges),
-        );
-    }
-
-    /// One `truncated` warning per second, with the numbers that hit the
-    /// caps and the uncapped pair need the cap is sized against.
-    fn warn_cluster_overflow(&mut self, indices: usize, lights: &[PointLightDraw]) {
-        let now = std::time::Instant::now();
-        if self
-            .cluster_last_warn
-            .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
-        {
-            return;
-        }
-        self.cluster_last_warn = Some(now);
-        log::warn!(
-            "clustered lights truncated: {} lights, {} indices against caps {}/{} — the frame shades a prefix of its lights",
-            lights.len(),
-            indices,
-            clustered_lights::MAX_CLUSTER_LIGHTS,
-            clustered_lights::MAX_CLUSTER_INDICES,
-        );
-        for line in clustered_lights::overflow_report(&self.cluster_assign, lights) {
-            log::warn!("{}", line);
-        }
     }
 
     /// One run of the shared mesh draw loop: one render pass, one
@@ -1139,8 +1079,8 @@ impl Renderer {
         // Copied: the draw loop borrows `self` mutably (pipeline creation),
         // so the plan must not be borrowed across it.
         let groups: Vec<CommandGroup> = match groups {
-            PassGroups::Stream(stream) => self.cull_groups.run(stream).to_vec(),
-            PassGroups::All => self.cull_groups.groups().to_vec(),
+            PassGroups::Stream(stream) => self.gpu_cull.plan().run(stream).to_vec(),
+            PassGroups::All => self.gpu_cull.plan().groups().to_vec(),
         };
         if groups.is_empty() {
             return;
@@ -1176,7 +1116,14 @@ impl Renderer {
         if !depth_only {
             ctx.draw_acc.note_bind();
         }
-        pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+        pass.set_bind_group(
+            1,
+            ctx.res
+                .texture_set
+                .as_ref()
+                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
+            &[],
+        );
         crate::bind_log::group(1, "texture set");
 
         let mut last_pipeline: Option<(u32, u32, bool)> = None;
@@ -1274,7 +1221,14 @@ impl Renderer {
                                     _ => "scene_globals",
                                 },
                             );
-                            pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+                            pass.set_bind_group(
+            1,
+            ctx.res
+                .texture_set
+                .as_ref()
+                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
+            &[],
+        );
                             crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Skinned(palette) => {
@@ -1296,7 +1250,14 @@ impl Renderer {
                                     _ => "skinned_globals",
                                 },
                             );
-                            pass.set_bind_group(1, self.texture_set_bind_group(), &[]);
+                            pass.set_bind_group(
+            1,
+            ctx.res
+                .texture_set
+                .as_ref()
+                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
+            &[],
+        );
                             crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Terrain(_) => {
@@ -2134,12 +2095,12 @@ impl Renderer {
 
     /// `r_drawtransparent` — skip the alpha-blended mesh stream when off.
     pub fn set_draw_transparent(&mut self, on: bool) {
-        self.draw_transparent = on;
+        self.mesh_feature.set_draw_transparent(on);
     }
 
     /// `r_occlusion` — skip the HiZ cull when off (the prepass stays).
     pub fn set_occlusion(&mut self, on: bool) {
-        self.occlusion = on;
+        self.mesh_feature.set_occlusion(on);
     }
 
     /// `r_shadows` — sun shadow map on/off. Engine default is off so
@@ -2175,26 +2136,11 @@ impl Renderer {
     /// default is on; `0` runs today's depth-only prepass unchanged as the
     /// A/B cost baseline (and compiles no G-buffer shader variants).
     pub fn set_gbuffer(&mut self, on: bool) {
-        self.gbuffer = on;
+        self.mesh_feature.set_gbuffer(on);
     }
 
     pub fn gbuffer_enabled(&self) -> bool {
-        self.gbuffer
-    }
-
-    /// `r_gbuffer_debug` — 0 off, 1 normals, 2 albedo: the tonemap pass
-    /// shows the chosen G-buffer target instead of the scene so the buffers
-    /// can be inspected. Values outside 0..=2 clamp like any numeric cvar.
-    pub fn set_gbuffer_debug(&mut self, mode: u32) {
-        self.gbuffer_debug = mode.min(2);
-    }
-
-    /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
-    /// layer the tonemap slot shows raw, so the caster map can be inspected
-    /// (`features/shadow.rs`). Values beyond the cascade count show nothing
-    /// (the tonemap runs); the view never changes rendering.
-    pub fn set_shadow_debug(&mut self, mode: u32) {
-        self.shadow_debug = mode.min(MAX_SHADOW_CASCADES as u32);
+        self.mesh_feature.gbuffer
     }
 
     /// `r_shadow_schedule` — per-cascade update scheduling
@@ -2308,7 +2254,7 @@ impl Renderer {
             == (
                 self.shadow_map_version,
                 ao_generation,
-                self.cluster_buffers_version,
+                self.clustered.buffers_version(),
             )
         {
             return;
@@ -2357,19 +2303,19 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: self.cluster_lights_bufs[i].as_entire_binding(),
+                            resource: self.clustered.lights_bufs()[i].as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
-                            resource: self.cluster_indices_bufs[i].as_entire_binding(),
+                            resource: self.clustered.indices_bufs()[i].as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 7,
-                            resource: self.cluster_ranges_bufs[i].as_entire_binding(),
+                            resource: self.clustered.ranges_bufs()[i].as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 8,
-                            resource: self.cluster_grid_bufs[i].as_entire_binding(),
+                            resource: self.clustered.grid_bufs()[i].as_entire_binding(),
                         },
                     ],
                 });
@@ -2403,19 +2349,19 @@ impl Renderer {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 5,
-                                resource: self.cluster_lights_bufs[i].as_entire_binding(),
+                                resource: self.clustered.lights_bufs()[i].as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 6,
-                                resource: self.cluster_indices_bufs[i].as_entire_binding(),
+                                resource: self.clustered.indices_bufs()[i].as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 7,
-                                resource: self.cluster_ranges_bufs[i].as_entire_binding(),
+                                resource: self.clustered.ranges_bufs()[i].as_entire_binding(),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 8,
-                                resource: self.cluster_grid_bufs[i].as_entire_binding(),
+                                resource: self.clustered.grid_bufs()[i].as_entire_binding(),
                             },
                         ],
                     });
@@ -2423,7 +2369,7 @@ impl Renderer {
         self.lights_bgs_version = (
             self.shadow_map_version,
             ao_generation,
-            self.cluster_buffers_version,
+            self.clustered.buffers_version(),
         );
     }
 
@@ -2671,5 +2617,89 @@ struct GbufferOut {
             errors.is_empty(),
             "wgpu validation rejected a geometry-prepass pipeline shape: {errors}"
         );
+    }
+}
+
+
+/// The mesh-pass feature flags (`r_drawtransparent`, `r_occlusion`,
+/// `r_gbuffer`); the pass bodies and pipelines live on the renderer because
+/// they share the scene storage, pipeline caches and bind-group
+/// infrastructure the whole frame reads — the feature owns its gating state
+/// and declares its five passes.
+pub(crate) struct MeshFeature {
+    /// `r_drawtransparent` — alpha-blended mesh stream.
+    pub(crate) draw_transparent: bool,
+    /// `r_occlusion` — HiZ cull after the depth prepass (off = prepass only).
+    pub(crate) occlusion: bool,
+    /// `r_gbuffer` — the depth prepass of the primary camera also renders
+    /// world normals + albedo (1, engine default) or stays depth-only
+    /// (0: today's occluder prepass, the A/B cost baseline).
+    pub(crate) gbuffer: bool,
+}
+
+impl MeshFeature {
+    pub(crate) fn new() -> Self {
+        Self {
+            draw_transparent: true,
+            occlusion: true,
+            gbuffer: true,
+        }
+    }
+
+    pub(crate) fn set_draw_transparent(&mut self, on: bool) {
+        self.draw_transparent = on;
+    }
+
+    pub(crate) fn set_occlusion(&mut self, on: bool) {
+        self.occlusion = on;
+    }
+
+    pub(crate) fn set_gbuffer(&mut self, on: bool) {
+        self.gbuffer = on;
+    }
+}
+
+impl RenderFeature for MeshFeature {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::MESH_ALL;
+
+    fn enabled(pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
+        let plan = r.gpu_cull.plan();
+        match pass {
+            ForwardPass::CullCompute => {
+                let geo_count = r.scene.persistent_geo_count() as u32;
+                geo_count != 0
+                    && !plan.groups().is_empty()
+                    && !(plan.run(STREAM_OPAQUE).is_empty()
+                        && plan.run(STREAM_TRANSPARENT).is_empty())
+            }
+            ForwardPass::SunShadow => r.shadows,
+            ForwardPass::GeometryPrepass => !plan.run(STREAM_OPAQUE).is_empty(),
+            ForwardPass::CullOcclusion => {
+                r.mesh_feature.occlusion
+                    && ctx.res.hiz.is_some()
+                    && !plan.run(STREAM_OPAQUE).is_empty()
+            }
+            ForwardPass::Mesh => {
+                !(plan.run(STREAM_OPAQUE).is_empty() && plan.run(STREAM_TRANSPARENT).is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        match pass {
+            ForwardPass::CullCompute => r.cull_compute_pass(ctx, enc),
+            ForwardPass::SunShadow => r.sun_shadow_pass(ctx, enc),
+            ForwardPass::GeometryPrepass => r.geometry_prepass_pass(ctx, enc),
+            ForwardPass::CullOcclusion => r.cull_occlusion_pass(ctx, enc),
+            ForwardPass::Mesh => r.mesh_pass(ctx, enc),
+            _ => unreachable!("MeshFeature encodes only its declared passes"),
+        }
     }
 }

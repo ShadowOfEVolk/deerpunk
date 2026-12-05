@@ -15,7 +15,6 @@
 use bytemuck::Zeroable;
 use glam::{Vec3, vec3};
 
-use crate::renderer::Renderer;
 
 /// `shadow_debug.wgsl`, embedded for the pipeline and the parse test.
 pub(crate) const SHADOW_DEBUG_WGSL: &str =
@@ -396,18 +395,18 @@ pub(crate) fn bounds_reach_light_frame(
 /// Pipeline built lazily (the target format is only known at first frame)
 /// and rebuilt on a format change.
 pub(crate) struct ShadowDebugView {
-    bg_layout: wgpu::BindGroupLayout,
-    uniform_buf: wgpu::Buffer,
-    pipeline: Option<wgpu::RenderPipeline>,
+    pub(crate) bg_layout: wgpu::BindGroupLayout,
+    pub(crate) uniform_buf: wgpu::Buffer,
+    pub(crate) pipeline: Option<wgpu::RenderPipeline>,
     pipeline_format: Option<wgpu::TextureFormat>,
 }
 
 /// Mirrors `ShadowDebugUniform` of `shadow_debug.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct ShadowDebugUniform {
-    screen: [f32; 2],
-    map_size: [f32; 2],
+pub(crate) struct ShadowDebugUniform {
+    pub(crate) screen: [f32; 2],
+    pub(crate) map_size: [f32; 2],
 }
 
 impl ShadowDebugView {
@@ -454,7 +453,7 @@ impl ShadowDebugView {
         }
     }
 
-    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    pub(crate) fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pipeline.is_some() && self.pipeline_format == Some(format) {
             return;
         }
@@ -498,84 +497,6 @@ impl ShadowDebugView {
     }
 }
 
-impl Renderer {
-    /// Draw one cascade's depth layer into the tonemap's destination.
-    /// `false` when the debug view is off or this frame ran no sun shadow
-    /// pass: the caller falls back to the tonemap. Runs in the tonemap slot,
-    /// so the LDR post chain still processes the image after it.
-    pub(crate) fn pass_shadow_debug(
-        &mut self,
-        encoder: &mut wgpu::CommandEncoder,
-        dst_view: &wgpu::TextureView,
-        w: u32,
-        h: u32,
-        format: wgpu::TextureFormat,
-    ) -> bool {
-        if self.shadow_debug == 0 {
-            return false;
-        }
-        let Some(layer_views) = self.shadow_debug_views.as_ref() else {
-            return false;
-        };
-        let Some(src) = layer_views.get((self.shadow_debug - 1) as usize) else {
-            return false;
-        };
-        let map_size = self.shadow_map.as_ref().map_or(0, |map| map.size);
-        self.shadow_debug_view
-            .ensure_pipeline(&self.gpu.device, format);
-        let debug = &self.shadow_debug_view;
-        let pipeline = debug
-            .pipeline
-            .as_ref()
-            .expect("pipeline ensured above")
-            .clone();
-        self.gpu.queue.write_buffer(
-            &debug.uniform_buf,
-            0,
-            bytemuck::bytes_of(&ShadowDebugUniform {
-                screen: [w as f32, h as f32],
-                map_size: [map_size as f32; 2],
-            }),
-        );
-        let bg = self
-            .gpu
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shadow debug bg"),
-                layout: &debug.bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: debug.uniform_buf.as_entire_binding(),
-                    },
-                ],
-            });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("shadow debug view"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: dst_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&pipeline);
-        pass.set_bind_group(0, &bg, &[]);
-        pass.draw(0..3, 0..1);
-        true
-    }
-}
 
 #[cfg(test)]
 mod tests {

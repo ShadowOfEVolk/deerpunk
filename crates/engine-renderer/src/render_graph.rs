@@ -119,3 +119,21 @@ impl ForwardPass {
 }
 
 use crate::renderer::feature::REGISTRY;
+
+/// The forward frame (HDR → … → surface), in execution order — flattened
+/// from the feature registry, never maintained by hand here.
+pub const FORWARD_PASSES: [ForwardPass; 23] = forward_passes();
+
+const fn forward_passes() -> [ForwardPass; 23] {
+    let mut out = [ForwardPass::UploadPrep; 23];
+    let mut i = 0;
+    let mut e = 0;
+    while e < REGISTRY.len() {
+        if let Some(decl) = REGISTRY[e].decl {
+            out[i] = decl.pass;
+            i += 1;
+        }
+        e += 1;
+    }
+    out
+}

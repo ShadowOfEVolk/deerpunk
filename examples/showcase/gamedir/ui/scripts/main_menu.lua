@@ -22,14 +22,18 @@ TestMenu._tod_active = ""
 -- Preset buttons of the time-of-day block, by element id suffix.
 local TOD_PRESET_IDS = { "dawn", "morning", "day", "evening", "sunset", "night" }
 
+local ENTITY_AMP = string.char(38)
+local ESCAPES = {
+	[ENTITY_AMP] = ENTITY_AMP .. "amp;",
+	[string.char(60)] = ENTITY_AMP .. "lt;",
+	[string.char(62)] = ENTITY_AMP .. "gt;",
+	[string.char(34)] = ENTITY_AMP .. "quot;",
+	[string.char(39)] = ENTITY_AMP .. "apos;",
+}
+
 -- Escape text for safe embedding into RML text nodes and attribute values.
 local function escape_rml(s)
-	return (tostring(s)
-		:gsub("&", "&amp;")
-		:gsub("<", "&lt;")
-		:gsub(">", "&gt;")
-		:gsub('"', "&quot;")
-		:gsub("'", "&apos;"))
+	return (tostring(s):gsub("[&<>\"']", ESCAPES))
 end
 
 local function row_rml(t)

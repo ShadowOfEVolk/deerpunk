@@ -353,3 +353,35 @@ impl Renderer {
         bg
     }
 }
+
+
+/// The terrain-splat provider feature. The splat pipelines/bind groups and
+/// the family interning live on the renderer (the family table is written by
+/// the scene sync outside the frame); the provider's `prepare` runs where
+/// `upload_prep` used to absorb new families: SceneSync may have interned
+/// new terrain families during this frame's extract — learn their textures
+/// before the mesh pass draws them.
+pub(crate) struct TerrainSplatFeature;
+
+impl RenderFeature for TerrainSplatFeature {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TERRAIN_SPLAT;
+
+    fn prepare(r: &mut Renderer, _ctx: &mut FrameCtx<'_>) {
+        r.absorb_terrain_families();
+    }
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // No passes: the executor never asks.
+        false
+    }
+
+    fn encode(
+        _pass: ForwardPass,
+        _r: &mut Renderer,
+        _ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        // No passes: nothing to encode (the token proves the executor called).
+    }
+}

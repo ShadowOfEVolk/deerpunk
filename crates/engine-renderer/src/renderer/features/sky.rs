@@ -7,7 +7,9 @@ use bytemuck::{Pod, Zeroable};
 
 use super::super::Renderer;
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 
 pub(crate) const SKY_UNIFORM_RING: usize = 2;
 
@@ -191,18 +193,17 @@ impl Sky {
 }
 
 impl Renderer {
-    pub(crate) fn pass_sky_and_clouds(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    /// Frame-graph pass `sky` (camera phase, `cam_pass::SKY`): the sky dome
+    /// + cloud layer clear and draw into the HDR target. The executor gates
+    /// on `r_drawsky` and the snapshot's sky state.
+    fn sky_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let snapshot = ctx.snapshot;
         let view = ctx.hdr_view;
         let hdr_fmt = self.hdr.format;
-        let Some(sky) = &snapshot.sky else {
-            lap_ms(ctx.lap);
-            return;
-        };
+        let sky = snapshot
+            .sky
+            .as_ref()
+            .expect("sky pass gated on the snapshot's sky state");
 
         let mut params = [[0.0f32; 4]; 8];
         for (i, v) in sky.params.iter().enumerate() {
@@ -286,7 +287,6 @@ impl Renderer {
         pass.set_bind_group(0, &self.sky.sky_globals_bgs[sky_slot], &[]);
         pass.draw(0..3, 0..1);
         ctx.draw_acc.note_draw_verts(3);
-        let _ = lap_ms(ctx.lap);
         drop(pass);
 
         let cloud_uniform = CloudUniform {
@@ -319,8 +319,7 @@ impl Renderer {
         );
 
         if !self.draws_clouds() {
-            let _ = lap_ms(ctx.lap);
-            return;
+                return;
         }
 
         if !self.sky.cloud_pipelines.contains_key(&hdr_fmt) {
@@ -352,14 +351,11 @@ impl Renderer {
         pass.set_bind_group(0, &self.sky.cloud_bg, &[]);
         pass.draw(0..3, 0..1);
         ctx.draw_acc.note_draw_verts(3);
-        let _ = lap_ms(ctx.lap);
     }
 
-    pub(crate) fn pass_clear_hdr_no_sky(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
+    /// Frame-graph pass `clear_hdr`: the no-sky fallback clear (the sky pass
+    /// clears to the scene clear color itself when it runs).
+    fn clear_hdr_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let snapshot = ctx.snapshot;
         let view = ctx.hdr_view;
         ctx.draw_acc.note_pass();
@@ -385,7 +381,6 @@ impl Renderer {
             multiview_mask: None,
         });
         drop(pass);
-        let _ = lap_ms(ctx.lap);
     }
 
     pub(crate) fn build_sky_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -573,5 +568,39 @@ impl Renderer {
 
     pub(crate) fn draws_clouds(&self) -> bool {
         self.sky.draw_clouds
+    }
+}
+
+impl RenderFeature for Sky {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::SKY;
+
+    fn enabled(pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
+        let sky_ready = r.sky.draw_sky && ctx.snapshot.sky.is_some();
+        match pass {
+            ForwardPass::Sky => sky_ready,
+            ForwardPass::ClearHdr => {
+                // Clear only when this camera declares a color clear AND sky
+                // did not already clear (the sky pass clears to the scene
+                // clear color itself).
+                ctx.snapshot.color_load
+                    == deerpunk_engine_common::components::ColorLoad::Clear
+                    && !sky_ready
+            }
+            _ => false,
+        }
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        match pass {
+            ForwardPass::Sky => r.sky_pass(ctx, enc),
+            ForwardPass::ClearHdr => r.clear_hdr_pass(ctx, enc),
+            _ => unreachable!("Sky encodes only its declared passes"),
+        }
     }
 }

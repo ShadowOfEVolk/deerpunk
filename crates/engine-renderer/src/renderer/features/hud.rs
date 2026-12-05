@@ -1,22 +1,26 @@
 //! Auto-split from `encode_frame` (frame graph pass).
 
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
 
+/// The HUD sprite pass. Stateless: the HUD instance buffers, the sprite
+/// atlas and the format-keyed sprite pipelines are shared renderer
+/// infrastructure.
+pub(crate) struct Hud;
+
 impl Renderer {
-    pub(crate) fn pass_hud(
+    /// Frame-graph pass `hud` (post phase): HUD overlay at output
+    /// resolution (load, no clear).
+    fn hud_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut PassEncoder<'_>,
         pipeline: &wgpu::RenderPipeline,
         hud_vp: [[f32; 4]; 4],
     ) {
-        // --- HUD overlay (load, no clear) ---
-        if ctx.snapshot.hud.is_empty() {
-            let _ = lap_ms(ctx.lap);
-            return;
-        }
         // HUD instances are authored in output pixels, so they draw at output
         // resolution — never into the scene-sized HDR. The sprite pipeline is
         // format-keyed: LDR shares the HDR pipeline's format, the surface
@@ -26,7 +30,7 @@ impl Renderer {
             None => (ctx.hdr_view.clone(), pipeline.clone()),
             // With a post chain the output-sized LDR intermediate feeds the
             // chain, which composites the HUD onto the surface with the scene.
-            Some(_) if self.post_chain.is_loaded() => {
+            Some(_) if self.post.chain().is_loaded() => {
                 let view = self
                     .hdr
                     .ldr_view
@@ -80,6 +84,29 @@ impl Renderer {
             &self.font_bg,
             ctx.draw_acc,
         );
-        let _ = lap_ms(ctx.lap);
+    }
+}
+
+impl RenderFeature for Hud {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::HUD;
+
+    fn enabled(
+        _pass: ForwardPass,
+        _r: &Renderer,
+        ctx: &crate::frame::context::FrameCtx<'_>,
+    ) -> bool {
+        !ctx.snapshot.hud.is_empty()
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::Hud);
+        let pipeline = ctx.sprite_pipeline.clone();
+        r.hud_pass(ctx, enc, &pipeline, ctx.hud_vp);
     }
 }

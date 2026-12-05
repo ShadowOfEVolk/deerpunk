@@ -5,8 +5,11 @@ use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec};
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
 use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{SHADER_TERRAIN_SPLAT, SceneSlot};
 use crate::render_profile::lap_ms;
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{FRAME_RING_SLOTS, Renderer, SceneUploadStats};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -248,14 +251,7 @@ impl Renderer {
         ctx.prof.mesh_gpu_uploads = self.frame_mesh_gpu_uploads;
     }
 
-    pub(crate) fn pass_upload_prep(&mut self, ctx: &mut FrameCtx<'_>) {
-        // Every camera starts its pass list here: the depth prepass of the
-        // previous camera must not leak into this one's mesh pass.
-        self.depth_prepass_ran = false;
-        self.gbuffer_prepass_ran = false;
-        // SceneSync may have interned new terrain families during this frame's
-        // extract: learn their textures before the mesh pass draws them.
-        self.absorb_terrain_families();
+    pub(crate) fn upload_prep_pass(&mut self, ctx: &mut FrameCtx<'_>) {
         if !self.upload_prepped {
             self.upload_prepped = true;
             // a. Resolve every live slot that has no GPU handle yet.
@@ -271,7 +267,6 @@ impl Renderer {
             self.upload_sprites(ctx.snapshot);
             let _ = lap_ms(ctx.lap);
             self.material_allocator.flush(&self.gpu.queue);
-            self.ensure_texture_set_bind_group();
             let _ = lap_ms(ctx.lap);
         }
         self.prepare_mesh_uploads(ctx);
@@ -281,11 +276,41 @@ impl Renderer {
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
         }
-        // Per-frame draw plan over the geos. A rebuild writes each geo's
-        // command index into the mirror; sync it so the GPU `scene_geo` array
-        // matches the plan before this camera's cull dispatch. Stable scenes
-        // reuse the plan and queue nothing (the sync is then a no-op).
-        self.cull_groups.build(&mut self.scene);
-        self.scene_sync_and_bind();
+        // The per-frame draw plan over the geos is built by the GPU-cull
+        // provider's `prepare`, which runs right after this pass in the
+        // registry (same order as when this body built it last).
+    }
+
+    /// Scene rows whose sync the provider plan build queues afterwards.
+    pub(crate) fn sync_dirty_scene(&mut self) {
+        let (dirty_meta, dirty_geo) = self.scene.dirty_bytes();
+        if dirty_meta != 0 || dirty_geo != 0 {
+            self.scene_sync_and_bind();
+        }
+    }
+}
+
+/// The upload-prep feature. Its state is the renderer's scene-upload
+/// machinery (scene storage, sprite atlas, mesh uploads) — shared
+/// infrastructure every mesh pass reads back.
+pub(crate) struct Prep;
+
+impl RenderFeature for Prep {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::PREP;
+
+    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
+        // First pass of every camera, unconditional.
+        true
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        _enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::UploadPrep);
+        r.upload_prep_pass(ctx);
     }
 }

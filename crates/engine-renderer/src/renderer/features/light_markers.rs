@@ -13,7 +13,9 @@ use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 use crate::debug_draw::LightMarkerGpu;
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
 
 /// Embedded built-in shader, compiled directly (no includes to preprocess).
@@ -39,25 +41,94 @@ pub(crate) struct LightMarkerGlobals {
     screen: [f32; 4],
 }
 
-impl Renderer {
-    /// `r_show_light_sources`: draw one billboard per scene point light on
-    /// the tonemapped output (default off — the pass skips entirely).
-    pub fn set_show_light_sources(&mut self, enabled: bool) {
-        self.show_light_sources = enabled;
+
+/// The light-markers feature: the cvar flag, the reused instance vector, the
+/// instance buffer (with ×2 growth), the globals binding and the format-keyed
+/// pipeline — moved off the renderer struct.
+pub(crate) struct LightMarkers {
+    pub(crate) enabled: bool,
+    instances: Vec<LightMarkerGpu>,
+    vbuf: wgpu::Buffer,
+    vbuf_capacity: usize,
+    globals_buf: wgpu::Buffer,
+    globals_bg: wgpu::BindGroup,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipeline: Option<wgpu::RenderPipeline>,
+    pipeline_format: Option<wgpu::TextureFormat>,
+}
+
+impl LightMarkers {
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        let globals_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("light marker globals layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                }],
+            });
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light marker globals"),
+            size: std::mem::size_of::<LightMarkerGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light marker globals bg"),
+            layout: &globals_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &globals_buf,
+                    offset: 0,
+                    size: None,
+                }),
+            }],
+        });
+        let pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("light marker pipeline layout"),
+                bind_group_layouts: &[Some(&globals_layout)],
+                immediate_size: 0,
+            });
+        let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("light marker instances"),
+            size: (LIGHT_MARKER_INSTANCES_INIT * std::mem::size_of::<LightMarkerGpu>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            enabled: false,
+            instances: Vec::new(),
+            vbuf,
+            vbuf_capacity: LIGHT_MARKER_INSTANCES_INIT,
+            globals_buf,
+            globals_bg,
+            pipeline_layout,
+            pipeline: None,
+            pipeline_format: None,
+        }
     }
 
-    pub(crate) fn pass_light_markers(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        if !self.show_light_sources || ctx.snapshot.point_lights.is_empty() {
-            let _ = lap_ms(ctx.lap);
-            return;
-        }
+    /// `r_show_light_sources`: draw one billboard per scene point light on
+    /// the tonemapped output (default off — the pass skips entirely).
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+}
+
+impl Renderer {
+    /// Frame-graph pass `light_markers` (post phase, `r_show_light_sources`).
+    fn light_markers_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         crate::debug_draw::light_marker_instances_into(
             &ctx.snapshot.point_lights,
-            &mut self.light_marker_instances,
+            &mut self.light_markers.instances,
         );
 
         let (w, h) = (frame_width().max(1), frame_height().max(1));
@@ -78,16 +149,16 @@ impl Renderer {
             screen: [w as f32, h as f32, 0.0, 0.0],
         };
         self.gpu.queue.write_buffer(
-            &self.light_marker_globals_buf,
+            &self.light_markers.globals_buf,
             0,
             bytemuck::bytes_of(&globals),
         );
 
-        self.ensure_light_marker_vbuf(self.light_marker_instances.len());
+        self.ensure_light_marker_vbuf(self.light_markers.instances.len());
         self.gpu.queue.write_buffer(
-            &self.light_marker_vbuf,
+            &self.light_markers.vbuf,
             0,
-            bytemuck::cast_slice(&self.light_marker_instances),
+            bytemuck::cast_slice(&self.light_markers.instances),
         );
 
         // Same target routing as the HUD: the output-sized LDR intermediate
@@ -95,7 +166,7 @@ impl Renderer {
         // the tonemap already wrote (offscreen frames keep the HDR target).
         let dst_view = match ctx.surface_view {
             None => ctx.hdr_view.clone(),
-            Some(_) if self.post_chain.is_loaded() => self
+            Some(_) if self.post.chain().is_loaded() => self
                 .hdr
                 .ldr_view
                 .clone()
@@ -127,35 +198,35 @@ impl Renderer {
         ctx.draw_acc.note_pipeline();
         pass.set_pipeline(&pipeline);
         ctx.draw_acc.note_bind();
-        pass.set_bind_group(0, &self.light_marker_globals_bg, &[]);
+        pass.set_bind_group(0, &self.light_markers.globals_bg, &[]);
         ctx.draw_acc.note_vertex_buffer();
-        pass.set_vertex_buffer(0, self.light_marker_vbuf.slice(..));
-        let count = self.light_marker_instances.len() as u32;
+        pass.set_vertex_buffer(0, self.light_markers.vbuf.slice(..));
+        let count = self.light_markers.instances.len() as u32;
         ctx.draw_acc.note_draw_verts(count * 4);
         pass.draw(0..4, 0..count);
-        let _ = lap_ms(ctx.lap);
     }
 
     /// Instance buffer with ×2 growth; nothing else references the buffer, so
     /// recreating it on growth invalidates nothing (the draw using it is
     /// encoded after this in the same submit).
     fn ensure_light_marker_vbuf(&mut self, instances: usize) {
-        if instances <= self.light_marker_vbuf_capacity {
+        if instances <= self.light_markers.vbuf_capacity {
             return;
         }
         let mut cap = self
-            .light_marker_vbuf_capacity
+            .light_markers
+            .vbuf_capacity
             .max(LIGHT_MARKER_INSTANCES_INIT);
         while cap < instances {
             cap *= 2;
         }
-        self.light_marker_vbuf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        self.light_markers.vbuf = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light marker instances"),
             size: (cap * std::mem::size_of::<LightMarkerGpu>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.light_marker_vbuf_capacity = cap;
+        self.light_markers.vbuf_capacity = cap;
     }
 
     /// Pipeline is format-keyed: the LDR intermediate is `Rgba16Float` while
@@ -164,16 +235,13 @@ impl Renderer {
         &mut self,
         format: wgpu::TextureFormat,
     ) -> &wgpu::RenderPipeline {
-        if self.light_marker_pipeline_format == Some(format) {
-            return self
-                .light_marker_pipeline
-                .as_ref()
-                .expect("pipeline just matched");
+        if self.light_markers.pipeline_format == Some(format) {
+            return self.light_markers.pipeline.as_ref().expect("pipeline just matched");
         }
         let pipeline = self.build_light_marker_pipeline(format);
-        self.light_marker_pipeline_format = Some(format);
-        self.light_marker_pipeline = Some(pipeline);
-        self.light_marker_pipeline.as_ref().unwrap()
+        self.light_markers.pipeline_format = Some(format);
+        self.light_markers.pipeline = Some(pipeline);
+        self.light_markers.pipeline.as_ref().unwrap()
     }
 
     fn build_light_marker_pipeline(&self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
@@ -200,7 +268,7 @@ impl Renderer {
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("light marker pipeline"),
-                layout: Some(&self.light_marker_pipeline_layout),
+                layout: Some(&self.light_markers.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_main"),
@@ -236,5 +304,28 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             })
+    }
+}
+
+impl RenderFeature for LightMarkers {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::LIGHT_MARKERS;
+
+    fn enabled(
+        _pass: ForwardPass,
+        r: &Renderer,
+        ctx: &crate::frame::context::FrameCtx<'_>,
+    ) -> bool {
+        r.light_markers.enabled && !ctx.snapshot.point_lights.is_empty()
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::LightMarkers);
+        r.light_markers_pass(ctx, enc);
     }
 }

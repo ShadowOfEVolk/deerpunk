@@ -5,24 +5,27 @@ use std::sync::Arc;
 use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 use crate::frame::context::FrameCtx;
-use crate::render_profile::lap_ms;
+use crate::frame::executor::{PassEncoder, PassToken};
+use crate::render_graph::ForwardPass;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{
     Globals, GpuInstance, Renderer, SPRITE_ATLAS_SIZE, SPRITE_CELL, SPRITE_CELLS, SPRITE_COLS,
     SpriteSlot, fit_sprite,
 };
 use crate::snapshot::{Instance, RenderSnapshot, TexSel};
 
+/// The 3D sprite pass. Stateless: the sprite atlas / pipelines / fonts are
+/// shared renderer infrastructure.
+pub(crate) struct Sprites;
+
 impl Renderer {
-    pub(crate) fn pass_sprites_3d(
+    /// Frame-graph pass `sprites_3d` (camera phase, `cam_pass::SPRITES_3D`).
+    fn sprites_3d_pass(
         &mut self,
         ctx: &mut FrameCtx<'_>,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut PassEncoder<'_>,
         pipeline: &wgpu::RenderPipeline,
     ) {
-        if ctx.snapshot.instances.is_empty() {
-            let _ = lap_ms(ctx.lap);
-            return;
-        }
         // --- Pass 1: 3D scene (clear + draw) ---
         let gpu_insts = self.build_instances_from(&ctx.snapshot.instances);
         self.write_buffers(&gpu_insts, ctx.snapshot.view_proj);
@@ -57,7 +60,6 @@ impl Renderer {
                 ctx.draw_acc,
             );
         }
-        let _ = lap_ms(ctx.lap);
     }
 }
 
@@ -248,5 +250,29 @@ impl Renderer {
                 multiview_mask: None,
                 cache: None,
             })
+    }
+}
+
+impl RenderFeature for Sprites {
+    const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::SPRITES;
+
+    fn enabled(
+        _pass: ForwardPass,
+        _r: &Renderer,
+        ctx: &crate::frame::context::FrameCtx<'_>,
+    ) -> bool {
+        !ctx.snapshot.instances.is_empty()
+    }
+
+    fn encode(
+        pass: ForwardPass,
+        r: &mut Renderer,
+        ctx: &mut FrameCtx<'_>,
+        enc: &mut PassEncoder<'_>,
+        _token: PassToken,
+    ) {
+        debug_assert_eq!(pass, ForwardPass::Sprites3d);
+        let pipeline = ctx.sprite_pipeline.clone();
+        r.sprites_3d_pass(ctx, enc, &pipeline);
     }
 }
