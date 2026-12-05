@@ -104,11 +104,11 @@ pub enum ForwardPass {
     /// target in the post phase, before the HUD; skipped with the cvar off.
     LightMarkers,
     /// Game HUD sprites at output resolution: into the output-sized LDR
-    /// intermediate when a post chain composites it onto the surface, else
-    /// straight onto the surface (after the tonemap cleared it).
+    /// intermediate when an active post-fx chain composites it onto the
+    /// surface, else straight onto the surface (after the tonemap cleared it).
     Hud,
-    /// LDR post chain (`gamedir/shaders/post_fx/chain.toml`) + the one-shot
-    /// capture copy + the UI composite, after tonemap.
+    /// Single-pass LDR post-fx compositor (gamelib-registered effects) + the
+    /// one-shot capture copy + the UI composite, after tonemap.
     PostFx,
     /// Pending RmlUi surface frames rendered into their offscreen RTs
     /// (`surface_<id>`), after the UI composite.
@@ -157,10 +157,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 30] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 29] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 30] {
-    let mut out = [ForwardPass::UploadPrep; 30];
+const fn forward_passes() -> [ForwardPass; 29] {
+    let mut out = [ForwardPass::UploadPrep; 29];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

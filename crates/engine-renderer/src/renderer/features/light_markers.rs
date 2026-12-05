@@ -162,11 +162,12 @@ impl Renderer {
         );
 
         // Same target routing as the HUD: the output-sized LDR intermediate
-        // when a post chain composites it onto the surface, else the surface
-        // the tonemap already wrote (offscreen frames keep the HDR target).
+        // when an active post-fx chain composites it onto the surface, else
+        // the surface the tonemap already wrote (offscreen frames keep the
+        // HDR target).
         let dst_view = match ctx.surface_view {
             None => ctx.hdr_view.clone(),
-            Some(_) if self.post.chain().is_loaded() => self
+            Some(_) if self.post.chain().active() => self
                 .hdr
                 .ldr_view
                 .clone()

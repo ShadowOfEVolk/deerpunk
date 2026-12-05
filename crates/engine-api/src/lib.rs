@@ -16,6 +16,7 @@ pub mod mesh;
 pub mod methoddb;
 pub mod net;
 pub mod physics;
+pub mod postfx;
 pub mod profile;
 pub mod renderer;
 pub mod resources;
@@ -73,6 +74,7 @@ pub struct EngineApi {
     pub mesh: mesh::MeshApi,
     pub log: log::LogApi,
     pub profile: profile::ProfileApi,
+    pub postfx: postfx::PostFxApi,
 
     pub frame: extern "C" fn(*mut u8, f32) -> i32,
     pub shutdown: extern "C" fn(*mut u8),
@@ -122,6 +124,7 @@ impl EngineApi {
             mesh: mesh::MeshApi::new(ctx, resolver),
             log: log::LogApi::new(ctx, resolver),
             profile: profile::ProfileApi::new(ctx, resolver),
+            postfx: postfx::PostFxApi::new(ctx, resolver),
 
             frame: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:frame")) },
             shutdown: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:shutdown")) },

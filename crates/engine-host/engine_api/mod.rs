@@ -8,6 +8,7 @@ pub mod host_access;
 pub mod materials;
 pub mod net;
 pub mod physics;
+pub mod postfx;
 #[cfg(any(feature = "client", feature = "full"))]
 pub mod renderer;
 pub mod resources;

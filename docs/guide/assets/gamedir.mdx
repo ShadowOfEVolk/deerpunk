@@ -41,7 +41,7 @@ gamedir/
   datapacks/<pack>/                 game code loads; the engine scans only sound_banks/ and sound_events/
   sound/                            optional FMOD bank files, read when the FMOD backend is configured
   shaders/  materials/  textures/   client reads: WGSL, .mat.json, images — hot reload via reload_shaders
-  shaders/post_fx/                  client reads: chain.toml, fullscreen passes
+  shaders/post_fx/                  effect modules the gamelib registers via the postfx API
   ui/widgets/  ui/styles/           RmlUi: widgets, styles
   ui/scripts/  ui/fonts/            Luau scripts, fonts
   particles/                        engine reads particles/*.json directly under the gamedir

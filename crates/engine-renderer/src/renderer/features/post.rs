@@ -14,7 +14,7 @@ use deerpunk_engine_common::frame::{frame_height, frame_width};
 /// The post-phase feature: the LDR post chain + its animation clock, the
 /// debug-view modes and passes, and the tonemap/UI composite.
 pub(crate) struct Post {
-    /// LDR post chain (ping-pong `post_fx/*.wgsl` passes) after tonemap.
+    /// LDR post-fx compositor (gamelib-registered effects) after tonemap.
     chain: crate::postfx::PostFxChain,
     /// Post-chain animation clock (time seconds; frame = floor(time * 30)).
     chain_start: std::time::Instant,
@@ -34,15 +34,9 @@ pub(crate) struct Post {
 }
 
 impl Post {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        tonemap_bg_layout: wgpu::BindGroupLayout,
-        post_fx_sources: Option<crate::postfx::PostChainSources>,
-    ) -> Self {
-        let mut chain = crate::postfx::PostFxChain::new(device, tonemap_bg_layout);
-        chain.set_sources(post_fx_sources);
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
         Self {
-            chain,
+            chain: crate::postfx::PostFxChain::new(device),
             chain_start: std::time::Instant::now(),
             gbuffer_debug: 0,
             shadow_debug: 0,
@@ -76,27 +70,25 @@ impl Post {
 
 impl Renderer {
     /// The tonemap slot's destination: the output-sized LDR intermediate
-    /// while a post chain is loaded (the chain composites onto the surface
-    /// afterwards), else the surface itself. Shared by the tonemap and the
-    /// debug views (this feature's two and `features/ssil.rs`'s one) so they
-    /// all target the same slot.
+    /// while the post-fx chain is active (the compositor reads it and writes
+    /// the surface afterwards), else the surface itself. Shared by the tonemap
+    /// and the debug views (this feature's two and `features/ssil.rs`'s one)
+    /// so they all target the same slot.
     pub(crate) fn post_tonemap_dst(
         &mut self,
         ctx: &FrameCtx<'_>,
     ) -> Option<(wgpu::TextureView, wgpu::TextureFormat)> {
         ctx.surface_view?;
-        // Build chain pipelines before deciding the tonemap target: the
-        // post passes run in registry order, so frame 1 must already know.
-        self.post
-            .chain
-            .ensure_loaded(&self.gpu.device, ctx.surface_format);
-        let chain_loaded = self.post.chain.is_loaded();
-        let target_format = if chain_loaded {
+        // Rebuild the compositor pipeline before deciding the tonemap target:
+        // the post pass runs in registry order, so frame 1 must already know.
+        self.post.chain.ensure(&self.gpu.device, ctx.surface_format);
+        let chain_active = self.post.chain.active();
+        let target_format = if chain_active {
             wgpu::TextureFormat::Rgba16Float
         } else {
             ctx.surface_format
         };
-        let dst_view_owned: wgpu::TextureView = if chain_loaded {
+        let dst_view_owned: wgpu::TextureView = if chain_active {
             self.hdr
                 .ldr_view
                 .as_ref()
@@ -274,9 +266,9 @@ impl Renderer {
     }
 
     /// Frame-graph pass `tonemap_ui` (post phase): tonemap HDR onto the
-    /// post-chain LDR intermediate when a `post_fx/chain.toml` manifest is
-    /// loaded, otherwise straight onto the surface (no-chain config state).
-    /// Skipped when a debug view took the slot this frame.
+    /// output-sized LDR intermediate while the post-fx chain is active,
+    /// otherwise straight onto the surface (no registered effects). Skipped
+    /// when a debug view took the slot this frame.
     fn tonemap_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         // Sub-timings for `r_speeds`; multiple cameras overwrite (last run wins).
         ctx.prof.tonemap_ui = Default::default();
@@ -319,18 +311,17 @@ impl Renderer {
         ctx.prof.tonemap_ui.chain_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
     }
 
-    /// Frame-graph pass `post_fx` (post phase): the LDR post chain
-    /// (ping-pong `post_fx/*.wgsl` passes) onto the surface, then the
-    /// one-shot capture copy and the UI composite. The VHS look applies to
-    /// the scene only — RmlUi draws on top, crisp. The surface RT passes
-    /// (`surfaces`, `screen_sprites`) are declared passes that follow this
-    /// one in the registry.
+    /// Frame-graph pass `post_fx` (post phase): the single-pass post-fx
+    /// compositor onto the surface, then the one-shot capture copy and the
+    /// UI composite. Effects apply to the scene only — RmlUi draws on top,
+    /// crisp. The surface RT passes (`surfaces`, `screen_sprites`) are
+    /// declared passes that follow this one in the registry.
     fn postfx_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let Some(surface_view) = ctx.surface_view else {
             return;
         };
 
-        if self.post.chain().is_loaded() {
+        if self.post.chain().active() {
             let w = frame_width();
             let h = frame_height();
             let ldr_view = self

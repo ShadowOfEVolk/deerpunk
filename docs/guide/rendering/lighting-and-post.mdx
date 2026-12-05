@@ -70,32 +70,30 @@ probe, so turning bloom off does not turn auto-exposure off.
 Film grain is the remaining exception: the `r_grain*` cvars exist but no pass reads
 them, and the gamedir's `grain.wgsl` is loaded as a source the engine never wires into
 a pipeline — the `postfx.rs` module doc still holds, grain is not part of the runtime
-frame, and a gamedir that wants grain authors it in its `post_fx` chain.
+frame, and a gamedir that wants grain registers it as a post-fx effect (below).
 
-## The `post_fx` chain
+## The `post_fx` compositor
 
-A gamedir ships `shaders/post_fx/chain.toml`:
+The LDR post chain is a **single-pass compositor owned by the game library**: the
+renderer generates ONE shader — the engine header, the registered effect modules
+verbatim (registration order) and a fullscreen pass — that reads the tonemapped LDR
+target and writes the swapchain. No manifest, no ping-pong intermediates.
 
-```toml
-passes = [
-  "post_fx/step_00",
-  "post_fx/step_01",
-]
+A game library registers variables and effect modules at runtime through the
+methoddb post-fx API (`v1:renderer:postfx_*`; the full contract — variable store,
+effect module signature, gate semantics — is in the
+[MethodDB reference](../gamelib/methoddb-api.mdx)):
+
+```rust
+api.postfx.register_var("grain.amount")?;
+api.postfx.register("grain", "post_fx/grain", "grain.amount")?;
+api.postfx.set("grain.amount", 0.08, 0.0, 0.0, 0.0)?;
 ```
 
-Each entry names a WGSL file (relative to the shader dir) exposing `vs_fullscreen` +
-`fs_main`. The client loads them once (`load_post_fx_chain` in
-crates/engine-client/client_engine.rs); the renderer builds one pipeline per pass
-and binds each pass to its source view. Passes ping-pong between two full-res
-`Rgba16Float` intermediates: pass 0 reads the tonemap target, odd passes read ping,
-even passes read pong, and the **last pass writes the swapchain**. Every pass shares
-one small uniform with `time` and `frame` (`globals.frame = floor(elapsed_s * 30)`,
-matching riteg's 30 fps authoring rate), and there are no cvars: the chain is
-configured entirely by the manifest.
-
-The parser handles only this tiny documented TOML subset — a missing manifest is the
-designed no-chain state (tonemap straight to surface), while a malformed one is a
-visible error, not a silent skip.
+While no effect is active (none enabled, or every enabled one's gate variable reads
+≤ 0) the compositor skips and the tonemap writes straight to the surface. The
+uniform carries `screen`/`time`/`frame` plus the variable store
+(`frame = floor(elapsed_s * 30)`, matching riteg's 30 fps authoring rate).
 
 ## Sky and clouds
 
@@ -162,10 +160,10 @@ and the frame stays byte-identical to the feature being absent.
 
 ## Where it lives in the source
 
-- Tonemap, god rays, chain encode: [postfx.rs](../../../crates/engine-renderer/src/postfx.rs), [post.rs](../../../crates/engine-renderer/src/renderer/features/post.rs)
+- Tonemap, god rays, post-fx compositor: [postfx.rs](../../../crates/engine-renderer/src/postfx.rs), [post.rs](../../../crates/engine-renderer/src/renderer/features/post.rs)
 - Lights uniform and prepare: [renderer/mod.rs](../../../crates/engine-renderer/src/renderer/mod.rs) (`LightsUniform`, `prepare_mesh_frame`)
 - Sky and clouds: [sky.rs](../../../crates/engine-renderer/src/renderer/features/sky.rs)
-- Chain loading: [client_engine.rs](../../../crates/engine-client/client_engine.rs) (`load_post_fx_chain`)
+- Post-fx effect loading: [client_engine.rs](../../../crates/engine-client/client_engine.rs) (`load_post_fx_effect`); FFI binds `engine_api/postfx.rs`, gamelib API `crates/engine-api/src/postfx.rs`
 - Capture: [capture.rs](../../../crates/engine-renderer/src/renderer/capture.rs), [screenshot.rs](../../../crates/engine-host/screenshot.rs)
 - SSILVB: [features/ssil.rs](../../../crates/engine-renderer/src/renderer/features/ssil.rs), shaders `gpu_scene/ssil_trace.wgsl`, `gpu_scene/ssil_denoise.wgsl`, `ssil_apply.wgsl`, `ssil_debug.wgsl`
 - Cvars: [cvars.rs](../../../crates/engine-renderer/src/cvars.rs)

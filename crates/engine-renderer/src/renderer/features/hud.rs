@@ -28,9 +28,10 @@ impl Renderer {
         let (dst_view, hud_pipeline) = match ctx.surface_view {
             // Offscreen frames have no surface — keep the old HDR target.
             None => (ctx.hdr_view.clone(), pipeline.clone()),
-            // With a post chain the output-sized LDR intermediate feeds the
-            // chain, which composites the HUD onto the surface with the scene.
-            Some(_) if self.post.chain().is_loaded() => {
+            // With an active post-fx chain the output-sized LDR intermediate
+            // feeds the compositor, which composites the HUD onto the surface
+            // with the scene.
+            Some(_) if self.post.chain().active() => {
                 let view = self
                     .hdr
                     .ldr_view

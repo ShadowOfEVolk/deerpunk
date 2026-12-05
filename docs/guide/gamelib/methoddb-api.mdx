@@ -237,7 +237,7 @@ Server-driven sounds are queued as `SVC::SoundPlay` packets; see [replication](.
 
 ## `v1:renderer`
 
-**Source:** `crates/engine-host/engine_methoddb.rs`, `crates/engine-host/engine_api/renderer.rs`  
+**Source:** `crates/engine-host/engine_methoddb.rs`, `crates/engine-host/engine_api/renderer.rs`, `crates/engine-host/engine_api/postfx.rs`  
 **Scope:** server, client
 
 | Method | Purpose |
@@ -249,6 +249,11 @@ Server-driven sounds are queued as `SVC::SoundPlay` packets; see [replication](.
 | `load_shader` / `reload_shaders` | Shader hot reload |
 | `shader_vertex_size` | Stride of the `#@vertex` layout a loaded shader parsed (`0` if unknown) |
 | `capture_request` / `capture_take` | One-shot clean-frame capture: request, then poll RGBA8 out |
+| `postfx_var` | Register a named vec4 post-fx variable slot (`kind` 0) |
+| `postfx_set` | Stage a post-fx variable's vec4 value for the next frame |
+| `postfx_register` | Register a post-fx effect module from a WGSL URI (+ optional gate variable) |
+| `postfx_unregister` | Unregister a post-fx effect by name |
+| `postfx_enable` | Enable/disable a registered post-fx effect |
 
 Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Albedo uploads should be **linear** unless the material marks sRGB sampling. Lightmaps are texture URIs on a material — there is no separate lightmap upload method.
 
@@ -280,6 +285,80 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 | `update_texture` | Rewrite a texture's pixels by URI, in place (`uri`, RGBA8 bytes, `w`, `h`) |
 
 For runtime-owned textures (lightstyle animation, light toggles, dimmers): every material referencing the URI picks up the new pixels on the next frame — the slot identity and its filter flag stay untouched. The size must match the uploaded slot; a URI never uploaded before is materialized from the call's bytes, so the call also works before the first frame.
+
+---
+
+## `v1:renderer` post-fx (`postfx_*`)
+
+**Source:** `crates/engine-host/engine_api/postfx.rs` (extends the `v1:renderer` namespace — the macro registers each namespace impl block independently)  
+**Scope:** server, client
+
+| Method | Purpose |
+|--------|---------|
+| `postfx_var` | Register a named vec4 variable slot (`kind` 0) |
+| `postfx_set` | Stage a variable's vec4 value for the next frame (no shader rebuild) |
+| `postfx_register` | Register an effect module from a WGSL URI, with an optional gate variable |
+| `postfx_unregister` | Unregister an effect by name |
+| `postfx_enable` | Enable/disable a registered effect |
+
+**Safe wrapper:** `crates/engine-api/src/postfx.rs` — `EngineApi::postfx` (`register_var`, `set`, `register`, `unregister`, `enable`, all `Result<(), String>`).
+
+The renderer runs the tonemapped LDR frame through a **single-pass compositor**: ONE generated shader — engine header + the registered effect modules verbatim (registration order) + a fullscreen pass — that reads the LDR target and writes the swapchain. There is no manifest. An inactive chain (no enabled effect, or every enabled effect's gate closed) skips entirely and the tonemap writes straight to the surface; the same `active()` decision routes HUD/light-marker overlays.
+
+### Variable store
+
+`register_var(name)` adds one vec4 slot keyed by the exact name later passed to `set`. Effect code reaches it as `fx.vars.<name>`, where `<name>` is sanitized: every non-alphanumeric character becomes `_` (`grain.amount` → `fx.vars.grain_amount`). For a scalar, write `set(name, x, 0.0, 0.0, 0.0)` and read `.x`. Up to 256 slots; re-registering the same name is a no-op, while two names sanitizing to the same field are an error.
+
+### Effect modules
+
+A module is a WGSL file in the gamedir's `shaders/post_fx/` with **no entry points and no own bindings** — the engine generates the header the module sees:
+
+```wgsl
+struct FxEnv  { screen: vec2<f32>, time: f32, frame: f32, }
+struct FxVars { <sanitized var name>: vec4<f32>, … }   // omitted entirely when no vars are registered
+struct FxBlock { env: FxEnv, vars: FxVars, }
+@group(0) @binding(0) var t_src: texture_2d<f32>;   // the tonemapped LDR scene
+@group(0) @binding(1) var s_lin: sampler;           // filtering sampler
+@group(0) @binding(2) var<uniform> fx: FxBlock;
+```
+
+The module defines one chain-stage function per effect (name = `fx_` + the sanitized effect name):
+
+```wgsl
+fn fx_<name>(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32>
+```
+
+`color` is the previous stage's output, `frag_coord.xy / E.screen` is the uv, and `E.frame = floor(elapsed_s * 30)` (riteg's 30 fps authoring rate). Extra source samples are allowed via `textureSample(t_src, s_lin, uv)`. The returned value is the next stage's input; the last effect writes the swapchain. The file's first line must be `#@vertex none` — the engine shader-preprocessor's marker for "no vertex stage", stripped before compilation. Modules may `#include` files relative to the shader root (`inc/vhs_common.wgsl`), but two registered effects must not include the same file: WGSL has no link step, so duplicated definitions fail validation and leave the chain inactive (logged error; the tonemap runs straight instead of crashing).
+
+### Gates
+
+`register(name, uri, gate)` with a non-empty `gate` names a registered variable. The generated call becomes `if (fx.vars.<gate>.x > 0.0) { color = fx_<name>(…); }` — a gate variable defaults to 0, so a gated effect costs nothing until you raise it. An ungated effect runs whenever it is enabled. `enable(name, on)` moves effects out of/in to the generated shader (a one-off rebuild); gates are a per-frame check and stay free.
+
+### Example
+
+`shaders/post_fx/grain.wgsl`:
+
+```wgsl
+#@vertex none
+
+fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32> {
+    let uv = frag_coord.xy / E.screen;
+    let jitter = fract(sin(dot(uv * E.frame, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    let amount = fx.vars.grain_amount.x;
+    return vec4<f32>(color.rgb + (jitter - 0.5) * amount, color.a);
+}
+```
+
+Gamelib side:
+
+```rust
+api.postfx.register_var("grain.amount")?;
+api.postfx.register("grain", "post_fx/grain", "grain.amount")?;
+api.postfx.set("grain.amount", 0.08, 0.0, 0.0, 0.0)?;   // gate open + strength
+// later: api.postfx.enable("grain", false)?; drops it from the generated shader
+```
+
+A URI without a scheme is relative to the gamedir `SHADER_DIR` (`shaders/` by default, `.wgsl` appended when missing); a URI with a scheme goes through the resource loader as-is.
 
 ---
 

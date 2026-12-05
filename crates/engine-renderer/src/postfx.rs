@@ -2,6 +2,7 @@
 //! Film grain is not part of the runtime frame; the bloom mip chain runs in
 //! the frame's `bloom` pass and composites here (mip 0 view + intensity).
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::time::Instant;
 
@@ -266,61 +267,130 @@ impl PostFx {
     }
 }
 
-/// Uniform shared by every LDR post-chain pass (`post_fx/*.wgsl`), same shape
-/// as the WGSL block the chain shaders declare.
+/// Size cap of the named-variable store (`FxVars`): 256 vec4 slots = 4 KiB of
+/// uniform space, comfortably within every uniform buffer limit.
+pub(crate) const MAX_VARS: usize = 256;
+
+/// Rust mirror of the generated WGSL `FxEnv` struct: `screen.xy`, `time`,
+/// `frame` — 16 bytes, byte-identical to the shader struct (the uniform block
+/// is this header followed by the `FxVars` slots, one `vec4<f32>` each).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-pub(crate) struct PostFxGlobals {
+struct FxEnvC {
     screen: [f32; 2],
-    /// Seconds since renderer start (riteg's iTime).
     time: f32,
-    /// Frame counter, passes through untouched (riteg authored at 30 fps).
     frame: f32,
-    // WGSL rounds the struct size up to its 8-byte alignment → 24 bytes total.
-    _pad: [f32; 2],
 }
 
-/// Ordered WGSL sources for the LDR post chain, loaded by the client from
-/// `gamedir/shaders/post_fx/chain.toml`. Each entry is `(name, wgsl)` in chain
-/// order; the last pass writes the surface, the rest ping-pong between the
-/// two full-res `Rgba16Float` intermediates.
-#[derive(Clone)]
-pub struct PostChainSources {
-    pub passes: Vec<(String, String)>,
+/// Map an arbitrary name to a WGSL identifier: every non-alphanumeric char
+/// becomes `_` (so `grain.amount` → `grain_amount`), and a leading digit gets
+/// a `_` prefix (WGSL identifiers cannot start with a digit).
+fn sanitize_ident(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() {
+        s.push('_');
+    }
+    if s.as_bytes()[0].is_ascii_digit() {
+        s.insert(0, '_');
+    }
+    s
 }
 
-struct PostChainPass {
-    /// Manifest entry name; kept for diagnostics.
+/// One named post-fx variable slot. `field` is the sanitized WGSL member name
+/// the generated `FxVars` struct exposes (`fx.vars.<field>` in effect code).
+#[derive(Debug)]
+pub(crate) struct PostFxVar {
+    /// Original registered name (the key gamelib writes the var by).
     #[allow(dead_code)]
     name: String,
-    pipeline: wgpu::RenderPipeline,
+    field: String,
 }
 
-/// The runtime post chain: pipelines for each manifest pass plus the two
-/// ping-pong intermediates. Absent (`passes` empty) when no manifest exists —
-/// a designed config state where tonemap writes straight to the surface.
-/// Pipelines are built lazily: the surface format is only known at first frame.
+/// One gamelib-registered effect module: WGSL with no entry points of its own
+/// (the engine prepends the `FxBlock` header and appends the fullscreen pass).
+/// Enabled effects are concatenated into the single generated shader in
+/// registration order; `gate_field` is the sanitized var whose `.x` gates the
+/// effect call at runtime.
+#[derive(Debug)]
+pub(crate) struct PostFxEffect {
+    name: String,
+    wgsl: String,
+    gate_field: Option<String>,
+    enabled: bool,
+}
+
+/// The LDR post-fx compositor: ONE generated shader (engine header + effect
+/// modules + fullscreen pass) that reads the tonemapped LDR target and writes
+/// the surface — no ping-pong intermediates. Variables and effects are
+/// registered at runtime by the game library through the methoddb post-fx
+/// API; an empty or gated-off chain is inactive and the tonemap writes
+/// straight to the surface. The pipeline is built lazily: the surface format
+/// is only known at first frame.
 pub(crate) struct PostFxChain {
     linear_sampler: wgpu::Sampler,
     /// Same shape as the tonemap layout: texture, sampler, uniform.
     bg_layout: wgpu::BindGroupLayout,
     uniform_buf: wgpu::Buffer,
-    /// Manifest sources (kept so a surface-format change can rebuild).
-    sources: Option<PostChainSources>,
+    /// Registered variables, in registration order (= `FxVars` member order).
+    vars: Vec<PostFxVar>,
+    /// Original var name → slot index.
+    var_index: HashMap<String, u32>,
+    /// Per-slot staging values, uploaded with the env block every frame.
+    staging: Vec<[f32; 4]>,
+    /// Registered effects, in registration order (= chain order).
+    effects: Vec<PostFxEffect>,
+    /// A registration changed the generated shader → rebuild on next `ensure`.
+    dirty: bool,
     loaded_format: Option<wgpu::TextureFormat>,
-    passes: Vec<PostChainPass>,
-    /// One bind group per pass, bound to that pass's source view.
-    bind_groups: Vec<wgpu::BindGroup>,
-    ping: Option<(wgpu::Texture, wgpu::TextureView)>,
-    pong: Option<(wgpu::Texture, wgpu::TextureView)>,
-    chain_w: u32,
-    chain_h: u32,
+    pipeline: Option<wgpu::RenderPipeline>,
+    bind: Option<wgpu::BindGroup>,
+    w: u32,
+    h: u32,
 }
 
 impl PostFxChain {
-    pub fn new(device: &wgpu::Device, bg_layout: wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device) -> Self {
+        // The chain binds only what its generated shader declares: source
+        // texture, sampler, uniform block. The shared tonemap layout has a
+        // fourth (bloom) binding that this pass never uses — a bind group
+        // built against it would have to supply a dummy bloom view, so the
+        // chain owns a minimal layout instead.
+        let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post fx bg layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("post chain linear"),
+            label: Some("post fx linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
@@ -328,8 +398,8 @@ impl PostFxChain {
             ..Default::default()
         });
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("post chain uniform"),
-            size: size_of::<PostFxGlobals>() as u64,
+            label: Some("post fx uniform"),
+            size: size_of::<FxEnvC>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -337,112 +407,240 @@ impl PostFxChain {
             linear_sampler,
             bg_layout,
             uniform_buf,
-            sources: None,
+            vars: Vec::new(),
+            var_index: HashMap::new(),
+            staging: Vec::new(),
+            effects: Vec::new(),
+            dirty: false,
             loaded_format: None,
-            passes: Vec::new(),
-            bind_groups: Vec::new(),
-            ping: None,
-            pong: None,
-            chain_w: 0,
-            chain_h: 0,
+            pipeline: None,
+            bind: None,
+            w: 0,
+            h: 0,
         }
     }
 
-    pub fn is_loaded(&self) -> bool {
-        !self.passes.is_empty()
+    /// Register one named vec4 variable slot (kind 0 is the only kind). A
+    /// repeat registration of the same name is a no-op; a name that sanitizes
+    /// to an already-taken WGSL field is an error.
+    pub fn register_var(&mut self, name: &str) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("postfx: var name must not be empty".to_string());
+        }
+        if self.var_index.contains_key(name) {
+            return Ok(());
+        }
+        if self.vars.len() >= MAX_VARS {
+            return Err(format!(
+                "postfx: variable cap of {MAX_VARS} reached, refusing '{name}'"
+            ));
+        }
+        let field = sanitize_ident(name);
+        if self.vars.iter().any(|v| v.field == field) {
+            return Err(format!(
+                "postfx: var '{name}' sanitizes to '{field}', already registered"
+            ));
+        }
+        self.var_index.insert(name.to_string(), self.vars.len() as u32);
+        self.vars.push(PostFxVar {
+            name: name.to_string(),
+            field,
+        });
+        self.staging.push([0.0; 4]);
+        self.dirty = true;
+        Ok(())
     }
 
-    /// Replace the manifest sources; pipelines rebuild on the next
-    /// [`PostFxChain::ensure_loaded`].
-    pub fn set_sources(&mut self, sources: Option<PostChainSources>) {
-        self.sources = sources;
-        self.clear();
-        self.loaded_format = None;
+    /// Staging write of one variable slot, picked up by the next frame's
+    /// uniform upload (never a pipeline rebuild).
+    pub fn set_var(&mut self, name: &str, value: [f32; 4]) -> Result<(), String> {
+        let slot = *self
+            .var_index
+            .get(name)
+            .ok_or_else(|| format!("postfx: set '{name}': not a registered variable"))?;
+        self.staging[slot as usize] = value;
+        Ok(())
     }
 
-    /// Drop pipelines (hot reload) and size-dependent resources.
-    pub fn clear(&mut self) {
-        self.passes.clear();
-        self.bind_groups.clear();
-        self.ping = None;
-        self.pong = None;
-        self.chain_w = 0;
-        self.chain_h = 0;
-    }
-
-    pub fn invalidate_size(&mut self) {
-        self.bind_groups.clear();
-        self.ping = None;
-        self.pong = None;
-        self.chain_w = 0;
-        self.chain_h = 0;
-    }
-
-    /// Build pipelines when the sources or the surface format changed.
-    pub fn ensure_loaded(&mut self, device: &wgpu::Device, surface_format: wgpu::TextureFormat) {
-        // Clone the (small) manifest so `clear` can take `&mut self` below.
-        let Some(sources) = self.sources.clone() else {
-            return;
+    /// Register an effect module (`wgsl`, no entry points of its own). `gate`
+    /// must name a registered variable; while its `.x` is ≤ 0 the effect's
+    /// call is skipped in the generated shader (runtime check, no rebuild).
+    /// Effects run in registration order.
+    pub fn register_effect(
+        &mut self,
+        name: &str,
+        wgsl: String,
+        gate: Option<&str>,
+    ) -> Result<(), String> {
+        if name.is_empty() {
+            return Err("postfx: effect name must not be empty".to_string());
+        }
+        if self.effects.iter().any(|e| e.name == name) {
+            return Err(format!("postfx: effect '{name}' already registered"));
+        }
+        let gate_field = match gate {
+            Some(g) if !g.is_empty() => {
+                if !self.var_index.contains_key(g) {
+                    return Err(format!(
+                        "postfx: effect '{name}' gate '{g}' is not a registered variable"
+                    ));
+                }
+                Some(sanitize_ident(g))
+            }
+            _ => None,
         };
-        if self.loaded_format == Some(surface_format) && !self.passes.is_empty() {
+        self.effects.push(PostFxEffect {
+            name: name.to_string(),
+            wgsl,
+            gate_field,
+            enabled: true,
+        });
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Drop a registered effect (variables stay registered).
+    pub fn unregister_effect(&mut self, name: &str) -> Result<(), String> {
+        let Some(pos) = self.effects.iter().position(|e| e.name == name) else {
+            return Err(format!("postfx: unregister '{name}': not registered"));
+        };
+        self.effects.remove(pos);
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Enable/disable an effect. Disabled effects drop out of the generated
+    /// shader, so the chain rebuilds on the next [`PostFxChain::ensure`].
+    pub fn set_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        let Some(effect) = self.effects.iter_mut().find(|e| e.name == name) else {
+            return Err(format!("postfx: enable '{name}': not registered"));
+        };
+        if effect.enabled != on {
+            effect.enabled = on;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Whether the compositor will run this frame: the pipeline is up and at
+    /// least one enabled effect is ungated or gated open (gate var `.x` > 0
+    /// in the staging store). Inactive → the tonemap writes straight to the
+    /// surface and overlays target it too.
+    pub(crate) fn active(&self) -> bool {
+        self.pipeline.is_some() && self.effects.iter().any(|e| e.enabled && self.gate_open(e))
+    }
+
+    fn gate_open(&self, effect: &PostFxEffect) -> bool {
+        match &effect.gate_field {
+            None => true,
+            Some(field) => self
+                .vars
+                .iter()
+                .position(|v| v.field == *field)
+                .map_or(true, |slot| self.staging[slot][0] > 0.0),
+        }
+    }
+
+    /// Drop the size-dependent bind group (call on window resize).
+    pub fn invalidate_size(&mut self) {
+        self.w = 0;
+        self.h = 0;
+        self.bind = None;
+    }
+
+    /// Regenerate + recompile the compositor shader when registrations
+    /// changed or the surface format moved. A broken effect module logs an
+    /// error and leaves the chain inactive (pipeline `None`) — never a panic.
+    pub(crate) fn ensure(&mut self, device: &wgpu::Device, surface_format: wgpu::TextureFormat) {
+        if self.effects.is_empty() {
+            if self.pipeline.is_some() || self.dirty {
+                self.dirty = false;
+                self.pipeline = None;
+                self.bind = None;
+                self.loaded_format = None;
+            }
             return;
         }
-        self.clear();
+        if !self.dirty && self.loaded_format == Some(surface_format) && self.pipeline.is_some() {
+            return;
+        }
+        self.dirty = false;
         self.loaded_format = Some(surface_format);
-        let last = sources.passes.len().saturating_sub(1);
-        for (i, (name, wgsl)) in sources.passes.iter().enumerate() {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(&format!("post chain {name}")),
-                source: wgpu::ShaderSource::Wgsl(wgsl.clone().into()),
-            });
-            let target_format = if i == last {
-                surface_format
-            } else {
-                wgpu::TextureFormat::Rgba16Float
-            };
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(&format!("post chain {name} layout")),
-                bind_group_layouts: &[Some(&self.bg_layout)],
-                immediate_size: 0,
-            });
-            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(&format!("post chain {name} pipeline")),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_fullscreen"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Ccw,
-                    cull_mode: None,
-                    unclipped_depth: false,
-                    polygon_mode: wgpu::PolygonMode::Fill,
-                    conservative: false,
-                },
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            self.passes.push(PostChainPass {
-                name: name.clone(),
-                pipeline,
+        self.pipeline = None;
+        self.bind = None;
+        let source = self.generate_source();
+        // Validate with naga before handing the source to wgpu: a game-provided
+        // effect module may be broken, and `create_render_pipeline` panics on
+        // invalid WGSL. Failed validation keeps the chain inactive (the
+        // tonemap runs straight to the surface).
+        let module = match naga::front::wgsl::parse_str(&source) {
+            Ok(module) => module,
+            Err(err) => {
+                log::error!("[postfx] generated chain shader failed to parse: {err}");
+                return;
+            }
+        };
+        if let Err(err) = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        {
+            log::error!("[postfx] generated chain shader failed validation: {err}");
+            return;
+        }
+        // Resize the uniform buffer when the variable slot count changed.
+        let uniform_size = (size_of::<FxEnvC>() + size_of::<[f32; 4]>() * self.vars.len()) as u64;
+        if self.uniform_buf.size() != uniform_size {
+            self.uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("post fx uniform"),
+                size: uniform_size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
         }
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post fx chain"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post fx chain layout"),
+            bind_group_layouts: &[Some(&self.bg_layout)],
+            immediate_size: 0,
+        });
+        self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("post fx chain pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_fullscreen"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        }));
     }
 
     fn make_bind_group(
@@ -473,9 +671,10 @@ impl PostFxChain {
         })
     }
 
-    /// Encode the whole chain: pass 0 samples `ldr_view`, intermediate passes
-    /// ping-pong between the two full-res `Rgba16Float` targets, the last pass
-    /// writes `surface_view`.
+    /// Encode the single compositor pass: sample the tonemapped LDR target,
+    /// run the enabled effect chain in registration order, write the surface.
+    /// Skips entirely (the tonemap output already on the surface stands) when
+    /// the chain is inactive or the pipeline failed to build.
     #[allow(clippy::too_many_arguments)] // mirrors `encode_tonemap_chain`
     pub(crate) fn encode(
         &mut self,
@@ -489,107 +688,223 @@ impl PostFxChain {
         time: f32,
         frame: f32,
     ) {
-        if self.passes.is_empty() {
+        if !self.active() {
             return;
         }
-        if self.ping.is_none() || self.chain_w != w || self.chain_h != h {
-            self.chain_w = w;
-            self.chain_h = h;
-            let usage =
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-            let mk = |label: &str| {
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage,
-                    view_formats: &[],
-                });
-                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                (tex, view)
-            };
-            self.ping = Some(mk("post chain ping"));
-            self.pong = Some(mk("post chain pong"));
-            // Pass sources: 0 = LDR tonemap target, odd = ping, even > 0 = pong
-            // (mirrors the destination alternation below).
-            self.bind_groups = self
-                .passes
-                .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    let label = format!("post chain bg {i}");
-                    if i == 0 {
-                        Self::make_bind_group(
-                            device,
-                            &self.bg_layout,
-                            ldr_view,
-                            &self.linear_sampler,
-                            &self.uniform_buf,
-                            &label,
-                        )
-                    } else {
-                        let (tex, _) = if i % 2 == 1 {
-                            self.ping.as_ref().unwrap()
-                        } else {
-                            self.pong.as_ref().unwrap()
-                        };
-                        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                        Self::make_bind_group(
-                            device,
-                            &self.bg_layout,
-                            &view,
-                            &self.linear_sampler,
-                            &self.uniform_buf,
-                            &label,
-                        )
-                    }
-                })
-                .collect();
+        let pipeline = self.pipeline.as_ref().expect("active() checks the pipeline");
+        if self.bind.is_none() || self.w != w || self.h != h {
+            self.w = w;
+            self.h = h;
+            self.bind = Some(Self::make_bind_group(
+                device,
+                &self.bg_layout,
+                ldr_view,
+                &self.linear_sampler,
+                &self.uniform_buf,
+                "post fx bg",
+            ));
         }
 
-        let globals = PostFxGlobals {
+        // Uniform = env block + the staging variable slots, byte-identical to
+        // the generated `FxBlock` (`FxEnvC` followed by N × vec4<f32>).
+        let env = FxEnvC {
             screen: [w as f32, h as f32],
             time,
             frame,
-            _pad: [0.0; 2],
         };
-        queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&globals));
-
-        let last = self.passes.len() - 1;
-        for (i, pass) in self.passes.iter().enumerate() {
-            let dst_view: &wgpu::TextureView = if i == last {
-                surface_view
-            } else if i % 2 == 0 {
-                &self.ping.as_ref().unwrap().1
-            } else {
-                &self.pong.as_ref().unwrap().1
-            };
-            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(&format!("post chain pass {i}")),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: dst_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            rp.set_pipeline(&pass.pipeline);
-            rp.set_bind_group(0, &self.bind_groups[i], &[]);
-            rp.draw(0..3, 0..1);
+        let mut bytes =
+            Vec::with_capacity(size_of::<FxEnvC>() + size_of::<[f32; 4]>() * self.staging.len());
+        bytes.extend_from_slice(bytemuck::bytes_of(&env));
+        for slot in &self.staging {
+            bytes.extend_from_slice(bytemuck::bytes_of(slot));
         }
+        queue.write_buffer(&self.uniform_buf, 0, &bytes);
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("post fx pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: surface_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, self.bind.as_ref().unwrap(), &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Generated single-pass WGSL: engine header (`FxBlock` + bindings), the
+    /// enabled effect modules verbatim in registration order, then the
+    /// fullscreen-triangle vertex shader and the fragment chain.
+    fn generate_source(&self) -> String {
+        generate_chain_source(&self.vars, &self.effects)
+    }
+}
+
+/// Fullscreen-triangle vertex shader generated into every compositor source
+/// (`vid` 0/1/2 → (-1,-1), (3,-1), (-1,3)).
+const FULLSCREEN_VS: &str = "\
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> FragIn {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    var out: FragIn;
+    out.frag = vec4<f32>(pos[vid], 0.0, 1.0);
+    return out;
+}
+";
+
+/// Build the compositor WGSL for the given variables and effects (pure, so
+/// the unit test can assert on it without a GPU). Only enabled effects are
+/// compiled in, in registration order; an effect's module text appears once
+/// and its call is guarded by its gate variable when it has one.
+fn generate_chain_source(vars: &[PostFxVar], effects: &[PostFxEffect]) -> String {
+    let mut src = String::new();
+    src.push_str("struct FxEnv {\n    screen: vec2<f32>,\n    time: f32,\n    frame: f32,\n}\n");
+    if !vars.is_empty() {
+        src.push_str("struct FxVars {\n");
+        for var in vars {
+            src.push_str(&format!("    {}: vec4<f32>,\n", var.field));
+        }
+        src.push_str("}\n");
+        src.push_str("struct FxBlock {\n    env: FxEnv,\n    vars: FxVars,\n}\n");
+    } else {
+        src.push_str("struct FxBlock {\n    env: FxEnv,\n}\n");
+    }
+    src.push_str("@group(0) @binding(0) var t_src: texture_2d<f32>;\n");
+    src.push_str("@group(0) @binding(1) var s_lin: sampler;\n");
+    src.push_str("@group(0) @binding(2) var<uniform> fx: FxBlock;\n");
+    for effect in effects.iter().filter(|e| e.enabled) {
+        src.push_str(&effect.wgsl);
+        if !effect.wgsl.ends_with('\n') {
+            src.push('\n');
+        }
+    }
+    src.push_str("struct FragIn {\n    @builtin(position) frag: vec4<f32>,\n}\n");
+    src.push_str(FULLSCREEN_VS);
+    src.push_str("@fragment\nfn fs_main(in: FragIn) -> @location(0) vec4<f32> {\n");
+    src.push_str("    var color = textureSample(t_src, s_lin, in.frag.xy / fx.env.screen);\n");
+    for effect in effects.iter().filter(|e| e.enabled) {
+        let fn_name = format!("fx_{}", sanitize_ident(&effect.name));
+        match &effect.gate_field {
+            Some(gate) => src.push_str(&format!(
+                "    if (fx.vars.{gate}.x > 0.0) {{ color = {fn_name}(color, in.frag, fx.env); }}\n"
+            )),
+            None => src.push_str(&format!(
+                "    color = {fn_name}(color, in.frag, fx.env);\n"
+            )),
+        }
+    }
+    src.push_str("    return color;\n}\n");
+    src
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inline_module(fn_name: &str) -> String {
+        format!(
+            "fn {fn_name}(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32> {{\n    return color;\n}}\n"
+        )
+    }
+
+    /// Two variables (one dotted, one plain) + one inline effect module: the
+    /// generated source must expose the sanitized `FxVars` fields, the
+    /// `FxBlock` nesting and the gate-guarded effect call.
+    #[test]
+    fn generated_source_has_vars_and_gate_lines() {
+        let vars = vec![
+            PostFxVar {
+                name: "grain.amount".to_string(),
+                field: sanitize_ident("grain.amount"),
+            },
+            PostFxVar {
+                name: "time_scale".to_string(),
+                field: sanitize_ident("time_scale"),
+            },
+        ];
+        let effects = vec![PostFxEffect {
+            name: "grain".to_string(),
+            wgsl: inline_module("fx_grain"),
+            gate_field: Some(sanitize_ident("grain.amount")),
+            enabled: true,
+        }];
+        let src = generate_chain_source(&vars, &effects);
+
+        assert!(
+            src.contains(
+                "struct FxVars {\n    grain_amount: vec4<f32>,\n    time_scale: vec4<f32>,\n}"
+            ),
+            "FxVars fields missing:\n{src}"
+        );
+        assert!(
+            src.contains("struct FxBlock {\n    env: FxEnv,\n    vars: FxVars,\n}"),
+            "FxBlock nesting missing:\n{src}"
+        );
+        assert!(
+            src.contains("fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32>"),
+            "effect module missing:\n{src}"
+        );
+        assert!(
+            src.contains(
+                "if (fx.vars.grain_amount.x > 0.0) { color = fx_grain(color, in.frag, fx.env); }"
+            ),
+            "gate line missing:\n{src}"
+        );
+        assert!(src.contains("var<uniform> fx: FxBlock;"));
+    }
+
+    /// Without variables the `FxVars` struct is omitted entirely and an
+    /// ungated effect is called unconditionally.
+    #[test]
+    fn no_vars_omits_fxvars_struct() {
+        let effects = vec![PostFxEffect {
+            name: "flat".to_string(),
+            wgsl: inline_module("fx_flat"),
+            gate_field: None,
+            enabled: true,
+        }];
+        let src = generate_chain_source(&[], &effects);
+        assert!(!src.contains("FxVars"), "FxVars leaked:\n{src}");
+        assert!(src.contains("struct FxBlock {\n    env: FxEnv,\n}"));
+        assert!(src.contains("color = fx_flat(color, in.frag, fx.env);"));
+    }
+
+    /// A representative generated source must parse and validate with naga —
+    /// the same check `ensure` runs before building the pipeline (uniform
+    /// layout rules, textureSample control flow, identifier legality).
+    #[test]
+    fn generated_source_parses_and_validates() {
+        let vars = vec![PostFxVar {
+            name: "grain.amount".to_string(),
+            field: sanitize_ident("grain.amount"),
+        }];
+        let effects = vec![PostFxEffect {
+            name: "grain".to_string(),
+            wgsl: "fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32> {\n    let uv = frag_coord.xy / E.screen;\n    return vec4<f32>(color.rgb * fx.vars.grain_amount.x, color.a);\n}\n"
+                .to_string(),
+            gate_field: Some("grain_amount".to_string()),
+            enabled: true,
+        }];
+        let src = generate_chain_source(&vars, &effects);
+        let module = naga::front::wgsl::parse_str(&src).expect("parse generated post fx source");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate generated post fx source");
     }
 }

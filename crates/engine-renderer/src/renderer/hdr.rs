@@ -43,8 +43,8 @@ pub(crate) struct Hdr {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) texture: Option<wgpu::Texture>,
     pub(crate) view: Option<wgpu::TextureView>,
-    /// Linear LDR tonemap target (`Rgba16Float`); the post chain samples it
-    /// when a `post_fx/chain.toml` manifest is present.
+    /// Linear LDR tonemap target (`Rgba16Float`); the post-fx compositor
+    /// samples it while its chain is active.
     pub(crate) ldr_texture: Option<wgpu::Texture>,
     pub(crate) ldr_view: Option<wgpu::TextureView>,
     pub(crate) tonemap_bg_layout: wgpu::BindGroupLayout,

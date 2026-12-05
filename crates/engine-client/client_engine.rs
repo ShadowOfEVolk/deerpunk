@@ -2169,6 +2169,44 @@ impl ClientEngine {
             .update_texture_uri(uri, width, height, pixels, &mut self.renderer)
     }
 
+    // ── LDR post-fx compositor (gamelib-registered effects) ─────────────
+
+    /// Register one named vec4 post-fx variable slot (see
+    /// [`deerpunk_engine_renderer::postfx::PostFxChain::register_var`]).
+    pub fn postfx_register_var(&mut self, name: &str) -> Result<(), String> {
+        self.renderer.postfx_register_var(name)
+    }
+
+    /// Stage one post-fx variable's vec4 value for the next frame.
+    pub fn postfx_set_var(&mut self, name: &str, value: [f32; 4]) -> Result<(), String> {
+        self.renderer.postfx_set_var(name, value)
+    }
+
+    /// Register a post-fx effect from a WGSL file at `uri` (see
+    /// [`load_post_fx_effect`] for the URI rules). `gate` names a registered
+    /// variable whose `.x` gates the effect (empty string = no gate).
+    pub fn postfx_register_effect(
+        &mut self,
+        resources: &ResourceManager,
+        name: &str,
+        uri: &str,
+        gate: &str,
+    ) -> Result<(), String> {
+        let wgsl = load_post_fx_effect(resources, uri)?;
+        let gate = if gate.is_empty() { None } else { Some(gate) };
+        self.renderer.postfx_register_effect(name, wgsl, gate)
+    }
+
+    /// Unregister a post-fx effect by name.
+    pub fn postfx_unregister_effect(&mut self, name: &str) -> Result<(), String> {
+        self.renderer.postfx_unregister_effect(name)
+    }
+
+    /// Enable/disable a registered post-fx effect.
+    pub fn postfx_set_effect_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        self.renderer.postfx_set_effect_enabled(name, on)
+    }
+
     /// Create a GPU material from a loaded [`MaterialAsset`] that came from
     /// `path` (a resource URI): keyed by that path first.
     pub fn load_material_from_file(
@@ -2301,9 +2339,9 @@ fn load_wgsl_required(
     load_wgsl_with_base(rm, &path, defines, path.parent())
 }
 
-/// Like [`load_wgsl_required`], but with an explicit include base — post_fx
-/// chain steps use root-relative includes (`inc/vhs_common.wgsl`) even though
-/// they live in `post_fx/`, so their base is the shader root.
+/// Like [`load_wgsl_required`], but with an explicit include base — post-fx
+/// effect modules use root-relative includes (`inc/vhs_common.wgsl`) even
+/// though they live in `post_fx/`, so their base is the shader root.
 fn load_wgsl_with_base(
     rm: &ResourceManager,
     path: &Path,
@@ -2350,74 +2388,42 @@ fn load_shader_sources(rm: &ResourceManager, _screen_dither_mode: i32) -> Shader
         bloom_blur: load_wgsl_required(rm, shader_dir, "bloom_blur", no_defines),
         grain: load_wgsl_required(rm, shader_dir, "grain", no_defines),
         ui,
-        post_fx: load_post_fx_chain(rm, shader_dir, no_defines),
     }
 }
 
-/// Load the ordered LDR post chain from `post_fx/chain.toml`, if present.
-/// Manifest format (plain TOML string array, chain order):
-///
-/// ```toml
-/// passes = [
-///     "post_fx/step_00",
-///     "post_fx/step_01",
-/// ]
-/// ```
-///
-/// Each entry is a WGSL path relative to the shader dir, exposed as
-/// `vs_fullscreen` + `fs_main` with the tonemap bind group. A missing
-/// manifest means no post chain (tonemap writes straight to the surface) —
-/// a designed config state. The parser deliberately handles only this tiny
-/// documented subset of TOML; anything else is a visible error, not a silent
-/// skip.
-fn load_post_fx_chain(
-    rm: &ResourceManager,
-    shader_dir: &Path,
-    defines: &[String],
-) -> Option<deerpunk_engine_renderer::postfx::PostChainSources> {
-    let manifest_path = shader_dir.join("post_fx").join("chain.toml");
-    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
-        return None;
+/// Load one post-fx effect module by URI. A URI without a scheme is a path
+/// relative to the gamedir `SHADER_DIR` (`.wgsl` appended when missing);
+/// `#include`s resolve against the shader root, like the old chain steps. A
+/// URI with a scheme goes through the [`ResourceManager`] as-is, includes
+/// resolving relative to the URI's own directory.
+pub(crate) fn load_post_fx_effect(rm: &ResourceManager, uri: &str) -> Result<String, String> {
+    let (path, base) = if uri.contains("://") {
+        let content_root = rm.base_dir();
+        (
+            std::path::PathBuf::from(uri),
+            ShaderPreprocessor::shader_include_base(&content_root, uri),
+        )
+    } else {
+        let shader_dir = std::env::var("SHADER_DIR").unwrap_or_else(|_| "shaders".to_string());
+        let shader_dir = std::path::PathBuf::from(shader_dir);
+        let file = if std::path::Path::new(uri)
+            .extension()
+            .is_some_and(|e| e == "wgsl")
+        {
+            uri.to_string()
+        } else {
+            format!("{uri}.wgsl")
+        };
+        (shader_dir.join(file), Some(shader_dir))
     };
-
-    // Extract the quoted entries of the `passes = [ ... ]` array.
-    let array = text
-        .lines()
-        .map(|l| l.split('#').next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let start = array
-        .find("passes")
-        .and_then(|p| array[p..].find('[').map(|b| p + b))
-        .unwrap_or_else(|| panic!("post_fx/chain.toml: missing `passes = [ ... ]` array"));
-    let end = array[start..]
-        .find(']')
-        .unwrap_or_else(|| panic!("post_fx/chain.toml: unterminated `passes` array"));
-
-    let mut names = Vec::new();
-    for seg in array[start + 1..start + end].split(',') {
-        let seg = seg.trim();
-        if seg.is_empty() {
-            continue;
-        }
-        let quoted = seg
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or_else(|| panic!("post_fx/chain.toml: expected quoted name, got `{seg}`"));
-        names.push(quoted.to_string());
+    let uri_key = path_to_file_uri(&path);
+    let handle = rm.load::<ShaderSource>(&uri_key);
+    let source = handle
+        .try_get()
+        .ok_or_else(|| format!("postfx: shader '{uri}' not loaded (asset={:?})", handle.id()))?
+        .wgsl;
+    match ShaderPreprocessor::process_at(&source, &[], base.as_deref()) {
+        Ok(processed) => Ok(processed.wgsl),
+        Err(err) => Err(format!("postfx: preprocess '{uri}': {err}")),
     }
-    if names.is_empty() {
-        panic!("post_fx/chain.toml: empty `passes` array");
-    }
-
-    let passes = names
-        .iter()
-        .map(|name| {
-            let path = shader_dir.join(format!("{name}.wgsl"));
-            // Root-relative includes: the shader root is the include base.
-            let wgsl = load_wgsl_with_base(rm, &path, defines, Some(shader_dir));
-            (name.clone(), wgsl)
-        })
-        .collect();
-    Some(deerpunk_engine_renderer::postfx::PostChainSources { passes })
 }

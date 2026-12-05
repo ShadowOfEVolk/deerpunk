@@ -225,9 +225,6 @@ pub struct ShaderSources {
     pub bloom_blur: String,
     pub grain: String,
     pub ui: String,
-    /// Ordered LDR post chain (`gamedir/shaders/post_fx/chain.toml`), loaded
-    /// by the client; `None` when no manifest exists (tonemap → surface).
-    pub post_fx: Option<crate::postfx::PostChainSources>,
 }
 
 #[repr(C)]
@@ -1781,7 +1778,7 @@ impl Renderer {
         mesh_allocators.push(Box::new(crate::mesh_allocator::SlabMeshAllocator::new()));
         let ui_pass = crate::ui_pass::UiPass::new(device, shaders.ui.clone());
         let postfx = crate::postfx::PostFx::new(device, queue, hdr.tonemap_bg_layout.clone());
-        let post = features::post::Post::new(device, hdr.tonemap_bg_layout.clone(), shaders.post_fx.clone());
+        let post = features::post::Post::new(device);
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
@@ -2525,13 +2522,48 @@ impl Renderer {
         self.hdr.tonemap_pipeline_format = None;
         self.hdr.lum_pipeline = None;
         self.bloom.invalidate();
-        self.post.chain_mut().set_sources(self.shaders.post_fx.clone());
+        // Post-fx effects are gamelib-registered at runtime — nothing to
+        // reload here.
     }
 
     pub fn set_godrays(&mut self, enabled: bool, strength: f32, decay: f32, density: f32) {
         self.postfx.godray_strength = if enabled { strength.max(0.0) } else { 0.0 };
         self.postfx.godray_decay = decay.clamp(0.5, 0.99);
         self.postfx.godray_density = density.clamp(0.2, 2.0);
+    }
+
+    // ── LDR post-fx compositor (gamelib-registered effects) ─────────────
+
+    /// Register one named vec4 post-fx variable slot (see
+    /// [`crate::postfx::PostFxChain::register_var`]).
+    pub fn postfx_register_var(&mut self, name: &str) -> Result<(), String> {
+        self.post.chain_mut().register_var(name)
+    }
+
+    /// Stage one post-fx variable's vec4 value for the next frame.
+    pub fn postfx_set_var(&mut self, name: &str, value: [f32; 4]) -> Result<(), String> {
+        self.post.chain_mut().set_var(name, value)
+    }
+
+    /// Register a post-fx effect module from WGSL (see
+    /// [`crate::postfx::PostFxChain::register_effect`]).
+    pub fn postfx_register_effect(
+        &mut self,
+        name: &str,
+        wgsl: String,
+        gate: Option<&str>,
+    ) -> Result<(), String> {
+        self.post.chain_mut().register_effect(name, wgsl, gate)
+    }
+
+    /// Unregister a post-fx effect by name.
+    pub fn postfx_unregister_effect(&mut self, name: &str) -> Result<(), String> {
+        self.post.chain_mut().unregister_effect(name)
+    }
+
+    /// Enable/disable a registered post-fx effect.
+    pub fn postfx_set_effect_enabled(&mut self, name: &str, on: bool) -> Result<(), String> {
+        self.post.chain_mut().set_enabled(name, on)
     }
 
     /// `r_show_light_sources` — light-marker billboards over the tonemapped
