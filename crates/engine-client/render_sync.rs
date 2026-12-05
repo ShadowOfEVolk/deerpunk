@@ -77,6 +77,10 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_ssil_scale(cvar.get_f32_or("r_ssil_scale", 1.0));
     r.set_ssil_debug(cvar.get_f32_or("r_ssil_debug", 0.0).round().max(0.0) as u32);
     r.set_ddgi(cvar.get_bool_or("r_ddgi", false));
+    // Before the geometry cvars: toggling autofit off must let the same
+    // frame's set_spacing / set_dims / set_origin re-apply the manual
+    // values (they are no-ops while autofit is on).
+    r.set_ddgi_autofit(cvar.get_bool_or("r_ddgi_autofit", true));
     r.set_ddgi_spacing(cvar.get_f32_or("r_ddgi_spacing", 1.0));
     let dims = cvar
         .get_string("r_ddgi_dims")

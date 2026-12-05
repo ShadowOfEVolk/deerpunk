@@ -1,11 +1,19 @@
 //! Dynamic diffuse global illumination (DDGI) — Majercik et al. 2021-style
 //! irradiance + mean-distance probe grid in WORLD UNITS (`r_ddgi*`).
 //!
-//! The grid is an axis-aligned box the game tunes per cvar: `r_ddgi_origin`
-//! (min corner), `r_ddgi_dims` (probe count per axis), `r_ddgi_spacing`
-//! (world units between neighbouring probes). Probe centers sit at
+//! The grid is an axis-aligned box in world units. `r_ddgi_autofit` (the
+//! default) derives it from the loaded scene's world AABB on every scene
+//! change: origin = aabb min minus half a spacing margin, probe count =
+//! ceil(extent / `r_ddgi_spacing`) clamped 1..=32 per axis — a scene
+//! larger than the clamp allows widens the effective spacing to
+//! extent/(32-1) so the grid still spans the whole scene (density trades
+//! for coverage). `r_ddgi_origin` (min corner), `r_ddgi_dims` (probe count
+//! per axis) and `r_ddgi_spacing` (world units between neighbouring
+//! probes) are the manual mode (`r_ddgi_autofit 0`) and the fallback while
+//! no scene geometry is loaded. Probe centers sit at
 //! `origin + (i + 0.5) * spacing` per axis (the engine is Z-up) — games at
-//! other unit scales retune the three cvars, nothing is hardwired to meters.
+//! other unit scales retune `r_ddgi_spacing`, nothing is hardwired to
+//! meters.
 //!
 //! Every probe stores two 8x8-octahedral cards plus a 1-texel border
 //! (10x10 texels per card) of irradiance and mean ray-hit distance plus
@@ -45,6 +53,7 @@
 //! previous frame — passes of consecutive frames run in submission order
 //! on the one queue, and wgpu inserts the cross-pass barriers.
 
+use crate::aabb::Aabb;
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
@@ -121,18 +130,6 @@ pub(crate) struct DdgiUniform {
     pub inv_proj: [[f32; 4]; 4],
 }
 const _: () = assert!(size_of::<DdgiUniform>() == 256);
-
-/// f16 (IEEE 754 half) → f32, for the atlas debug readback.
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = f32::from(h >> 15) * -2.0 + 1.0;
-    let exp = (h >> 10) & 0x1f;
-    let frac = f32::from(h & 0x3ff);
-    match exp {
-        0 => sign * frac * 2.0f32.powi(-24),
-        31 => sign * f32::INFINITY,
-        e => sign * (1.0 + frac / 1024.0) * 2.0f32.powi(i32::from(e) - 15),
-    }
-}
 
 impl DdgiUniform {
     #[allow(clippy::too_many_arguments)] // one line per uniform field
@@ -462,13 +459,22 @@ pub(crate) struct Ddgi {
     /// Per frame-ring slot: the shared grid uniform (written in `prepare`,
     /// read by the trace, the blend, the border and the mesh sampling).
     uniform_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    /// Debug readback: staging buffers for one card row of both history
-    /// atlases plus the copy-enqueued flag (see `ddgi_border_pass`).
-    debug_irr_buf: wgpu::Buffer,
-    debug_dist_buf: wgpu::Buffer,
-    debug_pending: bool,
-    /// TEMPORARY: enables the once-per-second atlas readback logging.
-    debug_readback: bool,
+    /// `r_ddgi_autofit`: derive origin/dims (and, past the per-axis probe
+    /// clamp, the effective spacing) from the loaded scene's world AABB
+    /// instead of the cvars.
+    autofit: bool,
+    /// `r_ddgi_spacing` as set: the autofit's density input and the
+    /// effective spacing of the manual mode (`spacing` holds the derived
+    /// value while a fit is applied).
+    cvar_spacing: f32,
+    /// `(scene epoch, cvar spacing bits)` the applied fit was derived
+    /// from; `None` = no scene bounds seen yet (the cvars stay live).
+    fit_key: Option<(u64, u32)>,
+    /// Uniform frames since the last applied fit: a streaming load bumps
+    /// the scene epoch per insert, and refitting per insert would rebuild
+    /// the atlases tens of times per load for nothing. A derived grid lags
+    /// the load stream by at most this many uniform frames.
+    fit_cooldown: u32,
     pipelines: DdgiPipelines,
 }
 
@@ -506,16 +512,6 @@ impl Ddgi {
                 mapped_at_creation: false,
             })
         });
-        let debug_staging = |label: &'static str| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                // One card row: 10 rgba16f texels = 80 bytes, padded to the
-                // 256-byte copy alignment.
-                size: 1024,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        };
         Self {
             enabled: false,
             spacing: DEFAULT_SPACING,
@@ -531,10 +527,10 @@ impl Ddgi {
             dummy_dist_view,
             linear_sampler,
             uniform_bufs,
-            debug_irr_buf: debug_staging("ddgi debug staging irr"),
-            debug_dist_buf: debug_staging("ddgi debug staging dist"),
-            debug_pending: false,
-            debug_readback: false,
+            autofit: true,
+            cvar_spacing: DEFAULT_SPACING,
+            fit_key: None,
+            fit_cooldown: 0,
             pipelines: DdgiPipelines::new(device),
         }
     }
@@ -550,14 +546,43 @@ impl Ddgi {
         }
     }
 
-    /// `r_ddgi_spacing` — probe spacing in world units. Uniform-only: the
-    /// next trace's `prepare` write picks it up.
+    /// `r_ddgi_spacing` — probe spacing in world units. Uniform-only in
+    /// the manual mode: the next trace's `prepare` write picks it up.
+    /// Under autofit it is the density the fit subdivides the scene with
+    /// (the fit key carries the spacing bits, so a change re-derives the
+    /// grid immediately).
     fn set_spacing(&mut self, spacing: f32) {
-        self.spacing = if spacing.is_finite() {
+        let spacing = if spacing.is_finite() {
             spacing.max(0.05)
         } else {
             DEFAULT_SPACING
         };
+        if spacing == self.cvar_spacing {
+            return;
+        }
+        self.cvar_spacing = spacing;
+        if self.autofit {
+            self.fit_cooldown = 0;
+        } else {
+            self.spacing = spacing;
+        }
+    }
+
+    /// `r_ddgi_autofit` — derive the grid from the scene's world AABB.
+    /// Turning it on re-derives; turning it off hands the grid back to
+    /// the cvars (the host re-applies them every frame, so nothing needs
+    /// storing here).
+    fn set_autofit(&mut self, on: bool) {
+        if self.autofit == on {
+            return;
+        }
+        self.autofit = on;
+        if on {
+            self.fit_key = None;
+            self.fit_cooldown = 0;
+        } else {
+            self.spacing = self.cvar_spacing;
+        }
     }
 
     /// `r_ddgi_dims` — probes per axis; a change rebuilds the atlases
@@ -660,63 +685,11 @@ impl Ddgi {
     /// each). Everything lands before the frame's command buffer, so the
     /// mesh pass reads the same values the trace encodes with.
     fn write_uniform(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
-        // Debug readback (enqueued by the border pass last frame): log one
-        // card row of both history atlases.
-        if r.ddgi.debug_pending {
-            r.ddgi.debug_pending = false;
-            let _ = r.gpu.device.poll(wgpu::PollType::wait_indefinitely());
-            for (name, buf) in [
-                ("irr", &r.ddgi.debug_irr_buf),
-                ("dist", &r.ddgi.debug_dist_buf),
-            ] {
-                let slice = buf.slice(..);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |result| {
-                    let _ = tx.send(result);
-                });
-                let _ = r.gpu.device.poll(wgpu::PollType::wait_indefinitely());
-                if rx.try_recv() != Ok(Ok(())) {
-                    continue;
-                }
-                let data = match slice.get_mapped_range() {
-                    Ok(data) => data,
-                    Err(_) => {
-                        buf.unmap();
-                        continue;
-                    }
-                };
-                // The copy wrote two rows: row 0 at bytes 0..80, row 1 at
-                // 256..336 (the 256-byte copy stride).
-                let mut texels: Vec<String> = Vec::new();
-                for row in 0..2usize {
-                    texels.push("|".into());
-                    for t in 0..CARD_TEXELS as usize {
-                        let base = row * 256 + t * 8;
-                        let c = &data[base..base + 8];
-                        let halves = [
-                            u16::from_le_bytes([c[0], c[1]]),
-                            u16::from_le_bytes([c[2], c[3]]),
-                            u16::from_le_bytes([c[4], c[5]]),
-                            u16::from_le_bytes([c[6], c[7]]),
-                        ];
-                        texels.push(format!(
-                            "{:.3}/{:.3}/{:.3}/{:.3}",
-                            f16_to_f32(halves[0]),
-                            f16_to_f32(halves[1]),
-                            f16_to_f32(halves[2]),
-                            f16_to_f32(halves[3])
-                        ));
-                    }
-                }
-                log::info!("[ddgi] atlas {name} rows: {}", texels.join(" "));
-                drop(data);
-                buf.unmap();
-            }
-        }
         if ctx.res.ddgi_uniform_ready {
             return;
         }
         ctx.res.ddgi_uniform_ready = true;
+        Self::refresh_autofit(r);
         let gate = Self::pass_gate(r, ctx);
         let (scene_w, scene_h) = r.scene_size();
         let ring = r.frame_ring();
@@ -743,6 +716,94 @@ impl Ddgi {
         // One frame index per frame (guarded like the write above).
         r.ddgi.frame_index = r.ddgi.frame_index.wrapping_add(1);
     }
+
+    /// Derive the grid from the loaded scene's world AABB
+    /// (`r_ddgi_autofit`). The fit key — the scene epoch plus the spacing
+    /// cvar's bits — re-derives on every scene change and spacing tweak,
+    /// and the cooldown keeps a streaming load (an epoch bump per insert)
+    /// from rebuilding the atlases tens of times per load. A scene with
+    /// no live slots (before the first load, after a clear) leaves the
+    /// cvar grid live — the documented fallback.
+    fn refresh_autofit(r: &mut Renderer) {
+        if !r.ddgi.autofit {
+            return;
+        }
+        r.ddgi.fit_cooldown = r.ddgi.fit_cooldown.saturating_sub(1);
+        let key = (r.scene.epoch(), r.ddgi.cvar_spacing.to_bits());
+        if r.ddgi.fit_key == Some(key) || r.ddgi.fit_cooldown > 0 {
+            return;
+        }
+        let mut bounds = Aabb::EMPTY;
+        for slot in r.scene.live_slots() {
+            let entry = r.scene.entry(slot);
+            bounds = bounds.merge(Aabb::from_min_max(
+                glam::Vec3::from(entry.meta.bounds_min),
+                glam::Vec3::from(entry.meta.bounds_max),
+            ));
+        }
+        if !bounds.is_valid() {
+            return;
+        }
+        let next = fit_grid(bounds, r.ddgi.cvar_spacing);
+        r.ddgi.fit_key = Some(key);
+        r.ddgi.fit_cooldown = FIT_COOLDOWN_FRAMES;
+        let prev = (r.ddgi.origin, r.ddgi.dims, r.ddgi.spacing);
+        if next == prev {
+            return;
+        }
+        let (origin, dims, spacing) = next;
+        if dims != r.ddgi.dims {
+            if r.ddgi.atlas.is_some() {
+                r.ddgi.atlas = Some(DdgiAtlas::new(&r.gpu.device, dims));
+                r.ddgi.version += 1;
+            }
+            r.ddgi.dims = dims;
+        }
+        r.ddgi.origin = origin;
+        r.ddgi.spacing = spacing;
+        // Once per derived layout change: the headless capture loops have
+        // no other window into what the fit came up with.
+        log::info!(
+            "[ddgi] autofit: origin {:?} dims {:?} spacing {:.3} (scene {} .. {})",
+            origin,
+            dims,
+            spacing,
+            fmt_vec3(bounds.min),
+            fmt_vec3(bounds.max)
+        );
+    }
+}
+
+/// Uniform frames between applied autofits (see `refresh_autofit`).
+const FIT_COOLDOWN_FRAMES: u32 = 30;
+
+/// The autofit derivation (pure; the tests pin its properties): the
+/// scene's world AABB and the `r_ddgi_spacing` cvar → (grid min corner,
+/// probes per axis, effective spacing). The margin is half a spacing per
+/// axis so the boundary probes sit inside the scene; the probe count is
+/// `ceil((extent + spacing) / spacing)` clamped 1..=`MAX_DIM`. The clamp
+/// is fed by widening the spacing to `extent / (MAX_DIM - 1)`: a scene
+/// larger than `MAX_DIM - 1` cvar spacings per axis cannot fit within 32
+/// probes at that density, so the grid keeps its extent and trades probe
+/// density for coverage instead of truncating.
+fn fit_grid(bounds: Aabb, cvar_spacing: f32) -> ([f32; 3], [u32; 3], f32) {
+    let extent = bounds.extent();
+    let max_extent = extent.x.max(extent.y).max(extent.z);
+    let spacing = cvar_spacing.max(max_extent / (MAX_DIM - 1) as f32);
+    let margin = 0.5 * spacing;
+    let origin = (bounds.min - glam::Vec3::splat(margin)).to_array();
+    let dims = [
+        (extent.x + spacing) / spacing,
+        (extent.y + spacing) / spacing,
+        (extent.z + spacing) / spacing,
+    ]
+    .map(|d| (d.ceil() as u32).clamp(1, MAX_DIM));
+    (origin, dims, spacing)
+}
+
+/// `{:?}` of a [`glam::Vec3`] with per-component precision for the fit log.
+fn fmt_vec3(v: glam::Vec3) -> String {
+    format!("[{:.2}, {:.2}, {:.2}]", v.x, v.y, v.z)
 }
 
 impl Renderer {
@@ -968,63 +1029,16 @@ impl Renderer {
         pass.set_bind_group(0, &bg, &[]);
         pass.dispatch_workgroups(groups(atlas.width), groups(atlas.height), 1);
         drop(pass);
-
-        // Debug readback: once a second, copy one card row of the
-        // grid-centre probe from both history atlases to staging (read back
-        // and logged in `write_uniform` next frame) — the headless capture
-        // loops have no other window into the field.
-        // TEMPORARY debug instrumentation: remove with the atlas dump once
-        // the field's ground truth is established.
-        if ddgi.frame_index % 60 == 0 && !ddgi.debug_pending && ddgi.debug_readback {
-            let c = [ddgi.dims[0] / 2, ddgi.dims[1] / 2, ddgi.dims[2] / 2];
-            let origin = wgpu::Origin3d {
-                x: c[0] * CARD_TEXELS,
-                y: (c[1] + c[2] * ddgi.dims[1]) * CARD_TEXELS + 4,
-                z: 0,
-            };
-            let layout = wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: None,
-            };
-            let extent = wgpu::Extent3d {
-                width: CARD_TEXELS,
-                height: 2,
-                depth_or_array_layers: 1,
-            };
-            enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &atlas._state_irr[HISTORY_SLOT],
-                    mip_level: 0,
-                    origin,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &ddgi.debug_irr_buf,
-                    layout,
-                },
-                extent,
-            );
-            enc.copy_texture_to_buffer(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &atlas._state_dist[HISTORY_SLOT],
-                    mip_level: 0,
-                    origin,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &ddgi.debug_dist_buf,
-                    layout,
-                },
-                extent,
-            );
-            ddgi.debug_pending = true;
-        }
     }
 
     /// `r_ddgi` — dynamic diffuse global illumination (DDGI probe grid).
     pub fn set_ddgi(&mut self, on: bool) {
         self.ddgi.set_enabled(&self.gpu.device, on);
+    }
+
+    /// `r_ddgi_autofit` — derive the DDGI grid from the loaded scene.
+    pub fn set_ddgi_autofit(&mut self, on: bool) {
+        self.ddgi.set_autofit(on);
     }
 
     /// `r_ddgi_spacing` — probe spacing in world units.
@@ -1033,12 +1047,21 @@ impl Renderer {
     }
 
     /// `r_ddgi_dims` — probe count per axis (rebuilds the atlases).
+    /// Ignored while `r_ddgi_autofit` is on: the host re-applies the cvars
+    /// every frame and the fit owns the dims.
     pub fn set_ddgi_dims(&mut self, nx: u32, ny: u32, nz: u32) {
+        if self.ddgi.autofit {
+            return;
+        }
         self.ddgi.set_dims(&self.gpu.device, [nx, ny, nz]);
     }
 
-    /// `r_ddgi_origin` — grid min corner in world units.
+    /// `r_ddgi_origin` — grid min corner in world units. Ignored while
+    /// `r_ddgi_autofit` is on (same reason as the dims).
     pub fn set_ddgi_origin(&mut self, origin: [f32; 3]) {
+        if self.ddgi.autofit {
+            return;
+        }
         self.ddgi.set_origin(origin);
     }
 
@@ -1240,5 +1263,65 @@ mod tests {
         // what the border pass fills.
         let (texels, _) = sample([0.0, 0.5]);
         assert_eq!(texels[0], [0, 4]);
+    }
+
+    /// The autofit: whatever the scene's world AABB and the cvar spacing,
+    /// the derived grid covers the AABB, keeps the probe clamp 1..=32,
+    /// and only widens the spacing when the clamp would otherwise
+    /// truncate the scene (the Bistro case).
+    #[test]
+    fn autofit_covers_the_scene() {
+        let check = |min: [f32; 3], max: [f32; 3], cvar_spacing: f32| {
+            let bounds = Aabb::from_min_max(glam::Vec3::from(min), glam::Vec3::from(max));
+            let (origin, dims, spacing) = fit_grid(bounds, cvar_spacing);
+            for a in 0..3 {
+                assert!(
+                    (1..=MAX_DIM).contains(&dims[a]),
+                    "dims {dims:?} outside 1..=32 for bounds {min:?}..{max:?}"
+                );
+                let min_a = origin[a];
+                let max_a = origin[a] + dims[a] as f32 * spacing;
+                assert!(
+                    min_a <= min[a] + 1e-3 && max_a >= max[a] - 1e-3,
+                    "grid {origin:?}..{:?} does not cover {min:?}..{max:?}",
+                    origin.map(|o| o + dims[a] as f32 * spacing)
+                );
+            }
+            (origin, dims, spacing)
+        };
+
+        // Cornell-tuned room at the tuned cvars: the spacing cvar applies
+        // untouched and the grid hugs the room.
+        let (origin, dims, spacing) =
+            check([-2.7, -2.7, 0.3], [2.7, 2.7, 5.4], 0.45);
+        assert_eq!(spacing, 0.45);
+        for a in 0..3 {
+            assert!((dims[a] as f32 * spacing - 5.85).abs() < 0.5);
+            assert!((origin[a] - ([-2.925, -2.925, 0.075][a])).abs() < 1e-4);
+        }
+
+        // Bistro-scale street: at 0.45 the widest axis needs far more
+        // than 32 probes, so the fit widens the spacing just enough for
+        // 32 probes to cover it — never truncating the scene.
+        let (origin, dims, spacing) = check([-15.0, -9.0, 0.0], [22.0, 14.0, 19.0], 0.45);
+        let widest = 37.0f32;
+        assert!(
+            (spacing - widest / (MAX_DIM - 1) as f32).abs() < 1e-4,
+            "spacing {spacing} is not the clamp-widened density"
+        );
+        assert!(dims[0] == MAX_DIM, "widest axis saturates the clamp");
+        for a in 0..3 {
+            assert!(
+                origin[a] + dims[a] as f32 * spacing >= [22.0, 14.0, 19.0][a] - 1e-3,
+                "clamped grid lost coverage on axis {a}"
+            );
+        }
+
+        // Degenerate inputs: a flat slab and a single point still get a
+        // valid, covering grid at the cvar spacing.
+        check([-1.0, 0.0, 0.0], [1.0, 0.0, 2.0], 0.45);
+        check([3.0, 4.0, 5.0], [3.0, 4.0, 5.0], 0.45);
+        let (_, flat_dims, _) = check([-1.0, 0.0, 0.0], [1.0, 0.0, 2.0], 0.45);
+        assert_eq!(flat_dims[1], 1, "zero-extent axis gets one probe row");
     }
 }

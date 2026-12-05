@@ -159,21 +159,27 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_ddgi_autofit",
+    "1",
+    "Fit the DDGI grid to the loaded scene automatically (0/1, r_ddgi): every scene change re-derives the grid from the scene's world AABB — origin = aabb min minus half a r_ddgi_spacing margin, probe count per axis = ceil(extent / r_ddgi_spacing) clamped 1..32. A scene wider than 32 probes per axis at the cvar spacing widens the effective spacing to extent/31 instead of truncating the grid (probe density trades for coverage). r_ddgi_origin / r_ddgi_dims are ignored while this is on; with 0 they apply as-is (manual mode).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_ddgi_spacing",
     "0.45",
-    "Probe spacing in world units (r_ddgi). Grid min corner = r_ddgi_origin, probe count per axis = r_ddgi_dims; probe centers sit at origin + (i+0.5)*spacing. Applies from the next frame (no rebuild needed for spacing/origin).",
+    "Probe spacing in world units (r_ddgi). Grid min corner = r_ddgi_origin, probe count per axis = r_ddgi_dims; probe centers sit at origin + (i+0.5)*spacing. Applies from the next frame (no rebuild needed for spacing/origin). Under r_ddgi_autofit the spacing is the density the fit subdivides the scene with (widened past the 32-probe clamp as documented there).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_dims",
     "12 12 12",
-    "Probe count per axis (r_ddgi): 'nx ny nz' world-space probe grid, clamped 1..32 per axis. Changing it rebuilds the probe atlases from the next frame.",
+    "Probe count per axis (r_ddgi): 'nx ny nz' world-space probe grid, clamped 1..32 per axis. Changing it rebuilds the probe atlases from the next frame. Ignored while r_ddgi_autofit is on (derived from the scene bounds).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_origin",
     "-2.7 -2.7 0.3",
-    "Grid min corner in world units (r_ddgi): 'x y z' — the first probe center sits half a spacing inside.",
+    "Grid min corner in world units (r_ddgi): 'x y z' — the first probe center sits half a spacing inside. Ignored while r_ddgi_autofit is on (derived from the scene bounds).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
