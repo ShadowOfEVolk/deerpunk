@@ -16,6 +16,15 @@
 // - No temporal jitter: nothing resolves a per-frame pattern without a TAA,
 //   so the Hilbert-index noise stays fixed per pixel.
 // - Quality level "High" (3 slices x 3 samples per side) is baked in.
+// - Two XeGTAO mechanisms the port above dropped are restored: the sample
+//   offset snaps to whole texels (the depth texel is a texel-center value,
+//   so an off-center reconstruction slides the point off the surface by
+//   the depth gradient and same-surface texels become phantom occluders),
+//   and the horizon band is clamped to the open hemisphere in front of
+//   the pixel's own surface plane (bands at or beyond the plane - the
+//   surface edge-on, silhouette mip blends, the far background through an
+//   opening - would otherwise round up to a full bit at the bitmask edge
+//   and draw hard camera-dependent boundaries).
 
 const PI: f32 = 3.141592653589793;
 const HALF_PI: f32 = 1.57079632679;
@@ -120,9 +129,27 @@ fn processSample(
     }
     let delta_position_back_face = delta_position - view_vec * u.settings.y;
 
+    // XeGTAO's horizon clamp (its `h0 = n + clamp(h0 - n, -PI/2, PI/2)`
+    // line, which the bitmask port dropped): the pixel's own surface plane
+    // cuts the direction circle at `PI * min(n, 1 - n)` toward the camera
+    // - the tangent direction nearer than the plane's far edge. Everything
+    // at or beyond it is the surface seen edge-on or behind it: the
+    // surface's own coplanar texels, mip blends at silhouettes, and the
+    // far background rays escape into through an opening. Such a band
+    // would survive `saturate` as a sliver at the bitmask edge, which the
+    // `ceil` in `updateSectors` rounds up to a full bit - a hard,
+    // camera-dependent boundary between "sample reads scene" and "sample
+    // reads background". Clipping the band to the open hemisphere in
+    // front of the plane contributes exactly zero for them and leaves
+    // nearer occluders untouched (their arc to the plane's edge is the
+    // GTAO integral's clamped horizon arc). `h_back >= h_front` holds
+    // before the clip (pushing the sample toward the camera only opens
+    // the angle), and clipping both by the same bound keeps it, so the
+    // `max - min` in `updateSectors` stays non-negative.
+    let plane_horizon = PI * min(n.x, 1.0 - n.x);
     var front_back_horizon = vec2<f32>(
-        fast_acos(dot(normalize(delta_position), view_vec)),
-        fast_acos(dot(normalize(delta_position_back_face), view_vec)),
+        min(fast_acos(dot(normalize(delta_position), view_vec)), plane_horizon),
+        min(fast_acos(dot(normalize(delta_position_back_face), view_vec)), plane_horizon),
     );
 
     front_back_horizon = saturate(fma(
@@ -240,13 +267,26 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
             var s = (sample_t + sample_noise) / SAMPLES_PER_SLICE_SIDE;
             s *= s; // https://github.com/GameTechDev/XeGTAO#sample-distribution
-            let sample = s * sample_mul;
+            // XeGTAO snaps the sample offset to whole texels: the depth
+            // texel was taken at its center, so reconstructing at an
+            // off-center uv slides the point off the surface by the depth
+            // gradient (gradient * sub-texel offset) - on any surface not
+            // parallel to the view plane the surface's own texels then
+            // reconstruct as phantom near occluders and the wall darkens
+            // itself. Zero-length snaps degenerate to the pixel's own
+            // biased position (the +0.0001 below), whose direction is pure
+            // bias - skip them.
+            let sample_texels = round(sample_mul * (s * u.viewport.xy));
+            if (all(sample_texels == vec2<f32>(0.0))) {
+                continue;
+            }
+            let sample = sample_texels / u.viewport.xy;
 
             // The footprint in texels picks the depth level: a sample far
             // from the pixel reads a coarse one.
             // https://github.com/GameTechDev/XeGTAO#memory-bandwidth-bottleneck
             let sample_mip_level = clamp(
-                log2(max(length(sample * u.viewport.xy), 1e-4)) - 3.3,
+                log2(max(length(sample_texels), 1e-4)) - 3.3,
                 0.0,
                 DEPTH_MIPS - 1.0,
             );
