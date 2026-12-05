@@ -344,8 +344,7 @@ impl ShadowScheduler {
         forced: bool,
         schedule: bool,
     ) -> CascadeDecision {
-        let unchanged = self.cascades[cascade]
-            .is_some_and(|cache| cache.frame.view_proj == frame_now.view_proj);
+        let unchanged = self.cascades[cascade].is_some_and(|cache| cache.frame == *frame_now);
         let render = !schedule || forced || !unchanged || Self::refresh_due(self.frame, cascade);
         if render {
             self.cascades[cascade] = Some(CascadeCache { frame: *frame_now });

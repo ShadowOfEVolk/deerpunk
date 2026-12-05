@@ -160,25 +160,25 @@ deerpunk_engine_common::cvar_def!(
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_spacing",
-    "1.0",
+    "0.45",
     "Probe spacing in world units (r_ddgi). Grid min corner = r_ddgi_origin, probe count per axis = r_ddgi_dims; probe centers sit at origin + (i+0.5)*spacing. Applies from the next frame (no rebuild needed for spacing/origin).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_dims",
-    "8 8 8",
+    "12 12 12",
     "Probe count per axis (r_ddgi): 'nx ny nz' world-space probe grid, clamped 1..32 per axis. Changing it rebuilds the probe atlases from the next frame.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_origin",
-    "0 0 0",
+    "-2.7 -2.7 0.3",
     "Grid min corner in world units (r_ddgi): 'x y z' — the first probe center sits half a spacing inside.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ddgi_rays",
-    "2",
+    "6",
     "Trace rays per card texel (r_ddgi, clamped 1..8): each of the 64 inner card texels marches this many random rays against the scene depth per frame.",
     RENDERINFO
 );
