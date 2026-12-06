@@ -17,9 +17,10 @@ families, interest management, the wire encoding, and how a game marks fields.
 
 A listen or dedicated server runs its simulation on the sim thread
 (`sv_tickrate`, default 60 Hz). Each tick it drains client packets, runs the gamelib frame,
-steps the ECS and physics, then calls `tick_aoi`: spawns, destroys and hot-field deltas
-leave as classified SVC packets. The client applies every incoming packet to its world
-immediately, and later in the frame runs its single ECS simulate.
+steps the ECS and physics, then stages the AOI slots and runs the three replication
+systems (`rep.destroy` → `rep.spawn_gate` → `rep.hot_delta`): spawns, destroys and
+hot-field deltas leave as classified SVC packets. The client applies every incoming
+packet to its world immediately, and later in the frame runs its single ECS simulate.
 
 Join and play both funnel through the same packet families, so the whole model is one
 round trip — the closing section walks it step by step.
@@ -34,8 +35,9 @@ byte packets between the two engines in one process.
 
 `NetworkEntity` (defined in
 [crates/engine-common/components/network_entity.rs](../../../crates/engine-common/components/network_entity.rs))
-is the only marker the server needs to replicate an entity. The server keeps its own
-`entity → net_id` map next to it; the component is what the game sees:
+is the only marker the server needs to replicate an entity. The server writes the bound
+id into the component itself and keeps the rest of the per-entity state in ECS components
+next to it (`NetworkBaseline`, the `NetworkDirty` tag):
 
 | Field | Meaning |
 |---|---|
@@ -45,10 +47,10 @@ is the only marker the server needs to replicate an entity. The server keeps its
 | `flags` | `NET_FLAG_DORMANT` — streamed in once, never hot (map geometry, static func walls). |
 | `interp` | Client-only snapshot-interpolation arena handle. Never replicated. |
 
-The server binds the id the first time it sees the entity during `tick_aoi` and reuses it
-for the session. When the binding dies (entity destroyed, component removed, or the id
-map points at a recycled entity), the server drops the binding and broadcasts a
-`StreamOut` so every client removes its shadow.
+The `rep.spawn_gate` system binds the id the first time it sees the entity and reuses it
+for the session. When the binding dies (entity destroyed, or its component no longer
+carries the id), the `rep.destroy` sweep drops the binding and broadcasts a `StreamOut`
+so every client removes its shadow.
 
 <Aside title="net_id is per session">
 Ids are assigned in bind order and start from 1 on every map load. A client must never
@@ -212,17 +214,20 @@ rejects unknown ids, so a server with different layouts cannot corrupt the clien
 
 ## A field changing on the server
 
-The per-tick hot path is dirty-set driven. A Flecs `OnSet` observer on the server world
-marks every written entity in `REPLICATION_DIRTY`, a lock-guarded set; the next `tick_aoi`
-re-checks exactly those, compares each hot path against the last encoded snapshot with a
-0.002-unit epsilon that swallows physics jitter, and ships only real changes. The client
-applies the batch to its shadow entities: fields marked `INTERPOLATE` become timestamped
-snapshots, everything else is written straight into the component.
+The per-tick hot path is dirty-tag driven. A Flecs `OnSet` observer on the server world
+adds the `NetworkDirty` tag to every written entity (field writes through the property
+API mark the same way); the `rep.hot_delta` system runs once per replication tick over
+exactly the tagged entities, compares each hot path against the per-entity
+`NetworkBaseline` — the last values the server knows it sent — with a 0.002-unit epsilon
+that swallows physics jitter, and ships only real changes. After the comparison the tag
+is removed: an entity compared and found clean sends nothing. The client applies the
+batch to its shadow entities: fields marked `INTERPOLATE` become timestamped snapshots,
+everything else is written straight into the component.
 
 <Aside title="Dormant entities keep their mark">
-`emit_entity_delta` returns early for dormant entities but re-marks them dirty, so the
-next check happens only once the flag clears — a woken-up entity is compared immediately,
-not after a full scan.
+`rep.hot_delta` skips dormant entities without removing the tag, so the next check
+happens only once the flag clears — a woken-up entity is compared immediately, not after
+a full scan.
 </Aside>
 
 ## Join and play, step by step
@@ -244,7 +249,8 @@ not after a full scan.
 
 During play the two loops stay independent:
 
-- **Server tick** — drain CLC packets, gamelib frame, ECS simulate, physics, `tick_aoi`,
+- **Server tick** — drain CLC packets, gamelib frame, ECS simulate, physics, replication
+  pass (destroy sweep, spawn gate, hot deltas),
   deliver broadcast and per-slot packets, send `UserCmdAck`s for newly seen sequences.
 - **Client frame** — poll the transport and apply S2C packets, run the gamelib frame
   (input sampling, prediction), then `tick_world`: sample interpolation and run the
@@ -255,7 +261,7 @@ During play the two loops stay independent:
 | File | What it holds |
 |---|---|
 | [engine-network/src/protocol.rs](../../../crates/engine-network/src/protocol.rs) | The `SVC` / `CLC` command ids |
-| [engine-server/network/prefab_rep.rs](../../../crates/engine-server/network/prefab_rep.rs) | `ServerPrefabReplication`: id binding, AOI gating, dirty-set deltas |
+| [engine-server/network/prefab_rep.rs](../../../crates/engine-server/network/prefab_rep.rs) | `ServerPrefabReplication`: net id binding, AOI gating, dirty-tag hot deltas (three Flecs systems) |
 | [engine-common/network/stream_rep.rs](../../../crates/engine-common/network/stream_rep.rs) | `StreamInRpc`, `StreamOutRpc`, `StreamUpdateBatchRpc` wire format |
 | [engine-client/network/prefab_rep.rs](../../../crates/engine-client/network/prefab_rep.rs) | Client apply: prefab cache spawn, field apply, interp capture |
 | [engine-common/network/field_apply.rs](../../../crates/engine-common/network/field_apply.rs) | Field read/write against `PropertyRegistry` and layout metadata |

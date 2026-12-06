@@ -8,12 +8,11 @@ use deerpunk_engine_common::input::{
     KEY_RIGHT, KEY_RSHIFT,
 };
 use deerpunk_engine_common::material::{MaterialHandle, ShaderPreprocessor};
-use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
+use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::resource::{ResourceManager, ShaderSource, path_to_file_uri};
+use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
 use deerpunk_engine_common::world::{QueryId, World};
-use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
@@ -21,6 +20,7 @@ use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
     BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget,
 };
+use deerpunk_engine_renderer::ScreenSprite;
 
 use crate::camera_compose::pack_surface_camera;
 
@@ -574,8 +574,11 @@ impl ClientEngine {
             .filter(|_| self.local_sim.skip_repl_transform);
         if self.net_interp_query.is_none() {
             let ne_id = self.world.component_init::<NetworkEntity>();
+            let ni_id = self
+                .world
+                .component_init::<crate::network::interp::NetworkInterp>();
             let tc_id = self.world.component_init::<TransformComponent>();
-            self.net_interp_query = Some(self.world.query_prepare_ids(&[ne_id, tc_id]));
+            self.net_interp_query = Some(self.world.query_prepare_ids(&[ne_id, ni_id, tc_id]));
         }
         let query = self.net_interp_query.unwrap();
         crate::network::interp::sample_world(&self.world, query, exclude);
@@ -739,8 +742,6 @@ impl ClientEngine {
         for id in ids {
             self.world.destroy(id);
         }
-        // All entities are gone — release every interpolation arena slot.
-        crate::network::interp::clear_all();
         meshes.clear();
         self.renderer.scene.clear();
         self.world.simulate(0.0);
@@ -2424,7 +2425,12 @@ pub(crate) fn load_post_fx_effect(rm: &ResourceManager, uri: &str) -> Result<Str
     let handle = rm.load::<ShaderSource>(&uri_key);
     let source = handle
         .try_get()
-        .ok_or_else(|| format!("postfx: shader '{uri}' not loaded (asset={:?})", handle.id()))?
+        .ok_or_else(|| {
+            format!(
+                "postfx: shader '{uri}' not loaded (asset={:?})",
+                handle.id()
+            )
+        })?
         .wgsl;
     match ShaderPreprocessor::process_at(&source, &[], base.as_deref()) {
         Ok(processed) => Ok(processed.wgsl),

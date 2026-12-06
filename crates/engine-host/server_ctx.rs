@@ -782,7 +782,9 @@ impl ServerThreadCtx {
             .list()
             .iter()
             .map(|p| {
-                let net_id = p.entity.and_then(|e| self.engine.rep.net_id_of(e));
+                let net_id = p
+                    .entity
+                    .and_then(|e| self.engine.rep.net_id_of(&self.engine.world, e));
                 json!({
                     "index": p.slot,
                     "name": p.name,
@@ -1395,7 +1397,7 @@ impl ServerThreadCtx {
         let engine = &self.engine;
         let sid = engine.players.get(slot).and_then(|p| p.entity);
         match sid {
-            Some(e) => engine.rep.net_id_of(e).unwrap_or(0) as u32,
+            Some(e) => engine.rep.net_id_of(&engine.world, e).unwrap_or(0) as u32,
             None => 0,
         }
     }
@@ -1641,7 +1643,11 @@ impl ServerThreadCtx {
         volume_u8: u32,
     ) -> u32 {
         let id = self.alloc_sound_id();
-        let net_id = self.engine.rep.net_id_of(entity).unwrap_or(0);
+        let net_id = self
+            .engine
+            .rep
+            .net_id_of(&self.engine.world, entity)
+            .unwrap_or(0);
         let rpc = SoundPlayRpc::play_loop(id, event, [x, y, z], volume_u8 as f32 / 255.0, net_id);
         self.queue_sound_packet(rpc.to_packet());
         id

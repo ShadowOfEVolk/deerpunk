@@ -124,7 +124,11 @@ impl ServerEngine {
                 }),
             })
             .collect();
-        self.rep.tick_aoi(&self.world, &slots, radius)
+        // Staged slots feed the replication systems; the three run in order
+        // (destroy sweep → spawn gate → hot deltas) and accumulate packets.
+        self.rep.stage_aoi(&slots, radius);
+        self.rep.run_systems(&self.world);
+        self.rep.take_output()
     }
 
     pub fn on_udp_player_connected(&mut self, slot: u32) {

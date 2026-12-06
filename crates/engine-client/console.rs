@@ -639,8 +639,8 @@ impl Default for Console {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConsoleLayout, EXTRA_SLACK, GROUP_CHROME_Y, MAX_SUGGESTION_ROWS, MIN_LOG_ROWS, ROW_GAP_Y,
-        WINDOW_PAD_Y, wrap_rows,
+        wrap_rows, ConsoleLayout, EXTRA_SLACK, GROUP_CHROME_Y, MAX_SUGGESTION_ROWS, MIN_LOG_ROWS,
+        ROW_GAP_Y, WINDOW_PAD_Y,
     };
 
     fn assert_invariants(l: &ConsoleLayout, sh: f32) {

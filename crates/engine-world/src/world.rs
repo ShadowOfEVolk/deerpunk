@@ -795,6 +795,16 @@ impl World {
         unsafe { sys::ecs_remove_id(self.inner, entity, comp) }
     }
 
+    /// Add a component by id without writing a value (Flecs `ecs_add_id`): for
+    /// bookkeeping tags and zero-data markers. Triggers `OnAdd` observers,
+    /// never `OnSet` — nothing is written, so this cannot recurse through a
+    /// write observer.
+    pub fn add_component(&self, entity: EntityId, comp: ComponentId) {
+        crate::ecs_validate::assert_component_id(comp, "add_component");
+        crate::ecs_validate::assert_entity_alive(self, entity, "add_component");
+        unsafe { sys::ecs_add_id(self.inner, entity, comp) }
+    }
+
     pub fn destroy(&self, entity: EntityId) {
         unsafe { sys::ecs_delete(self.inner, entity) }
         // Drop the stale revision so a recycled id starts clean.

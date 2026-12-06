@@ -23,9 +23,6 @@ pub struct NetworkEntity {
     pub flags: u8,
     pub hot: [u32; NET_FIELDS_MAX],
     pub cold: [u32; NET_FIELDS_MAX],
-    /// Client-side snapshot-interpolation arena handle (`0` = none).
-    /// Not replicated; owned by the client sampling system.
-    pub interp: u32,
 }
 
 impl Default for NetworkEntity {
@@ -40,7 +37,6 @@ impl Default for NetworkEntity {
             flags: 0,
             hot: [0; NET_FIELDS_MAX],
             cold: [0; NET_FIELDS_MAX],
-            interp: 0,
         }
     }
 }

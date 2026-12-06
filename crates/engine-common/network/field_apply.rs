@@ -99,7 +99,7 @@ pub fn stream_in_field_snapshot(
 
 pub fn apply_field(world: &World, entity: EntityId, field: PropertyId, value: &FieldValue) {
     let _ = apply_field_ex(world, None, None, None, entity, field, value);
-    super::prefab_rep::mark_replication_dirty(entity);
+    super::prefab_rep::mark_replication_dirty(world, entity);
 }
 
 pub fn apply_field_ex(
@@ -218,7 +218,7 @@ pub fn apply_memory_at(
 ) -> bool {
     let ok = apply_memory_field(world, entity, component_id, offset, size, wire, value);
     if ok {
-        super::prefab_rep::mark_replication_dirty(entity);
+        super::prefab_rep::mark_replication_dirty(world, entity);
     }
     ok
 }

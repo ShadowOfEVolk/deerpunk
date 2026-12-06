@@ -1,36 +1,23 @@
 //! Prefab-driven replication wire packets (SVC payloads without command byte).
-use std::collections::HashSet;
-use std::sync::Mutex;
-
 use super::field_path::{Cursor, FieldValue, PropertyId};
 use super::net_field::PropertyStorage;
 use super::prefab_net_registry::PrefabNetId;
 use super::protocol::SVC;
+use crate::components::NetworkDirty;
 use crate::scene::EntityDef;
-use crate::world::EntityId;
+use crate::world::{EntityId, World};
 
-/// Entities with replicated-field writes since the last server hot-delta emit.
-/// Marked at the field-write choke points (Flecs `OnSet` observer on the server,
-/// `field_apply` writes) and drained once per server tick by the server
-/// hot-delta emitter.
-static REPLICATION_DIRTY: std::sync::LazyLock<Mutex<HashSet<EntityId>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Mark `entity` for a hot-delta re-check on the next server replication tick (O(1)).
-pub fn mark_replication_dirty(entity: EntityId) {
-    REPLICATION_DIRTY
-        .lock()
-        .expect("replication dirty set lock poisoned")
-        .insert(entity);
-}
-
-/// Entities marked dirty since the last call; clears the marks.
-pub fn take_replication_dirty() -> HashSet<EntityId> {
-    std::mem::take(
-        &mut *REPLICATION_DIRTY
-            .lock()
-            .expect("replication dirty set lock poisoned"),
-    )
+/// Mark `entity` for a hot-delta re-check on the next server replication tick.
+///
+/// Adds the [`NetworkDirty`] tag (O(1) bookkeeping; `ecs_add_id` fires `OnAdd`,
+/// never `OnSet`, so the server's write observer cannot recurse). Worlds
+/// without a running replication server simply carry the tag — only the
+/// server's hot-delta system consumes it.
+pub fn mark_replication_dirty(world: &World, entity: EntityId) {
+    let dirty_id = world.component_init::<NetworkDirty>();
+    if !world.has(entity, dirty_id) {
+        world.add_component(entity, dirty_id);
+    }
 }
 
 /// Spawn a prefab on the client. `net_id == 0` → not a NetworkEntity (static/scene entity).

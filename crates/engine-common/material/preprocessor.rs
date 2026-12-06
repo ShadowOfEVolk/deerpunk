@@ -263,9 +263,9 @@ fn expand_includes(
     // A base is only needed for file-relative includes; `internal://` targets
     // resolve against the embedded asset table and need no base.
     if base.is_none()
-        && source.lines().any(|l| {
-            parse_include_path(l.trim()).is_some_and(|p| !p.starts_with("internal://"))
-        })
+        && source
+            .lines()
+            .any(|l| parse_include_path(l.trim()).is_some_and(|p| !p.starts_with("internal://")))
     {
         return Err(ShaderError::IncludeNoBase);
     }

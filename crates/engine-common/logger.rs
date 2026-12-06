@@ -1,6 +1,6 @@
 use log::{Level, LevelFilter, Log, Metadata, Record, SetLoggerError};
 use std::fs::{self, File, OpenOptions};
-use std::io::{IsTerminal, Write, stderr, stdout};
+use std::io::{stderr, stdout, IsTerminal, Write};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};

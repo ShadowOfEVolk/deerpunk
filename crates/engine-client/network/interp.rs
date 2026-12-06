@@ -1,9 +1,10 @@
 //! Snapshot interpolation for replicated hot fields.
 //!
-//! Net apply captures timestamped snapshots per entity into a shared arena
-//! (one contiguous `Vec`, freelist — no per-entity heap, no sidecar entity
-//! map). A sampling pass run each frame from `tick_world` lerps between
-//! `prev`/`curr` at `sample_t = now - cl_interp` and writes the result into
+//! Net apply captures timestamped snapshots per entity into that entity's own
+//! [`NetworkInterp`] component (POD, fixed size — it lives and dies with the
+//! entity, so stream-out / destroy cleanup is free). A sampling pass run each
+//! frame from `tick_world` lerps between `prev`/`curr` at
+//! `sample_t = now - cl_interp` and writes the result into
 //! `TransformComponent`. There is no extrapolation: under packet loss the
 //! entity freezes on the last snapshot (Source-style clamp).
 //!
@@ -13,7 +14,7 @@
 //! is never captured — prediction owns it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use deerpunk_engine_common::components::{NetworkEntity, TransformComponent};
@@ -115,98 +116,55 @@ impl InterpSnap {
     }
 }
 
-/// Two most recent snapshots for one entity handle.
+/// Client-side snapshot interpolation state for one replicated entity,
+/// stored as an ECS component on the entity itself (POD, fixed size).
+///
+/// Empty state is `curr.count == 0` — the sampler skips such entities.
+/// [`NetworkInterp::seed`] pins `prev` and `curr` together so the first
+/// sample never lerps from identity.
+#[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct InterpSlot {
+pub struct NetworkInterp {
+    /// Older of the two most recent snapshots.
     pub prev: InterpSnap,
+    /// Newest applied snapshot.
     pub curr: InterpSnap,
 }
 
-/// Contiguous slot arena with a freelist — handles are `1`-based indices.
-#[derive(Default)]
-pub struct InterpArena {
-    slots: Vec<InterpSlot>,
-    free: Vec<u32>,
-}
-
-impl InterpArena {
-    /// Allocate a handle (`0` = arena exhausted / poisoned lock).
-    fn alloc(&mut self) -> u32 {
-        if let Some(idx) = self.free.pop() {
-            self.slots[idx as usize] = InterpSlot::default();
-            return idx + 1;
-        }
-        if self.slots.len() >= u32::MAX as usize - 1 {
-            return 0;
-        }
-        self.slots.push(InterpSlot::default());
-        self.slots.len() as u32
-    }
-
-    fn release(&mut self, handle: u32) {
-        if handle != 0 {
-            let idx = handle - 1;
-            if (idx as usize) < self.slots.len() {
-                self.slots[idx as usize] = InterpSlot::default();
-                self.free.push(idx);
-            }
-        }
-    }
-
-    fn slot(&self, handle: u32) -> Option<&InterpSlot> {
-        self.slots.get(handle.wrapping_sub(1) as usize)
-    }
-
-    fn slot_mut(&mut self, handle: u32) -> Option<&mut InterpSlot> {
-        self.slots.get_mut(handle.wrapping_sub(1) as usize)
-    }
-
+impl NetworkInterp {
     /// Seed the baseline for a fresh entity (StreamIn): both snapshots hold
-    /// the value at `now()`, so the first sample never lerps from identity.
-    pub fn seed(&mut self, handle: u32, field: PropertyId, val: InterpVal) {
+    /// the value at `now()`, so the first sample does not lerp from identity.
+    pub fn seed(&mut self, field: PropertyId, val: InterpVal) {
         let t = now();
-        if let Some(slot) = self.slot_mut(handle) {
-            slot.prev.t = t;
-            slot.prev.set(field, val);
-            slot.curr = slot.prev;
-        }
+        self.prev.t = t;
+        self.prev.set(field, val);
+        self.curr = self.prev;
     }
 
     /// Record a StreamUpdate field. Updates within [`COLLAPSE_WINDOW`] of
     /// `curr` merge into the current snapshot; otherwise a new snapshot opens
     /// carrying the previous values for fields not present in this update.
-    pub fn push(&mut self, handle: u32, field: PropertyId, val: InterpVal) {
+    pub fn push(&mut self, field: PropertyId, val: InterpVal) {
         let t = now();
-        let Some(slot) = self.slot_mut(handle) else {
-            return;
-        };
-        if t - slot.curr.t < COLLAPSE_WINDOW {
-            slot.curr.set(field, val);
+        if t - self.curr.t < COLLAPSE_WINDOW {
+            self.curr.set(field, val);
             return;
         }
         // Inherit from `curr` (latest known value of every field), stamp the
         // new time, then open a new snapshot for this update.
-        let mut snap = slot.curr;
+        let mut snap = self.curr;
         snap.t = t;
         snap.set(field, val);
-        slot.prev = slot.curr;
-        slot.curr = snap;
+        self.prev = self.curr;
+        self.curr = snap;
     }
 }
 
-static ARENA: Mutex<InterpArena> = Mutex::new(InterpArena {
-    slots: Vec::new(),
-    free: Vec::new(),
-});
-
-fn epoch() -> &'static Instant {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now)
-}
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// Seconds since client start (monotonic snapshot clock).
 pub fn now() -> f64 {
-    epoch().elapsed().as_secs_f64()
+    EPOCH.elapsed().as_secs_f64()
 }
 
 static INTERP_DELAY: AtomicU64 = AtomicU64::new(0);
@@ -231,84 +189,30 @@ fn alpha(prev_t: f64, curr_t: f64, sample_t: f64) -> f32 {
     (((sample_t - prev_t) / width) as f32).clamp(0.0, 1.0)
 }
 
-/// Lock the arena; a poisoned lock (a panic in a prior scope) is diagnosed
-/// and treated as "arena unavailable" — callers fall back to direct apply.
-fn lock_arena() -> Option<std::sync::MutexGuard<'static, InterpArena>> {
-    match ARENA.lock() {
-        Ok(g) => Some(g),
-        Err(poisoned) => {
-            log::warn!("[net_interp] arena lock poisoned — interpolation disabled this frame");
-            Some(poisoned.into_inner())
-        }
+/// Mutable access to the entity's [`NetworkInterp`] component, attaching an
+/// empty one on first capture. `None` when the entity is not a networked
+/// replica (static scene entities never interpolate) or is already gone.
+pub fn component_mut(world: &World, entity: EntityId) -> Option<&mut NetworkInterp> {
+    if !world.is_alive(entity) {
+        return None;
     }
-}
-
-/// Allocate an interpolation handle for `entity`'s `NetworkEntity` component
-/// (`0` when the entity has no `NetworkEntity` or the arena is exhausted).
-pub fn ensure_handle(world: &World, entity: EntityId) -> u32 {
     let ne_id = world.component_init::<NetworkEntity>();
     if !world.has(entity, ne_id) {
-        return 0;
+        return None;
     }
-    let ptr = world.get_raw(entity, ne_id) as *mut NetworkEntity;
+    let id = world.component_init::<NetworkInterp>();
+    if !world.has(entity, id) {
+        // POD component added empty; `set` stores it bitwise and there is no
+        // prior value to drop.
+        world.set(entity, id, NetworkInterp::default());
+    }
+    let ptr = world.get_raw(entity, id) as *mut NetworkInterp;
     if ptr.is_null() {
-        return 0;
+        return None;
     }
-    // SAFETY: `ptr` points at the entity's `NetworkEntity` in its archetype
-    // table; archetype membership does not change during this call.
-    let ne = unsafe { &mut *ptr };
-    if ne.interp != 0 {
-        return ne.interp;
-    }
-    let handle = lock_arena().map(|mut a| a.alloc()).unwrap_or(0);
-    ne.interp = handle;
-    handle
-}
-
-/// Release the entity's handle on stream-out / destroy.
-pub fn free_handle(world: &World, entity: EntityId) {
-    let ne_id = world.component_init::<NetworkEntity>();
-    if !world.has(entity, ne_id) {
-        return;
-    }
-    let ptr = world.get_raw(entity, ne_id) as *mut NetworkEntity;
-    if ptr.is_null() {
-        return;
-    }
-    // SAFETY: same as [`ensure_handle`].
-    let ne = unsafe { &mut *ptr };
-    if ne.interp != 0 {
-        if let Some(mut a) = lock_arena() {
-            a.release(ne.interp);
-        }
-        ne.interp = 0;
-    }
-}
-
-/// Reset the whole arena (full scene teardown: every entity is destroyed, so
-/// every handle is stale).
-pub fn clear_all() {
-    if let Some(mut a) = lock_arena() {
-        a.slots.clear();
-        a.free.clear();
-    }
-}
-
-/// Seed the baseline for a fresh entity (StreamIn): both snapshots hold the
-/// value at `now()`, so the first sample does not lerp from identity.
-pub fn seed(handle: u32, field: PropertyId, val: InterpVal) {
-    if let Some(mut a) = lock_arena() {
-        a.seed(handle, field, val);
-    }
-}
-
-/// Record a StreamUpdate field. Updates within [`COLLAPSE_WINDOW`] of `curr`
-/// merge into the current snapshot; otherwise a new snapshot opens carrying
-/// the previous values for fields not present in this update.
-pub fn push(handle: u32, field: PropertyId, val: InterpVal) {
-    if let Some(mut a) = lock_arena() {
-        a.push(handle, field, val);
-    }
+    // SAFETY: `ptr` points at the entity's `NetworkInterp` in its archetype
+    // table; no component is added/removed for the rest of this borrow.
+    Some(unsafe { &mut *ptr })
 }
 
 /// Sample every interpolated entity and write the blended pose into
@@ -332,39 +236,31 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
     // only the explicit `mark_changed` for values that actually moved).
     batches.read_only();
     for batch in batches {
-        if batch.count == 0 || batch.columns.len() < 2 {
+        if batch.count == 0 || batch.columns.len() < 3 {
             continue;
         }
-        // SAFETY: both query terms are component-id terms on the entity
-        // itself, so the columns are `count` contiguous component values.
-        // Writes go through the mutable term pointer, mirroring gamelib
-        // system field access; no component is added/removed here.
+        // SAFETY: all query terms are component-id terms on the entity itself,
+        // so the columns are `count` contiguous component values. Writes go
+        // through the mutable transform pointer, mirroring gamelib system
+        // field access; no component is added/removed here.
         let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-        let nets = unsafe {
-            std::slice::from_raw_parts(batch.columns[0] as *const NetworkEntity, batch.count)
+        let interps = unsafe {
+            std::slice::from_raw_parts(batch.columns[1] as *const NetworkInterp, batch.count)
         };
         let transforms = unsafe {
-            std::slice::from_raw_parts_mut(batch.columns[1] as *mut TransformComponent, batch.count)
+            std::slice::from_raw_parts_mut(batch.columns[2] as *mut TransformComponent, batch.count)
         };
         for (i, &entity) in ents.iter().enumerate() {
-            let handle = nets[i].interp;
-            if handle == 0 || Some(entity) == exclude {
+            let interp = &interps[i];
+            if Some(entity) == exclude || interp.curr.count == 0 {
                 continue;
             }
-            let Some(mut arena) = lock_arena() else {
-                return;
-            };
-            let Some(slot) = arena.slot(handle) else {
-                continue;
-            };
-            if slot.curr.count == 0 {
-                continue;
-            }
-            let a = alpha(slot.prev.t, slot.curr.t, sample_t);
-            for &(id, val) in slot.curr.vals.iter().take(slot.curr.count as usize) {
+            let a = alpha(interp.prev.t, interp.curr.t, sample_t);
+            for &(id, val) in interp.curr.vals.iter().take(interp.curr.count as usize) {
                 let field = PropertyId(id);
                 let sampled = if a <= 0.0 {
-                    slot.prev
+                    interp
+                        .prev
                         .vals
                         .iter()
                         .find(|(p, _)| *p == id)
@@ -372,7 +268,8 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
                 } else if a >= 1.0 {
                     Some(val)
                 } else {
-                    slot.prev
+                    interp
+                        .prev
                         .vals
                         .iter()
                         .find(|(p, _)| *p == id)
@@ -426,27 +323,22 @@ mod tests {
 
     #[test]
     fn push_collapses_within_window_and_opens_new_snapshot() {
-        let mut arena = InterpArena::default();
-        let h = arena.alloc();
-        assert_eq!(h, 1, "handles are 1-based");
+        let mut interp = NetworkInterp::default();
 
-        // First push seeds an empty arena slot: curr opens with the value.
-        arena.push(h, PropertyId::TRANSFORM_POSITION, InterpVal::V3([1.0; 3]));
+        // First push seeds an empty component: curr opens with the value.
+        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([1.0; 3]));
         // Collapse: immediately pushed field merges into curr.
-        arena.push(
-            h,
+        interp.push(
             PropertyId::TRANSFORM_ROTATION,
             InterpVal::Q([0.0, 0.0, 0.0, 1.0]),
         );
         // Enough time passes → new snapshot; fields not in the update keep
         // their previous values.
-        let slot = arena.slot_mut(h).unwrap();
-        slot.curr.t = now() - 1.0;
+        interp.curr.t = now() - 1.0;
 
-        arena.push(h, PropertyId::TRANSFORM_POSITION, InterpVal::V3([2.0; 3]));
-        let slot = arena.slot(h).unwrap();
-        assert!(slot.prev.count >= 1, "previous snapshot became prev");
-        let curr_pos = slot
+        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([2.0; 3]));
+        assert!(interp.prev.count >= 1, "previous snapshot became prev");
+        let curr_pos = interp
             .curr
             .vals
             .iter()
@@ -455,26 +347,13 @@ mod tests {
         assert_eq!(curr_pos.1, InterpVal::V3([2.0; 3]));
         // Carried-over field: rotation survives into the new snapshot.
         assert!(
-            slot.curr
+            interp
+                .curr
                 .vals
                 .iter()
                 .any(|(id, _)| *id == PropertyId::TRANSFORM_ROTATION.0),
             "fields not in the update keep their previous values"
         );
-    }
-
-    #[test]
-    fn freelist_reuses_handles() {
-        let mut arena = InterpArena::default();
-        let h1 = arena.alloc();
-        arena.release(h1);
-        let h2 = arena.alloc();
-        assert_eq!(h1, h2, "freed handle is reused");
-        arena.release(h2);
-        arena.release(0);
-        arena.release(u32::MAX); // out-of-range handle must not panic
-        let h3 = arena.alloc();
-        assert_eq!(h3, h2);
     }
 
     #[test]
@@ -496,13 +375,55 @@ mod tests {
 
     #[test]
     fn seed_fills_both_snapshots() {
-        let mut arena = InterpArena::default();
-        let h = arena.alloc();
-        arena.seed(h, PropertyId::TRANSFORM_POSITION, InterpVal::V3([5.0; 3]));
-        let slot = arena.slot(h).unwrap();
-        assert_eq!(slot.prev, slot.curr, "seed pins prev and curr together");
-        assert_eq!(slot.curr.count, 1);
-        assert_eq!(slot.curr.vals[0].1, InterpVal::V3([5.0; 3]));
+        let mut interp = NetworkInterp::default();
+        interp.seed(PropertyId::TRANSFORM_POSITION, InterpVal::V3([5.0; 3]));
+        assert_eq!(interp.prev, interp.curr, "seed pins prev and curr together");
+        assert_eq!(interp.curr.count, 1);
+        assert_eq!(interp.curr.vals[0].1, InterpVal::V3([5.0; 3]));
+    }
+
+    /// Two snapshots one second apart: sampling halfway between them yields
+    /// the blended position. Timestamps are derived from the current
+    /// `cl_interp` so the sample lands mid-window regardless of other tests
+    /// touching the global delay.
+    #[test]
+    fn sample_lerps_between_two_snapshots() {
+        let mut world = World::new();
+        let tid = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let sample_q =
+            world.query_prepare_ids(&[ne_id, world.component_init::<NetworkInterp>(), tid]);
+
+        let ent = world.spawn();
+        world.set(ent, ne_id, NetworkEntity::default());
+        world.set(
+            ent,
+            tid,
+            TransformComponent {
+                position: glam::Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            },
+        );
+
+        set_delay(0.5);
+        let sample_t = now() - delay();
+        let interp = component_mut(&world, ent).expect("networked entity gets an interp component");
+        interp.seed(PropertyId::TRANSFORM_POSITION, InterpVal::V3([0.0; 3]));
+        // Age both snapshots around the sample time: prev a second before it,
+        // curr a second after, then overwrite curr's position via a collapse
+        // push (curr's future stamp keeps the merge inside the window).
+        interp.prev.t = sample_t - 1.0;
+        interp.curr.t = sample_t + 1.0;
+        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([10.0; 3]));
+
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert!(
+            t.position.abs_diff_eq(glam::Vec3::splat(5.0), 1e-3),
+            "halfway sample blends prev → curr, got {:?}",
+            t.position
+        );
     }
 
     /// `sample_world` writes through raw pointers, so it must flag the
@@ -513,10 +434,11 @@ mod tests {
         let mut world = World::new();
         let tid = world.component_init::<TransformComponent>();
         let ne_id = world.component_init::<NetworkEntity>();
-        // sample_world reads `NetworkEntity, TransformComponent` columns, the
-        // production query shape; the detect-changes query is only the
-        // assertion lens here.
-        let sample_q = world.query_prepare_ids(&[ne_id, tid]);
+        // sample_world reads `NetworkEntity, NetworkInterp, TransformComponent`
+        // columns, the production query shape; the detect-changes query is
+        // only the assertion lens here.
+        let sample_q =
+            world.query_prepare_ids(&[ne_id, world.component_init::<NetworkInterp>(), tid]);
         let q = world.query_prepare_detect_changes("TransformComponent");
 
         let ent = world.spawn();
@@ -530,22 +452,16 @@ mod tests {
             },
         );
         world.set(ent, ne_id, NetworkEntity::default());
-        // Fresh global arena first: `clear_all` would drop the handle below.
-        clear_all();
-        let handle = ensure_handle(&world, ent);
-        assert_ne!(handle, 0, "NetworkEntity + arena give a handle");
-        // Consume the setup flags (initial set + the table move that adding
-        // NetworkEntity causes).
-        let _ = changed_entities(&world, q);
-
-        // Hold-frames: sampling the same pose must not flag anything.
-        set_delay(0.0);
-        let _ = changed_entities(&world, q);
-        seed(
-            handle,
+        // Attaching the interp state adds a component (table move), so seed
+        // first, then consume the setup flags (initial sets + table moves).
+        component_mut(&world, ent).unwrap().seed(
             PropertyId::TRANSFORM_POSITION,
             InterpVal::V3([1.0, 2.0, 3.0]),
         );
+        set_delay(0.0);
+        let _ = changed_entities(&world, q);
+
+        // Hold-frames: sampling the same pose must not flag anything.
         sample_world(&world, sample_q, None);
         assert!(
             changed_entities(&world, q).is_empty(),
@@ -553,8 +469,7 @@ mod tests {
         );
 
         // A moved snapshot flags the entity's table exactly once.
-        push(
-            handle,
+        component_mut(&world, ent).unwrap().push(
             PropertyId::TRANSFORM_POSITION,
             InterpVal::V3([4.0, 2.0, 3.0]),
         );
@@ -566,6 +481,29 @@ mod tests {
         // Re-sampling the settled pose flags nothing.
         sample_world(&world, sample_q, None);
         assert!(changed_entities(&world, q).is_empty());
+    }
+
+    /// Snapshot state lives on the entity: despawn drops the component with
+    /// it — nothing to free, no stale slots to leak.
+    #[test]
+    fn despawn_drops_interp_state() {
+        let mut world = World::new();
+        let ne_id = world.component_init::<NetworkEntity>();
+
+        let ent = world.spawn();
+        world.set(ent, ne_id, NetworkEntity::default());
+        assert!(
+            component_mut(&world, ent).is_some(),
+            "capture attaches state"
+        );
+        world.destroy(ent);
+        // The ECS layer rejects component access on dead ids: the interp
+        // component cannot outlive the entity, and capture refuses the corpse.
+        assert!(!world.is_alive(ent));
+        assert!(
+            component_mut(&world, ent).is_none(),
+            "no capture on dead entity"
+        );
     }
 
     /// Entities of batches the detect-changes query reports as changed.
@@ -581,18 +519,4 @@ mod tests {
         }
         out
     }
-}
-
-/// Entities of batches the detect-changes query reports as changed.
-fn changed_entities(world: &World, query: QueryId) -> Vec<EntityId> {
-    let mut out = Vec::new();
-    if let Some(batches) = world.query_batches(query) {
-        for batch in batches {
-            let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-            if batch.changed {
-                out.extend_from_slice(ents);
-            }
-        }
-    }
-    out
 }

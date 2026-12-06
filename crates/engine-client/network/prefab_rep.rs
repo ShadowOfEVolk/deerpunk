@@ -371,7 +371,6 @@ impl ClientPrefabReplication {
         meshes: &mut MeshRegistry,
         entity: EntityId,
     ) {
-        crate::network::interp::free_handle(&client.world, entity);
         client.mesh_release_entity(meshes, entity);
         client.drop_heap_mesh_components(meshes, entity);
         client.world.destroy(entity);
@@ -450,16 +449,16 @@ impl ClientPrefabReplication {
                 }
                 continue;
             }
-            if let Some((field, val)) = interp_capture(*path, value).filter(|_| !is_view || (!prediction_owns && *path != NetFieldId::TRANSFORM_ROTATION))
-            {
-                let handle = crate::network::interp::ensure_handle(world, entity);
-                if handle != 0 {
+            if let Some((field, val)) = interp_capture(*path, value).filter(|_| {
+                !is_view || (!prediction_owns && *path != NetFieldId::TRANSFORM_ROTATION)
+            }) {
+                if let Some(slot) = crate::network::interp::component_mut(world, entity) {
                     if stream_in {
-                        crate::network::interp::seed(handle, field, val);
+                        slot.seed(field, val);
                         // Fall through: the first pose is written directly so
                         // the entity never lerps from identity.
                     } else {
-                        crate::network::interp::push(handle, field, val);
+                        slot.push(field, val);
                         // The sampling system owns the component after net apply.
                         continue;
                     }
