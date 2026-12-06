@@ -2232,8 +2232,11 @@ impl ClientEngine {
             .collect();
         for e in stale {
             self.sprite_sync_cache.remove(&e);
-            self.mesh_release_entity(meshes, e);
+            // Dead entities were already released by the engine's destroy
+            // path; `release_entity` reads their components and would assert
+            // in flecs (`ecs_has_id`) — release live entities only.
             if self.world.is_alive(e) {
+                self.mesh_release_entity(meshes, e);
                 self.world.remove(e, mesh3d_id);
                 self.world.remove(e, draw_mat_id);
             }

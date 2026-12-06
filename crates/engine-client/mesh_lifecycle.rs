@@ -195,6 +195,12 @@ impl MeshGpuLifecycle {
             }
             return;
         }
+        // The fallback reads the entity's mesh components — dead entities
+        // have none (flecs asserts on `has` for a dead id), and their refs
+        // were released by the destroy path before removal.
+        if !world.is_alive(entity) {
+            return;
+        }
         let mesh3d = self.mesh3d_id(world);
         let skinned = self.skinned_id(world);
         let (id, _) = Self::gpu_ids_for_entity(meshes, world, mesh3d, skinned, entity);
