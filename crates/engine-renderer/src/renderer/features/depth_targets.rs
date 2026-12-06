@@ -14,11 +14,11 @@ use std::collections::HashMap;
 
 use deerpunk_engine_common::components::DepthTargetId;
 
-use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::frame::context::{DepthViews, FrameCtx, GbufferViews};
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
-use crate::renderer::{DEPTH_FORMAT, FRAME_RING_SLOTS, GBUFFER_FORMAT, Renderer, per_slot};
+use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::renderer::{per_slot, Renderer, DEPTH_FORMAT, FRAME_RING_SLOTS, GBUFFER_FORMAT};
 
 /// One depth buffer in the per-target depth ring, with the view the mesh
 /// passes render into and the depth-only view the HiZ build samples.

@@ -288,7 +288,13 @@ struct FxEnvC {
 fn sanitize_ident(name: &str) -> String {
     let mut s: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if s.is_empty() {
         s.push('_');
@@ -441,7 +447,8 @@ impl PostFxChain {
                 "postfx: var '{name}' sanitizes to '{field}', already registered"
             ));
         }
-        self.var_index.insert(name.to_string(), self.vars.len() as u32);
+        self.var_index
+            .insert(name.to_string(), self.vars.len() as u32);
         self.vars.push(PostFxVar {
             name: name.to_string(),
             field,
@@ -608,39 +615,41 @@ impl PostFxChain {
             bind_group_layouts: &[Some(&self.bg_layout)],
             immediate_size: 0,
         });
-        self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("post fx chain pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_fullscreen"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+        self.pipeline = Some(
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("post fx chain pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
             }),
-            multiview_mask: None,
-            cache: None,
-        }));
+        );
     }
 
     fn make_bind_group(
@@ -691,7 +700,10 @@ impl PostFxChain {
         if !self.active() {
             return;
         }
-        let pipeline = self.pipeline.as_ref().expect("active() checks the pipeline");
+        let pipeline = self
+            .pipeline
+            .as_ref()
+            .expect("active() checks the pipeline");
         if self.bind.is_none() || self.w != w || self.h != h {
             self.w = w;
             self.h = h;
@@ -801,9 +813,7 @@ fn generate_chain_source(vars: &[PostFxVar], effects: &[PostFxEffect]) -> String
             Some(gate) => src.push_str(&format!(
                 "    if (fx.vars.{gate}.x > 0.0) {{ color = {fn_name}(color, in.frag, fx.env); }}\n"
             )),
-            None => src.push_str(&format!(
-                "    color = {fn_name}(color, in.frag, fx.env);\n"
-            )),
+            None => src.push_str(&format!("    color = {fn_name}(color, in.frag, fx.env);\n")),
         }
     }
     src.push_str("    return color;\n}\n");
@@ -854,7 +864,9 @@ mod tests {
             "FxBlock nesting missing:\n{src}"
         );
         assert!(
-            src.contains("fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32>"),
+            src.contains(
+                "fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32>"
+            ),
             "effect module missing:\n{src}"
         );
         assert!(

@@ -13,10 +13,9 @@ use deerpunk_engine_common::MeshTexture;
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{FAMILY_TERRAIN, family_key};
+use crate::gpu_scene::{family_key, FAMILY_TERRAIN};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::texture_array::TextureRole;
 
 use super::super::Renderer;
 
@@ -289,12 +288,13 @@ impl Renderer {
             })
     }
 
-    /// Group 1 of one terrain family: the material's five albedo-array layer
-    /// views + a linear sampler. Cached per (family, albedo array generation);
-    /// a slot whose texture was never uploaded draws the pool's default layer.
+    /// Group 1 of one terrain family: the material's five splat layer views
+    /// (colour slots) + a linear sampler. Cached per (family, pool
+    /// generation); a slot whose texture was never uploaded draws the pool's
+    /// default layer.
     pub(in crate::renderer) fn ensure_terrain_splat_bg(&mut self, family: u32) -> wgpu::BindGroup {
         let key_id = family_key(family);
-        let generation = self.textures[TextureRole::Albedo as usize].generation();
+        let generation = self.texture_pool.generation();
         let cache_key = (key_id, generation);
         if let Some(bg) = self.terrain_splat_bgs.get(&cache_key) {
             return bg.clone();
@@ -312,17 +312,17 @@ impl Renderer {
                 k.splat_map.0,
             ]
         });
-        let albedo = &mut self.textures[TextureRole::Albedo as usize];
+        let pool = &mut self.texture_pool;
         // Create every missing layer view first (the `&mut` pass), then take
         // the five views read-only.
         for slot in slots {
-            if albedo.layer_view(slot).is_none() {
+            if pool.layer_view(slot).is_none() {
                 // The pool's slot 0 is its default (white); a never-uploaded
                 // slot draws with it.
-                let _ = albedo.layer_view(0);
+                let _ = pool.layer_view(0);
             }
         }
-        let pool = &*albedo;
+        let pool = &*pool;
         let views: [Option<&wgpu::TextureView>; 5] = slots.map(|slot| {
             pool.peek_layer_view(slot)
                 .or_else(|| pool.peek_layer_view(0))
@@ -353,7 +353,6 @@ impl Renderer {
         bg
     }
 }
-
 
 /// The terrain-splat provider feature. The splat pipelines/bind groups and
 /// the family interning live on the renderer (the family table is written by

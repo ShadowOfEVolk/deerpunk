@@ -105,21 +105,28 @@ impl CompressedImage {
 /// type instead of one per pixel format.
 #[derive(Clone)]
 pub enum TextureImage {
+    /// RGBA8 colour: uploads into the sRGB pool class (the consumer may
+    /// still decide otherwise — the property it is referenced under wins
+    /// for payloads that do not declare, mirroring [`CompressedImage`]).
     Rgba(RgbaImage),
+    /// RGBA8 declared as **linear data** (lightmap atlases, style tables,
+    /// masks): uploads into the linear pool class regardless of the
+    /// material property it is referenced under.
+    RgbaLinear(RgbaImage),
     Compressed(CompressedImage),
 }
 
 impl TextureImage {
     pub fn width(&self) -> u32 {
         match self {
-            Self::Rgba(img) => img.width,
+            Self::Rgba(img) | Self::RgbaLinear(img) => img.width,
             Self::Compressed(img) => img.width,
         }
     }
 
     pub fn height(&self) -> u32 {
         match self {
-            Self::Rgba(img) => img.height,
+            Self::Rgba(img) | Self::RgbaLinear(img) => img.height,
             Self::Compressed(img) => img.height,
         }
     }
@@ -127,7 +134,7 @@ impl TextureImage {
     /// Source payload bytes (for upload logs).
     pub fn payload_bytes(&self) -> usize {
         match self {
-            Self::Rgba(img) => img.pixels.len(),
+            Self::Rgba(img) | Self::RgbaLinear(img) => img.pixels.len(),
             Self::Compressed(img) => img.payload_bytes(),
         }
     }

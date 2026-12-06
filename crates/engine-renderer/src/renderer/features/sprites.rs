@@ -9,8 +9,8 @@ use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{
-    Globals, GpuInstance, Renderer, SPRITE_ATLAS_SIZE, SPRITE_CELL, SPRITE_CELLS, SPRITE_COLS,
-    SpriteSlot, fit_sprite,
+    fit_sprite, Globals, GpuInstance, Renderer, SpriteSlot, SPRITE_ATLAS_SIZE, SPRITE_CELL,
+    SPRITE_CELLS, SPRITE_COLS,
 };
 use crate::snapshot::{Instance, RenderSnapshot, TexSel};
 

@@ -58,28 +58,24 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
+use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
 
 /// `gpu_scene/ddgi_trace.wgsl`, embedded for the pipeline and the parse
 /// test.
-pub(crate) const DDGI_TRACE_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_trace.wgsl"
-);
+pub(crate) const DDGI_TRACE_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_trace.wgsl");
 /// `gpu_scene/ddgi_blend.wgsl`, the hysteresis + energy-clamp pass.
-pub(crate) const DDGI_BLEND_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_blend.wgsl"
-);
+pub(crate) const DDGI_BLEND_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_blend.wgsl");
 /// `gpu_scene/ddgi_border.wgsl`, the card border fill.
-pub(crate) const DDGI_BORDER_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_border.wgsl"
-);
+pub(crate) const DDGI_BORDER_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/ddgi_border.wgsl");
 /// `inc/ddgi.wgsl`, the runtime sampling include gamedir mesh shaders opt
 /// into (parsed in the tests; the engine loads it from the embedded
 /// internal assets at runtime).
 #[cfg(test)]
-pub(crate) const DDGI_INCLUDE_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/inc/ddgi.wgsl"
-);
+pub(crate) const DDGI_INCLUDE_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/inc/ddgi.wgsl");
 
 /// Card texels per axis: 8 inner + 1-texel border (the WGSL mirrors it).
 pub(crate) const CARD_TEXELS: u32 = 10;
@@ -244,7 +240,10 @@ impl DdgiAtlas {
         let traced_dist_write = write_view(&traced_dist, "ddgi traced dist write");
         let traced_dist_sample = sample_view(&traced_dist, "ddgi traced dist sample");
 
-        let state_irr = [storage_tex("ddgi atlas irr history"), storage_tex("ddgi atlas irr scratch")];
+        let state_irr = [
+            storage_tex("ddgi atlas irr history"),
+            storage_tex("ddgi atlas irr scratch"),
+        ];
         let state_irr_sample = [
             sample_view(&state_irr[0], "ddgi atlas irr history sample"),
             sample_view(&state_irr[1], "ddgi atlas irr scratch sample"),
@@ -253,7 +252,10 @@ impl DdgiAtlas {
             write_view(&state_irr[0], "ddgi atlas irr history write"),
             write_view(&state_irr[1], "ddgi atlas irr scratch write"),
         ];
-        let state_dist = [storage_tex("ddgi atlas dist history"), storage_tex("ddgi atlas dist scratch")];
+        let state_dist = [
+            storage_tex("ddgi atlas dist history"),
+            storage_tex("ddgi atlas dist scratch"),
+        ];
         let state_dist_sample = [
             sample_view(&state_dist[0], "ddgi atlas dist history sample"),
             sample_view(&state_dist[1], "ddgi atlas dist scratch sample"),
@@ -341,27 +343,33 @@ impl DdgiPipelines {
         let layout_trace = layout(
             "ddgi trace layout",
             &[
-                entry(0, wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Depth,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
+                entry(
+                    0,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
                     },
-                    count: None,
-                }),
+                ),
                 entry(1, tex_filterable),
-                entry(2, wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(32),
+                entry(
+                    2,
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: wgpu::BufferSize::new(32),
+                        },
+                        count: None,
                     },
-                    count: None,
-                }),
+                ),
                 entry(3, uniform(size_of::<DdgiUniform>() as u64)),
                 entry(4, tex_filterable),
                 entry(5, tex_filterable),
@@ -395,7 +403,9 @@ impl DdgiPipelines {
             ],
         );
 
-        let pipeline = |label: &'static str, wgsl: &'static str, layouts: &[&wgpu::BindGroupLayout]| {
+        let pipeline = |label: &'static str,
+                        wgsl: &'static str,
+                        layouts: &[&wgpu::BindGroupLayout]| {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(label),
                 source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -833,7 +843,12 @@ impl Renderer {
             .expect("the DDGI trace is gated on the frame's G-buffer slot")
             .albedo
             .clone();
-        let Renderer { gpu, ddgi, clustered, .. } = self;
+        let Renderer {
+            gpu,
+            ddgi,
+            clustered,
+            ..
+        } = self;
         let atlas = ddgi
             .atlas
             .as_ref()
@@ -1088,7 +1103,9 @@ impl RenderFeature for Ddgi {
         // The uniform feeds the mesh sampling and all three passes; write
         // it on the primary camera's mesh frames, every frame (also while
         // the grid is off: the `enabled` flag must go low the same frame).
-        if !ctx.primary || ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0 {
+        if !ctx.primary
+            || ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0
+        {
             return;
         }
         Self::write_uniform(r, ctx);
@@ -1164,7 +1181,12 @@ mod tests {
 
         // The octahedron's poles, the equator vertices, and a dense sweep
         // of the sphere (including the lower hemisphere the encode folds).
-        let mut dirs = vec![[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
+        let mut dirs = vec![
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+        ];
         for i in 0..64 {
             for j in 0..64 {
                 let theta = std::f32::consts::PI * (i as f32 + 0.5) / 64.0;
@@ -1211,7 +1233,10 @@ mod tests {
         assert_eq!(center([2, 1, 1]), [0.875, 3.125, 1.625]);
 
         let card_origin = |ijk: [u32; 3]| -> [u32; 2] {
-            [ijk[0] * CARD_TEXELS, (ijk[1] + ijk[2] * dims[1]) * CARD_TEXELS]
+            [
+                ijk[0] * CARD_TEXELS,
+                (ijk[1] + ijk[2] * dims[1]) * CARD_TEXELS,
+            ]
         };
         assert_eq!(card_origin([0, 0, 0]), [0, 0]);
         assert_eq!(card_origin([1, 0, 0]), [CARD_TEXELS, 0]);
@@ -1251,10 +1276,14 @@ mod tests {
             let uv = [(i as f32 + 0.5) / 32.0, (i as f32 + 0.25) / 32.0];
             let (texels, weights) = sample(uv);
             let sum: f32 = weights.iter().sum();
-            assert!((sum - 1.0).abs() < 1e-6, "weights {weights:?} for uv {uv:?}");
+            assert!(
+                (sum - 1.0).abs() < 1e-6,
+                "weights {weights:?} for uv {uv:?}"
+            );
             for t in texels {
                 assert!(
-                    (0..CARD_TEXELS as i32).contains(&t[0]) && (0..CARD_TEXELS as i32).contains(&t[1]),
+                    (0..CARD_TEXELS as i32).contains(&t[0])
+                        && (0..CARD_TEXELS as i32).contains(&t[1]),
                     "texel {t:?} outside the card for uv {uv:?}"
                 );
             }
@@ -1292,8 +1321,7 @@ mod tests {
 
         // Cornell-tuned room at the tuned cvars: the spacing cvar applies
         // untouched and the grid hugs the room.
-        let (origin, dims, spacing) =
-            check([-2.7, -2.7, 0.3], [2.7, 2.7, 5.4], 0.45);
+        let (origin, dims, spacing) = check([-2.7, -2.7, 0.3], [2.7, 2.7, 5.4], 0.45);
         assert_eq!(spacing, 0.45);
         for a in 0..3 {
             assert!((dims[a] as f32 * spacing - 5.85).abs() < 0.5);

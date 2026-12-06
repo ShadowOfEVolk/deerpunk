@@ -41,7 +41,6 @@ pub(crate) struct LightMarkerGlobals {
     screen: [f32; 4],
 }
 
-
 /// The light-markers feature: the cvar flag, the reused instance vector, the
 /// instance buffer (with ×2 growth), the globals binding and the format-keyed
 /// pipeline — moved off the renderer struct.
@@ -59,20 +58,19 @@ pub(crate) struct LightMarkers {
 
 impl LightMarkers {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let globals_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("light marker globals layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light marker globals layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light marker globals"),
             size: std::mem::size_of::<LightMarkerGlobals>() as u64,
@@ -91,12 +89,11 @@ impl LightMarkers {
                 }),
             }],
         });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("light marker pipeline layout"),
-                bind_group_layouts: &[Some(&globals_layout)],
-                immediate_size: 0,
-            });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light marker pipeline layout"),
+            bind_group_layouts: &[Some(&globals_layout)],
+            immediate_size: 0,
+        });
         let vbuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light marker instances"),
             size: (LIGHT_MARKER_INSTANCES_INIT * std::mem::size_of::<LightMarkerGpu>()) as u64,
@@ -237,7 +234,11 @@ impl Renderer {
         format: wgpu::TextureFormat,
     ) -> &wgpu::RenderPipeline {
         if self.light_markers.pipeline_format == Some(format) {
-            return self.light_markers.pipeline.as_ref().expect("pipeline just matched");
+            return self
+                .light_markers
+                .pipeline
+                .as_ref()
+                .expect("pipeline just matched");
         }
         let pipeline = self.build_light_marker_pipeline(format);
         self.light_markers.pipeline_format = Some(format);

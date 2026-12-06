@@ -4,7 +4,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{DEPTH_FORMAT, DebugViewUniform, Renderer};
+use crate::renderer::{DebugViewUniform, Renderer, DEPTH_FORMAT};
 
 /// The debug-lines feature: its own globals buffer / bind group / pipeline
 /// layout / pipelines / vertex buffer (moved off the renderer struct).
@@ -293,7 +293,11 @@ impl Renderer {
 impl RenderFeature for DebugLines {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::DEBUG;
 
-    fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &crate::frame::context::FrameCtx<'_>) -> bool {
+    fn enabled(
+        _pass: ForwardPass,
+        _r: &Renderer,
+        _ctx: &crate::frame::context::FrameCtx<'_>,
+    ) -> bool {
         // Runs whenever the camera mask asks for it; the pass itself is a
         // no-op when the frame carries no debug vertices.
         true

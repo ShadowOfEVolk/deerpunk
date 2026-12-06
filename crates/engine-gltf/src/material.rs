@@ -319,7 +319,7 @@ impl OrmComposer {
                     // Composer inputs always decode (the preload marks them),
                     // so compressed blocks here mean the pre-scan drifted.
                     match img.as_ref() {
-                        TextureImage::Rgba(rgba) => {
+                        TextureImage::Rgba(rgba) | TextureImage::RgbaLinear(rgba) => {
                             Ok(Some((rgba.pixels.as_slice(), rgba.width, rgba.height)))
                         }
                         TextureImage::Compressed(_) => Err(GltfError::Decode(format!(
@@ -343,7 +343,9 @@ impl OrmComposer {
         self.cache.insert(key, name.clone());
         Ok((
             name,
-            Some(std::sync::Arc::new(TextureImage::Rgba(composed))),
+            // Composed occlusion/roughness/metallic is data, not colour —
+            // declare it so it uploads into the linear pool class.
+            Some(std::sync::Arc::new(TextureImage::RgbaLinear(composed))),
         ))
     }
 }

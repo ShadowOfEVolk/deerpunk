@@ -325,7 +325,7 @@ impl Renderer {
         );
 
         if !self.draws_clouds() {
-                return;
+            return;
         }
 
         if !self.sky.cloud_pipelines.contains_key(&hdr_fmt) {

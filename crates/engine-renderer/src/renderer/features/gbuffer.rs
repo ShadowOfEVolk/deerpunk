@@ -5,7 +5,6 @@
 //! fullscreen pass (embedded WGSL, like the AO compute shaders); off is
 //! today's tonemap path with an unchanged pipeline selection.
 
-
 /// `gbuffer_debug.wgsl`, embedded for the pipeline and the parse test.
 pub(crate) const GBUFFER_DEBUG_WGSL: &str =
     include_str!("../../../../engine-resource/assets/internal/shaders/gbuffer_debug.wgsl");
@@ -132,7 +131,6 @@ impl GbufferDebug {
         self.pipeline_format = Some(format);
     }
 }
-
 
 #[cfg(test)]
 mod tests {

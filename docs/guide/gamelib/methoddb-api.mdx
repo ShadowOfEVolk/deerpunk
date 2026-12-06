@@ -283,8 +283,9 @@ Rendering uses **linear HDR** internally; tonemapping runs in the post pass. Alb
 | Method | Purpose |
 |--------|---------|
 | `update_texture` | Rewrite a texture's pixels by URI, in place (`uri`, RGBA8 bytes, `w`, `h`) |
+| `update_texture_fmt` | Same, with the texture's colour space declared for the materialization case (`fmt`: 0 = sRGB colour, 1 = linear data) |
 
-For runtime-owned textures (lightstyle animation, light toggles, dimmers): every material referencing the URI picks up the new pixels on the next frame — the slot identity and its filter flag stay untouched. The size must match the uploaded slot; a URI never uploaded before is materialized from the call's bytes, so the call also works before the first frame.
+For runtime-owned textures (lightstyle animation, light toggles, dimmers): every material referencing the URI picks up the new pixels on the next frame — the slot identity and its filter flag stay untouched. The size must match the uploaded slot; a URI never uploaded before is materialized from the call's bytes (sRGB colour for `update_texture`; `update_texture_fmt` declares it — linear data for a texture a material samples as `_NormalMap`/`_ORMMap`), so the call also works before the first frame.
 
 ---
 

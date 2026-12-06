@@ -15,6 +15,9 @@ pub struct TexturesApi {
     ctx: *mut u8,
     /// Rewrite an uploaded texture's pixels by URI → 0 ok, -1 error.
     update_fn: extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize) -> i32,
+    /// [`Self::update_texture`] with the colour space declared for the
+    /// materialization case → 0 ok, -1 error.
+    update_fmt_fn: extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize, u32) -> i32,
 }
 
 unsafe impl Send for TexturesApi {}
@@ -24,8 +27,9 @@ impl TexturesApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            update_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:textures:update_texture"))
+            update_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:textures:update_texture")) },
+            update_fmt_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:textures:update_texture_fmt"))
             },
         }
     }
@@ -62,7 +66,43 @@ impl TexturesApi {
         if code == 0 {
             Ok(())
         } else {
-            Err(format!("textures.update_texture '{uri}' {width}x{height} failed"))
+            Err(format!(
+                "textures.update_texture '{uri}' {width}x{height} failed"
+            ))
+        }
+    }
+
+    /// [`Self::update_texture`] with the texture's colour space declared for
+    /// the materialization case — the format is a property of the texture at
+    /// creation. `fmt`: 0 = sRGB colour (what a material samples as
+    /// `_BaseMap` / `_EmissionMap`), 1 = linear data (what `_NormalMap` /
+    /// `_ORMMap` read as raw bytes). A URI already uploaded keeps its
+    /// format; `fmt` applies when this call creates it.
+    pub fn update_texture_fmt(
+        &self,
+        uri: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        fmt: u32,
+    ) -> Result<(), String> {
+        let bytes = uri.as_bytes();
+        let code = (self.update_fmt_fn)(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+            width,
+            height,
+            rgba.as_ptr(),
+            rgba.len(),
+            fmt,
+        );
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "textures.update_texture_fmt '{uri}' {width}x{height} fmt={fmt} failed"
+            ))
         }
     }
 }

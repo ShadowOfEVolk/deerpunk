@@ -24,8 +24,10 @@ const COMPRESSION_FEATURES: wgpu::Features =
 const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_EXECUTION;
 
 /// Device limits above the WebGPU baseline: the mesh texture set binds one
-/// array of [`MAX_SIZE_CLASSES`] textures per texture role, all in the
-/// fragment stage of a mesh pipeline.
+/// [`MAX_SIZE_CLASSES`]-entry array of size classes (plus the shadow, HIZ
+/// and postprocess arrays other passes bind), all in the fragment stage of a
+/// mesh pipeline. The 4× headroom keeps the request stable while the pool
+/// layout evolves.
 fn required_limits() -> wgpu::Limits {
     wgpu::Limits {
         max_binding_array_elements_per_shader_stage: 4 * MAX_SIZE_CLASSES,
@@ -99,6 +101,12 @@ impl Gpu {
             ..Default::default()
         }))
         .expect("no device for wgpu");
+        // Validation errors must never vanish silently: the default handler
+        // only routes through the log crate, which may not be wired in every
+        // host — surface them explicitly.
+        device.on_uncaptured_error(std::sync::Arc::new(|e| {
+            log::error!("[wgpu] uncaptured: {e}");
+        }));
         let multi_draw_indirect = adapter
             .get_downlevel_capabilities()
             .flags

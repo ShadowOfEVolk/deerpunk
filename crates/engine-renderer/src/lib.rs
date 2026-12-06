@@ -33,11 +33,12 @@ pub mod tracy_lifecycle;
 pub mod ui_pass;
 pub mod upload_log;
 
-pub use puffin_lifecycle::{puffin_active, puffin_begin_frame, puffin_ensure_started};
 pub use profile_capture::{
-    ProfileFrame, ProfileNode, ProfileThread, profile_capture_available, profile_capture_cancel,
-    profile_capture_len, profile_capture_snapshot, profile_capture_start, profile_capture_take,
+    profile_capture_available, profile_capture_cancel, profile_capture_len,
+    profile_capture_snapshot, profile_capture_start, profile_capture_take, ProfileFrame,
+    ProfileNode, ProfileThread,
 };
+pub use puffin_lifecycle::{puffin_active, puffin_begin_frame, puffin_ensure_started};
 pub use tracy_lifecycle::{tracy_active, tracy_ensure_started, tracy_shutdown};
 
 /// Whether host-side instrumentation is active (Tracy or Puffin).
@@ -105,7 +106,10 @@ pub use snapshot::{
 pub use text_util::{
     color_f32, push_rect, push_text_centered, push_text_centered_f32, push_text_centered_parts,
 };
-pub use texture_array::{TextureArrayError, TextureRole, MAX_SIZE_CLASSES};
+pub use texture_array::{
+    is_default_slot, TextureArrayError, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO,
+    DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM, MAX_SIZE_CLASSES,
+};
 pub use ui_pass::ScreenSprite;
 
 #[cfg(test)]

@@ -25,15 +25,10 @@ pub fn register_commands(cmd: &mut CmdSystem) {
             fmt_bytes(vram.scene)
         );
 
-        let role_names = ["albedo", "normal", "orm", "emissive"];
-        for (name, (allocated, live, released, classes)) in role_names
-            .into_iter()
-            .zip(client.renderer().texture_pool_layers())
-        {
-            log::info!(
-                "[memreport] tex {name}: {live} live, {allocated} allocated, {released} released layers, {classes} classes"
-            );
-        }
+        let (allocated, live, released, classes) = client.renderer().texture_pool_stats();
+        log::info!(
+            "[memreport] tex pool: {live} live, {allocated} allocated, {released} released layers, {classes} classes"
+        );
 
         let mats = client.material_store.stats();
         let alloc = &client.renderer().material_allocator;

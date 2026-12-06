@@ -10,8 +10,8 @@
 //! these tests pin the camera-mask semantics through it.
 
 use crate::render_graph::ForwardPass;
-use crate::renderer::feature::FeatureId;
 use crate::renderer::feature::decls_of;
+use crate::renderer::feature::FeatureId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -67,8 +67,16 @@ mod tests {
             (ForwardPass::Mesh, FeatureId::Mesh),
             (ForwardPass::Particles, FeatureId::Particles),
         ] {
-            assert!(!enabled(id, pass, no_mesh), "{:?} ran without the mesh bit", pass);
-            assert!(enabled(id, pass, cam_pass::MESH), "{:?} missing with MESH set", pass);
+            assert!(
+                !enabled(id, pass, no_mesh),
+                "{:?} ran without the mesh bit",
+                pass
+            );
+            assert!(
+                enabled(id, pass, cam_pass::MESH),
+                "{:?} missing with MESH set",
+                pass
+            );
         }
     }
 
@@ -87,7 +95,12 @@ mod tests {
                 .iter()
                 .find(|d| d.pass == pass)
                 .unwrap_or_else(|| panic!("{} is not a pass of {id:?}", pass.name()));
-            assert_eq!(decl.phase, Phase::Post, "{} is not a post pass", pass.name());
+            assert_eq!(
+                decl.phase,
+                Phase::Post,
+                "{} is not a post pass",
+                pass.name()
+            );
             assert_eq!(decl.mask, 0, "post passes are not camera-masked");
         }
     }

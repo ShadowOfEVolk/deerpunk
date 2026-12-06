@@ -1,27 +1,26 @@
-// Texture set bound once per mesh pass (group 1): material rows plus one
-// texture array per size class, per texture role.
+// Texture set bound once per mesh pass (group 1): material rows plus ONE
+// texture array per size class (mixed formats: sRGB colour and linear data
+// classes coexist, the hardware decodes sRGB per view).
 //
 // A texture slot (`MaterialData.albedo_idx` / `normal_idx` / `orm_idx` /
 // `emissive_idx`) packs the size class and the array layer:
 // `class = slot >> 16`, `layer = slot & 0x7FFF`.
 // Bit 15 is the filter flag: a material whose shader declares `filter=linear`
 // samples with `u_sampler_linear` (trilinear, anisotropic) instead of the
-// nearest `u_sampler`. Slot 0 is the role default: white albedo, flat normal,
-// white ORM, white emissive.
+// nearest `u_sampler`. Slots 0/1 are the white sRGB defaults (albedo,
+// emissive), slots 0x10000/0x10001 the 1×1 linear defaults (flat normal,
+// white ORM) — the sampler reads whichever class the slot names.
 //
-// The class index is per-draw data, so the binding arrays are indexed
+// The class index is per-draw data, so the binding array is indexed
 // non-uniformly. `textureSample` needs a uniform texture operand: sample with
 // the helpers below (explicit LOD or derivatives).
 //
 // Files including this need `enable wgpu_binding_array;` before their first
 // declaration.
 
-@group(1) @binding(1) var u_albedo: binding_array<texture_2d_array<f32>, 8>;
-@group(1) @binding(2) var u_normal: binding_array<texture_2d_array<f32>, 8>;
-@group(1) @binding(3) var u_orm: binding_array<texture_2d_array<f32>, 8>;
-@group(1) @binding(4) var u_sampler: sampler;
-@group(1) @binding(5) var u_sampler_linear: sampler;
-@group(1) @binding(6) var u_emissive: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(1) var u_textures: binding_array<texture_2d_array<f32>, 8>;
+@group(1) @binding(2) var u_sampler: sampler;
+@group(1) @binding(3) var u_sampler_linear: sampler;
 
 const TEX_FILTER_LINEAR: u32 = 0x8000u;
 
@@ -48,7 +47,7 @@ fn sample_albedo(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn sample_albedo_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
-        u_albedo[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+        u_textures[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
 }
 
 fn sample_albedo_lod(slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
@@ -59,7 +58,7 @@ fn sample_albedo_lod(slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
 }
 
 fn sample_albedo_lod_with(s: sampler, slot: u32, uv: vec2<f32>, lod: f32) -> vec4<f32> {
-    return textureSampleLevel(u_albedo[tex_class(slot)], s, uv, tex_layer(slot), lod);
+    return textureSampleLevel(u_textures[tex_class(slot)], s, uv, tex_layer(slot), lod);
 }
 
 fn sample_albedo_grad(slot: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
@@ -72,7 +71,7 @@ fn sample_albedo_grad(slot: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) 
 fn sample_albedo_grad_with(
     s: sampler, slot: u32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
-        u_albedo[tex_class(slot)], s, uv, tex_layer(slot), ddx, ddy);
+        u_textures[tex_class(slot)], s, uv, tex_layer(slot), ddx, ddy);
 }
 
 fn sample_normal(slot: u32, uv: vec2<f32>) -> vec4<f32> {
@@ -84,7 +83,7 @@ fn sample_normal(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn sample_normal_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
-        u_normal[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+        u_textures[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
 }
 
 fn sample_orm(slot: u32, uv: vec2<f32>) -> vec4<f32> {
@@ -96,7 +95,7 @@ fn sample_orm(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn sample_orm_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
-        u_orm[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+        u_textures[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
 }
 
 fn sample_emissive(slot: u32, uv: vec2<f32>) -> vec4<f32> {
@@ -108,10 +107,10 @@ fn sample_emissive(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 
 fn sample_emissive_with(s: sampler, slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return textureSampleGrad(
-        u_emissive[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
+        u_textures[tex_class(slot)], s, uv, tex_layer(slot), dpdx(uv), dpdy(uv));
 }
 
 /// Base-level size in texels of a slot's albedo texture.
 fn albedo_size(slot: u32) -> vec2<u32> {
-    return textureDimensions(u_albedo[tex_class(slot)], 0u);
+    return textureDimensions(u_textures[tex_class(slot)], 0u);
 }

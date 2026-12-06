@@ -81,7 +81,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer};
+use crate::renderer::{Renderer, FRAME_RING_SLOTS};
 use crate::snapshot::PointLightDraw;
 
 /// Screen-space cluster grid of one camera frame. `tiles_x * tiles_y *
@@ -1420,13 +1420,12 @@ impl ClusteredLights {
             // first light upload) still reference the old buffers, and a
             // destroyed buffer fails their submit. Dropping defers the free
             // until the last bind group is gone.
-            self.ranges_bufs[slot] =
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(&format!("cluster ranges {slot}")),
-                    size: ranges_size.max(std::mem::size_of::<[u32; 2]>() as u64),
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+            self.ranges_bufs[slot] = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("cluster ranges {slot}")),
+                size: ranges_size.max(std::mem::size_of::<[u32; 2]>() as u64),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
         }
         self.buffers_size = Some(size);
         self.buffers_version += 1;
@@ -1506,11 +1505,9 @@ impl RenderFeature for ClusteredLights {
             enabled: enabled as u32,
             _pad: 0,
         };
-        r.gpu.queue.write_buffer(
-            &cluster.grid_bufs[ring],
-            0,
-            bytemuck::bytes_of(&uniform),
-        );
+        r.gpu
+            .queue
+            .write_buffer(&cluster.grid_bufs[ring], 0, bytemuck::bytes_of(&uniform));
         if !enabled {
             return;
         }

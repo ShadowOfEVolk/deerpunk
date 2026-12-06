@@ -281,7 +281,11 @@ impl Renderer {
     /// target and before tonemap. The eye adaptation probe runs whenever
     /// exposure is automatic, independent of the bloom cvar — the feature's
     /// `enabled` predicate covers both.
-    fn bloom_pass(&mut self, ctx: &mut crate::frame::context::FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+    fn bloom_pass(
+        &mut self,
+        ctx: &mut crate::frame::context::FrameCtx<'_>,
+        encoder: &mut PassEncoder<'_>,
+    ) {
         // Eye adaptation probe runs whenever exposure is automatic,
         // independent of the bloom cvar.
         self.encode_lum_probe(encoder);
@@ -611,8 +615,7 @@ impl RenderFeature for Bloom {
     fn enabled(_pass: ForwardPass, r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
         // The pass runs when the bloom chain has work OR the auto-exposure
         // luminance probe does (manual exposure + bloom off skips entirely).
-        r.bloom.enabled
-            || (r.hdr.exposure_override.is_none() && !r.hdr.lum_readback_pending)
+        r.bloom.enabled || (r.hdr.exposure_override.is_none() && !r.hdr.lum_readback_pending)
     }
 
     fn encode(

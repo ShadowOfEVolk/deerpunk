@@ -33,14 +33,14 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneSlot};
-use crate::renderer::features::gpu_cull::{
-    CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT, ring_index,
-};
+use crate::gpu_scene::{GpuScene, SceneSlot, SCENE_FLAG_TRANSPARENT};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::PassDecl;
 use crate::renderer::feature::RenderFeature;
-use crate::renderer::{FRAME_RING_SLOTS, Renderer};
+use crate::renderer::features::gpu_cull::{
+    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT,
+};
+use crate::renderer::{Renderer, FRAME_RING_SLOTS};
 
 /// `internal://shaders/gpu_scene/transparent_sort.wgsl`, embedded for the
 /// pipelines and the parse test.
@@ -855,11 +855,7 @@ impl Renderer {
     /// `cull_compute` reads the positions buffer. The GPU strategy encodes
     /// its compute passes here; the CPU strategy uploads the table.
     /// Frame-graph pass `transparent_sort` (camera phase, `cam_pass::MESH`).
-    fn transparent_sort_pass(
-        &mut self,
-        ctx: &mut FrameCtx<'_>,
-        encoder: &mut PassEncoder<'_>,
-    ) {
+    fn transparent_sort_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let geo_count = self.scene.persistent_geo_count() as u32;
         let ring_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         // Size the slot before anything writes its positions buffer (the
@@ -892,7 +888,6 @@ impl Renderer {
     pub fn transparent_sort_mode(&self) -> &'static str {
         self.transparent_sort.mode()
     }
-
 }
 
 #[cfg(test)]
@@ -1194,11 +1189,7 @@ mod tests {
 impl crate::renderer::feature::RenderFeature for TransparentSort {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TRANSPARENT;
 
-    fn enabled(
-        _pass: ForwardPass,
-        r: &Renderer,
-        _ctx: &FrameCtx<'_>,
-    ) -> bool {
+    fn enabled(_pass: ForwardPass, r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {
         // Zero transparent geos: no strategy run, no passes, no upload.
         !r.gpu_cull.plan().run(STREAM_TRANSPARENT).is_empty()
     }

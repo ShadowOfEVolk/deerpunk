@@ -10,18 +10,17 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use wgpu::util::DeviceExt;
 use std::sync::LazyLock;
+use wgpu::util::DeviceExt;
 
 use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
 
-use super::super::{DEPTH_FORMAT, MeshViewUniform, Renderer};
+use super::super::{MeshViewUniform, Renderer, DEPTH_FORMAT};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::snapshot::{MeshTexture, RenderSnapshot};
-use crate::texture_array::TextureRole;
 
 /// Embedded built-in shader + the dither include it pulls in.
 const PARTICLE_SHADER_WGSL: &str = include_str!(
@@ -110,20 +109,19 @@ impl Particles {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let view_bg_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("particle view bg layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                }],
-            });
+        let view_bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle view bg layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
         let view_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("particle view bg"),
             layout: &view_bg_layout,
@@ -197,7 +195,10 @@ impl Renderer {
         ctx.draw_acc.note_vertex_buffer();
         pass.set_vertex_buffer(1, self.particles.arena.buffer().slice(..));
         ctx.draw_acc.note_index_buffer();
-        pass.set_index_buffer(self.particles.quad_ibuf.slice(..), wgpu::IndexFormat::Uint16);
+        pass.set_index_buffer(
+            self.particles.quad_ibuf.slice(..),
+            wgpu::IndexFormat::Uint16,
+        );
 
         let mut bound_uri: Option<Arc<str>> = None;
         for range in &frame.ranges {
@@ -274,7 +275,7 @@ impl Renderer {
             return Some(bg.clone());
         }
         // Cloned so the pool borrow ends before the bind group enters the cache.
-        let Some(view) = self.texture_layer_view(TextureRole::Albedo, slot).cloned() else {
+        let Some(view) = self.texture_layer_view(slot).cloned() else {
             return None;
         };
         let bg = self

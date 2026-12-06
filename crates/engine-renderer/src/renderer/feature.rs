@@ -81,18 +81,53 @@ pub struct PassDecl {
 
 impl PassDecl {
     /// Camera-phase, unconditional pass.
-    pub(crate) const fn camera(pass: ForwardPass, mask: u32, needs: &'static [ForwardPass], zone: &'static str) -> Self {
-        Self { pass, phase: Phase::Camera, primary_only: false, mask, needs, zone }
+    pub(crate) const fn camera(
+        pass: ForwardPass,
+        mask: u32,
+        needs: &'static [ForwardPass],
+        zone: &'static str,
+    ) -> Self {
+        Self {
+            pass,
+            phase: Phase::Camera,
+            primary_only: false,
+            mask,
+            needs,
+            zone,
+        }
     }
 
     /// Camera-phase pass that runs only for the first camera.
-    pub(crate) const fn camera_primary(pass: ForwardPass, mask: u32, needs: &'static [ForwardPass], zone: &'static str) -> Self {
-        Self { pass, phase: Phase::Camera, primary_only: true, mask, needs, zone }
+    pub(crate) const fn camera_primary(
+        pass: ForwardPass,
+        mask: u32,
+        needs: &'static [ForwardPass],
+        zone: &'static str,
+    ) -> Self {
+        Self {
+            pass,
+            phase: Phase::Camera,
+            primary_only: true,
+            mask,
+            needs,
+            zone,
+        }
     }
 
     /// Post-phase pass (once per render target, after all cameras).
-    pub(crate) const fn post(pass: ForwardPass, needs: &'static [ForwardPass], zone: &'static str) -> Self {
-        Self { pass, phase: Phase::Post, primary_only: false, mask: 0, needs, zone }
+    pub(crate) const fn post(
+        pass: ForwardPass,
+        needs: &'static [ForwardPass],
+        zone: &'static str,
+    ) -> Self {
+        Self {
+            pass,
+            phase: Phase::Post,
+            primary_only: false,
+            mask: 0,
+            needs,
+            zone,
+        }
     }
 }
 
@@ -138,7 +173,10 @@ const fn entry(feature: FeatureId, decl: Option<PassDecl>) -> RegistryEntry {
 }
 
 const fn pass_entry(feature: FeatureId, decl: PassDecl) -> RegistryEntry {
-    RegistryEntry { feature, decl: Some(decl) }
+    RegistryEntry {
+        feature,
+        decl: Some(decl),
+    }
 }
 
 // Per-feature pass declarations. The consts are re-used by `REGISTRY` (frame
@@ -167,9 +205,8 @@ pub(crate) mod decls {
         "render/upload_prep",
     )];
 
-    pub(crate) const SKY: &[PassDecl] = &[
-        PassDecl::camera(P::Sky, cam_pass::SKY, &[], "render/sky"),
-    ];
+    pub(crate) const SKY: &[PassDecl] =
+        &[PassDecl::camera(P::Sky, cam_pass::SKY, &[], "render/sky")];
 
     pub(crate) const SPRITES: &[PassDecl] = &[PassDecl::camera(
         P::Sprites3d,
@@ -285,12 +322,8 @@ pub(crate) mod decls {
     /// composite in the camera phase (between the mesh and particle passes),
     /// the debug view in the post phase (with the other tonemap-slot debug
     /// views).
-    pub(crate) const SSIL: &[PassDecl] = &[
-        SSIL_TRACE[0],
-        SSIL_DENOISE[0],
-        SSIL_APPLY[0],
-        SSIL_DEBUG[0],
-    ];
+    pub(crate) const SSIL: &[PassDecl] =
+        &[SSIL_TRACE[0], SSIL_DENOISE[0], SSIL_APPLY[0], SSIL_DEBUG[0]];
 
     /// DDGI trace: marches the probe grid's rays against the scene depth
     /// (needs the prepass depth + normals and the lit frame the cluster
@@ -320,11 +353,7 @@ pub(crate) mod decls {
 
     /// The DDGI feature's passes in its own frame order (trace → blend →
     /// border, all in the camera phase after the SSIL slot).
-    pub(crate) const DDGI: &[PassDecl] = &[
-        DDGI_TRACE[0],
-        DDGI_BLEND[0],
-        DDGI_BORDER[0],
-    ];
+    pub(crate) const DDGI: &[PassDecl] = &[DDGI_TRACE[0], DDGI_BLEND[0], DDGI_BORDER[0]];
 
     pub(crate) const PARTICLES: &[PassDecl] = &[PassDecl::camera_primary(
         P::Particles,
@@ -424,13 +453,9 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         FeatureId::Prep => <prep::Prep as RenderFeature>::DECLS,
         FeatureId::DepthTargets => <depth_targets::DepthTargets as RenderFeature>::DECLS,
         FeatureId::TextureSet => <texture_set::TextureSet as RenderFeature>::DECLS,
-        FeatureId::TerrainSplat => {
-            <terrain_splat::TerrainSplatFeature as RenderFeature>::DECLS
-        }
+        FeatureId::TerrainSplat => <terrain_splat::TerrainSplatFeature as RenderFeature>::DECLS,
         FeatureId::GpuCull => <gpu_cull::GpuCull as RenderFeature>::DECLS,
-        FeatureId::ClusteredLights => {
-            <clustered_lights::ClusteredLights as RenderFeature>::DECLS
-        }
+        FeatureId::ClusteredLights => <clustered_lights::ClusteredLights as RenderFeature>::DECLS,
         FeatureId::Sky => <sky::Sky as RenderFeature>::DECLS,
         FeatureId::Sprites => <sprites::Sprites as RenderFeature>::DECLS,
         FeatureId::Transparent => <transparent::TransparentSort as RenderFeature>::DECLS,
@@ -472,7 +497,7 @@ pub(crate) fn validate_registry() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render_graph::{FORWARD_PASSES, ForwardPass};
+    use crate::render_graph::{ForwardPass, FORWARD_PASSES};
     use std::collections::BTreeMap;
 
     /// The static frame order must satisfy every declared `needs` edge —
@@ -521,10 +546,17 @@ mod tests {
         let mut seen: Vec<ForwardPass> = Vec::new();
         for e in REGISTRY {
             let Some(decl) = e.decl else { continue };
-            assert!(!seen.contains(&decl.pass), "duplicate pass {}", decl.pass.name());
+            assert!(
+                !seen.contains(&decl.pass),
+                "duplicate pass {}",
+                decl.pass.name()
+            );
             seen.push(decl.pass);
         }
-        assert_eq!(seen, expected, "registry does not cover the frame exactly once");
+        assert_eq!(
+            seen, expected,
+            "registry does not cover the frame exactly once"
+        );
     }
 
     /// The registry never drifts from the per-feature declarations: each

@@ -19,13 +19,13 @@ use crate::shader_registry::ShaderRegistry;
 use tiny_skia::Pixmap;
 use wgpu::util::DeviceExt;
 
-use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
+use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
-use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
+use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
 use crate::frame::context::{FrameCtx, FrameResources};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_array::{MAX_SIZE_CLASSES, TextureArrayPool};
+use crate::texture_array::{TextureArrayPool, COLOR_TEX_FORMAT, MAX_SIZE_CLASSES};
 
 pub(crate) mod feature;
 pub(crate) mod features;
@@ -36,7 +36,7 @@ pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 mod capture;
 mod frame_ring;
 
-pub(crate) use frame_ring::{FRAME_RING_SLOTS, per_slot};
+pub(crate) use frame_ring::{per_slot, FRAME_RING_SLOTS};
 pub mod frame;
 mod hdr;
 
@@ -178,8 +178,6 @@ const MAX_INSTANCES: usize = 8192;
 /// Формат всех наших текстур и offscreen-таргета (без sRGB — байты как были
 /// в CPU-пикспмапе, чтобы картинка совпадала с прежним рендерером).
 pub(crate) const TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Block/item/albedo PNG atlases (sRGB storage, linear sample).
-pub(crate) const ALBEDO_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Colour targets of the geometry prepass (`r_gbuffer 1`, primary camera):
 /// `normal` = xyz normalized world-space normal with the normal map applied,
@@ -187,7 +185,6 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 /// targets so the frame's screen-space passes (AO normals, SSIL in phase 2)
 /// read them unclamped; `Rgba16Float` filters, so debug views can sample.
 pub(crate) const GBUFFER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-
 
 /// Sun shadow map: one depth array, one layer per cascade (see
 /// `renderer/features/shadow.rs`). Recreated when `r_shadow_size` or the
@@ -206,10 +203,6 @@ pub(crate) struct ShadowMap {
 /// Per-(ring slot, cascade) shadow resources: light view uniforms and their
 /// group-0 bind groups.
 const SHADOW_VIEW_SLOTS: usize = FRAME_RING_SLOTS * features::shadow::MAX_SHADOW_CASCADES;
-
-
-
-
 
 pub struct ShaderSources {
     pub sprite: String,
@@ -544,9 +537,10 @@ pub struct Renderer {
     /// bind group + the generation key it was built at, refreshed by the
     /// provider's `prepare` and published into `FrameCtx::res`.
     texture_set: features::texture_set::TextureSet,
-    /// Texture arrays indexed by `TextureRole as usize`.
-    textures: [TextureArrayPool; 4],
-    /// Stand-in array view for size classes no pool has created yet.
+    /// The one texture pool: every mesh texture lives in one of its
+    /// `(format, size)` classes (see `texture_array`).
+    texture_pool: TextureArrayPool,
+    /// Stand-in array view for size classes the pool has not created yet.
     texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
     /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
@@ -978,8 +972,11 @@ impl Renderer {
         let mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
             mesh_view_bufs.try_into().expect("mesh view ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
-        let texture_array_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
-            binding,
+        // Binding 1: one binding array of size classes. Classes may carry
+        // different wgpu formats (sRGB colour, linear data, compressed) — all
+        // are float-filterable, and the hardware decodes sRGB per view.
+        let texture_array_entry = wgpu::BindGroupLayoutEntry {
+            binding: 1,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -1010,12 +1007,9 @@ impl Renderer {
                         },
                         count: None,
                     },
-                    texture_array_entry(1),
-                    texture_array_entry(2),
-                    texture_array_entry(3),
-                    sampler_entry(4),
-                    sampler_entry(5),
-                    texture_array_entry(6),
+                    texture_array_entry,
+                    sampler_entry(2),
+                    sampler_entry(3),
                 ],
             });
         let material_allocator = crate::material_allocator::MaterialAllocator::new(device);
@@ -1023,24 +1017,12 @@ impl Renderer {
         let scene_sun_dir: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
         let scene_ambient: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         let scene_fog: [f32; 2] = [0.0, 0.0];
-        // Albedo and emissive are sRGB (the sampler decodes them); normal and
-        // ORM maps are linear data. Slot 0 of a pool is its default: white
-        // albedo, flat normal, white ORM, white emissive (a material without
-        // an emissive map keeps glowing with its `_Emission` color alone).
-        let albedo =
-            TextureArrayPool::new(device, queue, ALBEDO_TEX_FORMAT, "albedo array", [255; 4]);
-        let normal = TextureArrayPool::new(
-            device,
-            queue,
-            TEX_FORMAT,
-            "normal array",
-            [128, 128, 255, 255],
-        );
-        let orm = TextureArrayPool::new(device, queue, TEX_FORMAT, "orm array", [255; 4]);
-        let emissive =
-            TextureArrayPool::new(device, queue, ALBEDO_TEX_FORMAT, "emissive array", [255; 4]);
-        // `TextureRole` declaration order.
-        let textures = [albedo, normal, orm, emissive];
+        // One pool for every material texture. Its fixed default slots: white
+        // sRGB (albedo, emissive), flat normal and white ORM in linear data
+        // (a material without an emissive map keeps glowing with its
+        // `_Emission` color alone; the per-property default mapping lives in
+        // the material store).
+        let texture_pool = TextureArrayPool::new(device, queue, "texture pool");
         let texture_unused = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unused texture class"),
             size: wgpu::Extent3d {
@@ -1051,7 +1033,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: ALBEDO_TEX_FORMAT,
+            format: COLOR_TEX_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -1819,7 +1801,7 @@ impl Renderer {
             mesh_pipeline_layout,
             texture_set_bg_layout,
             texture_set,
-            textures,
+            texture_pool,
             texture_unused_view,
             shader_mesh_pipelines: HashMap::new(),
             repeat_sampler,
@@ -2075,11 +2057,7 @@ impl Renderer {
     /// renderer allocated itself (swapchain is owned by the window system).
     pub fn vram_usage(&self) -> VramUsage {
         let meshes = self.mesh_pool.total_bytes();
-        let mut textures: u64 = self
-            .textures
-            .iter()
-            .map(|pool| pool.allocated_bytes())
-            .sum();
+        let mut textures: u64 = self.texture_pool.allocated_bytes();
         textures += texture_bytes(&self.sprite_texture);
         if let Some((tex, _, _)) = &self.map_texture {
             textures += texture_bytes(tex);
@@ -3680,7 +3658,6 @@ impl Renderer {
             draw_acc.note_draw_verts(4 * batch);
         }
     }
-
 }
 
 impl Default for Renderer {
@@ -3695,4 +3672,3 @@ const _: () = {
     assert!(Shape::Solid as u32 == 1);
     assert!(Shape::Circle as u32 == 2);
 };
-

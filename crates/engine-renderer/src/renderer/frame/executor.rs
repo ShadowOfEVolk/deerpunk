@@ -10,7 +10,7 @@
 use crate::frame::context::FrameCtx;
 use crate::frame::scope::Phase;
 use crate::render_graph::ForwardPass;
-use crate::render_profile::{GraphNodeTiming, lap_ms};
+use crate::render_profile::{lap_ms, GraphNodeTiming};
 use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
 
 /// Sealed proof that the executor (and only the executor) dispatched a pass.
@@ -41,7 +41,10 @@ pub struct PassEncoder<'a> {
 impl<'a> PassEncoder<'a> {
     /// Executor-private: scope one pass off the frame encoder.
     fn new(encoder: &'a mut wgpu::CommandEncoder, pass: ForwardPass) -> Self {
-        Self { encoder, _pass: pass }
+        Self {
+            encoder,
+            _pass: pass,
+        }
     }
 }
 
@@ -120,7 +123,10 @@ fn run_pass(
         return;
     }
 
-    debug_assert!(!decl.zone.is_empty(), "every pass declares a profiling zone");
+    debug_assert!(
+        !decl.zone.is_empty(),
+        "every pass declares a profiling zone"
+    );
     #[cfg(any(feature = "tracy", profiler_recorder))]
     let _render_profile =
         crate::profile_active().then(|| crate::gamelib_profile::zone_scope(decl.zone));
@@ -157,10 +163,20 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
         FeatureId::TerrainSplat => TerrainSplatFeature::prepare(r, ctx),
         FeatureId::GpuCull => GpuCull::prepare(r, ctx),
         FeatureId::ClusteredLights => ClusteredLights::prepare(r, ctx),
-        FeatureId::Sky | FeatureId::Sprites | FeatureId::Transparent | FeatureId::Mesh
-        | FeatureId::Hiz | FeatureId::Ao | FeatureId::Ssil | FeatureId::Particles
-        | FeatureId::Debug | FeatureId::Bloom | FeatureId::Post | FeatureId::LightMarkers
-        | FeatureId::Hud | FeatureId::Surfaces => {}
+        FeatureId::Sky
+        | FeatureId::Sprites
+        | FeatureId::Transparent
+        | FeatureId::Mesh
+        | FeatureId::Hiz
+        | FeatureId::Ao
+        | FeatureId::Ssil
+        | FeatureId::Particles
+        | FeatureId::Debug
+        | FeatureId::Bloom
+        | FeatureId::Post
+        | FeatureId::LightMarkers
+        | FeatureId::Hud
+        | FeatureId::Surfaces => {}
         FeatureId::Ddgi => Ddgi::prepare(r, ctx),
     }
 }

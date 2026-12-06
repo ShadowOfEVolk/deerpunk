@@ -127,5 +127,8 @@ pub struct BloomInput {
 }
 
 impl BloomInput {
-    pub const OFF: Self = Self { view: None, intensity: 0.0 };
+    pub const OFF: Self = Self {
+        view: None,
+        intensity: 0.0,
+    };
 }

@@ -296,7 +296,7 @@ impl<'a> SceneParser<'a> {
             // KTX2 normal maps have no RGBA form to flip (`native_image`
             // warns); the blocks are published as-is.
             match native.as_ref() {
-                TextureImage::Rgba(rgba) => {
+                TextureImage::Rgba(rgba) | TextureImage::RgbaLinear(rgba) => {
                     let flipped = self.state.flipped.entry(idx).or_insert_with(|| {
                         let mut flipped = rgba.clone();
                         flip_normal_green(&mut flipped);
@@ -310,7 +310,9 @@ impl<'a> SceneParser<'a> {
             native
         };
         let (dims, format) = match image.as_ref() {
-            TextureImage::Rgba(rgba) => ((rgba.width, rgba.height), None),
+            TextureImage::Rgba(rgba) | TextureImage::RgbaLinear(rgba) => {
+                ((rgba.width, rgba.height), None)
+            }
             TextureImage::Compressed(compressed) => (
                 (compressed.width, compressed.height),
                 Some(compressed.format),

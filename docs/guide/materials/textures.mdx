@@ -12,69 +12,46 @@ Every mesh texture is one layer of a `texture_2d_array`, grouped into pools by r
 
 ## Texture arrays
 
-The renderer owns one pool per role (`TextureArrayPool` in `crates/engine-renderer/src/texture_array.rs`): **albedo** and **emissive** (`Rgba8UnormSrgb` — the sampler decodes them), **normal** and **ORM** (`Rgba8Unorm` — data, returned as stored). A pool groups its textures into at most 8 **size classes**; a class is a `(format, size)` pair, so an RGBA8 32×32 and a BC7 32×32 live in separate classes. Each class is one array texture whose every layer shares size and mip chain.
+The renderer owns one texture pool (`TextureArrayPool` in `crates/engine-renderer/src/texture_array.rs`), format-agnostic: a texture is `(gpu format, size, pixels)` and its format travels with it — sRGB colour (`Rgba8UnormSrgb`, decoded by the sampler) and linear data (`Rgba8Unorm`, returned as stored) coexist in the same pool, and which format a texture property gets is material-schema knowledge (see [Materials](./materials.mdx)). The pool groups its textures into at most 8 **size classes**; a class is a `(format, size)` pair, so an RGBA8 32×32 and a BC7 32×32 live in separate classes. Each class is one array texture whose every layer shares size and mip chain. Mixed-format float-filterable views bind in one array — the hardware decodes sRGB per view, so no shader-side decode is needed.
 
-<Fig label="TEXTURE SET" caption="Role pools feed one binding array per role; a slot names class and layer.">
-  <svg class="dp-svg" viewBox="0 0 960 440" role="img" aria-label="The albedo, normal, ORM and emissive texture pools with size classes and array layers, plus the slot bit layout">
+<Fig label="TEXTURE SET" caption="One pool feeds one binding array; a slot names class and layer.">
+  <svg class="dp-svg" viewBox="0 0 960 440" role="img" aria-label="The texture pool with size classes (sRGB colour and linear data side by side) and array layers, plus the slot bit layout">
     <g class="dp-zone--gpu">
-      {/* albedo pool */}
+      {/* the pool */}
       <g>
-        <rect class="dp-box dp-box--hot" x="24" y="40" width="280" height="250"></rect>
-        <text class="dp-label" x="40" y="64">albedo pool — sRGB</text>
-        <text class="dp-dim" x="40" y="84">Rgba8UnormSrgb, sampler decodes</text>
+        <rect class="dp-box dp-box--hot" x="24" y="40" width="520" height="250"></rect>
+        <text class="dp-label" x="40" y="64">texture pool — classes by (format, size)</text>
+        <text class="dp-dim" x="40" y="84">one TextureArrayPool; the format travels with the texture</text>
         <rect class="dp-box" x="40" y="96" width="248" height="52"></rect>
-        <text class="dp-mono" x="52" y="116">class 0 · 1×1 · default</text>
-        <text class="dp-dim" x="52" y="134">layer 0 = white</text>
+        <text class="dp-mono" x="52" y="116">class 0 · 1×1 sRGB</text>
+        <text class="dp-dim" x="52" y="134">layers 0/1 = white albedo + emissive</text>
+        <rect class="dp-box" x="296" y="96" width="248" height="52"></rect>
+        <text class="dp-mono" x="308" y="116">class 1 · 1×1 linear</text>
+        <text class="dp-dim" x="308" y="134">layers 0/1 = flat normal + white ORM</text>
         <rect class="dp-box" x="40" y="156" width="248" height="52"></rect>
-        <text class="dp-mono" x="52" y="176">class 1 · 16×16 RGBA8</text>
+        <text class="dp-mono" x="52" y="176">class 2 · 64×64 sRGB RGBA8</text>
         <text class="dp-dim" x="52" y="194">layers 0..n, doubles when full</text>
+        <rect class="dp-box" x="296" y="156" width="248" height="52"></rect>
+        <text class="dp-mono" x="308" y="176">class 3 · 64×64 linear RGBA8</text>
+        <text class="dp-dim" x="308" y="194">data maps sample the stored bytes</text>
         <rect class="dp-box" x="40" y="216" width="248" height="52"></rect>
-        <text class="dp-mono" x="52" y="236">class 2 · 64×64 BC7</text>
+        <text class="dp-mono" x="52" y="236">class 4 · 64×64 BC7 sRGB</text>
         <text class="dp-dim" x="52" y="254">own format, full mip chain</text>
+        <text class="dp-dim" x="296" y="236">the default slots (0x0/0x1/0x10000/0x10001)</text>
+        <text class="dp-dim" x="296" y="254">are never released or refcounted</text>
       </g>
-      {/* normal pool */}
+      {/* binding array */}
       <g>
-        <rect class="dp-box" x="330" y="40" width="190" height="250"></rect>
-        <text class="dp-label" x="346" y="64">normal pool</text>
-        <text class="dp-dim" x="346" y="84">linear</text>
-        <rect class="dp-box" x="346" y="96" width="158" height="52"></rect>
-        <text class="dp-mono" x="358" y="116">class 0 · flat</text>
-        <text class="dp-dim" x="358" y="134">128,128,255</text>
-        <text class="dp-dim" x="346" y="176">own size classes,</text>
-        <text class="dp-dim" x="346" y="194">same rules as albedo</text>
-      </g>
-      {/* orm pool */}
-      <g>
-        <rect class="dp-box" x="546" y="40" width="190" height="250"></rect>
-        <text class="dp-label" x="562" y="64">ORM pool</text>
-        <text class="dp-dim" x="562" y="84">linear</text>
-        <rect class="dp-box" x="562" y="96" width="158" height="52"></rect>
-        <text class="dp-mono" x="574" y="116">class 0 · white</text>
-        <text class="dp-dim" x="562" y="176">AO / rough / metal</text>
-        <text class="dp-dim" x="562" y="194">packed in one texture</text>
-      </g>
-      {/* emissive pool */}
-      <g>
-        <rect class="dp-box" x="762" y="40" width="174" height="118"></rect>
-        <text class="dp-label" x="778" y="64">emissive pool</text>
-        <text class="dp-dim" x="778" y="84">sRGB</text>
-        <rect class="dp-box" x="778" y="96" width="142" height="52"></rect>
-        <text class="dp-mono" x="790" y="116">class 0 · white</text>
-        <text class="dp-dim" x="778" y="160">glow pattern, same</text>
-        <text class="dp-dim" x="778" y="178">rules as albedo</text>
-      </g>
-      {/* binding arrays */}
-      <g>
-        <text class="dp-label" x="778" y="216">group 1</text>
-        <text class="dp-mono" x="778" y="240">{'binding 1 u_albedo'}</text>
-        <text class="dp-mono" x="778" y="262">{'binding 2 u_normal'}</text>
-        <text class="dp-mono" x="778" y="284">{'binding 3 u_orm'}</text>
-        <text class="dp-mono" x="778" y="306">{'binding 6 u_emissive'}</text>
-        <text class="dp-mono" x="778" y="328">binding 4/5 samplers</text>
-        <text class="dp-dim" x="778" y="346">{'binding_array length 8'}</text>
-        <text class="dp-dim" x="778" y="364">{'= MAX_SIZE_CLASSES;'}</text>
-        <text class="dp-dim" x="778" y="382">empty classes get an</text>
-        <text class="dp-dim" x="778" y="400">unused 1×1 view</text>
+        <text class="dp-label" x="596" y="64">group 1</text>
+        <text class="dp-mono" x="596" y="96">{'binding 1 u_textures'}</text>
+        <text class="dp-mono" x="596" y="118">binding 2 u_sampler</text>
+        <text class="dp-mono" x="596" y="140">binding 3 u_sampler_linear</text>
+        <text class="dp-dim" x="596" y="162">{'binding_array length 8'}</text>
+        <text class="dp-dim" x="596" y="180">{'= MAX_SIZE_CLASSES;'}</text>
+        <text class="dp-dim" x="596" y="198">empty classes get an</text>
+        <text class="dp-dim" x="596" y="216">unused 1×1 view; the sample helpers</text>
+        <text class="dp-dim" x="596" y="234">(sample_albedo/normal/orm/emissive)</text>
+        <text class="dp-dim" x="596" y="252">all index this one array</text>
       </g>
 
       {/* slot bits */}
@@ -92,28 +69,29 @@ The renderer owns one pool per role (`TextureArrayPool` in `crates/engine-render
   </svg>
 </Fig>
 
-Rules the pools live by:
+Rules the pool lives by:
 
 - Classes start at 16 layers and **double** when full, copying live layers on the GPU; the cap is the device's `max_texture_array_layers`. A 9th distinct size is a typed error, not a panic.
 - **Layers are never released** — a slot stays valid for the renderer's lifetime, so a texture can be dropped without invalidating anyone.
 - Class 0 is the 1×1 default class; its layer 0 is the pool default (white albedo, flat normal `128,128,255`, white ORM, white emissive) and is what slot 0 means everywhere.
 - A shader's `#@prop _Name texture2d <name>` default resolves through the `texgen` presets — one meaning per name (`white`, `black`, `normal`, `orm`), so an absent `_NormalMap` declares `texture2d normal` (the flat normal) rather than `white`: a white normal map would tilt every normal through the derivative-built TBN frame.
 - The linear-filter flag rides in bit 15 of the slot, set per material by `#@shader filter=linear`; the class and layer stay readable beneath it.
-- Shaders index the binding arrays non-uniformly (the class id is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` / `sample_emissive` from `texture_set.wgsl` instead of raw `textureSample`.
+- Shaders index the binding array non-uniformly (the class id is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` / `sample_emissive` from `texture_set.wgsl` instead of raw `textureSample`.
 
 ## Uploading
 
 | Path | Input | Notes |
 |---|---|---|
-| `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). The CPU builds the mip chain. The atlas-baked-in-memory path — ohmyblock uploads its block atlas this way. |
-| `MaterialStore` texture URI | any ResourceManager URI | Loaded through a gamelib loader or from disk; the store caches slots by `(role, URI)` so the same texture serves several materials. |
+| `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). Stored as sRGB colour; the CPU builds the mip chain. The atlas-baked-in-memory path — ohmyblock uploads its block atlas this way. |
+| `MaterialStore` texture URI | any ResourceManager URI | Loaded through a gamelib loader or from disk; the store caches slots by `(format, URI)` so the same texture serves several materials (one copy per colour space). |
 | `v1:textures:update_texture` | URI + RGBA8 bytes + `w`, `h` | Rewrites an already-uploaded URI's pixels **in place**: same slot, same size class. |
+| `v1:textures:update_texture_fmt` | URI + RGBA8 bytes + `w`, `h`, `fmt` | Same, with the colour space declared for the materialization case (`fmt`: 0 = sRGB colour, 1 = linear data). |
 
 Materials can also point at `slot:N` directly, which is how a gamelib-built atlas lands in a `.mat.json`-authored material without a file.
 
 ### In-place updates
 
-`api.textures.update_texture(uri, w, h, rgba)` replaces the pixels of a URI the gamelib owns (lightstyle animation, toggles, dimmers): the slot identity — class, layer, filter flag — is untouched, so every material referencing the URI shows the new bytes on the next frame with no handle or slot bookkeeping. The size must match the uploaded slot (resizing is a v1 error), the payload is `w * h * 4` RGBA8 bytes, and the mip chain is rebuilt on the CPU like any RGBA upload. A URI never uploaded before is materialized from the call's bytes right away, so the call also works before the first frame.
+`api.textures.update_texture(uri, w, h, rgba)` replaces the pixels of a URI the gamelib owns (lightstyle animation, toggles, dimmers): the slot identity — class, layer, filter flag — is untouched, so every material referencing the URI shows the new bytes on the next frame with no handle or slot bookkeeping. The size must match the uploaded slot (resizing is a v1 error), the payload is `w * h * 4` RGBA8 bytes, and the mip chain is rebuilt on the CPU like any RGBA upload. A URI never uploaded before is materialized from the call's bytes right away (as sRGB colour; `api.textures.update_texture_fmt(uri, w, h, rgba, fmt)` declares the colour space — linear data for a texture a material samples as `_NormalMap`/`_ORMMap`), so the call also works before the first frame.
 
 ## KTX2 mip chains
 
@@ -128,7 +106,7 @@ Block and voxel games pack tiles into one texture and address tiles per vertex, 
 - **`atlas_rect`** (`float4` in the extended layout): the UV rectangle `(u0, v0, du, dv)` baked per vertex.
 - **`atlas_tile`** (low 16 bits of the `light_tile` word in the compact layout): a tile *index*; the shader derives the rectangle at sample time from the atlas dimensions (`atlas_rect_from_tile` in ohmyblock, a 16-column layout with a half-texel inset against bleeding).
 
-Both end in the same call: the texture-set helpers sample `u_albedo[class]` at layer `layer` — the tile math only picks the UV inside that layer.
+Both end in the same call: the texture-set helpers sample `u_textures[class]` at layer `layer` — the tile math only picks the UV inside that layer.
 
 ## Lightmaps as material URIs
 
@@ -136,8 +114,8 @@ Lightmap references are texture properties pointing into map assets through a ga
 
 ## Where it lives in the source
 
-- [`crates/engine-renderer/src/texture_array.rs`](../../../crates/engine-renderer/src/texture_array.rs) — pools, size classes, slot packing, compressed upload
-- [`crates/engine-renderer/src/renderer/mod.rs`](../../../crates/engine-renderer/src/renderer/mod.rs) — the pools and their defaults
+- [`crates/engine-renderer/src/texture_array.rs`](../../../crates/engine-renderer/src/texture_array.rs) — the pool, size classes, slot packing, compressed upload
+- [`crates/engine-renderer/src/renderer/mod.rs`](../../../crates/engine-renderer/src/renderer/mod.rs) — the pool and the texture-set layout
 - [`crates/engine-resource/src/texture_image.rs`](../../../crates/engine-resource/src/texture_image.rs) — `RgbaImage`, `CompressedImage`, `TextureImage`
 - [`crates/engine-gltf/src/ktx2.rs`](../../../crates/engine-gltf/src/ktx2.rs) — the KTX2 reader
 - [`crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/texture_set.wgsl) — the binding arrays and sample helpers

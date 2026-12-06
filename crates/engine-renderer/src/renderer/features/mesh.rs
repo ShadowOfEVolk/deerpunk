@@ -6,31 +6,30 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec, shader_meta::CullMode};
+use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
-use crate::asset_inventory::{ASSET_ID_MESH, AssetEntry, AssetKind};
-use crate::bone_gpu::{GPU_BONE_BLOCK_SIZE, GpuBoneBlock};
+use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
+use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
 use crate::frame::context::FrameCtx;
+use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{family_key, family_kind};
 use crate::mesh_allocator::MESH_INDEX_SIZE;
 use crate::mesh_vertex_pack;
-use crate::render_profile::lap_ms;
-use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
+use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::gpu_cull::{
-    CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
-    PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT, ring_index, shadow_ring_index,
-    shadow_view_slot_of,
+    ring_index, shadow_ring_index, shadow_view_slot_of, CommandGroup, CullHiz, CullParams,
+    MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK, PARAM_SLOT_TRANSPARENT,
+    STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::features::shadow::{
-    CascadeDecision, LightFrame, MAX_SHADOW_CASCADES, SunShadowUniform, bounds_reach_light_frame,
-    cascade_radii, sun_light_frame,
+    bounds_reach_light_frame, cascade_radii, sun_light_frame, CascadeDecision, LightFrame,
+    SunShadowUniform, MAX_SHADOW_CASCADES,
 };
 use crate::renderer::{
-    ALBEDO_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight,
-    LightsUniform, MAX_POINT_LIGHTS, Renderer, SHADOW_VIEW_SLOTS, ShadowMap,
-    build_rgba_mipmap_chain, texture_mip_levels,
+    build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer, ShadowMap,
+    COLOR_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, MAX_POINT_LIGHTS, SHADOW_VIEW_SLOTS,
 };
 use crate::shader_registry::ShaderRegistry;
 use crate::snapshot::PointLightDraw;
@@ -100,6 +99,9 @@ impl FamilyBind {
 
     /// Pipeline cache key of a group's family + shader: `(kind, shader,
     /// transparent)`; terrain draws with the one built-in splat pipeline.
+    /// `shader_id` arrives cvar-resolved (`ShaderRegistry::variant_for`), so
+    /// the key covers the shader's active define-set — a cvar toggle lands on
+    /// a different variant id and rebuilds only the affected pipelines.
     fn pipeline_key(self, shaders: &ShaderRegistry, shader_id: ShaderId) -> (u32, u32, bool) {
         match self {
             Self::Static => (0, shader_id, shader_transparent(shaders, shader_id)),
@@ -552,8 +554,17 @@ impl Renderer {
             return;
         }
         let frame_ring = self.frame_ring();
-        let binding = ctx.res.hiz.as_ref().expect("hiz binding published by hiz_build");
-        let (view, dims, mips, generation) = (&binding.view, binding.dims, binding.mips, binding.generation);
+        let binding = ctx
+            .res
+            .hiz
+            .as_ref()
+            .expect("hiz binding published by hiz_build");
+        let (view, dims, mips, generation) = (
+            &binding.view,
+            binding.dims,
+            binding.mips,
+            binding.generation,
+        );
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), frame_ring);
         let hiz = CullHiz { view, generation };
         let params = CullParams {
@@ -948,7 +959,9 @@ impl Renderer {
         // No draw accounting either way (the mesh pass reports the scene's
         // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
-        if prepass_flavour(ctx.primary, self.mesh_feature.gbuffer) == MeshPassFlavour::GeometryPrepass {
+        if prepass_flavour(ctx.primary, self.mesh_feature.gbuffer)
+            == MeshPassFlavour::GeometryPrepass
+        {
             let (w, h) = self.scene_size();
             // The G-buffer targets are allocated exactly where the prepass
             // runs (only the primary camera's geometry pass creates them);
@@ -1099,8 +1112,7 @@ impl Renderer {
         // LoadOp::None for color attachments — Clear(black) is the
         // cheapest valid load.
         let color_load = if !depth_only
-            && ctx.snapshot.color_load
-                == deerpunk_engine_common::components::ColorLoad::Clear
+            && ctx.snapshot.color_load == deerpunk_engine_common::components::ColorLoad::Clear
             && !(self.sky.draws_sky() && ctx.snapshot.sky.is_some())
         {
             wgpu::LoadOp::Clear(wgpu::Color::BLACK)
@@ -1109,12 +1121,7 @@ impl Renderer {
         };
         let mut pass = match color {
             PassColor::Hdr(color_view) => begin_geometry_pass(
-                encoder,
-                label,
-                color_view,
-                depth_view,
-                color_load,
-                depth_load,
+                encoder, label, color_view, depth_view, color_load, depth_load,
             ),
             PassColor::Gbuffer { normal, albedo } => {
                 begin_gbuffer_pass(encoder, label, normal, albedo, depth_view, depth_load)
@@ -1159,41 +1166,48 @@ impl Renderer {
             render_scope!("work");
             for group in &groups {
                 let family = FamilyBind::of(group);
-                let pipe_key = family.pipeline_key(ctx.shaders, group.shader);
+                // The scene slot carries the material's base shader id; a
+                // shader that binds `define=NAME:cvar` draws its cvar-driven
+                // variant instead (compiled per active define-set in extract,
+                // cached by (path, defines)). The pipeline caches below key
+                // on the resolved id, so a cvar toggle rebuilds only the
+                // affected pipelines — materials and entities stay put.
+                let shader = ctx.shaders.variant_for(group.shader);
+                let pipe_key = family.pipeline_key(ctx.shaders, shader);
                 if last_pipeline != Some(pipe_key) {
                     let pipeline = match family {
                         FamilyBind::Static => match flavour {
                             MeshPassFlavour::Color => self.ensure_shader_mesh_pipeline(
                                 ctx.shaders,
-                                group.shader,
+                                shader,
                                 ctx.hdr_format,
                                 false,
                             ),
                             MeshPassFlavour::DepthPrepass => {
-                                self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, false)
+                                self.ensure_depth_mesh_pipeline(ctx.shaders, shader, false)
                             }
                             MeshPassFlavour::GeometryPrepass => {
-                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, group.shader, false)
+                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, shader, false)
                             }
                             MeshPassFlavour::SunShadow => {
-                                self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, false)
+                                self.ensure_shadow_mesh_pipeline(ctx.shaders, shader, false)
                             }
                         },
                         FamilyBind::Skinned(_) => match flavour {
                             MeshPassFlavour::Color => self.ensure_shader_mesh_pipeline(
                                 ctx.shaders,
-                                group.shader,
+                                shader,
                                 ctx.hdr_format,
                                 true,
                             ),
                             MeshPassFlavour::DepthPrepass => {
-                                self.ensure_depth_mesh_pipeline(ctx.shaders, group.shader, true)
+                                self.ensure_depth_mesh_pipeline(ctx.shaders, shader, true)
                             }
                             MeshPassFlavour::GeometryPrepass => {
-                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, group.shader, true)
+                                self.ensure_gbuffer_mesh_pipeline(ctx.shaders, shader, true)
                             }
                             MeshPassFlavour::SunShadow => {
-                                self.ensure_shadow_mesh_pipeline(ctx.shaders, group.shader, true)
+                                self.ensure_shadow_mesh_pipeline(ctx.shaders, shader, true)
                             }
                         },
                         FamilyBind::Terrain(_) => match flavour {
@@ -1338,7 +1352,7 @@ impl Renderer {
                     ctx.prof.mesh_stats.indirect_batches += 1;
                     ctx.prof.mesh_stats.indirect_commands += group.cmd_count;
                     ctx.prof.mesh_index_count += group.index_count;
-                    stats.record(ctx, group.shader, group.cmd_count, group.index_count);
+                    stats.record(ctx, shader, group.cmd_count, group.index_count);
                     if family_kind(group.family) == 2 {
                         ctx.prof.terrain_draws += group.cmd_count;
                     }
@@ -2356,11 +2370,15 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 9,
-                            resource: wgpu::BindingResource::TextureView(self.ddgi.sample_irr_view()),
+                            resource: wgpu::BindingResource::TextureView(
+                                self.ddgi.sample_irr_view(),
+                            ),
                         },
                         wgpu::BindGroupEntry {
                             binding: 10,
-                            resource: wgpu::BindingResource::TextureView(self.ddgi.sample_dist_view()),
+                            resource: wgpu::BindingResource::TextureView(
+                                self.ddgi.sample_dist_view(),
+                            ),
                         },
                         wgpu::BindGroupEntry {
                             binding: 11,
@@ -2369,7 +2387,7 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 12,
                             resource: wgpu::BindingResource::Sampler(self.ddgi.linear_sampler()),
-                        }
+                        },
                     ],
                 });
             // Caster twin: never binds the live map (see the field doc).
@@ -2418,11 +2436,15 @@ impl Renderer {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 9,
-                                resource: wgpu::BindingResource::TextureView(self.ddgi.sample_irr_view()),
+                                resource: wgpu::BindingResource::TextureView(
+                                    self.ddgi.sample_irr_view(),
+                                ),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 10,
-                                resource: wgpu::BindingResource::TextureView(self.ddgi.sample_dist_view()),
+                                resource: wgpu::BindingResource::TextureView(
+                                    self.ddgi.sample_dist_view(),
+                                ),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 11,
@@ -2430,7 +2452,9 @@ impl Renderer {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 12,
-                                resource: wgpu::BindingResource::Sampler(self.ddgi.linear_sampler()),
+                                resource: wgpu::BindingResource::Sampler(
+                                    self.ddgi.linear_sampler(),
+                                ),
                             },
                         ],
                     });
@@ -2463,8 +2487,8 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: if format == ALBEDO_TEX_FORMAT {
-                &[ALBEDO_TEX_FORMAT][..]
+            view_formats: if format == COLOR_TEX_FORMAT {
+                &[COLOR_TEX_FORMAT][..]
             } else {
                 &[]
             },
@@ -2689,7 +2713,6 @@ struct GbufferOut {
         );
     }
 }
-
 
 /// The mesh-pass feature flags (`r_drawtransparent`, `r_occlusion`,
 /// `r_gbuffer`); the pass bodies and pipelines live on the renderer because

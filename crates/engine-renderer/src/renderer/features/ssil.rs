@@ -41,16 +41,14 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
+use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
 
 /// `gpu_scene/ssil_trace.wgsl`, embedded for the pipeline and the parse test.
-pub(crate) const SSIL_TRACE_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/gpu_scene/ssil_trace.wgsl"
-);
+pub(crate) const SSIL_TRACE_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/ssil_trace.wgsl");
 /// `gpu_scene/ssil_denoise.wgsl`, the edge-aware radiance blur.
-pub(crate) const SSIL_DENOISE_WGSL: &str = include_str!(
-    "../../../../engine-resource/assets/internal/shaders/gpu_scene/ssil_denoise.wgsl"
-);
+pub(crate) const SSIL_DENOISE_WGSL: &str =
+    include_str!("../../../../engine-resource/assets/internal/shaders/gpu_scene/ssil_denoise.wgsl");
 /// `ssil_apply.wgsl`, the additive composite.
 pub(crate) const SSIL_APPLY_WGSL: &str =
     include_str!("../../../../engine-resource/assets/internal/shaders/ssil_apply.wgsl");
@@ -447,7 +445,9 @@ impl SsilPipelines {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<SsilApplyUniform>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(
+                            size_of::<SsilApplyUniform>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -491,7 +491,9 @@ impl SsilPipelines {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<SsilDebugUniform>() as u64),
+                        min_binding_size: wgpu::BufferSize::new(
+                            size_of::<SsilDebugUniform>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -520,10 +522,20 @@ struct FullscreenPipeline {
 
 impl FullscreenPipeline {
     fn new(blend: Option<wgpu::BlendState>) -> Self {
-        Self { pipeline: None, pipeline_format: None, blend }
+        Self {
+            pipeline: None,
+            pipeline_format: None,
+            blend,
+        }
     }
 
-    fn ensure(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, wgsl: &'static str, format: wgpu::TextureFormat) {
+    fn ensure(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        wgsl: &'static str,
+        format: wgpu::TextureFormat,
+    ) {
         if self.pipeline.is_some() && self.pipeline_format == Some(format) {
             return;
         }
@@ -618,13 +630,25 @@ impl Ssilvb {
             debug_mode: 0,
             targets: None,
             uniform_bufs: per_slot(|slot| {
-                make_uniform(slot, "gpu_scene_ssil uniform", size_of::<SsilTraceUniform>() as u64)
+                make_uniform(
+                    slot,
+                    "gpu_scene_ssil uniform",
+                    size_of::<SsilTraceUniform>() as u64,
+                )
             }),
             apply_uniform_bufs: per_slot(|slot| {
-                make_uniform(slot, "ssil apply uniform", size_of::<SsilApplyUniform>() as u64)
+                make_uniform(
+                    slot,
+                    "ssil apply uniform",
+                    size_of::<SsilApplyUniform>() as u64,
+                )
             }),
             debug_uniform_bufs: per_slot(|slot| {
-                make_uniform(slot, "ssil debug uniform", size_of::<SsilDebugUniform>() as u64)
+                make_uniform(
+                    slot,
+                    "ssil debug uniform",
+                    size_of::<SsilDebugUniform>() as u64,
+                )
             }),
             pipelines: SsilPipelines::new(device),
             linear_sampler,
@@ -685,9 +709,8 @@ impl Ssilvb {
     /// The trace dispatch size: the scene size scaled by `r_ssil_scale`,
     /// never above the scene itself, at least 1×1.
     fn dispatch_size(&self, scene_width: u32, scene_height: u32) -> (u32, u32) {
-        let scaled = |scene: u32| {
-            ((scene as f32 * self.scale).round() as u32).clamp(1, scene.max(1))
-        };
+        let scaled =
+            |scene: u32| ((scene as f32 * self.scale).round() as u32).clamp(1, scene.max(1));
         (scaled(scene_width), scaled(scene_height))
     }
 
@@ -724,7 +747,12 @@ impl Renderer {
             .expect("the SSIL trace is gated on the frame's G-buffer slot")
             .normal
             .clone();
-        let lit_hdr = self.hdr.view.as_ref().expect("HDR texture not initialized").clone();
+        let lit_hdr = self
+            .hdr
+            .view
+            .as_ref()
+            .expect("HDR texture not initialized")
+            .clone();
         let Renderer { gpu, ssil, .. } = self;
         let (out_w, out_h) = ssil.dispatch_size(scene_w, scene_h);
         ssil.ensure_targets(&gpu.device, out_w, out_h);
@@ -802,7 +830,10 @@ impl Renderer {
             .sample_view
             .clone();
         let Renderer { gpu, ssil, .. } = self;
-        let targets = ssil.targets.as_ref().expect("the trace created the targets");
+        let targets = ssil
+            .targets
+            .as_ref()
+            .expect("the trace created the targets");
         let (out_w, out_h) = ssil.dispatch_size(scene_w, scene_h);
 
         // The trace's uniform buffer is shared verbatim (the denoiser reads
@@ -883,8 +914,11 @@ impl Renderer {
             intensity: ssil.intensity,
             _pad: 0.0,
         };
-        gpu.queue
-            .write_buffer(&ssil.apply_uniform_bufs[ring], 0, bytemuck::bytes_of(&uniform));
+        gpu.queue.write_buffer(
+            &ssil.apply_uniform_bufs[ring],
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ssil apply bg"),
             layout: &ssil.pipelines.layout_apply,
@@ -963,13 +997,18 @@ impl Renderer {
             .expect("pipeline ensured above")
             .clone();
         let uniform = SsilDebugUniform {
-            screen: [deerpunk_engine_common::frame::frame_width() as f32,
-                deerpunk_engine_common::frame::frame_height() as f32],
+            screen: [
+                deerpunk_engine_common::frame::frame_width() as f32,
+                deerpunk_engine_common::frame::frame_height() as f32,
+            ],
             mode,
             radius: DEFAULT_RADIUS,
         };
-        gpu.queue
-            .write_buffer(&ssil.debug_uniform_bufs[ring], 0, bytemuck::bytes_of(&uniform));
+        gpu.queue.write_buffer(
+            &ssil.debug_uniform_bufs[ring],
+            0,
+            bytemuck::bytes_of(&uniform),
+        );
         let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ssil debug bg"),
             layout: &ssil.pipelines.layout_debug,
@@ -1117,12 +1156,7 @@ mod tests {
     fn trace_uniform_round_trips_scene_positions() {
         // Perspective camera at the origin, looking down +Y (Z-up), metric
         // near/far like the engine defaults.
-        let proj = glam::Mat4::perspective_rh(
-            std::f32::consts::FRAC_PI_2,
-            16.0 / 9.0,
-            0.05,
-            100.0,
-        );
+        let proj = glam::Mat4::perspective_rh(std::f32::consts::FRAC_PI_2, 16.0 / 9.0, 0.05, 100.0);
         let view = glam::Mat4::look_at_rh(
             glam::Vec3::ZERO,
             glam::Vec3::new(0.0, 1.0, 0.0),

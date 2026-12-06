@@ -30,7 +30,7 @@ use deerpunk_engine_particles::{
 use glam::Vec3;
 
 use deerpunk_engine_renderer::material_store::{GpuTextureResolver, TextureResolver};
-use deerpunk_engine_renderer::TextureRole;
+use deerpunk_engine_renderer::COLOR_TEX_FORMAT;
 
 /// Shared-pool capacity default (`r_particles_max`), in particles.
 const DEFAULT_POOL_CAPACITY: usize = 1 << 20;
@@ -67,9 +67,9 @@ pub struct ParticleFx {
     /// place while the renderer may still hold the previous frame.
     frames: [Arc<ParticleFrame>; 2],
     flip: usize,
-    /// Uploaded particle texture slots, deduped by (role, URI); particle
-    /// textures are albedo.
-    uploaded: HashMap<(TextureRole, String), MeshTexture>,
+    /// Uploaded particle texture slots, deduped by (format, URI); particle
+    /// textures are sRGB colour.
+    uploaded: HashMap<(wgpu::TextureFormat, String), MeshTexture>,
     /// URIs already handed to `Renderer::register_particle_texture`.
     registered: HashSet<String>,
     pending_bursts: Vec<PendingBurst>,
@@ -222,7 +222,7 @@ impl ParticleFx {
                 renderer,
                 uploaded: &mut self.uploaded,
             };
-            let resolved = resolver.resolve(&uri, TextureRole::Albedo);
+            let resolved = resolver.resolve(&uri, COLOR_TEX_FORMAT);
             drop(resolver);
             match resolved {
                 Ok(tex) => {

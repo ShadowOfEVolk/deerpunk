@@ -1274,11 +1274,9 @@ mod tests {
         assert!(scene.remove(a));
         // The freed rows carry no command while dead: the GPU cull walks the
         // arena by index and must not draw them against a reused slot id.
-        assert!(
-            scene.persistent_geos()[start as usize..start as usize + 3]
-                .iter()
-                .all(|geo| geo.gpu.index_count == 0 && geo.gpu.slot == 0)
-        );
+        assert!(scene.persistent_geos()[start as usize..start as usize + 3]
+            .iter()
+            .all(|geo| geo.gpu.index_count == 0 && geo.gpu.slot == 0));
         // Three records: takes the freed range instead of growing the arena.
         let c = scene.insert(record(&three_bins())).unwrap();
         assert_eq!(scene.entry(c).meta.face_geo_start, start);
@@ -1367,12 +1365,10 @@ mod tests {
         assert!(scene.update_material(slot, 6, 11, true));
         assert_eq!(scene.entry(slot).shader_id, 11);
         assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
-        assert!(
-            scene
-                .geos(slot)
-                .iter()
-                .all(|geo| geo.gpu.batch_key == 11 && geo.gpu.first_index == 200)
-        );
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| geo.gpu.batch_key == 11 && geo.gpu.first_index == 200));
         assert_eq!(scene.dirty_bytes(), (128, 3 * 32));
         // A third shader, an opaque one: the flag follows it.
         assert!(scene.update_material(slot, 6, 12, false));

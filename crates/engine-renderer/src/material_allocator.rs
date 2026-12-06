@@ -1,5 +1,7 @@
 use deerpunk_engine_common::MeshTexture;
 
+use crate::texture_array::{DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM};
+
 /// Material GPU data array — SSBO backing storage.
 const INITIAL_CAP: usize = 64;
 
@@ -54,14 +56,16 @@ impl MaterialAllocator {
             free: Vec::new(),
         };
 
-        // Index 0 = white/default material (material_id 0 always valid).
+        // Index 0 = white/default material (material_id 0 always valid). The
+        // texture slots point at the pool's fixed defaults for their property
+        // (white sRGB albedo, flat normal, white ORM, white emissive).
         let default = MaterialGpuEntry {
             color: [1.0, 1.0, 1.0, 1.0],
             params: [0.0, 0.5, 0.0, 0.0],
             albedo_idx: MeshTexture::WHITE.0,
-            normal_idx: MeshTexture::WHITE.0,
-            orm_idx: MeshTexture::WHITE.0,
-            emissive_idx: MeshTexture::WHITE.0,
+            normal_idx: DEFAULT_NORMAL.0,
+            orm_idx: DEFAULT_ORM.0,
+            emissive_idx: DEFAULT_EMISSIVE.0,
             emission: [0.0, 0.0, 0.0, 0.0],
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0, 0.0, 0.0, 0.0],

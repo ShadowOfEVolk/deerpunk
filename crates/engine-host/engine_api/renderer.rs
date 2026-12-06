@@ -6,16 +6,21 @@
 use deerpunk_engine_macro as methoddb;
 
 #[cfg(any(feature = "client", feature = "full"))]
+use deerpunk_engine_renderer::COLOR_TEX_FORMAT;
+
+#[cfg(any(feature = "client", feature = "full"))]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
-    /// Upload a raw RGBA texture (atlas built in memory by gamelib).
-    /// Returns MeshTexture slot (0 = failed).
+    /// Upload a raw RGBA texture (atlas built in memory by gamelib), stored
+    /// as sRGB colour. Returns MeshTexture slot (0 = failed).
     #[methoddb::bind(name = "upload_texture_raw")]
     pub fn api_renderer_upload_texture_raw(&mut self, pixels: &[u8], w: u32, h: u32) -> u32 {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
-        ce.renderer_mut().upload_texture(pixels, w, h).0
+        ce.renderer_mut()
+            .upload_texture(COLOR_TEX_FORMAT, pixels, w, h)
+            .0
     }
 
     /// Set scene-level lighting (sun direction + ambient color).

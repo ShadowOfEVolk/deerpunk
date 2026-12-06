@@ -168,8 +168,8 @@ fn materials_set_texture(host: &mut crate::Host, handle: u32, prop_name: &str, s
         .set_texture(MaterialHandle(handle), prop_name, MeshTexture(slot))
     {
         SetTextureOutcome::Updated { freed } => {
-            if let Some((role, old)) = freed {
-                ce.renderer_mut().release_texture_slot(role, old);
+            if let Some(old) = freed {
+                ce.renderer_mut().release_texture_slot(old);
             }
             log::info!("[materials] set_texture handle={handle} {prop_name} -> slot={slot}");
             0

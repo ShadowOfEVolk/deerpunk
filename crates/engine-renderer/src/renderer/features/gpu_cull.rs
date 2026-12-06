@@ -34,12 +34,12 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneGeoGpu, SceneMetaGpu};
+use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
 use crate::render_graph::ForwardPass;
-use crate::renderer::FRAME_RING_SLOTS;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
 use crate::renderer::Renderer;
+use crate::renderer::FRAME_RING_SLOTS;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -936,6 +936,11 @@ impl GpuCull {
         if arena.commands >= commands {
             return;
         }
+        log::info!(
+            "[gpu-cull] arena {ring_index} grow: {} -> {commands} cmds (gen {})",
+            arena.commands,
+            self.arena_generation + 1,
+        );
         let commands = commands.max(MIN_ARENA_COMMANDS).next_power_of_two();
         arena.buffer = Self::create_arena_buffer(&self.device, commands);
         arena.positions = Self::create_positions_buffer(&self.device, commands);
@@ -999,6 +1004,13 @@ impl GpuCull {
                         last_shadow_stats[cascade / FRAME_RING_SLOTS] =
                             Some((words[0], words[1], words[2]));
                     } else {
+                        static LAST: std::sync::atomic::AtomicU32 =
+                            std::sync::atomic::AtomicU32::new(u32::MAX);
+                        let sum = words[0].wrapping_add(words[1]).wrapping_add(words[2]);
+                        let prev = LAST.swap(sum, std::sync::atomic::Ordering::Relaxed);
+                        if prev != sum {
+                            log::info!("[gpu-cull] stats: {} {} {}", words[0], words[1], words[2]);
+                        }
                         *last_stats = Some((words[0], words[1], words[2]));
                     }
                 }
@@ -1457,6 +1469,15 @@ impl RenderFeature for GpuCull {
         // array matches the plan before this camera's cull dispatch. Stable
         // scenes reuse the plan and queue nothing (the sync is then a no-op).
         r.gpu_cull.plan.build(&mut r.scene);
+        {
+            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = r.gpu_cull.plan.run(STREAM_OPAQUE).len() as u32;
+            let t = r.gpu_cull.plan.run(STREAM_TRANSPARENT).len() as u32;
+            let prev = LAST.swap(n + (t << 16), std::sync::atomic::Ordering::Relaxed);
+            if prev != n + (t << 16) {
+                log::info!("[gpu-cull] plan changed: opaque {n} groups, transparent {t} groups",);
+            }
+        }
         r.scene_sync_and_bind();
     }
 

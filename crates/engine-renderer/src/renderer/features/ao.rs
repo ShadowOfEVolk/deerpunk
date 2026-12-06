@@ -26,7 +26,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
+use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
 
 /// `gpu_scene/ao_preprocess_depth.wgsl`, embedded for the pipeline and the
 /// parse test.

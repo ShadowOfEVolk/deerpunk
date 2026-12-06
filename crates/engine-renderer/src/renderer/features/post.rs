@@ -63,8 +63,7 @@ impl Post {
     /// `r_shadow_debug` setter (0 off, else the 1-based cascade; clamped —
     /// values beyond the cascade count show nothing, the tonemap runs).
     pub(crate) fn set_shadow_debug(&mut self, mode: u32) {
-        self.shadow_debug =
-            mode.min(crate::renderer::features::shadow::MAX_SHADOW_CASCADES as u32);
+        self.shadow_debug = mode.min(crate::renderer::features::shadow::MAX_SHADOW_CASCADES as u32);
     }
 }
 
@@ -119,7 +118,9 @@ impl Renderer {
             .as_ref()
             .expect("gbuffer debug gated on the frame's G-buffer slot");
         let mode = self.post.gbuffer_debug;
-        self.post.gbuffer_debug_view.ensure_pipeline(&self.gpu.device, format);
+        self.post
+            .gbuffer_debug_view
+            .ensure_pipeline(&self.gpu.device, format);
         let debug = &self.post.gbuffer_debug_view;
         let pipeline = debug
             .pipeline
@@ -208,7 +209,9 @@ impl Renderer {
             .get((mode - 1) as usize)
             .expect("shadow debug gated on the cascade index");
         let map_size = self.shadow_map.as_ref().map_or(0, |map| map.size);
-        self.post.shadow_debug_view.ensure_pipeline(&self.gpu.device, format);
+        self.post
+            .shadow_debug_view
+            .ensure_pipeline(&self.gpu.device, format);
         let debug = &self.post.shadow_debug_view;
         let pipeline = debug
             .pipeline
@@ -381,9 +384,7 @@ impl RenderFeature for Post {
             // The debug views replace the tonemap slot: first come first
             // served in declaration order (G-buffer before shadow, as
             // before), and the tonemap skips when one took the slot.
-            ForwardPass::GbufferDebug => {
-                r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some()
-            }
+            ForwardPass::GbufferDebug => r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some(),
             ForwardPass::ShadowDebug => {
                 r.post.shadow_debug != 0
                     && !ctx.res.tonemap_replaced
@@ -393,9 +394,7 @@ impl RenderFeature for Post {
                         .as_ref()
                         .is_some_and(|views| views.len() >= r.post.shadow_debug as usize)
             }
-            ForwardPass::TonemapUi => {
-                ctx.surface_view.is_some() && !ctx.res.tonemap_replaced
-            }
+            ForwardPass::TonemapUi => ctx.surface_view.is_some() && !ctx.res.tonemap_replaced,
             ForwardPass::PostFx => ctx.surface_view.is_some(),
             _ => false,
         }

@@ -3,10 +3,11 @@
 //!
 //! See `.tasks/todo/TASK-002` for the `#@` decorator format.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use deerpunk_engine_common::cvar::CvarSystem;
 use deerpunk_engine_common::material::{
     shader_meta::{BlendMode, CullMode, ShaderDepth},
     RenderPass, ShaderMeta, ShaderPreprocessor, VertexLayoutSpec,
@@ -81,6 +82,15 @@ pub enum BindingVisibility {
 }
 
 /// Registry of compiled shader variants. Cached by (path, sorted defines).
+///
+/// Beyond the explicit defines a caller passes to [`Self::load`], a shader
+/// can bind preprocessor defines to cvars (`define=NAME:cvar` in its
+/// `#@shader` line). The registry learns those cvars' current values from
+/// the host's per-frame sync ([`Self::sync_cvars`]) and compiles one variant
+/// per active define-set ([`Self::ensure_cvar_variants`]); the mesh passes
+/// resolve [`Self::variant_for`] at draw time and their pipeline caches key
+/// on the returned id — a cvar toggle rebuilds only the affected pipelines,
+/// never materials or entities.
 pub struct ShaderRegistry {
     /// ShaderId → ShaderDef. Index 0 = none.
     defs: Vec<Arc<ShaderDef>>,
@@ -92,6 +102,16 @@ pub struct ShaderRegistry {
     /// Base ShaderId → its G-buffer variant (see
     /// [`ShaderRegistry::load_gbuffer_variant`]).
     gbuffer_variants: HashMap<ShaderId, ShaderId>,
+    /// Current value of every cvar a loaded shader binds (`define=NAME:cvar`),
+    /// refreshed by [`Self::sync_cvars`]. Unseen cvars read as absent.
+    cvar_values: HashMap<String, String>,
+    /// Bumped by [`Self::sync_cvars`] whenever a bound cvar changes; the
+    /// resolved-variant cache below is dropped with it.
+    variant_generation: u64,
+    /// Base ShaderId → the cvar-driven variant id for the current values
+    /// (filled by [`Self::ensure_cvar_variants`]). Absent = the shader
+    /// declares no `define=` bindings.
+    cvar_variants: HashMap<ShaderId, ShaderId>,
 }
 
 impl ShaderRegistry {
@@ -101,6 +121,9 @@ impl ShaderRegistry {
             cache: HashMap::new(),
             shadow_variants: HashMap::new(),
             gbuffer_variants: HashMap::new(),
+            cvar_values: HashMap::new(),
+            variant_generation: 0,
+            cvar_variants: HashMap::new(),
         }
     }
 
@@ -272,6 +295,113 @@ impl ShaderRegistry {
         }
     }
 
+    /// Learn the current values of every cvar a loaded shader binds
+    /// (`define=NAME:cvar`). The host calls this per rendered frame at its
+    /// cvar-forwarding point (the same place the renderer's other `r_*`
+    /// knobs sync), before the client's extract. Only bound cvars are read —
+    /// shaders that declare none never react to a cvar change.
+    ///
+    /// A changed value bumps [`Self::variant_generation`] and drops the
+    /// resolved-variant cache; [`Self::ensure_cvar_variants`] then compiles
+    /// the newly active define-sets before the next draw.
+    pub fn sync_cvars(&mut self, cvar: &CvarSystem) {
+        // The common case — no loaded shader binds a cvar — must not pay the
+        // name collection each frame.
+        if self.defs.iter().all(|d| d.meta.cvar_defines.is_empty()) {
+            return;
+        }
+        let mut names: HashSet<&str> = HashSet::new();
+        for def in &self.defs {
+            for binding in &def.meta.cvar_defines {
+                names.insert(&binding.cvar);
+            }
+        }
+        let mut changed = false;
+        for name in names {
+            let value = cvar.get_string(name).unwrap_or_default();
+            if self.cvar_values.get(name).map(String::as_str) != Some(value.as_str()) {
+                log::info!(
+                    "[shader] cvar '{name}' := '{value}' — shader variant generation {}",
+                    self.variant_generation + 1
+                );
+                self.cvar_values.insert(name.to_string(), value);
+                changed = true;
+            }
+        }
+        if changed {
+            self.variant_generation += 1;
+            self.cvar_variants.clear();
+        }
+    }
+
+    /// The registry's cvar-driven variant generation: bumped on every change
+    /// of a bound cvar (see [`Self::sync_cvars`]).
+    pub fn variant_generation(&self) -> u64 {
+        self.variant_generation
+    }
+
+    /// Defines of `id`'s cvar-driven variant at the current cvar values: the
+    /// def's own defines plus every `define=NAME:cvar` whose cvar is truthy.
+    /// `None` when the shader declares no bindings.
+    fn cvar_variant_defines(&self, id: ShaderId) -> Option<Vec<String>> {
+        let def = self.get(id)?;
+        if def.meta.cvar_defines.is_empty() {
+            return None;
+        }
+        let mut defines = def.defines.clone();
+        for binding in &def.meta.cvar_defines {
+            if cvar_truthy(self.cvar_values.get(&binding.cvar).map(String::as_str))
+                && !defines.iter().any(|d| d == &binding.define)
+            {
+                defines.push(binding.define.clone());
+            }
+        }
+        Some(defines)
+    }
+
+    /// Compile the cvar-driven variant of every loaded shader that declares
+    /// `define=` bindings, for the define-set the current cvar values select.
+    /// Called per rendered frame from the client's extract (where the
+    /// registry is `&mut`), after [`Self::sync_cvars`] — same lazy scheme as
+    /// the shadow-caster and G-buffer ensures. [`Self::load`]'s (path,
+    /// defines) cache makes a re-ensure one map lookup per shader; a compiled
+    /// define-set survives toggles in both directions.
+    pub fn ensure_cvar_variants(&mut self, content_root: &Path) {
+        for id in 1..=self.defs.len() as ShaderId {
+            let Some(def) = self.get(id) else { continue };
+            // Shadow-caster / G-buffer twins share the source's `#@shader`
+            // meta, so they would re-derive the same variants; their base
+            // ensure already compiles the twins of every variant (see
+            // `ensure_shadow_variants` / `ensure_gbuffer_variants`).
+            if def
+                .defines
+                .iter()
+                .any(|d| d == &Self::SHADOW_CASTER_DEFINE || d == &Self::GBUFFER_DEFINE)
+            {
+                continue;
+            }
+            let Some(defines) = self.cvar_variant_defines(id) else {
+                continue;
+            };
+            let path = def.path.clone();
+            let source = def.source.clone();
+            let variant = self.load(&path, &defines, &source, content_root).ok();
+            if let Some(variant) = variant {
+                self.cvar_variants.insert(id, variant);
+            }
+        }
+    }
+
+    /// The shader id the mesh passes draw `id` with: its cvar-driven variant
+    /// for the current cvar values ([`Self::ensure_cvar_variants`] compiles
+    /// it in extract), or `id` when the shader declares no `define=` bindings
+    /// or the active define-set is not compiled yet. Cheap — no compilation,
+    /// one map lookup — so the draw loop resolves it per `CommandGroup`, and
+    /// every mesh pipeline cache keys on the returned id.
+    pub fn variant_for(&self, id: ShaderId) -> ShaderId {
+        self.cvar_variants.get(&id).copied().unwrap_or(id)
+    }
+
     /// Get a shader def by id.
     pub fn get(&self, id: ShaderId) -> Option<&Arc<ShaderDef>> {
         if id == 0 {
@@ -441,6 +571,23 @@ fn canonical_defines(defines: &[String]) -> String {
     let mut sorted: Vec<&str> = defines.iter().map(|s| s.as_str()).collect();
     sorted.sort_unstable();
     sorted.join(",")
+}
+
+/// Truthiness of a cvar value as a shader define switch: a numeric value is
+/// on when non-zero (`r_fullbright 1`), a word value when it reads like the
+/// boolean literals (`1/true/yes/on`); absent or empty is off.
+fn cvar_truthy(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if let Ok(number) = value.parse::<f32>() {
+        return number != 0.0;
+    }
+    matches!(value.to_lowercase().as_str(), "true" | "yes" | "on")
 }
 
 fn compile_shader_source(
@@ -679,6 +826,78 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(def.bindings[2].binding, 2);
         assert_eq!(def.bindings[2].kind, BindingKind::Sampler);
         assert!(!def.bindings[2].array);
+    }
+
+    /// A `define=NAME:cvar` shader compiles one variant per active
+    /// define-set: `variant_for` follows the bound cvar, the base def (and
+    /// the materials holding its id) never change, and a shader without
+    /// `define=` stays untouched by the same cvar.
+    #[test]
+    fn cvar_variant_follows_bound_cvar() {
+        let lit_src = r#"#@shader pass=mesh_opaque define=FULLBRIGHT:r_fullbright
+#@vertex position float3
+@vertex fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(pos, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    #ifdef FULLBRIGHT
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    #else
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+    #endif
+}
+"#;
+        let plain_src = r#"#@shader pass=mesh_opaque queue=1000
+#@vertex position float3
+@vertex fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(pos, 1.0); }
+@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.5); }
+"#;
+        let cvar = CvarSystem::new();
+        let mut reg = ShaderRegistry::new();
+        let base = reg.load("test.wgsl", &[], lit_src, Path::new(".")).unwrap();
+        let plain = reg
+            .load("plain.wgsl", &[], plain_src, Path::new("."))
+            .unwrap();
+        assert_eq!(reg.get(base).unwrap().meta.cvar_defines.len(), 1);
+        assert!(reg.get(plain).unwrap().meta.cvar_defines.is_empty());
+
+        // No value learned yet: the base id draws, nothing new compiles.
+        reg.sync_cvars(&cvar);
+        reg.ensure_cvar_variants(Path::new("."));
+        assert_eq!(reg.variant_for(base), base);
+        assert_eq!(reg.variant_for(plain), plain);
+
+        // Cvar on: a FULLBRIGHT variant compiles and the draw resolves it;
+        // the base WGSL keeps its lit branch.
+        cvar.set_or_create("r_fullbright", "1");
+        reg.sync_cvars(&cvar);
+        reg.ensure_cvar_variants(Path::new("."));
+        let variant = reg.variant_for(base);
+        assert_ne!(variant, base);
+        let def = reg.get(variant).unwrap();
+        assert!(def.defines.iter().any(|d| d == "FULLBRIGHT"));
+        assert!(def.wgsl.contains("vec4<f32>(1.0, 0.0, 0.0, 1.0)"));
+        assert!(!def.wgsl.contains("#ifdef"));
+        assert!(reg
+            .get(base)
+            .unwrap()
+            .wgsl
+            .contains("vec4<f32>(0.0, 1.0, 0.0, 1.0)"));
+        assert_eq!(
+            reg.variant_for(plain),
+            plain,
+            "shader without define= never reacts"
+        );
+
+        // Cvar off again: the base id draws (its compiled set is cached).
+        cvar.set_or_create("r_fullbright", "0");
+        reg.sync_cvars(&cvar);
+        reg.ensure_cvar_variants(Path::new("."));
+        assert_eq!(reg.variant_for(base), base);
+
+        // And back on: the first variant is reused, not recompiled.
+        cvar.set_or_create("r_fullbright", "1");
+        reg.sync_cvars(&cvar);
+        reg.ensure_cvar_variants(Path::new("."));
+        assert_eq!(reg.variant_for(base), variant);
     }
 
     /// `binding_array` bindings report the element kind with `array == true`;

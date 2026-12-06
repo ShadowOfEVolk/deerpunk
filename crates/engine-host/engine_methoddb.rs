@@ -29,6 +29,7 @@ use deerpunk_engine_common::components::mesh3d::Mesh3D;
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::network::HostCommand;
 use deerpunk_engine_common::physics::ColliderPart;
+use deerpunk_engine_renderer::COLOR_TEX_FORMAT;
 
 #[methoddb::namespace(name = "v1:net", on_host, scope = ["server", "client"])]
 impl crate::Host {
@@ -913,7 +914,7 @@ impl crate::Host {
                 let pixels = rgba.into_raw();
                 self.client_engine
                     .as_mut()
-                    .map(|ce| ce.renderer_mut().upload_texture(&pixels, w, h).0)
+                    .map(|ce| ce.renderer_mut().upload_texture(COLOR_TEX_FORMAT, &pixels, w, h).0)
                     .unwrap_or(0)
             }
             Err(e) => {

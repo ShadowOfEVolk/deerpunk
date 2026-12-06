@@ -1,10 +1,18 @@
 //! Texture arrays: every mesh texture is one layer of a `texture_2d_array`.
 //!
-//! Textures of equal size form a *size class*; each class is one array texture.
-//! A [`MeshTexture`] slot packs the class (index into the shader's
-//! `binding_array` of classes) and the array layer, so a material row alone
-//! tells the shader which layer to sample — the mesh pass binds one texture
-//! set for the whole pass instead of one bind group per material.
+//! Textures of equal `(format, size)` form a *size class*; each class is one
+//! array texture. A [`MeshTexture`] slot packs the class (index into the
+//! shader's `binding_array` of classes) and the array layer, so a material
+//! row alone tells the shader which layer to sample — the mesh pass binds one
+//! texture set for the whole pass instead of one bind group per material.
+//!
+//! The pool is format-agnostic: a texture is `(gpu format, size, pixels)` and
+//! its format travels with it, declared by whoever uploads it. sRGB colour
+//! ([`COLOR_TEX_FORMAT`]), linear data ([`DATA_TEX_FORMAT`]) and
+//! block-compressed classes coexist in one pool — wgpu allows mixed-format
+//! float-filterable views in one binding array and the hardware decodes sRGB
+//! per view, so no shader-side decode is needed. Texture semantics (which
+//! material property is albedo, normal or ORM) stay in the material store.
 //!
 //! Layer lifetimes: a slot stays valid for the renderer's lifetime unless its
 //! owner releases it ([`TextureArrayPool::release_layer`]); a released layer
@@ -17,10 +25,17 @@ use std::collections::HashMap;
 use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 use deerpunk_engine_common::MeshTexture;
 
-/// Size classes one pool can hold. Mirrors the `binding_array` lengths in
-/// `internal://shaders/inc/texture_set.wgsl` and in the engine error shader;
-/// `size_classes_match_shader_sources` keeps them in sync.
+/// Size classes one pool can hold. Mirrors the `binding_array` length in
+/// `internal://shaders/inc/texture_set.wgsl`; `size_classes_match_shader_sources`
+/// keeps them in sync.
 pub const MAX_SIZE_CLASSES: u32 = 8;
+
+/// Uncompressed colour format of the pool: sRGB storage, decoded by the
+/// sampler (albedo, emissive and any other colour map).
+pub const COLOR_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// Uncompressed data format of the pool: linear storage, the sampler returns
+/// the stored bytes (normal, ORM and any other data map).
+pub const DATA_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 /// Layers a class starts with. A full class is recreated with twice as many.
 const INITIAL_LAYERS: u32 = 16;
@@ -35,44 +50,32 @@ const LAYER_MASK: u32 = (1 << (LAYER_BITS - 1)) - 1;
 /// the shader's `#@shader filter=linear`; the class and layer stay readable.
 pub const FILTER_LINEAR_BIT: u32 = 1 << (LAYER_BITS - 1);
 
-/// Class 0 holds 1×1 textures; its layer 0 is the pool default ([`MeshTexture::WHITE`]).
-const DEFAULT_CLASS: u32 = 0;
+/// Class of the 1×1 sRGB colour textures; created first (see
+/// [`TextureArrayPool::new`]).
+const DEFAULT_SRGB_CLASS: u32 = 0;
+/// Class of the 1×1 linear data textures; created second.
+const DEFAULT_LINEAR_CLASS: u32 = 1;
+/// Side of the default textures.
 const DEFAULT_SIZE: u32 = 1;
 
-/// Texture set a material texture belongs to.
-///
-/// Albedo and emissive maps are color (sRGB storage, decoded by the sampler).
-/// Normal and ORM maps are data and live in linear arrays so the sampler
-/// returns the stored bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TextureRole {
-    Albedo,
-    Normal,
-    Orm,
-    Emissive,
-}
+/// Fixed default slots created at pool init. They collapse into two 1×1
+/// classes: white sRGB colour (albedo, emissive) and 1×1 linear data (flat
+/// normal, white ORM). [`MeshTexture::WHITE`] is the albedo default; which
+/// unspecified material property resolves to which slot is material-schema
+/// knowledge ([`crate::material_store`]).
+pub const DEFAULT_ALBEDO: MeshTexture = MeshTexture(DEFAULT_SRGB_CLASS << LAYER_BITS);
+pub const DEFAULT_EMISSIVE: MeshTexture = MeshTexture((DEFAULT_SRGB_CLASS << LAYER_BITS) | 1);
+pub const DEFAULT_NORMAL: MeshTexture = MeshTexture(DEFAULT_LINEAR_CLASS << LAYER_BITS);
+pub const DEFAULT_ORM: MeshTexture = MeshTexture((DEFAULT_LINEAR_CLASS << LAYER_BITS) | 1);
 
-impl TextureRole {
-    /// Every texture set pool, in slot-array order.
-    pub const ALL: [TextureRole; 4] = [
-        TextureRole::Albedo,
-        TextureRole::Normal,
-        TextureRole::Orm,
-        TextureRole::Emissive,
-    ];
-
-    /// Array a material texture property uploads into, by PBR convention:
-    /// `_NormalMap` and `_ORMMap` are data arrays, `_EmissionMap` is the
-    /// emissive color array; `_BaseMap` and any other property name are
-    /// color data.
-    pub fn from_prop_name(name: &str) -> Self {
-        match name {
-            "_NormalMap" => Self::Normal,
-            "_ORMMap" => Self::Orm,
-            "_EmissionMap" => Self::Emissive,
-            _ => Self::Albedo,
-        }
-    }
+/// Whether a raw (filter-flag-stripped) slot is one of the fixed default
+/// slots: never released, never rewritten, never refcounted. Classes 0 and 1
+/// are created by [`TextureArrayPool::new`] and can never be anything else
+/// (classes are keyed by `(format, size)` and only appended).
+pub fn is_default_slot(raw: u32) -> bool {
+    let class = slot_class(raw);
+    let layer = slot_layer(raw);
+    (class == DEFAULT_SRGB_CLASS || class == DEFAULT_LINEAR_CLASS) && layer < 2
 }
 
 /// Size class of a slot: index into the pool's classes and the shader binding array.
@@ -198,10 +201,11 @@ impl std::fmt::Display for TextureArrayError {
 
 /// One array texture: every layer has the same size and mip chain.
 struct TextureClass {
-    /// `None` → the pool's uncompressed (RGBA8) format; `Some` → the
-    /// block-compressed class format (sRGB-ness follows the pool).
+    /// `None` → an uncompressed class ([`COLOR_TEX_FORMAT`] or
+    /// [`DATA_TEX_FORMAT`]); `Some` → the block-compressed class family
+    /// (the sRGB variant of the family is chosen at creation).
     compressed: Option<CompressedFormat>,
-    /// wgpu format of the array texture (derived from `compressed`).
+    /// wgpu format of the array texture; the class key together with the size.
     format: wgpu::TextureFormat,
     width: u32,
     height: u32,
@@ -223,18 +227,14 @@ struct TextureClass {
     layer_views: HashMap<u32, wgpu::TextureView>,
 }
 
-/// All textures of one [`TextureRole`], grouped by (format, size) class.
+/// All textures of the renderer, grouped by `(format, size)` class.
 ///
-/// Uncompressed (RGBA8) and block-compressed classes coexist in one pool:
-/// the compressed class's sRGB-ness follows the pool's base format, so an
-/// sRGB pool (albedo, emissive) stores ASTC/BC7 colour blocks decoded by the
-/// sampler while the linear normal / ORM pools store the same block layouts
-/// as data.
+/// Uncompressed (RGBA8) and block-compressed classes coexist in one pool: the
+/// compressed class's colour space is declared at upload, so ASTC/BC7 colour
+/// blocks are stored in the sRGB variants of their family (decoded by the
+/// sampler, like sRGB colour textures) while data blocks keep the linear
+/// variants.
 pub struct TextureArrayPool {
-    /// Base format of the uncompressed classes (decides sRGB-ness).
-    rgba_format: wgpu::TextureFormat,
-    /// `rgba_format` is an sRGB format.
-    srgb: bool,
     label: &'static str,
     max_array_layers: u32,
     classes: Vec<TextureClass>,
@@ -244,76 +244,89 @@ pub struct TextureArrayPool {
 }
 
 impl TextureArrayPool {
-    /// Empty pool with its default 1×1 texel at [`MeshTexture::WHITE`].
-    pub fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        format: wgpu::TextureFormat,
-        label: &'static str,
-        default_rgba: [u8; 4],
-    ) -> Self {
-        let srgb = matches!(
-            format,
-            wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb
-        );
+    /// Empty pool with the fixed default slots ([`DEFAULT_ALBEDO`],
+    /// [`DEFAULT_EMISSIVE`], [`DEFAULT_NORMAL`], [`DEFAULT_ORM`]) in two 1×1
+    /// classes: white sRGB colour (albedo, emissive) and 1×1 linear data
+    /// (flat normal, white ORM).
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, label: &'static str) -> Self {
+        let max_array_layers = device.limits().max_texture_array_layers;
+        let layers = INITIAL_LAYERS.min(max_array_layers);
         let mut pool = Self {
-            rgba_format: format,
-            srgb,
             label,
-            max_array_layers: device.limits().max_texture_array_layers,
+            max_array_layers,
             classes: Vec::new(),
             generation: 0,
         };
-        let layers = INITIAL_LAYERS.min(pool.max_array_layers);
-        let default = pool.create_class(device, None, DEFAULT_SIZE, DEFAULT_SIZE, layers);
-        pool.classes.push(default);
-        pool.generation += 1;
+        for (format, compressed) in [(COLOR_TEX_FORMAT, None), (DATA_TEX_FORMAT, None)] {
+            pool.classes.push(pool.create_class(
+                device,
+                format,
+                compressed,
+                DEFAULT_SIZE,
+                DEFAULT_SIZE,
+                layers,
+            ));
+            pool.generation += 1;
+        }
+        // The four default slots: class order and layers are fixed, so the
+        // packing below is the pool's contract with the material store.
         let slot = pool
             .write_rgba_layer(
                 device,
                 queue,
-                DEFAULT_CLASS as usize,
+                DEFAULT_SRGB_CLASS as usize,
                 DEFAULT_SIZE,
                 DEFAULT_SIZE,
-                &default_rgba,
+                &[255; 4],
             )
             .expect("default texture class cannot be full");
-        debug_assert_eq!(slot, MeshTexture::WHITE);
+        debug_assert_eq!(slot, DEFAULT_ALBEDO);
+        let slot = pool
+            .write_rgba_layer(
+                device,
+                queue,
+                DEFAULT_SRGB_CLASS as usize,
+                DEFAULT_SIZE,
+                DEFAULT_SIZE,
+                &[255; 4],
+            )
+            .expect("default texture class cannot be full");
+        debug_assert_eq!(slot, DEFAULT_EMISSIVE);
+        let slot = pool
+            .write_rgba_layer(
+                device,
+                queue,
+                DEFAULT_LINEAR_CLASS as usize,
+                DEFAULT_SIZE,
+                DEFAULT_SIZE,
+                &[128, 128, 255, 255],
+            )
+            .expect("default texture class cannot be full");
+        debug_assert_eq!(slot, DEFAULT_NORMAL);
+        let slot = pool
+            .write_rgba_layer(
+                device,
+                queue,
+                DEFAULT_LINEAR_CLASS as usize,
+                DEFAULT_SIZE,
+                DEFAULT_SIZE,
+                &[255; 4],
+            )
+            .expect("default texture class cannot be full");
+        debug_assert_eq!(slot, DEFAULT_ORM);
         pool
     }
 
-    /// wgpu format of a class of this pool. Compressed colour data goes into
-    /// the sRGB variants of an sRGB pool (the sampler decodes it, like the
-    /// RGBA8 albedo base) and into the linear variants of a data pool.
-    fn class_format(&self, compressed: Option<CompressedFormat>) -> wgpu::TextureFormat {
-        match (compressed, self.srgb) {
-            (None, _) => self.rgba_format,
-            (Some(CompressedFormat::Astc4x4), false) => wgpu::TextureFormat::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::Unorm,
-            },
-            (Some(CompressedFormat::Astc4x4), true) => wgpu::TextureFormat::Astc {
-                block: wgpu::AstcBlock::B4x4,
-                channel: wgpu::AstcChannel::UnormSrgb,
-            },
-            (Some(CompressedFormat::Bc7), false) => wgpu::TextureFormat::Bc7RgbaUnorm,
-            (Some(CompressedFormat::Bc7), true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
-        }
-    }
-
-    /// Device feature a compressed class format needs; `None` for RGBA8.
-    fn compression_feature(compressed: CompressedFormat) -> wgpu::Features {
-        match compressed {
-            CompressedFormat::Astc4x4 => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
-            CompressedFormat::Bc7 => wgpu::Features::TEXTURE_COMPRESSION_BC,
-        }
-    }
-
-    /// Add `pixels` (RGBA8, `width * height * 4` bytes) as a new layer.
+    /// Add `pixels` (RGBA8, `width * height * 4` bytes) as a new layer of the
+    /// `(format, size)` class. The format is the texture's own property (one
+    /// of [`COLOR_TEX_FORMAT`] / [`DATA_TEX_FORMAT`]): it keys the class
+    /// together with the size and decides how the sampler reads the bytes
+    /// back.
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
         width: u32,
         height: u32,
         pixels: &[u8],
@@ -331,14 +344,28 @@ impl TextureArrayPool {
             (width as usize) * (height as usize) * 4,
             pixels.len()
         );
-        let class = match self.class_index(None, width, height) {
+        assert!(
+            matches!(
+                format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb
+            ),
+            "{}: unsupported pool format {format:?} (uncompressed classes are RGBA8)",
+            self.label
+        );
+        let class = match self.class_index(format, width, height) {
             Some(index) => index,
             None => {
                 if self.classes.len() >= MAX_SIZE_CLASSES as usize {
                     return Err(TextureArrayError::SizeClassLimit { width, height });
                 }
+                log::info!(
+                    "[tex-pool] {} NEW CLASS {format:?} at slot {}",
+                    self.label,
+                    self.classes.len()
+                );
                 self.classes.push(self.create_class(
                     device,
+                    format,
                     None,
                     width,
                     height,
@@ -352,14 +379,18 @@ impl TextureArrayPool {
     }
 
     /// Add a pre-baked block-compressed mip chain (`levels`, level 0 first)
-    /// as a new layer of its `(format, size)` class. The chain is validated
-    /// against the dimensions here — a wrong payload is a typed error, not a
-    /// wgpu validation panic.
+    /// as a new layer of its `(resolved format, size)` class. `srgb` is the
+    /// texture's colour space, declared by the uploader: colour blocks go
+    /// into the sRGB variant of the family (the sampler decodes them) and
+    /// data blocks into the linear variant. The chain is validated against
+    /// the dimensions here — a wrong payload is a typed error, not a wgpu
+    /// validation panic.
     pub fn upload_compressed(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: CompressedFormat,
+        srgb: bool,
         width: u32,
         height: u32,
         levels: &[Vec<u8>],
@@ -378,16 +409,22 @@ impl TextureArrayPool {
         {
             return Err(TextureArrayError::UnsupportedFormat { format });
         }
-        let compressed = Some(format);
-        let class = match self.class_index(compressed, width, height) {
+        let class_format = compressed_class_format(format, srgb);
+        let class = match self.class_index(class_format, width, height) {
             Some(index) => index,
             None => {
                 if self.classes.len() >= MAX_SIZE_CLASSES as usize {
                     return Err(TextureArrayError::SizeClassLimit { width, height });
                 }
+                log::info!(
+                    "[tex-pool] {} NEW CLASS {class_format:?} at slot {}",
+                    self.label,
+                    self.classes.len()
+                );
                 self.classes.push(self.create_class(
                     device,
-                    compressed,
+                    class_format,
+                    Some(format),
                     width,
                     height,
                     INITIAL_LAYERS.min(self.max_array_layers),
@@ -532,15 +569,10 @@ impl TextureArrayPool {
         class.layer_views.get(&slot)
     }
 
-    fn class_index(
-        &self,
-        compressed: Option<CompressedFormat>,
-        width: u32,
-        height: u32,
-    ) -> Option<usize> {
+    fn class_index(&self, format: wgpu::TextureFormat, width: u32, height: u32) -> Option<usize> {
         self.classes
             .iter()
-            .position(|c| c.compressed == compressed && c.width == width && c.height == height)
+            .position(|c| c.format == format && c.width == width && c.height == height)
     }
 
     /// A new, empty class: an array texture of `layers` layers, every layer
@@ -548,6 +580,7 @@ impl TextureArrayPool {
     fn create_class(
         &self,
         device: &wgpu::Device,
+        format: wgpu::TextureFormat,
         compressed: Option<CompressedFormat>,
         width: u32,
         height: u32,
@@ -558,7 +591,6 @@ impl TextureArrayPool {
             // Block-aligned prefix only (wgpu copies address whole blocks).
             Some(_) => compressed_mip_levels(width, height),
         };
-        let format = self.class_format(compressed);
         let (texture, array_view) = Self::create_array(
             device,
             self.label,
@@ -629,6 +661,16 @@ impl TextureArrayPool {
             return Ok(layer);
         }
         if self.classes[class].used == self.classes[class].capacity {
+            log::info!(
+                "[tex-pool] {} grow class {} ({}x{} fmt {:?}) {} -> {} layers",
+                self.label,
+                class,
+                self.classes[class].width,
+                self.classes[class].height,
+                self.classes[class].format,
+                self.classes[class].capacity,
+                (self.classes[class].capacity * 2).min(self.max_array_layers),
+            );
             self.grow_class(device, queue, class)?;
         }
         let layer = self.classes[class].used;
@@ -636,12 +678,12 @@ impl TextureArrayPool {
         Ok(layer)
     }
 
-    /// Release one slot's layer for reuse. `MeshTexture::WHITE` (the pool
-    /// default) and unknown/stale slots are refused; a double release is a
-    /// caller bug (`debug_assert`).
+    /// Release one slot's layer for reuse. The fixed default slots
+    /// ([`is_default_slot`]) and unknown/stale slots are refused; a double
+    /// release is a caller bug (`debug_assert`).
     pub fn release_layer(&mut self, slot: MeshTexture) -> bool {
         let raw = slot.0 & !FILTER_LINEAR_BIT;
-        if raw == MeshTexture::WHITE.0 {
+        if is_default_slot(raw) {
             return false;
         }
         let Some(class) = self.classes.get_mut(slot_class(raw) as usize) else {
@@ -727,7 +769,7 @@ impl TextureArrayPool {
         pixels: &[u8],
     ) -> Result<(), TextureArrayError> {
         let raw = slot.0 & !FILTER_LINEAR_BIT;
-        if raw == MeshTexture::WHITE.0 {
+        if is_default_slot(raw) {
             return Err(TextureArrayError::UnknownSlot { slot: raw });
         }
         let class = self
@@ -861,6 +903,32 @@ impl TextureArrayPool {
         self.generation += 1;
         Ok(())
     }
+
+    /// Device feature a compressed class format needs; `None` for RGBA8.
+    fn compression_feature(compressed: CompressedFormat) -> wgpu::Features {
+        match compressed {
+            CompressedFormat::Astc4x4 => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+            CompressedFormat::Bc7 => wgpu::Features::TEXTURE_COMPRESSION_BC,
+        }
+    }
+}
+
+/// wgpu format of a block-compressed class: colour data goes into the sRGB
+/// variants of the family (the sampler decodes it, like sRGB colour
+/// textures) and data into the linear variants.
+fn compressed_class_format(compressed: CompressedFormat, srgb: bool) -> wgpu::TextureFormat {
+    match (compressed, srgb) {
+        (CompressedFormat::Astc4x4, false) => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::Unorm,
+        },
+        (CompressedFormat::Astc4x4, true) => wgpu::TextureFormat::Astc {
+            block: wgpu::AstcBlock::B4x4,
+            channel: wgpu::AstcChannel::UnormSrgb,
+        },
+        (CompressedFormat::Bc7, false) => wgpu::TextureFormat::Bc7RgbaUnorm,
+        (CompressedFormat::Bc7, true) => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+    }
 }
 
 /// Mip levels a compressed class can carry: wgpu texture copies address
@@ -951,12 +1019,13 @@ fn layer_chain_bytes(compressed: Option<CompressedFormat>, width: u32, height: u
 #[cfg(test)]
 mod tests {
     use super::{
-        layer_chain_bytes, pack_slot, slot_class, slot_layer, validate_compressed_levels,
-        with_linear_filter, TextureArrayError, TextureArrayPool, FILTER_LINEAR_BIT, LAYER_MASK,
-        MAX_SIZE_CLASSES,
+        is_default_slot, layer_chain_bytes, pack_slot, slot_class, slot_layer,
+        validate_compressed_levels, with_linear_filter, TextureArrayError, TextureArrayPool,
+        COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO, DEFAULT_EMISSIVE, DEFAULT_NORMAL,
+        DEFAULT_ORM, FILTER_LINEAR_BIT, LAYER_MASK, MAX_SIZE_CLASSES,
     };
-    use deerpunk_engine_common::MeshTexture;
     use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
+    use deerpunk_engine_common::MeshTexture;
 
     #[test]
     fn slot_round_trips_class_and_layer() {
@@ -984,6 +1053,35 @@ mod tests {
     fn white_slot_is_the_first_default_layer() {
         assert_eq!(slot_class(deerpunk_engine_common::MeshTexture::WHITE.0), 0);
         assert_eq!(slot_layer(deerpunk_engine_common::MeshTexture::WHITE.0), 0);
+    }
+
+    /// The four default slots live in the two 1×1 classes the pool creates
+    /// first, with the material store's expected packing.
+    #[test]
+    fn default_slots_pack_into_two_classes() {
+        assert_eq!(DEFAULT_ALBEDO, MeshTexture::WHITE);
+        assert_eq!(slot_class(DEFAULT_ALBEDO.0), 0);
+        assert_eq!(slot_layer(DEFAULT_ALBEDO.0), 0);
+        assert_eq!(slot_class(DEFAULT_EMISSIVE.0), 0);
+        assert_eq!(slot_layer(DEFAULT_EMISSIVE.0), 1);
+        assert_eq!(slot_class(DEFAULT_NORMAL.0), 1);
+        assert_eq!(slot_layer(DEFAULT_NORMAL.0), 0);
+        assert_eq!(slot_class(DEFAULT_ORM.0), 1);
+        assert_eq!(slot_layer(DEFAULT_ORM.0), 1);
+        for slot in [
+            DEFAULT_ALBEDO.0,
+            DEFAULT_EMISSIVE.0,
+            DEFAULT_NORMAL.0,
+            DEFAULT_ORM.0,
+        ] {
+            assert!(is_default_slot(slot));
+            // The filter flag does not hide the default identity.
+            assert!(is_default_slot(
+                with_linear_filter(MeshTexture(slot)).0 & !FILTER_LINEAR_BIT
+            ));
+        }
+        assert!(!is_default_slot(MeshTexture(2).0), "first upload slot");
+        assert!(!is_default_slot(pack_slot(2, 0).0), "a later class");
     }
 
     #[test]
@@ -1041,30 +1139,7 @@ mod tests {
         );
     }
 
-    /// The property-name → role mapping decides which GPU array a material
-    /// samples; a wrong role is a visible bug.
-    #[test]
-    fn prop_name_maps_to_role_array() {
-        use super::TextureRole;
-        assert_eq!(TextureRole::from_prop_name("_BaseMap"), TextureRole::Albedo);
-        assert_eq!(
-            TextureRole::from_prop_name("_NormalMap"),
-            TextureRole::Normal
-        );
-        assert_eq!(TextureRole::from_prop_name("_ORMMap"), TextureRole::Orm);
-        assert_eq!(
-            TextureRole::from_prop_name("_EmissionMap"),
-            TextureRole::Emissive
-        );
-        // Unknown property names fall back to albedo.
-        assert_eq!(
-            TextureRole::from_prop_name("_Emission"),
-            TextureRole::Albedo
-        );
-        assert_eq!(TextureRole::from_prop_name(""), TextureRole::Albedo);
-    }
-
-    /// Shaders index the binding arrays with the packed class id: their length
+    /// Shaders index the binding array with the packed class id: its length
     /// must be the pool's class capacity.
     #[test]
     fn size_classes_match_shader_sources() {
@@ -1082,7 +1157,7 @@ mod tests {
                     .expect("binding array length is an integer literal")
             })
             .collect();
-        assert_eq!(lengths, vec![MAX_SIZE_CLASSES; 4], "{include}");
+        assert_eq!(lengths, vec![MAX_SIZE_CLASSES], "{include}");
     }
 
     /// A headless adapter for GPU tests; `None` on machines without one.
@@ -1097,8 +1172,8 @@ mod tests {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
 
-    /// wgpu format a pool with `srgb` storage uses for a compressed class
-    /// (mirror of `TextureArrayPool::class_format` for assertions).
+    /// wgpu format a compressed class of `srgb` colour space uses (mirror of
+    /// `compressed_class_format` for assertions).
     fn pool_compressed_format(format: CompressedFormat, srgb: bool) -> wgpu::TextureFormat {
         match (format, srgb) {
             (CompressedFormat::Astc4x4, false) => wgpu::TextureFormat::Astc {
@@ -1114,11 +1189,61 @@ mod tests {
         }
     }
 
+    /// Pool init creates exactly the two 1×1 default classes holding the
+    /// four fixed default slots; they are refused for release and rewrite,
+    /// and the first real upload lands beside them without moving them.
+    #[test]
+    fn defaults_are_fixed_slots_of_two_classes() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!(
+                "texture_array::defaults_are_fixed_slots_of_two_classes: no GPU adapter, skipped"
+            );
+            return;
+        };
+        let mut pool = TextureArrayPool::new(&device, &queue, "test");
+        assert_eq!(pool.class_count(), 2);
+        assert_eq!(pool.layer_count(), 4);
+
+        // The default slots are not releasable or rewritable.
+        for slot in [
+            DEFAULT_ALBEDO,
+            DEFAULT_EMISSIVE,
+            DEFAULT_NORMAL,
+            DEFAULT_ORM,
+        ] {
+            assert!(
+                !pool.release_layer(slot),
+                "default slot {:#x} is fixed",
+                slot.0
+            );
+            assert!(matches!(
+                pool.rewrite_rgba(&queue, slot, 1, 1, &[255; 4]),
+                Err(TextureArrayError::UnknownSlot { .. })
+            ));
+        }
+
+        // The next 1×1 sRGB upload joins the default class at layer 2.
+        let slot = pool
+            .upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[9; 4])
+            .expect("upload");
+        assert_eq!(slot_class(slot.0), 0);
+        assert_eq!(slot_layer(slot.0), 2);
+        // A 1×1 linear upload joins the data class at layer 2.
+        let data_slot = pool
+            .upload(&device, &queue, DATA_TEX_FORMAT, 1, 1, &[9; 4])
+            .expect("upload");
+        assert_eq!(slot_class(data_slot.0), 1);
+        assert_eq!(slot_layer(data_slot.0), 2);
+        // The default slots are untouched and still releasable-refused.
+        assert!(pool.release_layer(slot));
+        assert!(!pool.release_layer(DEFAULT_ORM));
+    }
+
     /// A compressed upload lands in its own `(format, size)` class next to
-    /// the RGBA8 classes of the same pool, with the pool's sRGB-ness applied
-    /// (sRGB pool → the sRGB compressed format), and the tightly packed
-    /// level writes pass wgpu validation — including class growth. Skipped
-    /// without an adapter that supports BC7 or ASTC 4×4.
+    /// the uncompressed classes of the same pool, with the declared colour
+    /// space applied (sRGB → the sRGB compressed format), and the tightly
+    /// packed level writes pass wgpu validation — including class growth.
+    /// Skipped without an adapter that supports BC7 or ASTC 4×4.
     #[test]
     fn compressed_upload_gets_its_own_class() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1146,7 +1271,9 @@ mod tests {
                     .contains(wanted)
             });
         let Some(format) = format else {
-            eprintln!("compressed_upload_gets_its_own_class: adapter supports neither BC7 nor ASTC 4×4, skipped");
+            eprintln!(
+                "compressed_upload_gets_its_own_class: adapter supports neither BC7 nor ASTC 4×4, skipped"
+            );
             return;
         };
         // The device must enable the compression feature, like the renderer
@@ -1157,15 +1284,7 @@ mod tests {
             ..Default::default()
         }))
         .expect("test device");
-        // The pool keeps its RGBA8 base; the compressed class derives its
-        // sRGB-ness from it.
-        let mut pool = TextureArrayPool::new(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            "test",
-            [255; 4],
-        );
+        let mut pool = TextureArrayPool::new(&device, &queue, "test");
         let chain = |size: u32| {
             (0..CompressedImage::level_count(size, size))
                 .map(|level| vec![0xABu8; CompressedImage::level_bytes(size, size, level)])
@@ -1176,23 +1295,23 @@ mod tests {
         let mut slots = Vec::new();
         for _ in 0..20u32 {
             slots.push(
-                pool.upload_compressed(&device, &queue, format, 4, 4, &chain(4))
+                pool.upload_compressed(&device, &queue, format, true, 4, 4, &chain(4))
                     .expect("compressed upload"),
             );
         }
         let rgba = vec![7u8; 8 * 8 * 4];
         let rgba_slot = pool
-            .upload(&device, &queue, 8, 8, &rgba)
+            .upload(&device, &queue, COLOR_TEX_FORMAT, 8, 8, &rgba)
             .expect("rgba upload");
 
-        // Compressed class next to the default and the RGBA class.
+        // Compressed class next to the two default classes and the RGBA class.
         let compressed_class = slot_class(slots[0].0) as usize;
-        assert_eq!(pool.classes.len(), 3);
+        assert_eq!(pool.classes.len(), 4);
         assert_eq!(pool.classes[compressed_class].compressed, Some(format));
         assert_eq!(
             pool.classes[compressed_class].format,
             pool_compressed_format(format, true),
-            "the sRGB pool stores compressed colour blocks in the sRGB format"
+            "the sRGB colour space stores compressed colour blocks in the sRGB format"
         );
         assert!(pool.classes[compressed_class].capacity >= 20, "class grew");
         assert_eq!(
@@ -1242,7 +1361,9 @@ mod tests {
                     .contains(wanted)
             });
         let Some(format) = format else {
-            eprintln!("compressed_mip_chain_roundtrips: adapter supports neither BC7 nor ASTC 4×4, skipped");
+            eprintln!(
+                "compressed_mip_chain_roundtrips: adapter supports neither BC7 nor ASTC 4×4, skipped"
+            );
             return;
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -1250,13 +1371,7 @@ mod tests {
             ..Default::default()
         }))
         .expect("test device");
-        let mut pool = TextureArrayPool::new(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba8Unorm,
-            "test",
-            [255; 4],
-        );
+        let mut pool = TextureArrayPool::new(&device, &queue, "test");
         const SIZE: u32 = 64;
         // Distinct bytes per level and row, so a wrong pitch or offset shows.
         let levels: Vec<Vec<u8>> = (0..CompressedImage::level_count(SIZE, SIZE))
@@ -1268,7 +1383,7 @@ mod tests {
             })
             .collect();
         let slot = pool
-            .upload_compressed(&device, &queue, format, SIZE, SIZE, &levels)
+            .upload_compressed(&device, &queue, format, false, SIZE, SIZE, &levels)
             .expect("compressed upload");
         let class = slot_class(slot.0) as usize;
         let class = &pool.classes[class];
@@ -1283,7 +1398,7 @@ mod tests {
         let readback: Vec<wgpu::Buffer> = levels[..class.mip_level_count as usize]
             .iter()
             .enumerate()
-            .map(|(level, data)| {
+            .map(|(level, _data)| {
                 let blocks_y = ((SIZE >> level) / CompressedFormat::BLOCK_TEXELS) as u64;
                 let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("roundback"),
@@ -1341,7 +1456,7 @@ mod tests {
 
     /// `rewrite_rgba` lands the new pixels byte-exact in every mip level of
     /// the same layer, keeps the slot identity, and refuses the default
-    /// slot, unknown slots, size changes and released layers.
+    /// slots, unknown slots, size changes and released layers.
     #[test]
     fn rewrite_rgba_updates_layer_in_place() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -1353,22 +1468,21 @@ mod tests {
             }))
             .ok()
         else {
-            eprintln!("texture_array::rewrite_rgba_updates_layer_in_place: no GPU adapter, skipped");
+            eprintln!(
+                "texture_array::rewrite_rgba_updates_layer_in_place: no GPU adapter, skipped"
+            );
             return;
         };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .expect("test device");
-        let mut pool = TextureArrayPool::new(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba8Unorm,
-            "test",
-            [255; 4],
-        );
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("test device");
+        let mut pool = TextureArrayPool::new(&device, &queue, "test");
         const SIZE: u32 = 8;
-        let initial: Vec<u8> = (0..(SIZE * SIZE * 4) as usize).map(|i| (i * 7 + 3) as u8).collect();
+        let initial: Vec<u8> = (0..(SIZE * SIZE * 4) as usize)
+            .map(|i| (i * 7 + 3) as u8)
+            .collect();
         let slot = pool
-            .upload(&device, &queue, SIZE, SIZE, &initial)
+            .upload(&device, &queue, DATA_TEX_FORMAT, SIZE, SIZE, &initial)
             .expect("upload");
         let (class, layer) = (slot_class(slot.0), slot_layer(slot.0));
 
@@ -1427,7 +1541,7 @@ mod tests {
             .collect();
         queue.submit([encoder.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        for (level, (w, h, data)) in expected.iter().enumerate() {
+        for (level, (w, _h, data)) in expected.iter().enumerate() {
             let slice = readback[level].slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1442,9 +1556,9 @@ mod tests {
             }
         }
 
-        // Refusals: the default slot, unknown slots, size changes…
+        // Refusals: the default slots, unknown slots, size changes…
         assert!(matches!(
-            pool.rewrite_rgba(&queue, MeshTexture::WHITE, SIZE, SIZE, &updated),
+            pool.rewrite_rgba(&queue, DEFAULT_NORMAL, SIZE, SIZE, &updated),
             Err(TextureArrayError::UnknownSlot { .. })
         ));
         assert!(matches!(
