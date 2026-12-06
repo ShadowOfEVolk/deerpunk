@@ -442,9 +442,9 @@ fn apply_point_light(
 }
 
 /// `Sprite3D` prefab key: строка URI (`"Sprite3D": "sprite://cursor.spr"`)
-/// или объект `{"uri": …, "tint": [r,g,b,a]}`. Размер спрайта задаёт scale
-/// энтити; материализация в `Mesh3D`+`DrawMaterial` — на клиенте
-/// (render extractor, шейдер `internal://shaders/sprite3d.wgsl`).
+/// или объект `{"uri": …, "tint": [r,g,b,a], "uv_rect": [u0,v0,u1,v1]}`.
+/// Размер спрайта задаёт scale энтити; материализация в `Mesh3D`+`DrawMaterial`
+/// — на клиенте (render extractor, шейдер `internal://shaders/sprite3d.wgsl`).
 fn apply_sprite3d(
     world: &World,
     _meshes: &mut MeshRegistry,
@@ -465,6 +465,13 @@ fn apply_sprite3d(
             tint[i] = v.as_f64().unwrap_or(1.0) as f32;
         }
         sprite.tint = tint;
+    }
+    if let Some(r) = value.get("uv_rect").and_then(|v| v.as_array()) {
+        let mut rect = [0.0f32, 0.0, 1.0, 1.0];
+        for (i, v) in r.iter().take(4).enumerate() {
+            rect[i] = v.as_f64().unwrap_or(0.0) as f32;
+        }
+        sprite.uv_rect = rect;
     }
     world.set(entity, comp, sprite);
     Ok(())

@@ -150,10 +150,25 @@ impl Mesh {
     }
 
     /// Unit quad in the XY plane (corners ±0.5, normal +Z, uv with v=0 at the
-    /// top edge — matches GPU texture upload order). The primitive for
-    /// billboards: `Sprite3D` and friends reorient it in the vertex shader,
-    /// entity scale sets the size.
+    /// top edge — matches GPU texture upload order), UVs mapped into
+    /// `rect = [u0, v0, u1, v1]` (sprite sheets: the quad samples a piece of
+    /// the texture, the billboard shader uses the uv attribute as-is).
+    pub fn quad_uv(rect: [f32; 4]) -> Self {
+        let [u0, v0, u1, v1] = rect;
+        Self::quad_with_uvs([
+            [u0, v0],
+            [u1, v0],
+            [u1, v1],
+            [u0, v1],
+        ])
+    }
+
+    /// Full-texture quad (see [`Self::quad_uv`]).
     pub fn quad() -> Self {
+        Self::quad_uv([0.0, 0.0, 1.0, 1.0])
+    }
+
+    fn quad_with_uvs(uvs: [[f32; 2]; 4]) -> Self {
         let mut m = Self {
             positions: vec![
                 [-0.5, 0.5, 0.0],
@@ -162,7 +177,7 @@ impl Mesh {
                 [-0.5, -0.5, 0.0],
             ],
             normals: vec![[0.0, 0.0, 1.0]; 4],
-            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            uvs: uvs.to_vec(),
             lightmap_uvs: Vec::new(),
             lightmap_styles: Vec::new(),
             atlas_rects: Vec::new(),

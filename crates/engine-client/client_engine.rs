@@ -67,6 +67,15 @@ struct ServerLoopSound {
     origin: [f32; 3],
 }
 
+/// Materialized state of one `Sprite3D` entity (see [`ClientEngine::sync_sprites`]).
+struct SpriteMatState {
+    uri_hash: u64,
+    tint: [f32; 4],
+    uv_rect: [f32; 4],
+    #[allow(dead_code)]
+    quad: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+}
+
 #[derive(Default)]
 struct UiLatch {
     wheel: f32,
@@ -131,12 +140,10 @@ pub struct ClientEngine {
     pub shader_registry: ShaderRegistry,
     /// Material store — loaded .mat assets, dedup by path/hash, GPU SSBO.
     pub material_store: MaterialStore,
-    /// `Sprite3D` materialization cache: entity → (uri hash, tint). Entities
-    /// missing from the sprite query get the materialized pair stripped.
-    sprite_sync_cache: HashMap<u64, (u64, [f32; 4])>,
-    /// Shared quad primitive for all sprites (lazily inserted into the
-    /// mesh registry on the first sprite; `None` = no sprites seen yet).
-    sprite_quad_handle: Option<deerpunk_engine_common::resource::mesh_handle::MeshHandle>,
+    /// `Sprite3D` materialization cache: entity → (uri hash, tint, uv rect,
+    /// quad handle). Entities missing from the sprite query get the
+    /// materialized pair stripped and their mesh refs released.
+    sprite_sync_cache: HashMap<u64, SpriteMatState>,
     mesh_lifecycle: MeshGpuLifecycle,
     pub bone_buffers: BoneBufferPool,
     /// Skeletal animation resources (skeletons / clips / bind poses) and the
@@ -246,8 +253,7 @@ impl ClientEngine {
             shader_registry,
             material_store,
             sprite_sync_cache: HashMap::new(),
-            sprite_quad_handle: None,
-            mesh_lifecycle,
+            mesh_lifecycle: MeshGpuLifecycle::new(),
             bone_buffers,
             anim: crate::animation::AnimationResources::new(),
             anim_state: crate::animation::AnimationSystemState::default(),
@@ -2211,26 +2217,9 @@ impl ClientEngine {
             }
         }
 
-        // Builtin quad primitive: shared by every sprite. The mesh must be
-        // retained (`mesh_pin_handle`: registry attach + renderer mesh_retain)
-        // while any sprite references it; unpinned when the last one goes.
-        if sprites.is_empty() {
-            if let Some(quad) = self.sprite_quad_handle.take() {
-                self.mesh_unpin_handle(meshes, quad);
-            }
-            return;
-        }
-        if self.sprite_quad_handle.is_none() {
-            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad());
-            self.mesh_pin_handle(meshes, quad);
-            self.sprite_quad_handle = Some(quad);
-        }
-        let Some(quad) = self.sprite_quad_handle else {
-            return;
-        };
-
         // Strip the materialized pair from entities that lost `Sprite3D`
-        // (only entities we materialized ourselves).
+        // (only entities we materialized ourselves). Their mesh refs are
+        // tracked by the lifecycle (adopt_entity), so release them too.
         let alive: std::collections::HashSet<u64> =
             sprites.iter().map(|(e, _)| *e).collect();
         let stale: Vec<u64> = self
@@ -2241,6 +2230,7 @@ impl ClientEngine {
             .collect();
         for e in stale {
             self.sprite_sync_cache.remove(&e);
+            self.mesh_release_entity(meshes, e);
             if self.world.is_alive(e) {
                 self.world.remove(e, mesh3d_id);
                 self.world.remove(e, draw_mat_id);
@@ -2252,19 +2242,20 @@ impl ClientEngine {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(&uri, &mut hasher);
             let uri_hash = std::hash::Hasher::finish(&hasher);
-            if self
-                .sprite_sync_cache
-                .get(&entity)
-                .is_some_and(|(h, t)| *h == uri_hash && *t == sprite.tint)
-            {
-                continue;
+            if let Some(st) = self.sprite_sync_cache.get(&entity) {
+                if st.uri_hash == uri_hash
+                    && st.tint == sprite.tint
+                    && st.uv_rect == sprite.uv_rect
+                {
+                    continue;
+                }
             }
             // Material: builtin internal billboard shader, texture URI and
             // tint as properties. `create_runtime` dedupes by content, so a
             // re-materialization after a flush reuses the same handle.
             let json = format!(
                 r#"{{"shader":"internal://shaders/sprite3d.wgsl","properties":{{"_BaseMap":{},"_BaseColor":[{},{},{},{}]}}}}"#,
-                serde_json::to_string(uri).unwrap_or_else(|_| "\"\"".into()),
+                serde_json::to_string(uri).unwrap_or_else(|_| "\"".into()),
                 sprite.tint[0],
                 sprite.tint[1],
                 sprite.tint[2],
@@ -2284,8 +2275,16 @@ impl ClientEngine {
                     continue;
                 }
             };
-            // Builtin quad primitive: ±0.5 in XY, scaled by the entity
-            // transform (the shader billboards it).
+            // Quad primitive with UVs mapped into the sprite's uv_rect
+            // (sprite sheets: the mesh geometry samples the piece), ±0.5 in
+            // XY, scaled by the entity transform (the shader billboards it).
+            // Re-materializing replaces the previous mesh+material; the
+            // lifecycle refs for the entity are released first so the old
+            // quad slot is reclaimed by the sweep.
+            if self.sprite_sync_cache.contains_key(&entity) {
+                self.mesh_release_entity(meshes, entity);
+            }
+            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad_uv(sprite.uv_rect));
             self.world.set(
                 entity,
                 mesh3d_id,
@@ -2293,8 +2292,19 @@ impl ClientEngine {
             );
             self.world
                 .set(entity, draw_mat_id, DrawMaterial::with_handle(handle));
-            self.sprite_sync_cache
-                .insert(entity, (uri_hash, sprite.tint));
+            self.sprite_sync_cache.insert(
+                entity,
+                SpriteMatState {
+                    uri_hash,
+                    tint: sprite.tint,
+                    uv_rect: sprite.uv_rect,
+                    quad,
+                },
+            );
+            // Late-set mesh/material on an existing entity: register the
+            // refs with the lifecycle explicitly (adopt on spawn only sees
+            // entities that already had meshes).
+            self.mesh_adopt_entity(meshes, entity);
         }
     }
 

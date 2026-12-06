@@ -1,17 +1,20 @@
 //! `Sprite3D` — world-space billboard sprite (generic engine component).
 //!
 //! Текстуру задаёт `uri` (ресурс-лоадер, например `sprite://cursor.spr`),
-//! тон — `tint`. Размер задаёт scale энтити (квадрат-примитив ±0.5).
+//! тон — `tint`, подоброканваса — `uv_rect` (спрайт-листы: рисуем кусок
+//! текстуры, а не весь лист; по умолчанию весь). Размер задаёт scale
+//! энтити (квадрат-примитив ±0.5).
 //!
 //! Рендер: клиентский sprite-sync (`engine-client`) материализует на энтити
-//! `Mesh3D { mesh: "quad" }` + `DrawMaterial` (internal шейдер
-//! `sprite3d.wgsl`, билборд в vertex-стадии) — вся механика мешей (куллинг,
-//! сортировка, прозрачность) переиспользуется как есть.
+//! `Mesh3D` (quad с UV, вписанными в `uv_rect`) + `DrawMaterial` (internal
+//! шейдер `sprite3d.wgsl`, билборд в vertex-стадии) — вся механика мешей
+//! (куллинг, сортировка, прозрачность) переиспользуется как есть.
 
 /// Максимальный размер URI спрайта в байтах (NUL-padded).
 pub const SPRITE3D_URI_MAX: usize = 256;
 
-/// World-space billboard: texture URI + tint; размер — scale энтити.
+/// World-space billboard: texture URI + UV sub-rect + tint; размер — scale
+/// энтити.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sprite3D {
@@ -19,6 +22,10 @@ pub struct Sprite3D {
     pub uri: [u8; SPRITE3D_URI_MAX],
     pub uri_len: u16,
     pub _pad: u16,
+    /// Sub-rect of the texture to draw: `(u0, v0, u1, v1)`, `v = 0` — верх
+    /// изображения. Default `(0, 0, 1, 1)` = весь канвас (спрайт-листы
+    /// рисуют кусок через этот прямоугольник).
+    pub uv_rect: [f32; 4],
     /// Linear RGBA tint, multiplied over the texture.
     pub tint: [f32; 4],
 }
@@ -29,6 +36,7 @@ impl Default for Sprite3D {
             uri: [0; SPRITE3D_URI_MAX],
             uri_len: 0,
             _pad: 0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 1.0],
         }
     }
@@ -54,6 +62,11 @@ impl Sprite3D {
     pub fn uri_str(&self) -> &str {
         let n = (self.uri_len as usize).min(SPRITE3D_URI_MAX);
         std::str::from_utf8(&self.uri[..n]).unwrap_or("")
+    }
+
+    pub fn with_uv_rect(mut self, rect: [f32; 4]) -> Self {
+        self.uv_rect = rect;
+        self
     }
 
     pub fn with_tint(mut self, tint: [f32; 4]) -> Self {
