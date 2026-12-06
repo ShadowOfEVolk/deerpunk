@@ -10,6 +10,7 @@ use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
 use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::renderer::features::gpu_cull::ring_index;
 use crate::renderer::{Renderer, SceneUploadStats, FRAME_RING_SLOTS};
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -275,6 +276,13 @@ impl Renderer {
         let (dirty_meta, dirty_geo) = self.scene.dirty_bytes();
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
+        }
+        // One-shot post-mortem when the cull's death detector fired: copy the
+        // primary camera's arena + the scene arrays and log a CPU-vs-GPU
+        // comparison (the render-death black-frames diagnosis).
+        if self.gpu_cull.take_death_alarm() {
+            let slot = ring_index(0, self.frame_ring());
+            self.gpu_cull.debug_dump(&self.scene, slot, "cull death");
         }
         // The per-frame draw plan over the geos is built by the GPU-cull
         // provider's `prepare`, which runs right after this pass in the

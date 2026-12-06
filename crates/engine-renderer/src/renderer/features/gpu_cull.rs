@@ -621,6 +621,33 @@ pub struct GpuCull {
     /// Per-frame draw plan over the persistent geos (rebuilt when the scene
     /// epoch moved; consumed by the transparent sort and every mesh pass).
     plan: CommandGroups,
+    /// Consecutive camera-arena readbacks with candidates but zero visible and
+    /// zero occluded — the cull-everything signature of the render-death bug.
+    death_frames: u32,
+    /// The current death episode was already reported (re-arms on recovery).
+    death_reported: bool,
+    /// Latched when a death episode is first reported; the renderer consumes
+    /// it to trigger the one-shot post-mortem dump.
+    death_alarm: bool,
+    /// Post-mortem dump in flight (one-shot): staging copies of the arena, the
+    /// scene arrays and the side buffers, with the CPU mirror images to
+    /// compare against.
+    dump: Option<DumpState>,
+}
+
+/// One-shot post-mortem: byte ranges of every copied buffer inside one staging
+/// buffer, the CPU mirror images, and the map receiver.
+struct DumpState {
+    staging: wgpu::Buffer,
+    /// Copied byte ranges in staging order: `(source label, offset, bytes)`.
+    ranges: Vec<(&'static str, u64, u64)>,
+    map_rx: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    /// CPU mirror of `scene_meta` rows `[0, high_water)`.
+    cpu_meta: Vec<u8>,
+    /// CPU mirror of `scene_geo` rows `[0, geos.len())`.
+    cpu_geo: Vec<u8>,
+    /// Camera-arena slot the arena copies came from.
+    slot: usize,
 }
 
 /// Flat arena slot: `camera * FRAME_RING_SLOTS + frame_ring`.
@@ -702,6 +729,10 @@ impl GpuCull {
             last_stats: None,
             last_shadow_stats: std::array::from_fn(|_| None),
             plan: CommandGroups::default(),
+            death_frames: 0,
+            death_reported: false,
+            death_alarm: false,
+            dump: None,
         }
     }
 
@@ -957,15 +988,29 @@ impl GpuCull {
     /// finished (one-frame delay; call once per frame, after the submit).
     /// Camera arenas feed [`Self::last_stats`], shadow cascades
     /// [`Self::last_shadow_stats`] — the two must not clobber each other's
-    /// `r_speeds` numbers.
+    /// `r_speeds` numbers. Also runs the render-death detector and the
+    /// one-shot post-mortem dump pump.
     pub fn poll_stats(&mut self) {
-        let Self {
-            device,
-            arenas,
-            last_stats,
-            last_shadow_stats,
-            ..
-        } = self;
+        self.poll_dump();
+        let camera_words = Self::pump_stats_arenas(
+            &self.device,
+            &mut self.arenas,
+            &mut self.last_stats,
+            &mut self.last_shadow_stats,
+        );
+        if let Some(words) = camera_words {
+            self.note_camera_stats(words);
+        }
+    }
+
+    /// Map/poll every arena's pending stats copy; returns the camera-arena
+    /// triple of the arena that completed this call, if any.
+    fn pump_stats_arenas(
+        device: &wgpu::Device,
+        arenas: &mut [CullArena],
+        last_stats: &mut Option<(u32, u32, u32)>,
+        last_shadow_stats: &mut [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
+    ) -> Option<[u32; 3]> {
         let mut mapped = false;
         for arena in arenas.iter_mut() {
             if !arena.copy_pending || arena.map_rx.is_some() {
@@ -984,6 +1029,7 @@ impl GpuCull {
         if mapped {
             let _ = device.poll(wgpu::PollType::Poll);
         }
+        let mut camera_words = None;
         for (i, arena) in arenas.iter_mut().enumerate() {
             let Some(rx) = arena.map_rx.as_ref() else {
                 continue;
@@ -1012,6 +1058,7 @@ impl GpuCull {
                             log::info!("[gpu-cull] stats: {} {} {}", words[0], words[1], words[2]);
                         }
                         *last_stats = Some((words[0], words[1], words[2]));
+                        camera_words = Some(words);
                     }
                 }
                 Ok(Err(e)) => {
@@ -1026,6 +1073,175 @@ impl GpuCull {
                     arena.map_rx = None;
                     arena.copy_pending = false;
                 }
+            }
+        }
+        camera_words
+    }
+
+    /// Render-death detector over the camera-arena readback. The occlusion
+    /// re-check counts every frustum-visible geo as visible or occluded, so a
+    /// healthy frame at a populated scene satisfies
+    /// `visible + occluded <= candidates` with a nonzero sum; a long run of
+    /// `candidates > 0, visible == 0, occluded == 0` is the cull-everything
+    /// signature of the black-frame bug.
+    fn note_camera_stats(&mut self, words: [u32; 3]) {
+        let (candidates, visible, occluded) = (words[0], words[1], words[2]);
+        if visible.saturating_add(occluded) > candidates {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::error!(
+                    "[gpu-cull] stats impossible: candidates {candidates} visible {visible} occluded {occluded} \
+                     (visible + occluded exceeded candidates — counters or readback corrupted)"
+                );
+            }
+        }
+        if candidates > 0 && visible == 0 && occluded == 0 {
+            self.death_frames = self.death_frames.saturating_add(1);
+            if self.death_frames >= 90 && !self.death_reported {
+                self.death_reported = true;
+                self.death_alarm = true;
+                log::error!(
+                    "[gpu-cull] render death: {0} consecutive readbacks culled everything \
+                     (candidates {candidates}, visible 0, occluded 0)",
+                    self.death_frames,
+                );
+            }
+        } else {
+            if self.death_reported {
+                log::info!(
+                    "[gpu-cull] cull recovered after {} dead readbacks (candidates {candidates}, \
+                     visible {visible}, occluded {occluded})",
+                    self.death_frames
+                );
+            }
+            self.death_frames = 0;
+            self.death_reported = false;
+        }
+    }
+
+    /// Consume the death alarm (set once per death episode).
+    pub fn take_death_alarm(&mut self) -> bool {
+        std::mem::take(&mut self.death_alarm)
+    }
+
+    /// One-shot post-mortem for the render-death bug: copy the camera arena,
+    /// its side buffers and the scene arrays into a staging buffer, map it,
+    /// and log a summary (with a CPU-mirror comparison for the scene arrays)
+    /// on the next [`Self::poll_stats`]. Runs its own submit, so the copies
+    /// land before the frame's own commands.
+    pub fn debug_dump(&mut self, scene: &GpuScene, slot: usize, label: &str) {
+        if self.dump.is_some() || slot >= self.arenas.len() {
+            return;
+        }
+        let arena = &self.arenas[slot];
+        let meta = scene.meta_buffer();
+        let geo = scene.geo_buffer();
+        let cpu_meta = cpu_meta_image(scene);
+        let cpu_geo = cpu_geo_image(scene);
+
+        let mut ranges: Vec<(&'static str, u64, u64)> = Vec::new();
+        let mut offset = 0u64;
+        let mut push = |label: &'static str, bytes: u64| {
+            ranges.push((label, offset, bytes));
+            offset += bytes;
+        };
+        push("stats", STATS_BYTES);
+        push("group_bases", arena.group_bases.size());
+        push("params", arena.params.size());
+        push("positions", arena.positions.size());
+        push("arena", arena.buffer.size());
+        push("meta", cpu_meta.len() as u64);
+        push("geo", cpu_geo.len() as u64);
+        let total = offset;
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_scene_cull_dump_staging"),
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("gpu_scene_cull_dump"),
+            });
+        for &(label, dst, bytes) in &ranges {
+            let source = match label {
+                "stats" => &arena.stats,
+                "group_bases" => &arena.group_bases,
+                "params" => &arena.params,
+                "positions" => &arena.positions,
+                "arena" => &arena.buffer,
+                "meta" => meta,
+                _ => geo,
+            };
+            encoder.copy_buffer_to_buffer(source, 0, &staging, dst, bytes);
+        }
+        self.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+        // Pump the copies now: the dump reflects the state the previous
+        // frame's passes read, and the log lands next frame regardless.
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.dump = Some(DumpState {
+            staging,
+            ranges,
+            map_rx: Some(rx),
+            cpu_meta,
+            cpu_geo,
+            slot,
+        });
+        log::error!(
+            "[cull-dump] post-mortem ({label}): slot {slot}, geos {}, slots {}, plan groups {}, \
+             arena gen {}, scene gen {}",
+            scene.persistent_geo_count(),
+            scene.slot_count(),
+            self.plan.groups().len(),
+            arena.generation,
+            scene.generation(),
+        );
+        dump_plan_summary(&self.plan);
+    }
+
+    /// Map-poll the post-mortem dump; logs and drops it once complete.
+    fn poll_dump(&mut self) {
+        enum Verdict {
+            Pending,
+            Ready,
+            Failed,
+        }
+        let verdict = {
+            let Some(dump) = self.dump.as_mut() else {
+                return;
+            };
+            let Some(rx) = dump.map_rx.as_ref() else {
+                return;
+            };
+            match rx.try_recv() {
+                Ok(Ok(())) => Verdict::Ready,
+                Ok(Err(e)) => {
+                    log::error!("[cull-dump] staging map failed: {e}");
+                    Verdict::Failed
+                }
+                Err(mpsc::TryRecvError::Empty) => Verdict::Pending,
+                Err(mpsc::TryRecvError::Disconnected) => Verdict::Failed,
+            }
+        };
+        match verdict {
+            Verdict::Pending => {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
+            Verdict::Ready => {
+                let dump = self.dump.take().expect("checked above");
+                log_dump(&dump);
+            }
+            Verdict::Failed => {
+                let dump = self.dump.take().expect("checked above");
+                let _ = dump.staging.unmap();
             }
         }
     }
@@ -1044,6 +1260,289 @@ impl GpuCull {
             .iter()
             .filter_map(|s| s.map(|(_, visible, _)| visible))
             .sum()
+    }
+}
+
+/// CPU mirror of `scene_meta` rows `[0, high_water)` — exactly the bytes
+/// [`crate::gpu_scene::GpuScene::sync_gpu`] uploads (dead slots zeroed).
+fn cpu_meta_image(scene: &GpuScene) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(scene.slot_high_water() as usize * std::mem::size_of::<SceneMetaGpu>());
+    for slot in 0..scene.slot_high_water() {
+        let row = if scene.is_live(slot) {
+            scene.entry(slot).meta
+        } else {
+            SceneMetaGpu::zeroed()
+        };
+        out.extend_from_slice(bytemuck::bytes_of(&row));
+    }
+    out
+}
+
+/// CPU mirror of the `scene_geo` rows.
+fn cpu_geo_image(scene: &GpuScene) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(scene.persistent_geos().len() * std::mem::size_of::<SceneGeoGpu>());
+    for geo in scene.persistent_geos() {
+        out.extend_from_slice(bytemuck::bytes_of(&geo.gpu));
+    }
+    out
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Log the post-mortem dump: stats, params, positions, arena contents and the
+/// GPU-vs-CPU comparison of the scene arrays.
+fn log_dump(dump: &DumpState) {
+    let data = dump
+        .staging
+        .slice(..)
+        .get_mapped_range()
+        .expect("dump staging map");
+    let at = |label: &str| -> &[u8] {
+        dump.ranges
+            .iter()
+            .find(|(name, _, _)| *name == label)
+            .map(|&(_, off, len)| &data[off as usize..(off + len) as usize])
+            .unwrap_or(&[])
+    };
+    let words = |label: &str| -> Vec<u32> {
+        at(label)
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    };
+
+    let stats = words("stats");
+    log::error!(
+        "[cull-dump] slot {}: stats [candidates {}, visible {}, occluded {}], group_bases {:?}",
+        dump.slot,
+        stats.first().copied().unwrap_or(0),
+        stats.get(1).copied().unwrap_or(0),
+        stats.get(2).copied().unwrap_or(0),
+        &words("group_bases")[..2.min(words("group_bases").len())],
+    );
+
+    let params_bytes = at("params");
+    let params_stride = params_bytes.len() / PARAM_SLOTS.max(1);
+    for slot in 0..PARAM_SLOTS {
+        let Some(bytes) = params_bytes.get(slot * params_stride..(slot + 1) * params_stride) else {
+            continue;
+        };
+        let f = |off: usize| -> f32 {
+            f32::from_le_bytes(bytes[off..off + 4].try_into().expect("params slice"))
+        };
+        let u = |off: usize| -> u32 {
+            u32::from_le_bytes(bytes[off..off + 4].try_into().expect("params slice"))
+        };
+        log::error!(
+            "[cull-dump] params[{slot}]: view_proj rows [{:.3?} {:.3?} {:.3?} {:.3?}], camera {:.2?}, \
+             stream {}, geo_count {}, group_base {}, hiz_mips {}, recheck {}, shadow {}",
+            (0..4).map(|i| f(i * 16)).collect::<Vec<_>>(),
+            (0..4).map(|i| f(16 + i * 16)).collect::<Vec<_>>(),
+            (0..4).map(|i| f(32 + i * 16)).collect::<Vec<_>>(),
+            (0..4).map(|i| f(48 + i * 16)).collect::<Vec<_>>(),
+            [f(64), f(68), f(72)],
+            u(80),
+            u(84),
+            u(88),
+            u(100),
+            u(104),
+            u(108),
+        );
+    }
+
+    let positions = words("positions");
+    let geo_words = words("geo");
+    let geo_count = geo_words.len() / 8;
+    let out_of_range = positions.iter().filter(|&&p| p >= geo_count as u32).count();
+    log::error!(
+        "[cull-dump] positions: {} entries, out-of-range {}, first {:?}",
+        positions.len(),
+        out_of_range,
+        &positions[..16.min(positions.len())],
+    );
+
+    let arena_words = words("arena");
+    let commands = arena_words.chunks_exact(5).count();
+    let nonzero = arena_words
+        .chunks_exact(5)
+        .filter(|cmd| cmd[0] != 0 || cmd[1] != 0)
+        .count();
+    let first_nonzero: Vec<[u32; 5]> = arena_words
+        .chunks_exact(5)
+        .filter(|cmd| cmd[0] != 0 || cmd[1] != 0)
+        .take(6)
+        .map(|cmd| [cmd[0], cmd[1], cmd[2], cmd[3], cmd[4]])
+        .collect();
+    log::error!(
+        "[cull-dump] arena: {nonzero}/{commands} commands nonzero (index_count, instance_count, \
+         first_index, base_vertex, first_instance), first: {:?}",
+        first_nonzero,
+    );
+
+    compare_gpu_rows("scene_meta", at("meta"), &dump.cpu_meta, 128, |row| {
+        let f = |off: usize| -> f32 {
+            f32::from_le_bytes(row[off..off + 4].try_into().expect("meta row"))
+        };
+        let u = |off: usize| -> u32 { u32::from_le_bytes(row[off..off + 4].try_into().unwrap()) };
+        // SceneMetaGpu: model 0..64, material_data 64..80, bounds_min 80..92,
+        // aux 92..96, bounds_max 96..108, face_geo_start 108, count 112,
+        // layer_mask 116, flags 120.
+        format!(
+            "bounds [{:.2} {:.2} {:.2}]-[{:.2} {:.2} {:.2}], flags {:#x}, layer {:#x}, geos {}..+{}",
+            f(80),
+            f(84),
+            f(88),
+            f(96),
+            f(100),
+            f(104),
+            u(120),
+            u(116),
+            u(108),
+            u(112),
+        )
+    });
+    compare_gpu_rows("scene_geo", at("geo"), &dump.cpu_geo, 32, |row| {
+        let u = |off: usize| -> u32 { u32::from_le_bytes(row[off..off + 4].try_into().unwrap()) };
+        // SceneGeoGpu: first_index 0, index_count 4, base_vertex 8 (i32),
+        // buffer_id 12, batch_key 16, face 20, slot 24, cmd_index 28.
+        format!(
+            "first_index {}, index_count {}, base_vertex {}, buffer {}, batch {}, slot {}, cmd {}",
+            u(0),
+            u(4),
+            u(8) as i32,
+            u(12),
+            u(16),
+            u(24),
+            u(28),
+        )
+    });
+
+    drop(data);
+    dump.staging.unmap();
+}
+
+/// Compare one GPU row array against its CPU mirror; on a mismatch log the
+/// hash, the first differing row and both decoded versions.
+fn compare_gpu_rows(
+    label: &str,
+    gpu: &[u8],
+    cpu: &[u8],
+    row_size: usize,
+    decode: impl Fn(&[u8]) -> String,
+) {
+    let match_msg = || format!("{label}: gpu {:016x}, cpu {:016x}", fnv1a(gpu), fnv1a(cpu));
+    if gpu.len() != cpu.len() {
+        log::error!("[cull-dump] {label}: LENGTH differs — {}", match_msg());
+        return;
+    }
+    if gpu == cpu {
+        log::error!("[cull-dump] {label}: MATCH {}", match_msg());
+        return;
+    }
+    let first = gpu
+        .chunks_exact(row_size)
+        .zip(cpu.chunks_exact(row_size))
+        .position(|(g, c)| g != c)
+        .unwrap_or(0);
+    let (g, c) = (
+        &gpu[first * row_size..(first + 1) * row_size],
+        &cpu[first * row_size..(first + 1) * row_size],
+    );
+    log::error!(
+        "[cull-dump] {label}: DIFFER {} — first differing row {first}: gpu {}, cpu {}",
+        match_msg(),
+        decode(g),
+        decode(c),
+    );
+}
+
+/// One-line plan summary for the dump context.
+fn dump_plan_summary(plan: &CommandGroups) {
+    for (i, group) in plan.groups().iter().enumerate() {
+        log::error!(
+            "[cull-dump] plan group[{i}]: stream {} shader {} buffer {} family {:#x} cmds {}..+{}",
+            u32::from(i >= plan.opaque_groups),
+            group.shader,
+            group.buffer_id,
+            group.family,
+            group.cmd_offset,
+            group.cmd_count,
+        );
+    }
+}
+
+/// Per-frame CPU-mirror sanity: finite bounds, geo/slot wiring intact, every
+/// drawable geo holding a command index, the plan's runs covering exactly the
+/// drawable geos. Cheap (a few hundred rows); logs only when a violation
+/// appears or changes. Catching the mirror-side corruption of the black-frame
+/// bug on the frame it happens.
+fn validate_scene_mirror(scene: &GpuScene, plan: &CommandGroups) {
+    let mut problems: Vec<String> = Vec::new();
+    let geos = scene.persistent_geos();
+    for slot in scene.live_slots() {
+        let entry = scene.entry(slot);
+        let meta = &entry.meta;
+        let finite = meta
+            .bounds_min
+            .iter()
+            .chain(meta.bounds_max.iter())
+            .all(|v| v.is_finite());
+        if !finite {
+            problems.push(format!("slot {slot}: non-finite bounds {meta:?}"));
+            continue;
+        }
+        let start = meta.face_geo_start as usize;
+        let count = meta.face_geo_count as usize;
+        if start + count > geos.len() {
+            problems.push(format!(
+                "slot {slot}: geo range {start}..+{count} exceeds {} geos",
+                geos.len()
+            ));
+        }
+    }
+    let mut drawable = 0usize;
+    for (gi, geo) in geos.iter().enumerate() {
+        if geo.gpu.index_count == 0 {
+            continue;
+        }
+        drawable += 1;
+        if geo.gpu.cmd_index == u32::MAX {
+            problems.push(format!("geo {gi}: drawable but cmd_index unset"));
+        }
+        if !scene.is_live(geo.gpu.slot) {
+            problems.push(format!(
+                "geo {gi}: index_count {} on dead slot {}",
+                geo.gpu.index_count, geo.gpu.slot
+            ));
+        }
+    }
+    let planned: usize = plan
+        .groups()
+        .iter()
+        .map(|group| group.cmd_count as usize)
+        .sum();
+    if planned != drawable {
+        problems.push(format!(
+            "plan holds {planned} commands for {drawable} drawable geos"
+        ));
+    }
+    static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let key = (!problems.is_empty()).then(|| problems.join("; "));
+    let mut last = LAST.lock().expect("validate mirror lock");
+    if *last != key {
+        if let Some(key) = &key {
+            log::error!("[gpu-cull] scene mirror invalid: {key}");
+        }
+        *last = key;
     }
 }
 
@@ -1470,14 +1969,21 @@ impl RenderFeature for GpuCull {
         // scenes reuse the plan and queue nothing (the sync is then a no-op).
         r.gpu_cull.plan.build(&mut r.scene);
         {
-            static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = r.gpu_cull.plan.run(STREAM_OPAQUE).len() as u32;
             let t = r.gpu_cull.plan.run(STREAM_TRANSPARENT).len() as u32;
-            let prev = LAST.swap(n + (t << 16), std::sync::atomic::Ordering::Relaxed);
-            if prev != n + (t << 16) {
-                log::info!("[gpu-cull] plan changed: opaque {n} groups, transparent {t} groups",);
+            let key = u64::from(n)
+                | (u64::from(t) << 16)
+                | (u64::from(r.scene.persistent_geo_count() as u32) << 32);
+            let prev = LAST.swap(key, std::sync::atomic::Ordering::Relaxed);
+            if prev != key {
+                log::info!(
+                    "[gpu-cull] plan changed: opaque {n} groups, transparent {t} groups, geos {}",
+                    r.scene.persistent_geo_count(),
+                );
             }
         }
+        validate_scene_mirror(&r.scene, &r.gpu_cull.plan);
         r.scene_sync_and_bind();
     }
 
