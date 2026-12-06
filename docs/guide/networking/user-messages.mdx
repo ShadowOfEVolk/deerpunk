@@ -1,5 +1,5 @@
 ---
-description: "How games send their own network traffic: registering user messages, sending and hooking them, payload rules, and a chat example from ohmyblock."
+description: "How games send their own network traffic: registering user messages, sending and hooking them, payload rules, and a chat example from a game."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -19,7 +19,7 @@ the server and the client must register in **the same order**. Sharing one regis
 function between both DLLs is the reliable way to guarantee that.
 
 ```rust
-// ohmyblock, crates/shared-net/src/lib.rs
+// a game, crates/shared-net/src/lib.rs
 pub fn register_user_messages(api: &EngineApi) -> Result<(), String> {
     api.net.um_register(UM_WORLD_READY, 8)?;
     api.net.um_register(UM_CHUNK, -1)?;
@@ -58,7 +58,7 @@ On the client, `v1:net:msg_hook(name, callback)` installs the handler. The callb
 dispatcher can handle several messages. Hooking a name that was never registered registers
 it automatically; a message arriving with an unknown id is logged and dropped.
 
-## A real example: chat in ohmyblock
+## A real example: chat
 
 Chat shows the whole loop, including how a client gets a line *to* the server in the
 first place — client-to-server traffic is a `CLC::ClientCommand` console line, not a user
@@ -66,14 +66,14 @@ message. The chat submit box sends `say <text>`; the server drains those lines t
 `v1:net:pop_client_command` and turns them into a broadcast:
 
 ```rust
-// ohmyblock, crates/server/src/features/chat.rs
+// a game, crates/server/src/features/chat.rs
 pub fn try_handle(api: &EngineApi, slot: u32, line: &str) -> bool {
     let Some(text) = say_text(line) else { return false; };
     if text.is_empty() { return true; }
     let name = format!("{}", slot + 1);
     let Some(payload) = encode_chat(&name, text) else { return true; };
     if let Err(e) = api.net.um_broadcast(UM_CHATMSG, &payload) {
-        log::warn!("[ohmyblock-sv] chat: {e}");
+        log::warn!("[game-sv] chat: {e}");
     }
     true
 }
@@ -84,7 +84,7 @@ truncated to 200 bytes at a UTF-8 boundary, and a decoder that rejects truncated
 instead of reading past the end:
 
 ```rust
-// ohmyblock, crates/shared-net/src/chat.rs (shortened)
+// a game, crates/shared-net/src/chat.rs (shortened)
 pub fn encode_chat(name: &str, text: &str) -> Option<Vec<u8>> {
     let name = truncate_utf8(name, MAX_PART);
     let text = truncate_utf8(text, MAX_PART);
@@ -112,7 +112,7 @@ api.net.um_hook(UM_SET_VIEW, hook_set_view)?;
 // … one hook per registered message, including chat
 ```
 
-ohmyblock uses user messages for everything replication does not cover: `UM_CHUNK` and
+A game uses user messages for everything replication does not cover: `UM_CHUNK` and
 `UM_CHUNK_LIGHT` stream voxel data, `UM_BLOCK_DELTA` carries single block edits,
 `UM_PLAYER_HUD` and `UM_PLAYER_INV` push HUD and inventory state, `UM_DAY_CYCLE_SETTINGS`
 syncs the day length, `UM_WORLD_READY` gates the client's chunk cache reset, and
@@ -142,7 +142,7 @@ and `encode_map_name` (u16-prefixed UTF-8). A gamelib can reuse the same shapes.
 | [engine-network/src/user_message.rs](../../../crates/engine-network/src/user_message.rs) | Wire format and payload helpers |
 | [engine-api/src/net.rs](../../../crates/engine-api/src/net.rs) | SDK surface: `um_register`, `um_send`, `um_broadcast`, `um_send_slot`, `um_hook` |
 | [engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) | Server-side send and slot routing |
-| ohmyblock `crates/shared-net/src/lib.rs` | Shared registration both DLLs call |
+| a game `crates/shared-net/src/lib.rs` | Shared registration both DLLs call |
 
 ## Related pages
 

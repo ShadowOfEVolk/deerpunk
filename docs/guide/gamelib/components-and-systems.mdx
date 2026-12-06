@@ -101,8 +101,8 @@ The whole contract between the two worlds is `name`, `size`, `align` and the DPK
   `WireKind` (`F32`, `Vec3`, `Quat`, …) and flags (`PREFAB`, `REPLICATE_HOT`,
   `REPLICATE_COLD`, `SAVE`, `INTERPOLATE`, `INSPECT`).
 
-A real example is ohmyblock's inventory component
-(`ohmyblock/crates/shared-game/src/inventory.rs`): `#[game_component(layout =
+A real example is a game's inventory component (its `shared-game` crate,
+`src/inventory.rs`): `#[game_component(layout =
 InventoryComponent)]` with an `impl LayoutDescribe` that lists every slot field with
 `offset_of!` and `REPLICATE_COLD | SAVE` flags — the same blob drives inspector editing, save
 files and replication field paths.
@@ -122,7 +122,7 @@ register_server_inventory_components(api); // server + both
 register_client_inventory_components(api); // client + both
 ```
 
-This is how a shared crate works: `ohmyblock-shared-game` submits `InventoryComponent`
+This is how a shared crate works: a game's `shared-game` crate submits `InventoryComponent`
 (server) and `ItemDropComponent` (`both`), the server gamelib calls
 `register_server_inventory_components` in `server_init`, the client gamelib calls
 `register_client_inventory_components` in `client_init`, and each side gets exactly its
@@ -186,7 +186,7 @@ zips the columns lazily — no allocation.
 | `server` / `client` *(first argument, required)* | Which world's API the system registers on. |
 | `name = "…"` *(required)* | System name, e.g. `items.merge`. |
 | `stage = "…"` | Move the system onto a named phase instead of the default `OnUpdate` tick. |
-| `interval = <expr>` | Flecs interval in seconds; `0` runs every progress step. The expression is evaluated **once** when `register` runs — it may read cvars through the `api` parameter: `interval = api.cvar.get_f32_or("sv_item_merge_interval", 1.0)` (ohmyblock `items.merge`). |
+| `interval = <expr>` | Flecs interval in seconds; `0` runs every progress step. The expression is evaluated **once** when `register` runs — it may read cvars through the `api` parameter: `interval = api.cvar.get_f32_or("sv_item_merge_interval", 1.0)` (a game's `items.merge`). |
 | `without(A, B)` | `!A, !B` query filters; the excluded components are registered by name only. |
 
 The query is the component names in declaration order (last path segment), columns are
@@ -200,7 +200,7 @@ server inside `engine.frame` (every sim tick), on the client inside `tick_world`
 `stage = "renderer.prepare"`, the system is moved onto that named phase and runs when the
 host calls `world.run_stage("renderer.prepare", dt)` — on the client that happens after
 scene extract, before the encode, which is exactly where chunk restyling wants to be
-(ohmyblock `client.chunk_scene`). Stage names are free-form, but only `renderer.prepare` is
+(see the game's `client.chunk_scene`). Stage names are free-form, but only `renderer.prepare` is
 ever *driven*: an unknown name is a no-op, so a typo parks the system forever.
 
 <Aside kind="note" title="Stages are a client-world tool in practice">
@@ -232,7 +232,7 @@ inspectable, and be inspectable without participating in prefabs.
 | `ComponentRegisterDesc` FFI layout | [crates/engine-ffi/component.rs](../../../crates/engine-ffi/component.rs) |
 | Host-side validation and DPK1 storage | [crates/engine-host/engine_api/components.rs](../../../crates/engine-host/engine_api/components.rs) |
 | DPK1 format, roles, wire kinds | [crates/engine-world/src/layout_meta.rs](../../../crates/engine-world/src/layout_meta.rs) |
-| Real `layout = …` example | `ohmyblock/crates/shared-game/src/inventory.rs` (separate repo) |
+| Real `layout = …` example | a game's `shared-game` crate, `src/inventory.rs` (separate repo) |
 
 ## Related pages
 

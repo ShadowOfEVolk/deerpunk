@@ -14,7 +14,7 @@ The registry caches the result by `(path, sorted defines)`, so a shader used wit
 
 ## The annotations
 
-The ohmyblock voxel shader (`gamedir/shaders/voxel.wgsl`) shows all three at work:
+A gamedir voxel shader (`gamedir/shaders/voxel.wgsl`) shows all three at work:
 
 ```wgsl
 enable wgpu_binding_array;
@@ -78,7 +78,7 @@ Declares the vertex buffer layout the pipeline will use; the engine derives loca
 
 - `shader_defines` in the `.mat.json` — the ubershader mechanism.
 - `v1:materials:load_with_defines(path, "A,B")` merges extra keys into the asset.
-- The engine maps the `r_dither` cvar to the dither defines: 1 adds `DEERPUNK_DITHER_BLUE`, 2 adds `DEERPUNK_DITHER_WHITE`, 0 (default) leaves the Bayer path. Games mirror this for their own variants — ohmyblock's `dither` module passes `OHMYBLOCK_DITHER_*` names, which the shipped dither include also accepts.
+- The engine maps the `r_dither` cvar to the dither defines: 1 adds `DEERPUNK_DITHER_BLUE`, 2 adds `DEERPUNK_DITHER_WHITE`, 0 (default) leaves the Bayer path. Games mirror this for their own variants — a game's `dither` module passes its own dither define names for the variants it ships.
 - The engine maps `r_gbuffer` to `DEERPUNK_GBUFFER`: while the geometry prepass runs (`r_gbuffer 1`), every loaded variant gets a twin compiled with the define, lazily like the shadow-caster one. A mesh shader's fragment opts into the G-buffer under that define by returning `gbuffer_out(...)` from `internal://shaders/inc/gbuffer.wgsl` — world normal (with the normal map applied), roughness, linear albedo, metallic. Shaders without the block keep exact depth-only prepass behaviour.
 - A shader can bind its **own** defines to cvars with `define=NAME:cvar` in the `#@shader` line — see [Cvar-driven defines](#cvar-driven-defines) below.
 
@@ -110,7 +110,7 @@ A `define=NAME:cvar` key in the `#@shader` line turns the preprocessor define `N
 #endif
 ```
 
-**Worked example.** darkdemo's gamedir shader `brush.wgsl` declares `#@shader pass=mesh_opaque queue=1000 define=FULLBRIGHT:r_fullbright`, guards the whole lighting path with `#ifdef FULLBRIGHT`, and the game registers the cvar `r_fullbright` (default `0`). Toggling it at the console recompiles one variant of the shader, swaps the pipelines that reference it, and the map keeps drawing — no material or entity is touched.
+**Worked example.** A gamedir shader `brush.wgsl` declares `#@shader pass=mesh_opaque queue=1000 define=FULLBRIGHT:r_fullbright`, guards the whole lighting path with `#ifdef FULLBRIGHT`, and the game registers the cvar `r_fullbright` (default `0`). Toggling it at the console recompiles one variant of the shader, swaps the pipelines that reference it, and the map keeps drawing — no material or entity is touched.
 
 ## The shader registry
 
@@ -137,7 +137,7 @@ Four files are embedded in the engine binary and included by URI (`crates/engine
 | `internal://shaders/inc/gbuffer.wgsl` | `GbufferOut` + `gbuffer_out(...)` — the geometry prepass's outputs a `DEERPUNK_GBUFFER` fragment returns |
 | `internal://shaders/inc/clustered_lights.wgsl` | The clustered forward point lights (group 2 bindings 5–8): `cluster_of(frag_px, clip_w)`, `clustered_light_count(cluster)`, `clustered_light(cluster, i)` |
 
-Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the engine binds it for mesh passes, and ohmyblock declares the matching struct itself (`inc/lights_uniform.wgsl` in the game's gamedir). Bindings 1–3 are the sun shadow receiver, binding 4 the screen-space AO texture, and bindings 5–8 the clustered point lights (`inc/clustered_lights.wgsl` above; see [Clustered point lights](../rendering/frame-pipeline.mdx#clustered-point-lights)). A gamedir shader opts into any of them by including the file — the engine's bind groups carry every entry whether the module declares it or not, so a shader that skips an include keeps working unchanged.
+Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the engine binds it for mesh passes, and a game declares the matching struct itself (`inc/lights_uniform.wgsl` in its gamedir). Bindings 1–3 are the sun shadow receiver, binding 4 the screen-space AO texture, and bindings 5–8 the clustered point lights (`inc/clustered_lights.wgsl` above; see [Clustered point lights](../rendering/frame-pipeline.mdx#clustered-point-lights)). A gamedir shader opts into any of them by including the file — the engine's bind groups carry every entry whether the module declares it or not, so a shader that skips an include keeps working unchanged.
 
 <Aside type="note">
   Files under `gamedir/shaders/inc/` and the `internal://` set are unrelated: an include path picks one explicitly, and nothing overrides the other. Add a new engine-embedded file under `crates/engine-resource/assets/internal/` and register it in `internal_assets.rs`.
@@ -145,7 +145,7 @@ Group 2 binding 0 is the `LightsUniform` (sun, ambient, point lights) — the en
 
 ## The draw-slot rules
 
-The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull writes one command per visible scene geo — statics, skinned meshes and terrain splat slots alike — with `first_instance` = scene slot. A shader that reads per-draw data from a fixed slot therefore has no per-object data and gets no scene slots. The reference implementation ships inside the engine as the embedded include `internal://shaders/inc/mesh_uniform_slot.wgsl` (see [the shipped includes](#the-shipped-includes)); game shaders include it by URI and need no gamedir copy — ohmyblock includes the same file. The rules a new mesh shader must follow:
+The scene draws exclusively through `multi_draw_indexed_indirect`: the GPU cull writes one command per visible scene geo — statics, skinned meshes and terrain splat slots alike — with `first_instance` = scene slot. A shader that reads per-draw data from a fixed slot therefore has no per-object data and gets no scene slots. The reference implementation ships inside the engine as the embedded include `internal://shaders/inc/mesh_uniform_slot.wgsl` (see [the shipped includes](#the-shipped-includes)); game shaders include it by URI and need no gamedir copy. The rules a new mesh shader must follow:
 
 1. Take `@builtin(instance_index) draw_slot: u32` in the vertex entry point.
 2. Read per-draw data from `mesh_mu_slot(draw_slot)` — never from a fixed slot 0.

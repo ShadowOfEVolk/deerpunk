@@ -82,7 +82,7 @@ Rules the pool lives by:
 
 | Path | Input | Notes |
 |---|---|---|
-| `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). Stored as sRGB colour; the CPU builds the mip chain. The atlas-baked-in-memory path — ohmyblock uploads its block atlas this way. |
+| `v1:renderer:upload_texture_raw` | RGBA8 bytes + `w`, `h` | Returns a slot (0 = failed). Stored as sRGB colour; the CPU builds the mip chain. The atlas-baked-in-memory path — a game uploads its block atlas this way. |
 | `MaterialStore` texture URI | any ResourceManager URI | Loaded through a gamelib loader or from disk; the store caches slots by `(format, URI)` so the same texture serves several materials (one copy per colour space). |
 | `v1:textures:update_texture` | URI + RGBA8 bytes + `w`, `h` | Rewrites an already-uploaded URI's pixels **in place**: same slot, same size class. |
 | `v1:textures:update_texture_fmt` | URI + RGBA8 bytes + `w`, `h`, `fmt` | Same, with the colour space declared for the materialization case (`fmt`: 0 = sRGB colour, 1 = linear data). |
@@ -104,7 +104,7 @@ Validation happens before any GPU call: whole 4×4-block dimensions, the full mi
 Block and voxel games pack tiles into one texture and address tiles per vertex, in two encodings:
 
 - **`atlas_rect`** (`float4` in the extended layout): the UV rectangle `(u0, v0, du, dv)` baked per vertex.
-- **`atlas_tile`** (low 16 bits of the `light_tile` word in the compact layout): a tile *index*; the shader derives the rectangle at sample time from the atlas dimensions (`atlas_rect_from_tile` in ohmyblock, a 16-column layout with a half-texel inset against bleeding).
+- **`atlas_tile`** (low 16 bits of the `light_tile` word in the compact layout): a tile *index*; the shader derives the rectangle at sample time from the atlas dimensions (a game's `atlas_rect_from_tile`, a 16-column layout with a half-texel inset against bleeding).
 
 Both end in the same call: the texture-set helpers sample `u_textures[class]` at layer `layer` — the tile math only picks the UV inside that layer.
 

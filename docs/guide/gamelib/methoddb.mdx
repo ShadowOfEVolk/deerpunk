@@ -183,8 +183,8 @@ init data. `deerpunk_engine_sdk::install_engine(data.ctx, data.resolver)` boxes 
 API and installs it as the process-wide `engine()` handle, so any code in the gamelib —
 hooks, prefab appliers, console callbacks — reaches it without threading `user_data` around.
 `raw_ctx()` exposes the raw `ctx` for methods no facade covers yet. `v1:particles` is the one
-callable namespace without a facade module in `crates/engine-api/src/` — ohmyblock
-hand-resolves its names for that reason (see `ohmyblock/crates/shared-particles/src/lib.rs`).
+callable namespace without a facade module in `crates/engine-api/src/` — a game using it
+hand-resolves its names for that reason (its `shared-particles` crate, `src/lib.rs`).
 
 ## `GAMELIB_API_VERSION`
 

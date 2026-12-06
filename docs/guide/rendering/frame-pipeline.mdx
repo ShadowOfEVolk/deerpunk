@@ -317,7 +317,7 @@ frame still reads.
 ## Clustered point lights
 
 The legacy `LightsUniform` (group 2, binding 0) carries the sun, the sky ambient and
-the **nearest 32** of the frame's point lights — the cap ohmyblock's shaders still read.
+the **nearest 32** of the frame's point lights — the cap a game's shaders still read.
 Scenes with more lamps than that (the Bistro exterior authors 102) light only through
 the **clustered** path: the `ClusteredLights` provider runs a pure CPU assignment
 (`renderer/features/clustered_lights.rs`, no compute pass, unit-tested) in its

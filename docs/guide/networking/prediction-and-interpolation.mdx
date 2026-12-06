@@ -81,7 +81,7 @@ The gamelib reads the slot's cmd through `v1:players:get_usercmd` into a 64-byte
 and decodes it itself:
 
 ```rust
-// ohmyblock, crates/server/src/lib.rs
+// a game, crates/server/src/lib.rs
 fn read_usercmd(api: &EngineApi, slot: u32) -> UserCmd {
     let mut buf = [0u8; USERCMD_SIZE];
     if api.net.get_usercmd(slot, &mut buf).is_ok() {
@@ -131,13 +131,13 @@ plumbing around it — you can predict exactly the state your client also simula
   error out over `cl_smoothtime` — but only when it exceeds 0.45 units, so jitter is
   ignored and real desync is smoothed instead of snapping.
 - **Movement claims.** A client that fully simulates its own movement can send its result
-  along with the cmd (`claimed_feet`). ohmyblock's server pawn applies the claim directly
-  and only takes the yaw from the cmd (`ohmyblock`, `crates/server/src/player.rs`). The shared
-  `ohmyblock_shared_voxel_move::validate_claimed_feet` helper (solid overlap, horizontal
+  along with the cmd (`claimed_feet`). a game's server pawn applies the claim directly
+  and only takes the yaw from the cmd (`crates/server/src/player.rs`). The shared
+  `game_shared_voxel_move::validate_claimed_feet` helper (solid overlap, horizontal
   speed, vertical bounds) exists for servers that want to reject impossible claims; it is
   not wired up in the current game, so trusting claims is a per-game decision.
 
-ohmyblock is the working example: `ohmyblock_shared_voxel_move::simulate` is one step
+a game is the working example: `game_shared_voxel_move::simulate` is one step
 function used by both DLLs. The client runs it every frame from the latest sampled cmd
 (`crates/client/src/features/player/local_move.rs`) and reports the result via
 `set_simorg`; the server never runs the motor — it takes the client's claim. A gamelib
@@ -147,7 +147,7 @@ correction API to blend out the error.
 <Aside title="Only predict what exists">
 Prediction duplicates simulation code on the client. If the client cannot run the same
 simulation (no voxel data yet, different physics), do not fake it: skip prediction for
-that state and let interpolation or a direct apply handle it. ohmyblock does exactly this
+that state and let interpolation or a direct apply handle it. a game does exactly this
 when the chunks around the pawn are not loaded — it freezes `simorg` instead of stepping.
 </Aside>
 

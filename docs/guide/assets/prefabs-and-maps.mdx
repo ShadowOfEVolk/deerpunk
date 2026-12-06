@@ -6,14 +6,14 @@ description: "The prefab JSON format in prefabs/, its spawn API and component ap
 
 A prefab is a JSON file in `prefabs/` that lists components and their field values; spawning it creates an entity and applies each entry through a chain of appliers. Maps are the level format — and here the engine stops at the plumbing: it defines the prefab format, the spawn API and the appliers for its own components, while the map format itself and everything game-specific belong to the game library.
 
-Examples on this page come from ohmyblock's real prefabs (`player`, `item_drop`).
+Examples on this page come from a real game's prefabs (`player`, `item_drop`).
 
 ## The prefab file
 
 `{gamedir}/prefabs/{classname}.prefab`, JSON with comments allowed:
 
 ```jsonc
-// prefabs/item_drop.prefab (ohmyblock)
+// prefabs/item_drop.prefab
 {
   "icon": "textures/icons/item_drop.png",
   "components": {
@@ -92,7 +92,7 @@ Unknown category names in `Collider.categories`/`masks` are hard errors (`terrai
 
 The engine has no map format and no map-entity pipeline. `spawn_prefab(name)` turns a classname into a fully-applied entity — with replication, prefab identity and inspector metadata — and nothing else. What a "map" is belongs to the game, and `server_start_map` is where loading one starts.
 
-In ohmyblock a map is a save directory under `maps/<name>/`: `level.json` (seed, world type, spawn point, playtime, tick counters), `players.json` (per-slot player state), `preview.png` and `regions/r.X.Y.ohr` voxel region files. The gamelib loads it in its `server_start_map` export — the engine hands over the map name and seed, the game does the loading, generation and its own registry setup. Prefabs enter play as *game behavior*: joining spawns the `player` prefab and positions it, breaking a block spawns an `item_drop` prefab with the dropped item's fields.
+In a typical game a map is a save directory under `maps/<name>/`: `level.json` (seed, world type, spawn point, playtime, tick counters), `players.json` (per-slot player state), `preview.png` and `regions/r.X.Y.ohr` voxel region files. The gamelib loads it in its `server_start_map` export — the engine hands over the map name and seed, the game does the loading, generation and its own registry setup. Prefabs enter play as *game behavior*: joining spawns the `player` prefab and positions it, breaking a block spawns an `item_drop` prefab with the dropped item's fields.
 
 The showcase example has no maps: its worlds are empty and host camera tests, and the client loads glTF scenes directly (`scenes/bistro`) — see [Meshes](./meshes.mdx).
 

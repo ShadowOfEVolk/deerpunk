@@ -16,15 +16,15 @@ Nothing touches the GPU until the first draw: `v1:materials:load` only parses an
 
 ## The `.mat.json` format
 
-This is a real material from the ohmyblock game (`gamedir/materials/voxel_settled.mat.json`):
+This is a real material from a game (`gamedir/materials/voxel_settled.mat.json`):
 
 ```json
 {
   "shader": "file://shaders/voxel.wgsl",
-  "shader_defines": ["OHMYBLOCK_NO_CHUNK_REVEAL"],
+  "shader_defines": ["GAME_NO_CHUNK_REVEAL"],
   "properties": {
     "_BaseColor": [1.0, 1.0, 1.0, 1.0],
-    "_BaseMap": "ohmyblock://blocks_atlas",
+    "_BaseMap": "game://blocks_atlas",
     "_Metallic": 0.0,
     "_Roughness": 0.95
   }
@@ -75,7 +75,7 @@ A texture value is a URI the host ResourceManager can load. The property *name* 
 
 Accepted values:
 
-- **Asset URIs**: `file://textures/wood.png`, a gamelib loader URI such as ohmyblock's `ohmyblock://blocks_atlas`.
+- **Asset URIs**: `file://textures/wood.png`, a gamelib-registered loader URI such as `game://blocks_atlas`.
 - **Pre-uploaded slots**: `slot:N` refers to a slot returned by `v1:renderer:upload_texture_raw` — the voxel atlas path (see [Textures](./textures.mdx)).
 - **Fallback names** in `#@prop` defaults: `white`, `black`, `normal`, `orm` map to `texgen://` procedural textures.
 
@@ -152,16 +152,16 @@ All methods live in `crates/engine-host/engine_api/materials.rs`, wrapped for ga
 | `create` | `(shader_path, defines, props_json) -> handle` | Runtime material from a JSON property list; keyed by content, so repeat calls return the same handle. |
 | `set_texture` | `(handle, prop_name, slot) -> 0 or -1` | Replaces `_BaseMap`, `_NormalMap`, `_ORMMap` or `_EmissionMap`; keeps the filter flag and invalidates the GPU row. |
 
-The usual game flow does not call `resolve` at all: assign a `DrawMaterial` component (URI or asset id) next to `Mesh3D`, and the client resolves it into a handle during sync. The flow in ohmyblock (`crates/client/src/features/voxel/material_load.rs`):
+The usual game flow does not call `resolve` at all: assign a `DrawMaterial` component (URI or asset id) next to `Mesh3D`, and the client resolves it into a handle during sync. The flow in a game's material-load code:
 
 ```rust
 // 1. preload: register assets (no GPU yet)
 api.materials.load("materials/voxel_settled.mat.json");
 // 2. variant per cvar state
-api.materials.load_with_defines("materials/voxel_cutout.mat.json", "OHMYBLOCK_DITHER_BLUE");
+api.materials.load_with_defines("materials/voxel_cutout.mat.json", "GAME_DITHER_BLUE");
 ```
 
-Dynamic textures combine `upload_texture_raw` and `set_texture` — the destroy-stage overlay (`crates/client/src/features/voxel/material.rs`):
+Dynamic textures combine `upload_texture_raw` and `set_texture` — a game's destroy-stage overlay:
 
 ```rust
 let slot = api.renderer.upload_texture_raw(&pixels, w, h);
@@ -177,7 +177,7 @@ To rewrite the *pixels* of an already-uploaded URI instead of swapping slots (li
 There is no file watcher. Two triggers re-read WGSL from disk:
 
 - console command or method `reload_shaders` (`v1:renderer:reload_shaders`),
-- gamelib call `api.renderer.reload_shaders()` — ohmyblock does this after map changes.
+- gamelib call `api.renderer.reload_shaders()` — a game does this after map changes.
 
 `ClientEngine::reload_shaders` (`crates/engine-client/client_engine.rs`) evicts the built-in passes and every cached `(path, defines)` variant from the ResourceManager, re-preprocesses and recompiles each variant in place (same `ShaderId`), then bumps the material generations so GPU rows re-upload. A variant that no longer compiles falls back to the magenta error shader instead of failing the reload.
 

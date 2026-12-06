@@ -61,7 +61,7 @@ A `fallback_mesh` hook exists (`set_fallback_mesh`): when it is set and a mesh l
 A game library registers a loader with an id, a comma-separated extension list, a type tag and a C callback pair (`load`, `drop_fn`). The host wraps them in a `CallbackLoader`; the load callback receives the URI path and query as `(ptr, len)` pairs and returns an owned pointer. What happens to that pointer afterwards depends on the type tag — the host drops it through your `drop_fn` for opaque payloads, or takes it apart natively for the known tags.
 
 ```rust
-// ohmyblock, crates/client/src/features/items/mesh_loader.rs
+// a game library: procedural item mesh loader
 extern "C" fn item_mesh_load(
     _user: *mut c_void, path_ptr: *const u8, path_len: usize,
     query_ptr: *const u8, query_len: usize,
@@ -89,7 +89,7 @@ The type tag decides how the host unpacks the returned pointer:
 | `rgba-image` | The pointer is a boxed `RgbaImage`. |
 | anything else | The pointer is kept as an opaque `ExternAsset`, freed via `drop_fn`; the tag is the inspector's type name. |
 
-The engine itself uses the same mechanism: the glTF loader registers a `gltf` scheme whose payloads carry `texture-image` — decoded RGBA8 or already-compressed KTX2 blocks. Real game examples in ohmyblock's client: `item://ohmyblock:dirt` (procedural item meshes with atlas UVs baked into vertices) and `ohmyblock://blocks_atlas` (a texture atlas baked in memory and published under a virtual URI).
+The engine itself uses the same mechanism: the glTF loader registers a `gltf` scheme whose payloads carry `texture-image` — decoded RGBA8 or already-compressed KTX2 blocks. Real game examples in a client gamelib: `item://mygame:dirt` (procedural item meshes with atlas UVs baked into vertices) and `mygame://blocks_atlas` (a texture atlas baked in memory and published under a virtual URI).
 
 <Aside type="note">
 Loaders registered through `v1:resources:register` land on the main-thread host. The simulation thread keeps its own `ResourceManager` with only the built-in loaders, so a game format readable on the client needs an explicit copy path if the server also wants it.

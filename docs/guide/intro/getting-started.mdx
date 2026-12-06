@@ -130,7 +130,7 @@ useful for quick launches, misleading once candidates go stale:
 
 <Aside>
 The candidate lists in [src/main.rs](../../../src/main.rs) name files like
-`dlls/server/darkdemo_amd64.dll` — leftovers from a different project — plus a `dlls/`
+`dlls/server/<gamename>_amd64.dll` — leftover names from a different project — plus a `dlls/`
 directory at the engine root, and the gamedir fallback points at
 `examples/deathmatch/gamedir`, which does not exist in the tree. None of these candidates
 are produced by a real deerpunk game. Always pass `--gamedir`, `--cllib` and `--svlib`

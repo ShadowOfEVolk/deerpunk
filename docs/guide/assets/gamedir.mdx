@@ -8,7 +8,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 The gamedir is the folder the engine serves every file from: shaders, materials, maps, prefabs, UI, datapacks, DLLs and the startup scripts. The host resolves it before anything else runs, changes its working directory into it, and every relative path in your JSON and console commands is read against it from then on.
 
-This page describes the layout the engine itself reads and what your game adds on top. The examples are taken from the real gamedir of the ohmyblock game (its `gamedir/` folder) and the engine's `examples/showcase/gamedir`.
+This page describes the layout the engine itself reads and what your game adds on top. The examples are taken from a real game's gamedir (its `gamedir/` folder) and the engine's `examples/showcase/gamedir`.
 
 ## Finding and entering the gamedir
 
@@ -20,7 +20,7 @@ The host picks the gamedir once at startup, in this order:
 4. `examples/deathmatch/gamedir` under the engine root — a leftover candidate; today the engine repo only ships `examples/showcase`, so this step falls through.
 5. The current directory as a last resort.
 
-The host then `chdir`s into the folder, writes its log to `logs/latest.log` inside it, and exports `SHADER_DIR` pointing at `{gamedir}/shaders` when that directory exists. Shader lookups go through `SHADER_DIR`, which is why shaders live with the game and not in the engine repo. Games launch through a run script that passes `--gamedir` explicitly — see `run.sh` in ohmyblock or `examples/showcase` for the pattern (`GAMEDIR`/`CLIENT_DLL`/`SERVER_DLL` env vars or flags both work).
+The host then `chdir`s into the folder, writes its log to `logs/latest.log` inside it, and exports `SHADER_DIR` pointing at `{gamedir}/shaders` when that directory exists. Shader lookups go through `SHADER_DIR`, which is why shaders live with the game and not in the engine repo. Games launch through a run script that passes `--gamedir` explicitly — see the `run.sh` of a real game or the one in `examples/showcase` for the pattern (`GAMEDIR`/`CLIENT_DLL`/`SERVER_DLL` env vars or flags both work).
 
 <Aside type="note">
 The gamedir is also the working directory of the process. Screenshots, crash dumps and anything else the engine writes with a relative path land inside it.
@@ -61,16 +61,16 @@ Xash-style key/value lines (`key "value"`, `//` comments). The host parses it in
 | `startmap`, `trainmap`, `gamedll`, `version` | Parsed into the struct, unused today. `gamedll`/`dllpath` do **not** select the server DLL — use `--svlib`/`SERVER_DLL` or the name search under `dlls/`. |
 | anything else | Kept in an extras map, available to the game. |
 
-The folder name of the gamedir itself becomes the `gamename` cvar and names the startup script, which is why ohmyblock's `gamedir/gameinfo.txt` still ends up executing `gamedir.rc`.
+The folder name of the gamedir itself becomes the `gamename` cvar and names the startup script, which is why a gamedir folder named `gamedir` ends up executing `gamedir.rc`.
 
 ## The `.rc` startup script
 
-After the server gamelib is loaded and its `server_init` has registered cvars, commands and user messages, the host executes `{folder-name}.rc` from the gamedir — `gamedir.rc` when the folder is named `gamedir`, as both ohmyblock and the showcase do. If the file is missing, the engine falls back to its built-in order: `configs/video.cfg`, `configs/config.cfg`, `configs/autoexec.cfg`, then `stuffcmds`.
+After the server gamelib is loaded and its `server_init` has registered cvars, commands and user messages, the host executes `{folder-name}.rc` from the gamedir — `gamedir.rc` when the folder is named `gamedir`, as the showcase does. If the file is missing, the engine falls back to its built-in order: `configs/video.cfg`, `configs/config.cfg`, `configs/autoexec.cfg`, then `stuffcmds`.
 
-Real file, `gamedir.rc` of ohmyblock:
+A real `gamedir.rc`:
 
 ```
-// ohmyblock startup (after gamelibs load)
+// startup script (after gamelibs load)
 exec configs/video.cfg
 exec configs/config.cfg
 exec configs/autoexec.cfg
@@ -92,16 +92,16 @@ stuffcmds
 
 The engine owns the exec order at startup (through the rc file or its fallback) and the write-back at shutdown. Files in `configs/` are plain console scripts — the same commands you can type in the console.
 
-`config/` (without the s) in ohmyblock is a *game* directory: `cvars_catalog.json` drives the settings UI, `world_types.json` feeds world creation. The engine never reads it.
+`config/` (without the s) may appear in a game's gamedir as a *game* directory: `cvars_catalog.json` drives the settings UI, `world_types.json` feeds world creation. The engine never reads it.
 
 ## Datapacks
 
-`datapacks/<pack>/` is a content-pack convention the engine deliberately does not own. What each kind contains, from ohmyblock:
+`datapacks/<pack>/` is a content-pack convention the engine deliberately does not own. What each kind contains, in a real game's packs:
 
 | Kind | Contents |
 |------|----------|
-| `pack.toml` | `name`, `version`, `priority`; ohmyblock's loader discovers packs in priority order and skips folders without a manifest. |
-| `blocks/` | One JSON per block: id (`ohmyblock:grass`), solidity, tool/hardness, face textures, atlas tile indices, biome tint, random-tick rules. |
+| `pack.toml` | `name`, `version`, `priority`; the game's loader discovers packs in priority order and skips folders without a manifest. |
+| `blocks/` | One JSON per block: id (`mygame:grass`), solidity, tool/hardness, face textures, atlas tile indices, biome tint, random-tick rules. |
 | `biomes/` | Climate fields, sea level, height parameters, surface/filler block ids, feature placements. |
 | `generation/` | World generation inputs: `world.json`, terrain splines, density fields, biome selection. |
 | `items/` | Item definitions (tool tier, block to place, …). |
@@ -109,10 +109,10 @@ The engine owns the exec order at startup (through the rc file or its fallback) 
 | `sounds/`, `music/` | Ogg files referenced by the sound events. |
 | `sound_banks/`, `sound_events/` | **Engine-read**: event name → clip list, volume, pitch range, parameter ramps, `loop`, `stream`. |
 
-The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. The FMOD backend, when configured instead of Kira, reads its banks from `sound/` under the gamedir. Blocks, biomes, items and generation are loaded by the game's own datapack code (`ohmyblock_shared_datapack::load_all`) during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
+The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. The FMOD backend, when configured instead of Kira, reads its banks from `sound/` under the gamedir. Blocks, biomes, items and generation are loaded by the game's own datapack code during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
 
 <Aside type="caution">
-If a datapack folder contains no `pack.toml`, ohmyblock skips it with a warning; the engine's audio walk, in contrast, reads every JSON under `sound_banks/` and `sound_events/` regardless of manifests. A JSON file placed in the wrong subfolder is silently ignored by one and hard-parsed by the other.
+If a datapack folder contains no `pack.toml`, the game's datapack loader skips it with a warning; the engine's audio walk, in contrast, reads every JSON under `sound_banks/` and `sound_events/` regardless of manifests. A JSON file placed in the wrong subfolder is silently ignored by one and hard-parsed by the other.
 </Aside>
 
 ## Path rules
@@ -124,7 +124,7 @@ Every content path you write — in `.mat.json`, prefab JSON, sound banks, conso
 - `#` and `?` split a URI into fragment and query before any loader sees it, so no real file may contain them. The fragment merges into the query string (`file://m.obj#scale=2` behaves like `?scale=2`).
 - Query strings carry loader parameters for meshes: `file://models/pipe.obj?scale=0.01&translate=1,2,3&rotate=90,0,0`.
 - `internal://` names files compiled into the engine binary — shader includes such as `internal://shaders/inc/dither.wgsl`. Gamedir files cannot shadow them; pick one or the other explicitly.
-- URIs whose scheme matches a registered loader route to that loader before extension rules apply — that is how `gltf://…` and game schemes like `ohmyblock://blocks_atlas` work.
+- URIs whose scheme matches a registered loader route to that loader before extension rules apply — that is how `gltf://…` and game schemes like `mygame://blocks_atlas` work.
 
 The full set of schemes and the loader behind each one is the subject of [Resources and loaders](./resource-pipeline.mdx).
 

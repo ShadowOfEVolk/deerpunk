@@ -32,7 +32,7 @@ so dirtying, array iteration and bindings behave identically no matter who wrote
 The markup side:
 
 ```xml
-<!-- ohmyblock, gamedir/ui/widgets/hud_base.rml -->
+<!-- gamedir/ui/widgets/hud_base.rml, a game's HUD -->
 <body data-model="hud">
   <div class="hotbar">
     <div class="item-slot" data-for="slot : hotbar"
@@ -43,8 +43,8 @@ The markup side:
 </body>
 ```
 
-The Lua side — ohmyblock wraps RmlUi's context API in a small helper
-(`gamedir/ui/scripts/init.lua` in the ohmyblock tree):
+The Lua side — a game wraps RmlUi's context API in a small helper
+(`gamedir/ui/scripts/init.lua` in the game tree):
 
 ```lua
 function Ui.rml_open_model(model_name, model_table)
@@ -67,7 +67,7 @@ The game library has two ways in. Scalar setters write one root variable; the ba
 `data_model_apply` walks dotted paths and is what real HUDs use:
 
 ```rust
-// ohmyblock, crates/client/src/features/inventory/ui.rs
+// a game's client inventory UI (client gamelib, features/inventory/ui.rs)
 let mut ops = Vec::new();
 for (i, s) in hotbar.iter().enumerate() {
     let prefix = format!("hotbar.{}", i + 1);       // 1-based Lua indices
@@ -107,7 +107,7 @@ The rules, straight from the shim (`3rdparty/rmlui-sys/api.cpp`):
   RmlUi's Lua proxy only dirties keys it has seen before. A write to a key that was absent
   from the table when the model opened may store silently. The batched path re-writes the
   root variable as a fallback (a deliberate over-dirty), but the scalar setters have no
-  such fallback — the cursor-item model in ohmyblock ships every slot field pre-initialized
+  such fallback — the cursor-item model in a real game ships every slot field pre-initialized
   for exactly this reason. Build tables from a `default_model()` and never grow new keys at
   runtime.
 </Aside>
@@ -154,7 +154,7 @@ The engine registers these globals in every context (`rmlui-sys/api.cpp`):
 On top of that, RmlUi's own Lua plugin exposes documents and elements:
 `document:GetElementById("load-fill")`, `element.inner_rml = "..."`,
 `element.style.width = "42%"`, `element:SetClass("full", true)` — the showcase loading bar
-and ohmyblock's pixel hearts are driven this way.
+and a game's pixel hearts are driven this way.
 
 The game library pushes snippets in with `v1:ui:lua_eval`. Guard every call — the module
 may not be loaded yet:
@@ -186,7 +186,7 @@ Two event systems coexist:
   in scope, and loop variables from enclosing `data-for`s are passed as arguments:
 
 ```xml
-<!-- ohmyblock, gamedir/ui/widgets/inventory.rml (abridged) -->
+<!-- gamedir/ui/widgets/inventory.rml (abridged), a game's inventory -->
 <div class="item-slot" data-for="slot : hotbar"
      data-event-mouseup="slot_up(slot.slot)"
      data-event-mouseover="slot_over(slot.tip_title, slot.tip_body)">
@@ -219,7 +219,7 @@ template bound three times, with `data-alias-slot` rebinding the inner scope to 
 table (`cursor` instead of the loop's `slot`):
 
 ```xml
-<!-- ohmyblock, gamedir/ui/templates/item_slot_face.rml -->
+<!-- gamedir/ui/templates/item_slot_face.rml, a game's slot template -->
 <template name="item_slot_face">
   <img class="slot-icon" data-if="slot.show_icon" data-attr-src="slot.icon"/>
   <span class="slot-count" data-if="slot.show_count">{{slot.count}}</span>
@@ -244,7 +244,7 @@ index), `data-class-<name>`, `data-style-<property>`, `data-attr-<attribute>`,
 - **Units**: `dp`/`px` scale by the context's dp ratio, and the context lives in
   framebuffer pixels, so a HUD is pixel-identical across DPIs when layouts use `dp`.
 - **Images and decorators**: sheets declare `@spritesheet` blocks with `src` and `resolution`
-  (see ohmyblock's `theme.rcss`); `<img src>` resolves UI-relative paths first, then
+  (see a game's `theme.rcss`); `<img src>` resolves UI-relative paths first, then
   gamedir-relative, and `file://textures/…` URIs sample nearest-neighbor for pixel art.
 - **Fonts**: the engine scans `ui/fonts/` at startup for `LatoLatin-Regular`,
   `LatoLatin-Bold`, `VT323-Regular` or `font.ttf` and loads what it finds. Reference faces
@@ -252,7 +252,7 @@ index), `data-class-<name>`, `data-style-<property>`, `data-attr-<attribute>`,
   session runs without UI.
 
 <Aside title="RmlUi caches templates and style sheets">
-  Reload flows (ohmyblock's `reload_ui` command unloads and re-loads documents) re-read the
+  Reload flows (a game's `reload_ui` command unloads and re-loads documents) re-read the
   document, but RmlUi caches templates and style sheets by content. An edited `.rcss` or
   `<template>` file may not show up until the caches clear — the shim exposes
   `rmlui_template_cache_clear` and `rmlui_style_sheet_cache_clear`, and nothing calls them
@@ -286,7 +286,7 @@ index), `data-class-<name>`, `data-style-<property>`, `data-attr-<attribute>`,
 - [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs) — `v1:ui` FFI surface and op conversion
 - [`crates/engine-client/ui_controller.rs`](../../../crates/engine-client/ui_controller.rs) — document list, id resolution, visibility
 - [`examples/showcase/gamedir/ui/`](../../../examples/showcase/gamedir/ui) — menu with buffering Lua module, loading progress, `cmd()` wiring
-- `gamedir/ui/` in the ohmyblock tree — HUD models, batched inventory writes, templates, `reload_ui`
+- a game's `gamedir/ui/` — HUD models, batched inventory writes, templates, `reload_ui`
 
 ## Related pages
 - [User interface](ui-overview.mdx) — the pipeline these bindings feed

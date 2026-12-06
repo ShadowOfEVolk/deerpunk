@@ -14,7 +14,7 @@ deerpunk_engine_common::cvar_def!(
 );
 deerpunk_engine_common::cvar_def!(
     "hostname",
-    "DarkDemo",
+    "My Server",
     "Server name shown in LAN browser.",
     ARCHIVE
 );

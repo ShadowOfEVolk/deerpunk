@@ -60,7 +60,7 @@ double-buffered `ParticleFrame`. The tick runs inside render extract:
 | Spawn tint (biome, voxel light), atlas UV rect | game, via `SpawnPayload` |
 | Custom affectors and the `WorldCollider` raycast | game |
 
-ohmyblock's client is a thin trigger layer over `v1:particles:spawn_burst`: a mining impact
+a game's client is a thin trigger layer over `v1:particles:spawn_burst`: a mining impact
 queues a `block_dust` burst with the struck block's atlas tile and a tint that bakes voxel
 light and biome color into the spawn color — the engine stays light-agnostic, the game
 pre-shades. Its server calls `v1:particles:emit` to broadcast the same burst to every
@@ -75,7 +75,7 @@ without a rate are hard load errors for that file — the rest of the catalog st
 
 ```json
 {
-  "sprite": { "texture": "ohmyblock://blocks_atlas" },
+  "sprite": { "texture": "game://blocks_atlas" },
   "emitter": {
     "kind": "burst", "count": 12, "cone_deg": 45,
     "dir": [0.0, 0.0, 1.0], "speed": [0.8, 1.6], "spread": 0.4
@@ -93,7 +93,7 @@ without a rate are hard load errors for that file — the rest of the catalog st
 }
 ```
 
-This is `ohmyblock/gamedir/particles/block_dust.json`. Scalars accept a single number or a
+This is `gamedir/particles/block_dust.json`. Scalars accept a single number or a
 `[min, max]` range sampled per particle; colors are `#RRGGBB` or `#RRGGBBAA`, either flat or
 as a `start`/`end` gradient over the lifetime. The sprite is one full texture, one atlas tile
 (`tile` = tiles per row), or `procedural`.
@@ -148,7 +148,7 @@ fields behind presence bits, so a server-emitted burst survives the trip verbati
 | GPU instance payload | [crates/engine-common/particle_gpu.rs](../../../crates/engine-common/particle_gpu.rs) |
 | Instanced billboard pass | [crates/engine-renderer/src/renderer/features/particles.rs](../../../crates/engine-renderer/src/renderer/features/particles.rs) |
 | `r_particles_max` | [crates/engine-client/cvars.rs](../../../crates/engine-client/cvars.rs) |
-| Game-side trigger layer | ohmyblock `crates/client/src/features/particles/particles.rs` |
+| Game-side trigger layer | a game `crates/client/src/features/particles/particles.rs` |
 
 ## Related pages
 

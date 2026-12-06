@@ -10,8 +10,8 @@ A deerpunk game is a Cargo workspace that produces two dynamic libraries — one
 server simulation, one for the client — plus a content directory the engine mounts as its
 gamedir. There is no project template yet: you assemble these pieces by hand, and this page
 is the assembly guide. The [showcase example](../../../examples/showcase/README.md) is the
-smallest complete reference; the ohmyblock game in a sibling repository is the large one, and
-its run script follows the same shape.
+smallest complete reference; real games in sibling repositories are the large ones, and
+their run scripts follow the same shape.
 
 ## Anatomy of a game project
 
@@ -38,7 +38,7 @@ mygame/                         game repo, a cargo workspace
 ```
 
 The workspace crates are yours to shape — most games factor shared simulation types into a
-`shared` crate both libraries import, as ohmyblock does with a dozen `shared-*` crates. The
+`shared` crate both libraries import, as larger real games do with a dozen `shared-*` crates. The
 two hard requirements are the pair of `cdylib` crates and the gamedir. The `_amd64` suffix on
 library names is a repo convention, not a contract: the host loads whatever path you pass.
 

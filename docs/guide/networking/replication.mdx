@@ -106,7 +106,7 @@ Two declarations must agree: what a field *is* (the component layout) and how it
 (the prefab). The layout flags come from the gamelib component:
 
 ```rust
-// ohmyblock, crates/shared-game/src/item_drop.rs
+// a game, crates/shared-game/src/item_drop.rs
 #[game_component(both, prefab, layout = ItemDropComponent)]
 pub struct ItemDropComponent { pub item_id: u16, pub count: u8, pub _pad: u8 }
 
@@ -134,7 +134,7 @@ are filtered out of the spawn allow-list. The engine builtins are already marked
 The prefab then lists which registered fields go on the wire:
 
 ```jsonc
-// ohmyblock, gamedir/prefabs/item_drop.prefab
+// a game, gamedir/prefabs/item_drop.prefab
 "NetworkEntity": {
     "hot":  ["TransformComponent.position", "TransformComponent.rotation"],
     "cold": ["ItemDropComponent.item_id", "ItemDropComponent.count"]
@@ -237,11 +237,11 @@ a full scan.
      `join_phase = Init`.
   2. The server gamelib's `player_connected(slot)` export fires, then `send_join_init`
      sends the `PrefabDef` catalog for the map.
-  3. The gamelib `server_join_init(slot, 0)` hook runs — in ohmyblock it sends
+  3. The gamelib `server_join_init(slot, 0)` hook runs — in this example it sends
      `UM_WORLD_READY` and the day-cycle settings so the client can reset its chunk cache.
   4. The baseline snapshot streams in: one `StreamIn` per `NetworkEntity`, each spawning
      the filtered prefab from the client's cache and applying cold then hot fields.
-  5. The gamelib `server_join_init(slot, 1)` hook runs (ohmyblock: `UM_SET_VIEW` with the
+  5. The gamelib `server_join_init(slot, 1)` hook runs (`UM_SET_VIEW` with the
      pawn's `net_id`), the server sends `InitDone`, and the slot enters the play gate.
   6. `InitDone` flips the client to `Play`. From now on its `UserCmd`s are accepted, and
      each tick delivers `StreamUpdate` batches plus a `UserCmdAck`.

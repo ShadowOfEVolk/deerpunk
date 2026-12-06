@@ -72,7 +72,7 @@ means the gamelib owns move-and-slide — typically via `cast_capsule` — while
 its integration.
 
 <Aside kind="note">
-ohmyblock does exactly that, but one level further out: its player moves with a game-side
+a game can do exactly that, but one level further out: its player moves with a game-side
 voxel AABB sweep (`shared-voxel-move`) and never touches the engine KCC. Use
 `manual_move` when your game wants its own movement code against engine physics, or skip
 engine physics entirely if voxel grids answer your traces.
@@ -115,7 +115,7 @@ Most games need no calls at all — a prefab `RigidBody`/`Collider` is enough:
 }
 ```
 
-This is `ohmyblock/gamedir/prefabs/item_drop.prefab`: a falling, CCD-enabled cube that
+This is `gamedir/prefabs/item_drop.prefab`: a falling, CCD-enabled cube that
 bounces off terrain. The engine bridge creates the body on the next prepare, steps it, and
 writes the pose back into `TransformComponent` — which replication then sends. Unknown
 category names, wrong shape params and missing `RigidBody.type` are hard prefab errors.

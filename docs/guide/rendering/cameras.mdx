@@ -1,5 +1,5 @@
 ---
-description: "How deerpunk renders from a camera: the lens component, the child-camera pattern, the view binding handshake, prediction stamps, demo view stamps, and the freecam/possession handover as darkdemo implements it."
+description: "How deerpunk renders from a camera: the lens component, the child-camera pattern, the view binding handshake, prediction stamps, demo view stamps, and the freecam/possession handover as a game library implements it."
 ---
 
 import { Aside } from '@astrojs/starlight/components';
@@ -14,8 +14,8 @@ bound view entity, sorts them by order, and hands the list to the render graph
 camera; the game library owns all look state and writes transforms. This page
 covers the lens component, the transform cascade that gives child cameras their
 world pose, the view binding that gates the camera list, prediction and demo
-stamps, and the freecam/possession handover, using the darkdemo game library as
-the worked example.
+stamps, and the freecam/possession handover, using a game library as the
+worked example.
 
 ## The lens: `CameraComponent`
 
@@ -70,7 +70,7 @@ forward  = (cos(pitch)·sin(yaw), cos(pitch)·cos(yaw), sin(pitch))
 
 Yaw turns the *body*, pitch tilts the *eye*; that split is the whole
 child-camera pattern described below. Angles are radians everywhere in code —
-darkdemo's usercmds carry `yaw`/`pitch` radians in exactly this convention (see
+a game's usercmds carry `yaw`/`pitch` radians in exactly this convention (see
 [Prediction and interpolation](../networking/prediction-and-interpolation.mdx)).
 
 ## The camera list: gather, gate, sort
@@ -156,7 +156,7 @@ offset — the engine never needs a per-frame "attach camera" step.
 
 The view binding answers one question: *which entity's eyes is this client
 looking through?* It is client-side state — the server does not send it
-(darkdemo's single-player flow picks its own pawn; the comment in its
+(a game's single-player flow picks its own pawn; the comment in its
 possession code notes coop would want a server-set view).
 
 The flow, all in the engine:
@@ -177,7 +177,7 @@ The flow, all in the engine:
 What the binding does **not** do is equally important: it does not spawn a
 camera, move anything, or pick lenses. It only narrows the camera list to the
 pawn's subtree. The pawn still needs a camera entity *under it* — spawned by
-the game (see [the darkdemo pattern](#the-gamelib-pattern-possession-camera)),
+the game (see [the gamelib pattern](#the-gamelib-pattern-possession-camera)),
 or synthesized by the engine for demos (see below).
 
 <Aside>
@@ -250,7 +250,7 @@ defines `DemoView { yaw, pitch, roll, eye_height, fov_y }` packed as five
   are overwritten.
 
 The stamp round-trips through the same rotation convention the game uses, so a
-demo of a darkdemo session replays its look exactly through engine-side math
+demo of a game session replays its look exactly through engine-side math
 alone.
 
 ## Freecam
@@ -263,9 +263,8 @@ The engine ships a small self-contained camera pack in
 no deerpunk subsystem drives it; treat it as reference math and a reusable
 freecam controller.
 
-The production freecam pattern is the game's. darkdemo's
-[`crates/client/src/flycam.rs`](../../../crates/client/src/flycam.rs)
-implements `FlyCam` as pure math (no engine calls):
+The production freecam pattern is the game's. A game library implements
+`FlyCam` as pure math (no engine calls):
 
 - `look(dx, dy)` queues mouse deltas into `target_yaw` / `target_pitch`
   (sensitivity `0.003` rad per device unit, pitch clamped to just under ±90°).
@@ -283,8 +282,7 @@ repositions every `pre_render`. It renders only while the view gate is open.
 
 ## The gamelib pattern: possession camera
 
-darkdemo ties it all together ([`crates/client/src/lib.rs`](../../../crates/client/src/lib.rs) and
-[`crates/client/src/features/camera.rs`](../../../crates/client/src/features/camera.rs)).
+A game library ties it all together in its possession and camera features.
 One pawn, one body-yaw camera, one dev fly camera, and a strict ownership split:
 
 | State | Camera that renders | Look owner |
@@ -315,8 +313,7 @@ look. `view_cam.look` accumulates mouse deltas, `view_cam.step` eases toward
 the targets with the same `flycam_look_smoothing` cvar the fly camera uses,
 and `view_cam.angles` feeds both the usercmd and the transform writes.
 
-The child camera is spawned from
-[`gamedir/darkdemo/prefabs/view_camera.prefab`](../../../gamedir/darkdemo/prefabs/view_camera.prefab):
+The child camera is spawned from the game's `view_camera` prefab:
 
 ```json
 {
@@ -374,4 +371,4 @@ last engine-stamped display — never from the origin, so nothing jumps.
 - Prediction display and stamping: `crates/engine-client/local_sim.rs`
 - Demo stamps: `crates/engine-client/demo.rs`, `local_view.rs`, `engine-host/lib.rs`
 - MethodDB surfaces: `crates/engine-host/engine_methoddb.rs` (`v1:client:set_view_net_id`, `v1:client:view_ray`, `v1:players:set_simorg`, `v1:players:prediction_correction`, `v1:players:server_feet`)
-- Consumer reference: darkdemo `crates/client/src/features/camera.rs`, `crates/client/src/flycam.rs`, `crates/client/src/lib.rs`, `gamedir/darkdemo/prefabs/view_camera.prefab`
+- Consumer reference: the game library's possession camera features (`ViewCamera`, `FlyCam`) and its `view_camera` prefab

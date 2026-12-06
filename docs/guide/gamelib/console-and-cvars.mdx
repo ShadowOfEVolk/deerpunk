@@ -52,7 +52,7 @@ pub type CmdCallback = extern "C" fn(
 | Encoding | Tokens are UTF-8, passed as pointer-and-length pairs — never NUL-terminated. |
 | Lifetime | The engine owns the token buffer; the pointers are valid only for the duration of the callback. Copy anything you keep. |
 | Quoting | The engine tokenizer splits the line and honors `"quoted strings"`, so one argument can contain spaces. |
-| `user` | Passed through verbatim from `register`; the showcase and ohmyblock always pass `null_mut()` and reach their state through thread-locals. |
+| `user` | Passed through verbatim from `register`; the showcase and real games always pass `null_mut()` and reach their state through thread-locals. |
 | Return | `register` returns `Err` when the host rejects the name (empty after trim). |
 
 The SDK signature wraps the raw call:
@@ -67,13 +67,13 @@ like a typed line.
 - **Server gamelib:** `v1:cmd` has a facade variant, so the handler runs on the **sim
   thread**, and the host automatically registers a main-console *proxy* under the same name
   that forwards the typed line to the sim thread — the player experience is identical. This
-  is why ohmyblock's `map`, `save` and `noclip` work from the client console although their
+  is why server-side commands like `map`, `save` and `noclip` work from the client console although their
   handlers touch the server world.
 
 <Aside kind="caution" title="A game command replaces an engine command">
 The host stores commands in a hash map; `api.cmd.register` inserts, and a same-named engine
 command (or another gamelib's) is silently replaced. Pick names that do not collide — the
-showcase prefixes nothing but uses unique verbs (`test`, `cam`), ohmyblock likewise
+showcase prefixes nothing but uses unique verbs (`test`, `cam`), games likewise
 (`map`, `locate`, `locatetp`).
 </Aside>
 
@@ -98,7 +98,7 @@ created does not exist — which is why every read in real code goes through the
 variants, and why games create their defaults at init (next section).
 
 `set` from the server gamelib touches the shared cvar table the main thread also sees, so
-ohmyblock's `noclip` command can enable `sv_cheats` from the sim thread and the client reads
+a server command like `noclip` can enable `sv_cheats` from the sim thread and the client reads
 the new value on its next frame.
 
 ## Creating defaults at init
@@ -127,7 +127,7 @@ user's saved value — the desired order.
 
 ## The cvar catalog file
 
-ohmyblock keeps its console surface in `gamedir/config/cvars_catalog.json` (schema `1`):
+A game keeps its console surface in `gamedir/config/cvars_catalog.json` (schema `1`):
 one JSON entry per cvar with `name`, `type` (`bool`, `int`, `float`), `default`, `label`,
 `description`, `scope` (`client`, `server`, `render`, `both`), `category`, `menu` (show in
 the settings UI) and optional `min`/`max`. The file is the contract between the gamelib, the
@@ -175,7 +175,7 @@ by them:
 | `net_` | networking | `net_show` |
 | `ph_` | physics | `ph_capsule_skin` |
 
-Games extend a subsystem with the same prefix (ohmyblock adds `sv_day_length`,
+Games extend a subsystem with the same prefix (a game adds `sv_day_length`,
 `r_smooth_lighting`, `cl_music`) and snake_case the rest. Console commands are short
 lowercase verbs with no prefix (`map`, `save`, `noclip`, `test`), and their names live in
 one global namespace with the engine's — see the replacement pitfall above.
@@ -191,7 +191,7 @@ one global namespace with the engine's — see the replacement pitfall above.
 | Server facade: sim-thread handlers + main-console proxy | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
 | `cvar_def!`, `ARCHIVE` / `RENDERINFO` flags | [crates/engine-common/cvar_def.rs](../../../crates/engine-common/cvar_def.rs) |
 | Config persistence | [crates/engine-host/config_io.rs](../../../crates/engine-host/config_io.rs) |
-| Catalog example (separate repo) | `ohmyblock/gamedir/config/cvars_catalog.json` |
+| Catalog example (separate repo) | the game's `gamedir/config/cvars_catalog.json` |
 
 ## Related pages
 

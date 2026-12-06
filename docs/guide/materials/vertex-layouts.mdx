@@ -61,7 +61,7 @@ Every shader declares `#@vertex`; a shader without the line fails to load with `
 
 ## The 20-byte compact vertex
 
-A compact vertex is 20 bytes instead of 32: every attribute is an integer. A game declares it as `#@vertex position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile`. The engine knows only the packed types; the code that writes the bytes and the shader that reads them belong to the game. ohmyblock keeps both sides: `push_compact_vertex` in `crates/shared-voxel/src/mesh_compact.rs` and `inc/compact_mesh.wgsl` in its gamedir. They mirror each other field for field.
+A compact vertex is 20 bytes instead of 32: every attribute is an integer. A game declares it as `#@vertex position packed_u20x3, baked_color unorm8x4, texcoord packed_u16x2, light_tile light_tile`. The engine knows only the packed types; the code that writes the bytes and the shader that reads them belong to the game. A game keeps both sides: `push_compact_vertex` in its `shared-voxel` crate and `inc/compact_mesh.wgsl` in its gamedir. They mirror each other field for field.
 
 <Fig label="COMPACT VERTEX" caption="The 20-byte chunk vertex: position lanes, baked tint, packed UV, tile and light bits.">
   <svg class="dp-svg" viewBox="0 0 960 470" role="img" aria-label="Byte layout of the 20-byte compact vertex: two u32 position words with 10-bit x y z lanes, four unorm8 bytes, a u32 with two 16-bit UV halves, and a light-tile u32 with tile, block and sky fields">
@@ -144,11 +144,11 @@ A compact vertex is 20 bytes instead of 32: every attribute is an integer. A gam
   </svg>
 </Fig>
 
-The tile index stays per-fragment work: the shader maps a tiled UV into the tile's rectangle of the albedo array (`sample_albedo_atlas_tile` in ohmyblock's `inc/voxel_atlas_sample.wgsl`) with mip 0 to avoid atlas-bleed artifacts. Block and sky light feed the voxel lighting term in the fragment stage.
+The tile index stays per-fragment work: the shader maps a tiled UV into the tile's rectangle of the albedo array (the game's `sample_albedo_atlas_tile` in `inc/voxel_atlas_sample.wgsl`) with mip 0 to avoid atlas-bleed artifacts. Block and sky light feed the voxel lighting term in the fragment stage.
 
 ## Where the meshes come from
 
-`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; the packing helpers are the game's own (ohmyblock's `shared-voxel` has `push_compact_vertex` and `push_compact_vertex_rgba` for the 20-byte form). `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
+`Mesh` (`crates/engine-resource/src/mesh.rs`) holds either SoA arrays or pre-packed `vertex_bytes` + `vertex_size`. Games upload packed bytes directly with `v1:mesh:create_packed` / `update_packed`, matching the bytes to the target shader's `#@vertex`; the packing helpers are the game's own (`push_compact_vertex` and `push_compact_vertex_rgba` for the 20-byte form). `v1:renderer:shader_vertex_size(shader_id)` returns the stride of a loaded shader's layout so a gamelib can assert before upload.
 
 ## Per-draw data
 
@@ -169,7 +169,7 @@ The vertex layout describes only vertex bytes. Per-draw state arrives through gr
 - [`crates/engine-common/material/vertex_layout.rs`](../../../crates/engine-common/material/vertex_layout.rs) — `#@vertex` parsing, channels, types, presets
 - [`crates/engine-resource/src/mesh.rs`](../../../crates/engine-resource/src/mesh.rs) — `Mesh` SoA / packed storage
 - [`crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl`](../../../crates/engine-resource/assets/internal/shaders/inc/mesh_uniform_slot.wgsl) — per-draw rows
-- `ohmyblock gamedir/shaders/inc/compact_mesh.wgsl` — the WGSL decoder mirror
+- a game's `gamedir/shaders/inc/compact_mesh.wgsl` — the WGSL decoder mirror
 
 ## Related pages
 

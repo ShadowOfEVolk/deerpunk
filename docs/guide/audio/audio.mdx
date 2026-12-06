@@ -137,9 +137,9 @@ Every event is either `single` (one clip) or `random` (pick a clip each play):
     "footstep_grass": {
       "type": "random",
       "clips": [
-        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.1.ogg",
-        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.2.ogg",
-        "datapacks/ohmyblock/sounds/mcl/default_grass_footstep.3.ogg"
+        "datapacks/<pack>/sounds/default_grass_footstep.1.ogg",
+        "datapacks/<pack>/sounds/default_grass_footstep.2.ogg",
+        "datapacks/<pack>/sounds/default_grass_footstep.3.ogg"
       ],
       "volume": 0.42,
       "pitch": [0.9, 1.1]
@@ -148,7 +148,7 @@ Every event is either `single` (one clip) or `random` (pick a clip each play):
 }
 ```
 
-From the ohmyblock gamedir, `gamedir/datapacks/ohmyblock/sound_banks/game.json`.
+From a game's gamedir: `gamedir/datapacks/<pack>/sound_banks/game.json`.
 Clip paths are relative to the gamedir; a `file://` path is taken literally.
 
 | Field | Type | Meaning |
@@ -164,15 +164,15 @@ Clip paths are relative to the gamedir; a `file://` path is taken literally.
 Each named parameter maps to a `volume` and/or `pitch` lerp; a param of `0.4` with
 `"volume": {"min": 0.5, "max": 1.0}` multiplies the event volume by `lerp(0.5, 1.0, 0.4)`.
 
-Music events use `stream` plus `loop` — from the ohmyblock
-`gamedir/datapacks/ohmyblock/sound_banks/music.json`:
+Music events use `stream` plus `loop` — from a game's
+`gamedir/datapacks/<pack>/sound_banks/music.json`:
 
 ```json
 "music_forest": {
   "type": "random",
   "clips": [
-    "datapacks/ohmyblock/sounds/music/voxelibre/Jester-Gift.ogg",
-    "datapacks/ohmyblock/sounds/music/voxelibre/Jester-Hailing_Forest.ogg"
+    "datapacks/<pack>/sounds/music/Jester-Gift.ogg",
+    "datapacks/<pack>/sounds/music/Jester-Hailing_Forest.ogg"
   ],
   "volume": 0.58,
   "loop": true,
@@ -204,7 +204,7 @@ Game code resolves the namespace through the SDK's
 that follows an entity: on the sim thread the host resolves the entity to its replicated
 `net_id`, so clients can keep the sound glued to the entity as it moves.
 
-From the ohmyblock server gamelib (`crates/server/src/sounds.rs` in the ohmyblock tree):
+From a game's server gamelib (its `crates/server/src/sounds.rs`):
 
 ```rust
 /// Authoritative world SFX via engine `SoundPlay` (`api.audio.play_3d` on server).
