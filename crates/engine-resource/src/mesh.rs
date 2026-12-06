@@ -149,6 +149,56 @@ impl Mesh {
         Self::cube_sized(Vec3::ONE, Vec3::ZERO)
     }
 
+    /// Unit quad in the XY plane (corners ±0.5, normal +Z, uv with v=0 at the
+    /// top edge — matches GPU texture upload order). The primitive for
+    /// billboards: `Sprite3D` and friends reorient it in the vertex shader,
+    /// entity scale sets the size.
+    pub fn quad() -> Self {
+        let mut m = Self {
+            positions: vec![
+                [-0.5, 0.5, 0.0],
+                [0.5, 0.5, 0.0],
+                [0.5, -0.5, 0.0],
+                [-0.5, -0.5, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            lightmap_uvs: Vec::new(),
+            lightmap_styles: Vec::new(),
+            atlas_rects: Vec::new(),
+            atlas_tile: Vec::new(),
+            vertex_bytes: Vec::new(),
+            vertex_size: 0,
+            indices: vec![0, 1, 2, 0, 2, 3],
+            joint_indices: Vec::new(),
+            joint_weights: Vec::new(),
+            content_id: allocate_mesh_content_id(),
+            gpu_revision: 1,
+            allocator_id: 0,
+            bounds_min: [-0.5; 3],
+            bounds_max: [0.5; 3],
+        };
+        m.ensure_local_bounds();
+        // Prepack for the standard 32-byte vertex layout (position f32×3 +
+        // normal f32×3 + uv f32×2) — the engine uploads `vertex_bytes`
+        // unchanged ("GPU vertex bytes are produced by the game"), and the
+        // `sprite3d.wgsl` billboard shader declares exactly this layout.
+        m.vertex_size = 32;
+        m.vertex_bytes.reserve(m.positions.len() * 32);
+        for i in 0..m.positions.len() {
+            for v in m.positions[i] {
+                m.vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in m.normals[i] {
+                m.vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in m.uvs[i] {
+                m.vertex_bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        m
+    }
+
     /// Axis-aligned box: unit cube (±1) × `half_extents`, then shifted by `center`.
     /// Example player hull: `half_extents=(16,16,36)`, `center=(0,0,36)` → feet at z=0.
     pub fn cube_sized(half_extents: Vec3, center: Vec3) -> Self {

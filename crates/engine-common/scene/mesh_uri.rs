@@ -85,6 +85,10 @@ fn resolve_mesh3d_uri_str(
         m.mesh = meshes.insert(Mesh::cube());
         return Ok(());
     }
+    if kind == "quad" {
+        m.mesh = meshes.insert(Mesh::quad());
+        return Ok(());
+    }
 
     let handle = resources.load::<Mesh>(kind);
     let mesh = handle

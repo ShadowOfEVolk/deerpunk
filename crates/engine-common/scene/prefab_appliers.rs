@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::components::{
-    CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight,
+    CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight, Sprite3D,
     SimpleEntity, SoundEmitter, TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
@@ -382,6 +382,9 @@ fn normalize_mesh_prefab_uri(gamedir: &Path, kind: &str) -> Result<String, Strin
     if kind.is_empty() || kind == "cube" {
         return Ok("cube".into());
     }
+    if kind == "quad" {
+        return Ok("quad".into());
+    }
     if kind.starts_with("file://") {
         return Ok(kind.to_string());
     }
@@ -435,6 +438,35 @@ fn apply_point_light(
         light.range = (r as f32).max(1.0);
     }
     world.set(entity, comp, light);
+    Ok(())
+}
+
+/// `Sprite3D` prefab key: строка URI (`"Sprite3D": "sprite://cursor.spr"`)
+/// или объект `{"uri": …, "tint": [r,g,b,a]}`. Размер спрайта задаёт scale
+/// энтити; материализация в `Mesh3D`+`DrawMaterial` — на клиенте
+/// (render extractor, шейдер `internal://shaders/sprite3d.wgsl`).
+fn apply_sprite3d(
+    world: &World,
+    _meshes: &mut MeshRegistry,
+    _gamedir: &Path,
+    _resources: &ResourceManager,
+    entity: EntityId,
+    comp: ComponentId,
+    value: &Value,
+) -> Result<(), String> {
+    let mut sprite = if let Some(uri) = value.as_str() {
+        Sprite3D::with_uri(uri)
+    } else {
+        Sprite3D::with_uri(value.get("uri").and_then(|v| v.as_str()).unwrap_or(""))
+    };
+    if let Some(t) = value.get("tint").and_then(|v| v.as_array()) {
+        let mut tint = [1.0f32; 4];
+        for (i, v) in t.iter().take(4).enumerate() {
+            tint[i] = v.as_f64().unwrap_or(1.0) as f32;
+        }
+        sprite.tint = tint;
+    }
+    world.set(entity, comp, sprite);
     Ok(())
 }
 
@@ -498,6 +530,7 @@ pub fn register_engine_prefab_appliers(world: &World) {
     attach::<LuaScript>(world, "lua", apply_lua_script);
     attach::<Mesh3D>(world, "Mesh3D", apply_mesh3d);
     attach::<PointLight>(world, "PointLight", apply_point_light);
+    attach::<Sprite3D>(world, "Sprite3D", apply_sprite3d);
     attach::<NetworkEntity>(world, "NetworkEntity", apply_network_entity);
 
     // Types used by prefab appliers but not standalone prefab keys:

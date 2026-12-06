@@ -131,6 +131,12 @@ pub struct ClientEngine {
     pub shader_registry: ShaderRegistry,
     /// Material store — loaded .mat assets, dedup by path/hash, GPU SSBO.
     pub material_store: MaterialStore,
+    /// `Sprite3D` materialization cache: entity → (uri hash, tint). Entities
+    /// missing from the sprite query get the materialized pair stripped.
+    sprite_sync_cache: HashMap<u64, (u64, [f32; 4])>,
+    /// Shared quad primitive for all sprites (lazily inserted into the
+    /// mesh registry on the first sprite; `None` = no sprites seen yet).
+    sprite_quad_handle: Option<deerpunk_engine_common::resource::mesh_handle::MeshHandle>,
     mesh_lifecycle: MeshGpuLifecycle,
     pub bone_buffers: BoneBufferPool,
     /// Skeletal animation resources (skeletons / clips / bind poses) and the
@@ -239,6 +245,8 @@ impl ClientEngine {
             pending_debug_draw: DebugDraw::new(),
             shader_registry,
             material_store,
+            sprite_sync_cache: HashMap::new(),
+            sprite_quad_handle: None,
             mesh_lifecycle,
             bone_buffers,
             anim: crate::animation::AnimationResources::new(),
@@ -1158,6 +1166,10 @@ impl ClientEngine {
             extract_gpu.sync_world_unchanged = sync_stats.unchanged;
             sync_visited = Some(sync_stats.visited);
             sync_unchanged = Some(sync_stats.unchanged);
+            // Sprite3D materialization: Mesh3D(quad) + DrawMaterial(sprite3d).
+            let sprite_start = std::time::Instant::now();
+            self.sync_sprites(resources, meshes);
+            extract_gpu.sync_world_ms += sprite_start.elapsed().as_secs_f32() * 1000.0;
         }
         if self.transform_audit {
             self.audit_frames += 1;
@@ -2161,6 +2173,129 @@ impl ClientEngine {
             &mut self.renderer,
             &mut self.shader_registry,
         )
+    }
+
+    /// `Sprite3D` materialization (client render side): every entity carrying
+    /// `Sprite3D` gets `Mesh3D { builtin quad }` + `DrawMaterial` (internal
+    /// `sprite3d.wgsl` billboard shader, `_BaseMap` = sprite uri, tint =
+    /// `_BaseColor`). Idempotent — an up-to-date pair is left alone; the
+    /// material is content-deduped in the store. Entities that lose
+    /// `Sprite3D` get the pair stripped. Runs before `extract`, right after
+    /// the world-transform sync.
+    pub fn sync_sprites(
+        &mut self,
+        resources: &ResourceManager,
+        meshes: &mut deerpunk_engine_common::resource::MeshRegistry,
+    ) {
+        use deerpunk_engine_common::components::{Mesh3D, Sprite3D};
+        use deerpunk_engine_common::material::DrawMaterial;
+        let sprite_id = self.world.component_init::<Sprite3D>();
+        let mesh3d_id = self.world.component_init::<Mesh3D>();
+        let draw_mat_id = self.world.component_init::<DrawMaterial>();
+        let q = self.world.query_prepare_ids(&[sprite_id]);
+        let mut sprites: Vec<(u64, Sprite3D)> = Vec::new();
+        if let Some(mut batches) = self.world.query_batches(q) {
+            batches.read_only();
+            for batch in batches {
+                if batch.count == 0 || batch.columns.is_empty() {
+                    continue;
+                }
+                let ents =
+                    unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                let comps = unsafe {
+                    std::slice::from_raw_parts(batch.columns[0] as *const Sprite3D, batch.count)
+                };
+                for (e, s) in ents.iter().copied().zip(comps.iter().copied()) {
+                    sprites.push((e, s));
+                }
+            }
+        }
+
+        // Builtin quad primitive: shared by every sprite. The mesh must be
+        // retained (`mesh_pin_handle`: registry attach + renderer mesh_retain)
+        // while any sprite references it; unpinned when the last one goes.
+        if sprites.is_empty() {
+            if let Some(quad) = self.sprite_quad_handle.take() {
+                self.mesh_unpin_handle(meshes, quad);
+            }
+            return;
+        }
+        if self.sprite_quad_handle.is_none() {
+            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad());
+            self.mesh_pin_handle(meshes, quad);
+            self.sprite_quad_handle = Some(quad);
+        }
+        let Some(quad) = self.sprite_quad_handle else {
+            return;
+        };
+
+        // Strip the materialized pair from entities that lost `Sprite3D`
+        // (only entities we materialized ourselves).
+        let alive: std::collections::HashSet<u64> =
+            sprites.iter().map(|(e, _)| *e).collect();
+        let stale: Vec<u64> = self
+            .sprite_sync_cache
+            .keys()
+            .copied()
+            .filter(|e| !alive.contains(e))
+            .collect();
+        for e in stale {
+            self.sprite_sync_cache.remove(&e);
+            if self.world.is_alive(e) {
+                self.world.remove(e, mesh3d_id);
+                self.world.remove(e, draw_mat_id);
+            }
+        }
+
+        for (entity, sprite) in sprites {
+            let uri = sprite.uri_str();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&uri, &mut hasher);
+            let uri_hash = std::hash::Hasher::finish(&hasher);
+            if self
+                .sprite_sync_cache
+                .get(&entity)
+                .is_some_and(|(h, t)| *h == uri_hash && *t == sprite.tint)
+            {
+                continue;
+            }
+            // Material: builtin internal billboard shader, texture URI and
+            // tint as properties. `create_runtime` dedupes by content, so a
+            // re-materialization after a flush reuses the same handle.
+            let json = format!(
+                r#"{{"shader":"internal://shaders/sprite3d.wgsl","properties":{{"_BaseMap":{},"_BaseColor":[{},{},{},{}]}}}}"#,
+                serde_json::to_string(uri).unwrap_or_else(|_| "\"\"".into()),
+                sprite.tint[0],
+                sprite.tint[1],
+                sprite.tint[2],
+                sprite.tint[3],
+            );
+            let asset = match deerpunk_engine_common::material::MaterialAsset::from_json(&json) {
+                Ok(a) => a,
+                Err(e) => {
+                    log::error!("[sprite3d] material json for '{uri}': {e}");
+                    continue;
+                }
+            };
+            let handle = match self.create_runtime_material(&asset, resources) {
+                Ok(h) => h,
+                Err(e) => {
+                    log::error!("[sprite3d] material for '{uri}': {e}");
+                    continue;
+                }
+            };
+            // Builtin quad primitive: ±0.5 in XY, scaled by the entity
+            // transform (the shader billboards it).
+            self.world.set(
+                entity,
+                mesh3d_id,
+                Mesh3D::with_handle(quad).set_local_bounds([-0.5; 3], [0.5; 3]),
+            );
+            self.world
+                .set(entity, draw_mat_id, DrawMaterial::with_handle(handle));
+            self.sprite_sync_cache
+                .insert(entity, (uri_hash, sprite.tint));
+        }
     }
 
     /// Rewrite a gamelib-owned texture in place, keyed by its resource URI

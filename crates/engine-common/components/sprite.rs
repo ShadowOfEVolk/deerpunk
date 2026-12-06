@@ -1,0 +1,63 @@
+//! `Sprite3D` — world-space billboard sprite (generic engine component).
+//!
+//! Текстуру задаёт `uri` (ресурс-лоадер, например `sprite://cursor.spr`),
+//! тон — `tint`. Размер задаёт scale энтити (квадрат-примитив ±0.5).
+//!
+//! Рендер: клиентский sprite-sync (`engine-client`) материализует на энтити
+//! `Mesh3D { mesh: "quad" }` + `DrawMaterial` (internal шейдер
+//! `sprite3d.wgsl`, билборд в vertex-стадии) — вся механика мешей (куллинг,
+//! сортировка, прозрачность) переиспользуется как есть.
+
+/// Максимальный размер URI спрайта в байтах (NUL-padded).
+pub const SPRITE3D_URI_MAX: usize = 256;
+
+/// World-space billboard: texture URI + tint; размер — scale энтити.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sprite3D {
+    /// Texture URI (loader route, NUL-padded).
+    pub uri: [u8; SPRITE3D_URI_MAX],
+    pub uri_len: u16,
+    pub _pad: u16,
+    /// Linear RGBA tint, multiplied over the texture.
+    pub tint: [f32; 4],
+}
+
+impl Default for Sprite3D {
+    fn default() -> Self {
+        Self {
+            uri: [0; SPRITE3D_URI_MAX],
+            uri_len: 0,
+            _pad: 0,
+            tint: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+}
+
+impl Sprite3D {
+    pub fn with_uri(uri: &str) -> Self {
+        let mut s = Self::default();
+        s.set_uri(uri);
+        s
+    }
+
+    pub fn set_uri(&mut self, uri: &str) {
+        let bytes = uri.as_bytes();
+        let n = bytes.len().min(SPRITE3D_URI_MAX);
+        self.uri[..n].copy_from_slice(&bytes[..n]);
+        if n < SPRITE3D_URI_MAX {
+            self.uri[n..].fill(0);
+        }
+        self.uri_len = n as u16;
+    }
+
+    pub fn uri_str(&self) -> &str {
+        let n = (self.uri_len as usize).min(SPRITE3D_URI_MAX);
+        std::str::from_utf8(&self.uri[..n]).unwrap_or("")
+    }
+
+    pub fn with_tint(mut self, tint: [f32; 4]) -> Self {
+        self.tint = tint;
+        self
+    }
+}
