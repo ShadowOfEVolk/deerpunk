@@ -216,7 +216,7 @@ gamedir		"ignored"
 
     #[test]
     fn gamefolder_from_path_not_file() {
-        let dir = std::env::temp_dir().join("gi_test_darkdemo");
+        let dir = std::env::temp_dir().join("gi_test_game");
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(
             dir.join("gameinfo.txt"),
@@ -224,7 +224,7 @@ gamedir		"ignored"
         )
         .unwrap();
         let info = GameInfo::from_gamedir(&dir);
-        assert_eq!(info.gamefolder, "gi_test_darkdemo");
+        assert_eq!(info.gamefolder, "gi_test_game");
         assert_eq!(info.title, "T");
         assert_eq!(info.basedir, "base");
         let _ = std::fs::remove_dir_all(&dir);

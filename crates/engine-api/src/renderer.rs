@@ -108,7 +108,7 @@ impl RendererApiResolved {
         unsafe { (self.set_scene_fog_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
     }
 
-    /// Sky gradient palette (day_k + zenith rgb) — must match `ohmyblock_shared_net::daytime`.
+    /// Sky gradient palette (day_k + zenith rgb) — must match `game_shared_net::daytime`.
     pub fn set_sky_palette(&self, day_k: f32, zenith: &[f32; 3]) -> i32 {
         let mut bytes = [0u8; 16];
         bytes[0..4].copy_from_slice(&day_k.to_le_bytes());

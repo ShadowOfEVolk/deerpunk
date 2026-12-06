@@ -142,7 +142,7 @@
 //! identity matrices). The palette matrices
 //! are **model-space skinning matrices** (`pose_global × inverse_bind_global`
 //! per joint, glTF joint-list order), applied to vertex positions before the
-//! node's world transform, column-major — exactly what ohmyblock's
+//! node's world transform, column-major — exactly what a game's
 //! `palette_from_pose` + `mesh_skinned.wgsl` pipeline expects; the identity
 //! palette is therefore the bind pose. With
 //! [`GltfLoadOptions::animations_dir`] set (see "Animations"), a paused

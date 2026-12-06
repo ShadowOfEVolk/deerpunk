@@ -438,7 +438,7 @@ impl ServerThreadCtx {
         let hostname = self
             .cvar
             .get_string("hostname")
-            .unwrap_or_else(|| "DarkDemo".into());
+            .unwrap_or_else(|| "My Server".into());
         let default_port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
         let port = self.engine.network.listen_port().unwrap_or(default_port);
         let map = if self.engine.lan_map.is_empty() {

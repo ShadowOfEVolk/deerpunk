@@ -1860,7 +1860,7 @@ impl Host {
                     .stamp_simorg_on_entity(ent);
             }
             // Jank diagnosis: simorg feet vs camera-display position
-            // (matches ohmyblock's `[mvdbg]` line; toggle `cl_move_debug 1`).
+            // (matches the game's `[mvdbg]` line; toggle `cl_move_debug 1`).
             if self.cvar.get_usize_or("cl_move_debug", 0) != 0 {
                 if let Some(client) = self.client_engine.as_ref() {
                     let sim = &client.local_sim;

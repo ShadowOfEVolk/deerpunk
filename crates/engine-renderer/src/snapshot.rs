@@ -167,7 +167,7 @@ pub struct SkyDraw {
     /// Позиция камеры в мире.
     pub camera_pos: [f32; 3],
     /// 27 коэффициентов HW + 3 масштаба радианса + exposure + day_fade
-    /// (gamelib `SkyEnvironment`, e.g. ohmyblock `shared-sky`).
+    /// (gamelib `SkyEnvironment`, e.g. a game's `shared-sky` crate).
     pub params: [f32; 32],
     /// Линейный цвет горизонта (дымка) — для облаков и тумана.
     pub sky_color: [f32; 3],

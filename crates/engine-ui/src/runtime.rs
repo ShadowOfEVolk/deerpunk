@@ -34,7 +34,7 @@ static CLIENT_IN_GAME: AtomicBool = AtomicBool::new(false);
 /// LAN browser JSON for `eng_get_files_list("lan://servers")`.
 static LAN_SERVERS_JSON: Mutex<Option<CString>> = Mutex::new(None);
 
-/// Gamedir root for `eng_get_files_list` (e.g. `…/content/darkdemo`).
+/// Gamedir root for `eng_get_files_list` (e.g. `…/content/mygame`).
 pub fn set_content_root(path: impl Into<PathBuf>) {
     if let Ok(mut g) = CONTENT_ROOT.lock() {
         *g = Some(path.into());
