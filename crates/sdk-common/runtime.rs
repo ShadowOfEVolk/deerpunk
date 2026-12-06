@@ -11,7 +11,20 @@ static ENGINE: OnceLock<&'static EngineApi> = OnceLock::new();
 
 /// Register the leaked [`EngineApi`] for this gamelib DLL. Idempotent (second call is ignored).
 pub fn init_engine(api: &'static EngineApi) {
+    // Reference the export so the linker keeps it in the cdylib: the host
+    // resolves it at DLL load to refuse a stale build (see
+    // `deerpunk_engine_api::version::check_gamelib_abi`).
+    std::hint::black_box(deerpunk_gamelib_abi_fingerprint as extern "C" fn() -> u64);
     let _ = ENGINE.set(api);
+}
+
+/// Host-checkable fingerprint of THIS dylib's compiled shared-type layouts
+/// (see `deerpunk_engine_api::version::gamelib_abi_fingerprint`). Exported
+/// from every SDK cdylib so the host refuses a DLL built against a different
+/// engine before init instead of corrupting its heap.
+#[no_mangle]
+pub extern "C" fn deerpunk_gamelib_abi_fingerprint() -> u64 {
+    deerpunk_engine_api::version::gamelib_abi_fingerprint()
 }
 
 /// Gamelib engine facade (`engine().cmd`, `engine().world`, …).
