@@ -146,11 +146,6 @@ pub struct ClientEngine {
     /// quad handle). Entities missing from the sprite query get the
     /// materialized pair stripped and their mesh refs released.
     sprite_sync_cache: HashMap<u64, SpriteMatState>,
-    /// `CameraController` look targets (raw accumulated angles before
-    /// smoothing), per entity — internal, not exposed in the component.
-    camera_look_targets: HashMap<u64, (f32, f32)>,
-    /// Cached engine-world `TransformComponent` id (0 = unresolved).
-    transform_id_engine: u64,
     mesh_lifecycle: MeshGpuLifecycle,
     pub bone_buffers: BoneBufferPool,
     /// Skeletal animation resources (skeletons / clips / bind poses) and the
@@ -260,8 +255,6 @@ impl ClientEngine {
             shader_registry,
             material_store,
             sprite_sync_cache: HashMap::new(),
-            camera_look_targets: HashMap::new(),
-            transform_id_engine: 0,
             mesh_lifecycle: MeshGpuLifecycle::new(),
             bone_buffers,
             anim: crate::animation::AnimationResources::new(),
@@ -2197,97 +2190,6 @@ impl ClientEngine {
     /// material is content-deduped in the store. Entities that lose
     /// `Sprite3D` get the pair stripped. Runs before `extract`, right after
     /// the world-transform sync.
-    /// `CameraController`: mouse look of camera entities. Runs before the
-    /// gamelib frame — a usercmd built in the same frame reads the fresh
-    /// angles. Mouse deltas are read (not drained — the host resets them at
-    /// frame end), so the gamelib freecam can read them in the same frame
-    /// without interference. Rotations: full `Rz(-yaw)·Rx(pitch)` on the
-    /// camera, or FPS body (`yaw_on_parent`) — yaw on the parent entity,
-    /// pitch on the camera.
-    pub fn sync_camera_controllers(&mut self, delta_time: f32) {
-        use deerpunk_engine_common::components::{CameraController, TransformComponent};
-        use glam::Quat;
-        let cc_id = self.world.component_init::<CameraController>();
-        if self.transform_id_engine == 0 {
-            self.transform_id_engine = self.world.component_init::<TransformComponent>();
-        }
-        let tf_id = self.transform_id_engine;
-        let mdx = self.input.mouse_dx();
-        let mdy = self.input.mouse_dy();
-        let q = self.world.query_prepare_ids(&[cc_id]);
-        let mut rows: Vec<(u64, CameraController)> = Vec::new();
-        if let Some(mut batches) = self.world.query_batches(q) {
-            batches.read_only();
-            for batch in batches {
-                if batch.count == 0 || batch.columns.is_empty() {
-                    continue;
-                }
-                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                let comps = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.columns[0] as *const CameraController,
-                        batch.count,
-                    )
-                };
-                rows.extend(ents.iter().copied().zip(comps.iter().copied()));
-            }
-        }
-        // Dead controllers: drop their look targets.
-        self.camera_look_targets
-            .retain(|e, _| rows.iter().any(|(id, _)| id == e));
-        for (entity, mut cc) in rows {
-            if cc.enabled == 0 {
-                continue;
-            }
-            let (target_yaw, target_pitch) = self
-                .camera_look_targets
-                .entry(entity)
-                .or_insert((cc.yaw, cc.pitch));
-            *target_yaw += mdx * cc.sensitivity;
-            *target_pitch = (*target_pitch - mdy * cc.sensitivity).clamp(cc.pitch_min, cc.pitch_max);
-            // Exponential smoothing toward the target (`smoothing` = time
-            // constant, seconds; 0 = instant).
-            let (yaw, pitch) = if cc.smoothing > 1e-4 && delta_time > 0.0 {
-                let k = 1.0 - (-delta_time / cc.smoothing).exp();
-                (cc.yaw + (*target_yaw - cc.yaw) * k, cc.pitch + (*target_pitch - cc.pitch) * k)
-            } else {
-                (*target_yaw, *target_pitch)
-            };
-            cc.yaw = yaw;
-            cc.pitch = pitch;
-            self.world.set(entity, cc_id, cc);
-
-            // Camera rotation: pitch only in FPS body mode (the parent body
-            // carries the yaw), full look otherwise.
-            let parent = self.world.get_parent(entity);
-            let rotation = if cc.yaw_on_parent != 0 && parent.is_some() {
-                Quat::from_rotation_x(cc.pitch)
-            } else {
-                Quat::from_rotation_z(-cc.yaw) * Quat::from_rotation_x(cc.pitch)
-            };
-            if let Some(mut tf) = self.world.get::<TransformComponent>(entity, tf_id) {
-                if (tf.rotation - rotation).length_squared() > 1e-10 {
-                    tf.rotation = rotation;
-                    self.world.set(entity, tf_id, tf);
-                }
-            }
-            // FPS body: the parent (pawn) carries the yaw — the same value
-            // the server writes authoritatively, so replication never fights
-            // the local write.
-            if cc.yaw_on_parent != 0 {
-                if let Some(parent) = parent {
-                    if let Some(mut tf) = self.world.get::<TransformComponent>(parent, tf_id) {
-                        let body = Quat::from_rotation_z(-cc.yaw);
-                        if (tf.rotation - body).length_squared() > 1e-10 {
-                            tf.rotation = body;
-                            self.world.set(parent, tf_id, tf);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     pub fn sync_sprites(
         &mut self,
         resources: &ResourceManager,

@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::components::{
     CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight, Sprite3D,
     SpriteDepth, SpriteSizeMode,
-    CameraController,
     SimpleEntity, SoundEmitter, TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
@@ -443,42 +442,6 @@ fn apply_point_light(
     Ok(())
 }
 
-/// `CameraController` prefab key: объект с полями `sensitivity`,
-/// `pitch_min`/`pitch_max` (радианы), `smoothing` (сек),
-/// `yaw_on_parent`/`enabled` (bool, по умолчанию 1/1) — или пустой объект
-/// для дефолтов. Look-математику делает клиент (`sync_camera_controllers`).
-fn apply_camera_controller(
-    world: &World,
-    _meshes: &mut MeshRegistry,
-    _gamedir: &Path,
-    _resources: &ResourceManager,
-    entity: EntityId,
-    comp: ComponentId,
-    value: &Value,
-) -> Result<(), String> {
-    let mut cc = CameraController::default();
-    if let Some(v) = value.get("sensitivity").and_then(|v| v.as_f64()) {
-        cc.sensitivity = v as f32;
-    }
-    if let Some(v) = value.get("pitch_min").and_then(|v| v.as_f64()) {
-        cc.pitch_min = v as f32;
-    }
-    if let Some(v) = value.get("pitch_max").and_then(|v| v.as_f64()) {
-        cc.pitch_max = v as f32;
-    }
-    if let Some(v) = value.get("smoothing").and_then(|v| v.as_f64()) {
-        cc.smoothing = v as f32;
-    }
-    if let Some(v) = value.get("yaw_on_parent").and_then(|v| v.as_bool()) {
-        cc.yaw_on_parent = v as u32;
-    }
-    if let Some(v) = value.get("enabled").and_then(|v| v.as_bool()) {
-        cc.enabled = v as u32;
-    }
-    world.set(entity, comp, cc);
-    Ok(())
-}
-
 /// `Sprite3D` prefab key: строка URI (`"Sprite3D": "sprite://cursor.spr"`)
 /// или объект `{"uri": …, "tint": [r,g,b,a], "uv_rect": [u0,v0,u1,v1]}`.
 /// Размер спрайта задаёт scale энтити; материализация в `Mesh3D`+`DrawMaterial`
@@ -586,7 +549,6 @@ pub fn register_engine_prefab_appliers(world: &World) {
     attach::<Mesh3D>(world, "Mesh3D", apply_mesh3d);
     attach::<PointLight>(world, "PointLight", apply_point_light);
     attach::<Sprite3D>(world, "Sprite3D", apply_sprite3d);
-    attach::<CameraController>(world, "CameraController", apply_camera_controller);
     attach::<NetworkEntity>(world, "NetworkEntity", apply_network_entity);
 
     // Types used by prefab appliers but not standalone prefab keys:
