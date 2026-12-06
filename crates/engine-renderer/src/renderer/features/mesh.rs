@@ -1458,6 +1458,7 @@ impl Renderer {
         skinned_vertex: bool,
         transparent: bool,
         additive: bool,
+        depth_test: bool,
         cull_mode: Option<wgpu::Face>,
     ) -> wgpu::RenderPipeline {
         let shader = self
@@ -1536,11 +1537,17 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(!transparent),
+                    // `depth=none` shaders ignore the depth buffer entirely:
+                    // always pass, never write (HUD-like overlays, markers).
+                    depth_write_enabled: Some(!transparent && depth_test),
                     // Opaque draws over the depth prepass with `LessEqual`
                     // (coplanar surfaces pass at their own depth); transparent
                     // always tested with it.
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    depth_compare: Some(if depth_test {
+                        wgpu::CompareFunction::LessEqual
+                    } else {
+                        wgpu::CompareFunction::Always
+                    }),
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1567,6 +1574,7 @@ impl Renderer {
         vertex_layout: &VertexLayoutSpec,
         skinned_vertex: bool,
         fragment_discards: bool,
+        depth_test: bool,
         cull_mode: Option<wgpu::Face>,
         bias: wgpu::DepthBiasState,
     ) -> wgpu::RenderPipeline {
@@ -1621,7 +1629,9 @@ impl Renderer {
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(true),
+                    // `depth=none` shaders must not occlude: they write no
+                    // depth in the prepass either (the draw becomes a no-op).
+                    depth_write_enabled: Some(depth_test),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
                     // Push occluder depth a few ULPs farther than the mesh
@@ -1664,6 +1674,7 @@ impl Renderer {
                 skinned,
                 transparent,
                 def.additive_blend(),
+                def.mesh_depth_test(),
                 cull,
             );
             self.shader_mesh_pipelines.insert(key, p);
@@ -1694,6 +1705,7 @@ impl Renderer {
                     .expect("mesh pass shaders declare #@vertex"),
                 skinned,
                 def.fragment_discards,
+                def.mesh_depth_test(),
                 cull,
                 wgpu::DepthBiasState {
                     constant: 8,
@@ -1739,6 +1751,7 @@ impl Renderer {
                     .expect("mesh pass shaders declare #@vertex"),
                 skinned,
                 def.fragment_discards,
+                def.mesh_depth_test(),
                 None,
                 wgpu::DepthBiasState::default(),
             );

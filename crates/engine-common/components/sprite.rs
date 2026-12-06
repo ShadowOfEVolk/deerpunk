@@ -13,6 +13,31 @@
 /// Максимальный размер URI спрайта в байтах (NUL-padded).
 pub const SPRITE3D_URI_MAX: usize = 256;
 
+/// Режим размера спрайта.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpriteSizeMode {
+    /// `scale` энтити = размер в мировых юнитах (квадрат ±0.5 × scale).
+    #[default]
+    World,
+    /// Постоянный экранный размер: смещение билборда масштабируется глубиной
+    ///.view — NDC-размер не зависит от дистанции, `scale` становится
+    /// относительным множителем (1.0 ≈ базовый калибровочный размер).
+    Screen,
+}
+
+/// Отношение к буферу глубины.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SpriteDepth {
+    /// Обычный: тест глубины (`LessEqual`), затенение глубиной работает.
+    #[default]
+    Normal,
+    /// Игнорирует буфер глубины: всегда рисуется поверх, глубину не пишет
+    /// (маркеры, HUD-оподобные оверлеи в мире).
+    NoDepth,
+}
+
 /// World-space billboard: texture URI + UV sub-rect + tint; размер — scale
 /// энтити.
 #[repr(C)]
@@ -28,6 +53,10 @@ pub struct Sprite3D {
     pub uv_rect: [f32; 4],
     /// Linear RGBA tint, multiplied over the texture.
     pub tint: [f32; 4],
+    /// Режим размера: мировые юниты или постоянный экранный размер.
+    pub size_mode: SpriteSizeMode,
+    /// Тест/запись глубины: обычный или полный игнор.
+    pub depth: SpriteDepth,
 }
 
 impl Default for Sprite3D {
@@ -38,6 +67,8 @@ impl Default for Sprite3D {
             _pad: 0,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 1.0],
+            size_mode: SpriteSizeMode::World,
+            depth: SpriteDepth::Normal,
         }
     }
 }
@@ -71,6 +102,16 @@ impl Sprite3D {
 
     pub fn with_tint(mut self, tint: [f32; 4]) -> Self {
         self.tint = tint;
+        self
+    }
+
+    pub fn with_screen_size(mut self) -> Self {
+        self.size_mode = SpriteSizeMode::Screen;
+        self
+    }
+
+    pub fn with_no_depth(mut self) -> Self {
+        self.depth = SpriteDepth::NoDepth;
         self
     }
 }

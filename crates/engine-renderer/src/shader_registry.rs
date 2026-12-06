@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use deerpunk_engine_common::material::{
-    shader_meta::{BlendMode, CullMode},
+    shader_meta::{BlendMode, CullMode, ShaderDepth},
     RenderPass, ShaderMeta, ShaderPreprocessor, VertexLayoutSpec,
 };
 
@@ -398,6 +398,12 @@ impl ShaderDef {
     /// ([`CullMode::Auto`] = per-pass default).
     pub fn mesh_cull(&self) -> CullMode {
         self.meta.cull
+    }
+
+    /// `#@shader depth=none` — the draw ignores the depth buffer (always
+    /// passes, never writes) in every mesh pipeline it reaches.
+    pub fn mesh_depth_test(&self) -> bool {
+        self.meta.depth != ShaderDepth::None
     }
 
     pub fn mesh_queue(&self) -> u32 {

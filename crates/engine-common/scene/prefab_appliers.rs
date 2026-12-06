@@ -4,6 +4,7 @@ use std::path::Path;
 
 use crate::components::{
     CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight, Sprite3D,
+    SpriteDepth, SpriteSizeMode,
     SimpleEntity, SoundEmitter, TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
@@ -472,6 +473,16 @@ fn apply_sprite3d(
             rect[i] = v.as_f64().unwrap_or(0.0) as f32;
         }
         sprite.uv_rect = rect;
+    }
+    match value.get("size_mode").and_then(|v| v.as_str()) {
+        Some("screen") => sprite.size_mode = SpriteSizeMode::Screen,
+        Some("world") | None => {}
+        Some(other) => return Err(format!("Sprite3D: unknown size_mode '{other}'")),
+    }
+    match value.get("depth").and_then(|v| v.as_str()) {
+        Some("no_depth" | "nodepth") => sprite.depth = SpriteDepth::NoDepth,
+        Some("normal") | None => {}
+        Some(other) => return Err(format!("Sprite3D: unknown depth '{other}'")),
     }
     world.set(entity, comp, sprite);
     Ok(())

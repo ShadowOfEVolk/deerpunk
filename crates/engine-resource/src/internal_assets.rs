@@ -57,6 +57,14 @@ const FILES: &[(&str, &str)] = &[
         "shaders/sprite3d.wgsl",
         include_str!("../assets/internal/shaders/sprite3d.wgsl"),
     ),
+    (
+        "shaders/sprite3d_nodepth.wgsl",
+        include_str!("../assets/internal/shaders/sprite3d_nodepth.wgsl"),
+    ),
+    (
+        "shaders/inc/sprite3d_body.wgsl",
+        include_str!("../assets/internal/shaders/inc/sprite3d_body.wgsl"),
+    ),
 ];
 
 /// Normalize `internal://` path: forward slashes, no leading `/`.

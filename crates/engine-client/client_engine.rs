@@ -72,6 +72,8 @@ struct SpriteMatState {
     uri_hash: u64,
     tint: [f32; 4],
     uv_rect: [f32; 4],
+    size_screen: bool,
+    no_depth: bool,
     #[allow(dead_code)]
     quad: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
 }
@@ -2193,7 +2195,7 @@ impl ClientEngine {
         resources: &ResourceManager,
         meshes: &mut deerpunk_engine_common::resource::MeshRegistry,
     ) {
-        use deerpunk_engine_common::components::{Mesh3D, Sprite3D};
+        use deerpunk_engine_common::components::{Mesh3D, Sprite3D, SpriteDepth, SpriteSizeMode};
         use deerpunk_engine_common::material::DrawMaterial;
         let sprite_id = self.world.component_init::<Sprite3D>();
         let mesh3d_id = self.world.component_init::<Mesh3D>();
@@ -2242,24 +2244,37 @@ impl ClientEngine {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             std::hash::Hash::hash(&uri, &mut hasher);
             let uri_hash = std::hash::Hasher::finish(&hasher);
+            let size_screen = sprite.size_mode == SpriteSizeMode::Screen;
+            let no_depth = sprite.depth == SpriteDepth::NoDepth;
             if let Some(st) = self.sprite_sync_cache.get(&entity) {
                 if st.uri_hash == uri_hash
                     && st.tint == sprite.tint
                     && st.uv_rect == sprite.uv_rect
+                    && st.size_screen == size_screen
+                    && st.no_depth == no_depth
                 {
                     continue;
                 }
             }
-            // Material: builtin internal billboard shader, texture URI and
-            // tint as properties. `create_runtime` dedupes by content, so a
-            // re-materialization after a flush reuses the same handle.
+            // Material: builtin internal billboard shader (a separate
+            // `depth=none` variant ignores the depth buffer), texture URI,
+            // tint and the screen-size flag as properties.
+            // `create_runtime` dedupes by content, so a re-materialization
+            // after a flush reuses the same handle.
+            let shader = if no_depth {
+                "internal://shaders/sprite3d_nodepth.wgsl"
+            } else {
+                "internal://shaders/sprite3d.wgsl"
+            };
             let json = format!(
-                r#"{{"shader":"internal://shaders/sprite3d.wgsl","properties":{{"_BaseMap":{},"_BaseColor":[{},{},{},{}]}}}}"#,
+                r#"{{"shader":"{}","properties":{{"_BaseMap":{},"_BaseColor":[{},{},{},{}],"_SpriteScreen":{}}}}}"#,
+                shader,
                 serde_json::to_string(uri).unwrap_or_else(|_| "\"".into()),
                 sprite.tint[0],
                 sprite.tint[1],
                 sprite.tint[2],
                 sprite.tint[3],
+                if size_screen { 1.0 } else { 0.0 },
             );
             let asset = match deerpunk_engine_common::material::MaterialAsset::from_json(&json) {
                 Ok(a) => a,
@@ -2298,6 +2313,8 @@ impl ClientEngine {
                     uri_hash,
                     tint: sprite.tint,
                     uv_rect: sprite.uv_rect,
+                    size_screen,
+                    no_depth,
                     quad,
                 },
             );

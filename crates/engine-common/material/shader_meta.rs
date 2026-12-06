@@ -160,6 +160,30 @@ impl CullMode {
     }
 }
 
+/// Depth-buffer handling of the mesh pipelines. Parsed from
+/// `#@shader depth=...`; `Normal` (the default, key omitted) = depth-tested
+/// with `LessEqual`, `None` = the draw ignores the depth buffer entirely
+/// (always passes, never writes — HUD-like overlays, use-target markers).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaderDepth {
+    /// Depth-tested (`LessEqual`), writes depth in depth-capable passes.
+    #[default]
+    Normal,
+    /// Ignores the depth buffer: always passes, never writes.
+    None,
+}
+
+impl ShaderDepth {
+    /// Parse from string (used by `#@shader depth=...`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "normal" | "" => Some(Self::Normal),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 /// How a shader's material textures are sampled. Parsed from
 /// `#@shader filter=...`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -195,6 +219,8 @@ pub struct ShaderMeta {
     /// Face culling override for the mesh pipelines (`cull=none` for
     /// two-sided geometry). [`CullMode::Auto`] keeps the per-pass default.
     pub cull: CullMode,
+    /// Depth-buffer handling (`depth=none` ignores the depth buffer).
+    pub depth: ShaderDepth,
     /// Optional `#@vertex` mesh channel list (see [`super::vertex_layout`]).
     pub vertex_layout: Option<super::vertex_layout::VertexLayoutSpec>,
     /// Property declarations, in source order.

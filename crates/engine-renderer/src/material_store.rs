@@ -46,6 +46,10 @@ pub struct MaterialEntry {
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Extra scalar params (`params.zw` of the GPU row): float shader props
+    /// outside the PBR convention, in declaration order (see
+    /// [`fill_draw_fields`]).
+    pub extra_params: [f32; 2],
     pub emission: [f32; 4],
     /// From shader `#@shader pass=...` (opaque vs transparent queue, etc.).
     pub render_pass: RenderPass,
@@ -69,6 +73,7 @@ impl MaterialEntry {
             color: [1.0; 4],
             metallic: 0.0,
             roughness: 0.5,
+            extra_params: [0.0; 2],
             emission: [0.0; 4],
             render_pass: RenderPass::MeshOpaque,
             texture_slots: Vec::new(),
@@ -563,7 +568,12 @@ impl MaterialStore {
 
         let gpu_entry = MaterialGpuEntry {
             color: entry.color,
-            params: [entry.metallic, entry.roughness, 0.0, 0.0],
+            params: [
+                entry.metallic,
+                entry.roughness,
+                entry.extra_params[0],
+                entry.extra_params[1],
+            ],
             albedo_idx: entry.albedo.0,
             normal_idx: entry.normal.0,
             orm_idx: entry.orm.0,
@@ -835,6 +845,16 @@ fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
             ("_NormalMap", PropertyValue::Texture(slot)) => entry.normal = *slot,
             ("_ORMMap", PropertyValue::Texture(slot)) => entry.orm = *slot,
             ("_EmissionMap", PropertyValue::Texture(slot)) => entry.emissive = *slot,
+            // Float props outside the PBR convention land in the free
+            // `params.zw` slots of the GPU row, in declaration order
+            // (shader-defined extras, e.g. the sprite's `_SpriteScreen`).
+            (_, PropertyValue::Float(v)) => {
+                if entry.extra_params[0] == 0.0 && entry.extra_params[1] == 0.0 {
+                    entry.extra_params[0] = *v;
+                } else {
+                    entry.extra_params[1] = *v;
+                }
+            }
             _ => {}
         }
     }

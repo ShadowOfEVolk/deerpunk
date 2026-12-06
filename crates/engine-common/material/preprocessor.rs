@@ -16,7 +16,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
-    BlendMode, CullMode, PropDefault, PropertyKind, RenderPass, ShaderMeta, ShaderPropertyMeta,
+    BlendMode, CullMode, PropDefault, PropertyKind, RenderPass, ShaderDepth, ShaderMeta,
+    ShaderPropertyMeta,
     TextureFilter,
 };
 
@@ -482,6 +483,10 @@ fn parse_shader_line(rest: &str, meta: &mut ShaderMeta) -> Result<(), ShaderErro
                 "cull" => {
                     meta.cull = CullMode::parse(val)
                         .ok_or_else(|| ShaderError::UnknownShaderKey(format!("cull={val}")))?;
+                }
+                "depth" => {
+                    meta.depth = ShaderDepth::parse(val)
+                        .ok_or_else(|| ShaderError::UnknownShaderKey(format!("depth={val}")))?;
                 }
                 _ => return Err(ShaderError::UnknownShaderKey(key.to_string())),
             }

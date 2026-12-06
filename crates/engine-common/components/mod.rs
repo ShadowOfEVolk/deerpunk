@@ -43,7 +43,7 @@ pub use network_replication::{
 pub use particles::ParticleEmitter;
 pub use pending_albedo_atlas::PendingAlbedoAtlas;
 pub use point_light::PointLight;
-pub use sprite::Sprite3D;
+pub use sprite::{Sprite3D, SpriteDepth, SpriteSizeMode};
 pub use prefab_id::{prefab_id_for, PrefabId};
 pub use render_layer::{
     render_layer_visible, RenderLayer, RENDER_LAYER_DEFAULT, RENDER_LAYER_DEFAULT_CAMERA,
