@@ -1822,6 +1822,10 @@ impl Host {
             let _g = system_profiler::scope("frame.render_setup");
             let client = self.client_engine.as_mut().unwrap();
             deerpunk_engine_client::render_sync::apply_renderer_cvars(&self.cvar, client);
+            // Cvar-driven shader permutations: refresh the values the
+            // registry's `define=NAME:cvar` bindings read; the client's
+            // extract compiles newly active variants before the next draw.
+            client.shader_registry.sync_cvars(&self.cvar);
             client.advance_time(dt);
         }
         {

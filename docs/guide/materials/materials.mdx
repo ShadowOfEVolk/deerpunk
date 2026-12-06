@@ -36,7 +36,7 @@ Every field is optional except `shader`:
 | Field | Type | Meaning |
 |---|---|---|
 | `shader` | string | WGSL URI, for example `file://shaders/mesh.wgsl`. Loaded through the ResourceManager, so `internal://shaders/...` works too. |
-| `shader_defines` | string array | Preprocessor keys for ubershader variants, for example `["ALPHA_MASK"]`. Order does not matter; the registry canonicalizes it. |
+| `shader_defines` | string array | Preprocessor keys for ubershader variants, for example `["ALPHA_MASK"]`. Order does not matter; the registry canonicalizes it. Cvars that toggle defines live on the shader side, not here — see [Cvar-driven defines](./shader-authoring.mdx#cvar-driven-defines). |
 | `properties` | object | Values keyed by shader property name. Deserialization also accepts an array of `[name, value]` pairs for the compact CBOR form. |
 
 The same struct serializes to JSON for authoring and to CBOR for packs and network replication — `MaterialAsset::from_json` / `from_cbor` (`crates/engine-common/material/asset.rs`).
@@ -87,7 +87,7 @@ A shader with `#@shader filter=linear` marks every texture slot of its materials
 
 **Deduplication.** A file loaded twice by path is one material. Runtime materials (`v1:materials:create`) have no path, so they dedup by content alone: the hash covers the shader URI, defines, and every property (floats by bit pattern, textures by URI). Two materials that differ in any property are distinct even with the same shader.
 
-**Property to slot.** At creation, each declared property resolves in shader-meta order: scalars stay inline, textures resolve through a `TextureResolver` that uploads to the role array and caches by `(role, URI)` on the store. The names `_BaseColor`, `_Metallic`, `_Roughness`, `_Emission`, `_BaseMap`, `_NormalMap`, `_ORMMap`, `_EmissionMap` also fill the entry's convenience fields, which mirror the standard PBR convention.
+**Property to slot.** At creation, each declared property resolves in shader-meta order: scalars stay inline, textures resolve through a `TextureResolver` that uploads into the pool with the property's colour space (PBR convention: `_NormalMap`/`_ORMMap` linear data, `_BaseMap`/`_EmissionMap` sRGB colour) and caches by `(format, URI)` on the store. The names `_BaseColor`, `_Metallic`, `_Roughness`, `_Emission`, `_BaseMap`, `_NormalMap`, `_ORMMap`, `_EmissionMap` also fill the entry's convenience fields, which mirror the standard PBR convention.
 
 **GPU row.** The first `resolve_gpu` for a handle writes one 96-byte row into the `MaterialAllocator` SSBO — the same `materials` storage buffer the texture set binds as group 1 binding 0. `material_data.x` of a draw's [mesh uniform slot](./vertex-layouts.mdx#per-draw-data) points at that row.
 
@@ -132,7 +132,7 @@ A shader with `#@shader filter=linear` marks every texture slot of its materials
         <text class="dp-mono" x="264" y="187" text-anchor="middle">filter</text>
         <text class="dp-mono" x="410" y="187" text-anchor="middle">layer = slot &amp; 0x7FFF</text>
         <text class="dp-dim" x="24" y="226">bits 31..16 size class (index into the binding array) · bit 15 linear sampler · bits 14..0 array layer</text>
-        <text class="dp-dim" x="24" y="246">slot 0 is the role default: white albedo, flat normal, white ORM, white emissive</text>
+        <text class="dp-dim" x="24" y="246">default slots: white sRGB albedo, flat linear normal, white linear ORM, white sRGB emissive</text>
       </g>
     </g>
   </svg>

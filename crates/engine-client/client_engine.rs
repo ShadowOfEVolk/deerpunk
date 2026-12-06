@@ -21,6 +21,7 @@ use deerpunk_engine_renderer::snapshot::{
     BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget,
 };
 use deerpunk_engine_renderer::ScreenSprite;
+use deerpunk_engine_renderer::{COLOR_TEX_FORMAT, DATA_TEX_FORMAT};
 
 use crate::camera_compose::pack_surface_camera;
 
@@ -522,8 +523,8 @@ impl ClientEngine {
         for row in reclaim.rows {
             self.renderer.material_allocator.free_row(row);
         }
-        for (role, slot) in reclaim.textures {
-            self.renderer.release_texture_slot(role, slot);
+        for slot in reclaim.textures {
+            self.renderer.release_texture_slot(slot);
         }
     }
 
@@ -536,8 +537,8 @@ impl ClientEngine {
             if release.gpu_index != 0 {
                 self.renderer.material_allocator.free_row(release.gpu_index);
             }
-            for (role, slot) in &release.textures {
-                self.renderer.release_texture_slot(*role, *slot);
+            for slot in &release.textures {
+                self.renderer.release_texture_slot(*slot);
             }
         }
         outcome
@@ -1144,18 +1145,22 @@ impl ClientEngine {
         let mut extract_gpu = deerpunk_engine_renderer::SceneExtractGpuStats::default();
 
         self.sweep_dead_scene_slots();
+        let root = resources.base_dir();
+        // Cvar-driven shader variants (`define=NAME:cvar`) compile first, so
+        // the shadow/G-buffer ensures below see every loaded variant —
+        // including ones the frame's cvar sync just activated — and compile
+        // their twins in the same frame.
+        self.shader_registry.ensure_cvar_variants(&root);
         // Shadow caster shader variants compile lazily: while `r_shadows` is
         // on, every loaded variant gets its `DEERPUNK_SHADOW_CASTER` twin
         // (covering shaders that loaded while it was off); off, nothing
         // compiles.
         if self.renderer.shadows_enabled() {
-            let root = resources.base_dir();
             self.shader_registry.ensure_shadow_variants(&root);
         }
         // Same lazy scheme for the geometry prepass's `DEERPUNK_GBUFFER`
         // twins (`r_gbuffer 1`); the two ensures skip each other's variants.
         if self.renderer.gbuffer_enabled() {
-            let root = resources.base_dir();
             self.shader_registry.ensure_gbuffer_variants(&root);
         }
         self.renderer.bind_mesh_registry(meshes);
@@ -2208,8 +2213,7 @@ impl ClientEngine {
                 if batch.count == 0 || batch.columns.is_empty() {
                     continue;
                 }
-                let ents =
-                    unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
                 let comps = unsafe {
                     std::slice::from_raw_parts(batch.columns[0] as *const Sprite3D, batch.count)
                 };
@@ -2222,8 +2226,7 @@ impl ClientEngine {
         // Strip the materialized pair from entities that lost `Sprite3D`
         // (only entities we materialized ourselves). Their mesh refs are
         // tracked by the lifecycle (adopt_entity), so release them too.
-        let alive: std::collections::HashSet<u64> =
-            sprites.iter().map(|(e, _)| *e).collect();
+        let alive: std::collections::HashSet<u64> = sprites.iter().map(|(e, _)| *e).collect();
         let stale: Vec<u64> = self
             .sprite_sync_cache
             .keys()
@@ -2302,7 +2305,9 @@ impl ClientEngine {
             if self.sprite_sync_cache.contains_key(&entity) {
                 self.mesh_release_entity(meshes, entity);
             }
-            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad_uv(sprite.uv_rect));
+            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad_uv(
+                sprite.uv_rect,
+            ));
             self.world.set(
                 entity,
                 mesh3d_id,
@@ -2329,7 +2334,9 @@ impl ClientEngine {
     }
 
     /// Rewrite a gamelib-owned texture in place, keyed by its resource URI
-    /// (see [`MaterialStore::update_texture_uri`]).
+    /// (see [`MaterialStore::update_texture_uri`]). A URI this call creates
+    /// materializes as sRGB colour; use [`Self::update_texture_uri_fmt`] for
+    /// data textures.
     pub fn update_texture_uri(
         &mut self,
         uri: &str,
@@ -2337,8 +2344,35 @@ impl ClientEngine {
         height: u32,
         pixels: &[u8],
     ) -> Result<(), String> {
-        self.material_store
-            .update_texture_uri(uri, width, height, pixels, &mut self.renderer)
+        self.update_texture_uri_fmt(uri, width, height, pixels, true)
+    }
+
+    /// [`Self::update_texture_uri`] with the texture's colour space declared
+    /// for the creation case: `srgb` = sRGB colour ([`COLOR_TEX_FORMAT`]),
+    /// `!srgb` = linear data ([`DATA_TEX_FORMAT`], e.g. a texture sampled as
+    /// `_NormalMap` / `_ORMMap`). A URI already uploaded keeps its format —
+    /// the rewrite is in place.
+    pub fn update_texture_uri_fmt(
+        &mut self,
+        uri: &str,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+        srgb: bool,
+    ) -> Result<(), String> {
+        let format = if srgb {
+            COLOR_TEX_FORMAT
+        } else {
+            DATA_TEX_FORMAT
+        };
+        self.material_store.update_texture_uri(
+            uri,
+            width,
+            height,
+            pixels,
+            format,
+            &mut self.renderer,
+        )
     }
 
     // ── LDR post-fx compositor (gamelib-registered effects) ─────────────

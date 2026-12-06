@@ -16,7 +16,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
-    BlendMode, CullMode, PropDefault, PropertyKind, RenderPass, ShaderDepth, ShaderMeta,
+    BlendMode, CullMode, CvarDefine, PropDefault, PropertyKind, RenderPass, ShaderDepth, ShaderMeta,
     ShaderPropertyMeta,
     TextureFilter,
 };
@@ -26,6 +26,8 @@ use crate::material::shader_meta::{
 pub enum ShaderError {
     /// `#@shader` line with unknown key.
     UnknownShaderKey(String),
+    /// `#@shader define=` pair malformed (expected `NAME:cvar`).
+    CvarDefineParse(String),
     /// `#@prop` line malformed.
     PropParse(String),
     /// `#@prop` not followed by a binding (dangling).
@@ -54,6 +56,7 @@ impl std::fmt::Display for ShaderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownShaderKey(s) => write!(f, "unknown #@shader key: {s}"),
+            Self::CvarDefineParse(s) => write!(f, "#@shader define= expects NAME:cvar, got '{s}'"),
             Self::PropParse(s) => write!(f, "#@prop parse error: {s}"),
             Self::DanglingProp(s) => write!(f, "#@prop '{s}' not followed by a binding"),
             Self::UnclosedIfdef => write!(f, "#ifdef without #endif"),
@@ -488,6 +491,24 @@ fn parse_shader_line(rest: &str, meta: &mut ShaderMeta) -> Result<(), ShaderErro
                     meta.depth = ShaderDepth::parse(val)
                         .ok_or_else(|| ShaderError::UnknownShaderKey(format!("depth={val}")))?;
                 }
+                // `define=NAME:cvar` — cvar-driven shader permutation(s);
+                // multiple bindings comma-separated in one key, no spaces
+                // (`#@shader` keys are whitespace-tokenized); repeated
+                // `define=` keys accumulate the same way.
+                "define" => {
+                    for pair in val.split(',') {
+                        let Some((define, cvar)) = pair.trim().split_once(':') else {
+                            return Err(ShaderError::CvarDefineParse(val.to_string()));
+                        };
+                        if define.is_empty() || cvar.is_empty() {
+                            return Err(ShaderError::CvarDefineParse(val.to_string()));
+                        }
+                        meta.cvar_defines.push(CvarDefine {
+                            define: define.to_string(),
+                            cvar: cvar.to_string(),
+                        });
+                    }
+                }
                 _ => return Err(ShaderError::UnknownShaderKey(key.to_string())),
             }
         }
@@ -904,5 +925,77 @@ mod particle_shader_tests {
         .err()
         .expect("unknown filter value");
         assert!(matches!(err, ShaderError::UnknownShaderKey(k) if k == "filter=crisp"));
+    }
+
+    /// `#@shader define=NAME:cvar` binds a preprocessor define to a cvar
+    /// (cvar-driven shader permutations): comma-separated pairs in one key,
+    /// repeated `define=` keys accumulate; anything without a `NAME:cvar`
+    /// shape is a parse error.
+    #[test]
+    fn shader_define_key() {
+        let src_for = |define: &str| {
+            format!(
+                "#@shader pass=mesh_opaque {define}\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> {{ return vec4<f32>(0.0); }}"
+            )
+        };
+        let out = ShaderPreprocessor::process_at(
+            &src_for("define=FULLBRIGHT:r_fullbright"),
+            &[],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(
+            out.meta.cvar_defines,
+            vec![CvarDefine {
+                define: "FULLBRIGHT".into(),
+                cvar: "r_fullbright".into()
+            }]
+        );
+
+        // Multiple bindings comma-separated in one key (no spaces —
+        // `#@shader` keys are whitespace-tokenized).
+        let out = ShaderPreprocessor::process_at(
+            &src_for("define=FULLBRIGHT:r_fullbright,ALPHA_CUT:r_alphacut"),
+            &[],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(
+            out.meta.cvar_defines,
+            vec![
+                CvarDefine {
+                    define: "FULLBRIGHT".into(),
+                    cvar: "r_fullbright".into()
+                },
+                CvarDefine {
+                    define: "ALPHA_CUT".into(),
+                    cvar: "r_alphacut".into()
+                },
+            ]
+        );
+
+        // Repeated `define=` keys accumulate.
+        let out = ShaderPreprocessor::process_at(
+            &src_for("define=FULLBRIGHT:r_fullbright define=AO:r_ao"),
+            &[],
+            Some(Path::new("/")),
+        )
+        .expect("preprocess");
+        assert_eq!(out.meta.cvar_defines.len(), 2);
+
+        for bad in ["define=FULLBRIGHT", "define=:r_fullbright", "define=FULLBRIGHT:"] {
+            let err = ShaderPreprocessor::process_at(&src_for(bad), &[], Some(Path::new("/")));
+            assert!(
+                matches!(err, Err(ShaderError::CvarDefineParse(_))),
+                "{bad} must be rejected"
+            );
+        }
+
+        // A `define=` inside a non-emitting `#ifdef` branch is skipped, like
+        // every other `#@shader` key (ubershader pattern).
+        let ifdef_src = "#ifdef DOUBLE_SIDED\n#@shader pass=mesh_opaque define=FULLBRIGHT:r_fullbright\n#else\n#@shader pass=mesh_opaque\n#endif\n#@vertex position float3\n@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }";
+        let out = ShaderPreprocessor::process_at(ifdef_src, &[], Some(Path::new("/")))
+            .expect("preprocess");
+        assert!(out.meta.cvar_defines.is_empty());
     }
 }

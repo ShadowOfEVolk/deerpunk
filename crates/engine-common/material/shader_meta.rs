@@ -19,8 +19,9 @@
 //!
 //! `#@shader` keys: `pass` (pipeline category), `queue` (sort key), `skinned`
 //! (bone palette in group 0), `blend` (alpha output mode), `filter`
-//! (how the material textures are sampled, see [`TextureFilter`]) and
-//! `cull` (face-culling override for the mesh pipelines, see [`CullMode`]).
+//! (how the material textures are sampled, see [`TextureFilter`]),
+//! `cull` (face-culling override for the mesh pipelines, see [`CullMode`])
+//! and `define` (cvar-driven shader permutations, see [`CvarDefine`]).
 
 /// Render pass / pipeline category. Parsed from `#@shader pass=...`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -205,6 +206,20 @@ impl TextureFilter {
     }
 }
 
+/// A preprocessor define whose activation is driven by a cvar
+/// (`define=FULLBRIGHT:r_fullbright` in `#@shader`). The shader registry
+/// compiles one variant per active define-set: when the cvar is currently
+/// truthy the define is on, when not the define is off — materials and
+/// entities never rebuild on a toggle, the mesh pipeline caches pick the
+/// compiled variant at draw time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CvarDefine {
+    /// Preprocessor define name (`#ifdef FULLBRIGHT`).
+    pub define: String,
+    /// Cvar that selects the variant (`r_fullbright`).
+    pub cvar: String,
+}
+
 /// Shader-level metadata, extracted from `#@shader` line(s).
 #[derive(Clone, Debug, Default)]
 pub struct ShaderMeta {
@@ -227,4 +242,7 @@ pub struct ShaderMeta {
     pub properties: Vec<ShaderPropertyMeta>,
     /// Texture sampling of the materials (`filter=linear` for photographs).
     pub texture_filter: TextureFilter,
+    /// Cvar-driven defines (`define=NAME:cvar`), in declaration order. Only
+    /// shaders declaring these react to the bound cvars.
+    pub cvar_defines: Vec<CvarDefine>,
 }

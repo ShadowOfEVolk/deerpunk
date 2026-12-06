@@ -80,6 +80,37 @@ Declares the vertex buffer layout the pipeline will use; the engine derives loca
 - `v1:materials:load_with_defines(path, "A,B")` merges extra keys into the asset.
 - The engine maps the `r_dither` cvar to the dither defines: 1 adds `DEERPUNK_DITHER_BLUE`, 2 adds `DEERPUNK_DITHER_WHITE`, 0 (default) leaves the Bayer path. Games mirror this for their own variants — ohmyblock's `dither` module passes `OHMYBLOCK_DITHER_*` names, which the shipped dither include also accepts.
 - The engine maps `r_gbuffer` to `DEERPUNK_GBUFFER`: while the geometry prepass runs (`r_gbuffer 1`), every loaded variant gets a twin compiled with the define, lazily like the shadow-caster one. A mesh shader's fragment opts into the G-buffer under that define by returning `gbuffer_out(...)` from `internal://shaders/inc/gbuffer.wgsl` — world normal (with the normal map applied), roughness, linear albedo, metallic. Shaders without the block keep exact depth-only prepass behaviour.
+- A shader can bind its **own** defines to cvars with `define=NAME:cvar` in the `#@shader` line — see [Cvar-driven defines](#cvar-driven-defines) below.
+
+### Cvar-driven defines
+
+A `define=NAME:cvar` key in the `#@shader` line turns the preprocessor define `NAME` into a cvar switch: the engine compiles one shader variant per active define-set, so toggling a cvar swaps the compiled variant instead of forcing any material or entity rebuild.
+
+```wgsl
+#@shader pass=mesh_opaque queue=1000 define=FULLBRIGHT:r_fullbright
+```
+
+**Grammar.** Pairs are comma-separated, no spaces (`#@shader` lines are whitespace-tokenized): `define=ALPHA_CUT:r_alphacut,DOUBLE_SIDED:r_nocull`. Repeated `define=` keys on the same line or across multiple `#@shader` lines accumulate. A pair without a colon, or with an empty define or cvar name, is a hard load error — `#@shader define= expects NAME:cvar, got '...'` — naming the offending text. A `define=` inside a branch of an `#ifdef` block that the material's defines do not emit is skipped, like every other `#@` line there.
+
+**Truthiness.** A numeric cvar value is on when non-zero (`r_fullbright 1`); a word value counts as on only when it reads like a boolean literal (`1`, `true`, `yes`, `on`). An absent or empty value — including a cvar the current game never registered — is off. Only bound cvars are read: a shader with no `define=` key never reacts to any cvar.
+
+**Per-frame flow.** The host syncs every bound cvar once per rendered frame, at its cvar-forwarding point before the client's extract. A changed value bumps the registry's variant generation and drops the resolved-variant cache; the client extract then calls `ensure_cvar_variants`, which compiles the define-set each bound shader needs for the current values — lazily, through the same `(path, defines)` cache as every other variant, so a re-ensure after no change is one map lookup per shader and a compiled define-set survives toggling in both directions. Shadow-caster and G-buffer twins of each variant compile with the variant itself.
+
+**Selection and invalidation.** The mesh passes resolve the current variant id per draw with `variant_for` — cheap, no compilation — and their pipeline caches key on the id. A cvar toggle therefore rebuilds only the pipelines whose shader changed variants; **materials and entities never rebuild**, and materials keep working unchanged even if the game code knows nothing about the cvar.
+
+**`#ifdef` block.** The variant's WGSL differs from the plain one only where the source guards on the define:
+
+```wgsl
+#ifdef FULLBRIGHT
+    // Classic r_fullbright: ignore lighting entirely.
+    let color = albedo;
+#else
+    let ao = ao_multibounce(screen_ao(in.pos), albedo);
+    // … lightmap, lightstyles, point lights …
+#endif
+```
+
+**Worked example.** darkdemo's gamedir shader `brush.wgsl` declares `#@shader pass=mesh_opaque queue=1000 define=FULLBRIGHT:r_fullbright`, guards the whole lighting path with `#ifdef FULLBRIGHT`, and the game registers the cvar `r_fullbright` (default `0`). Toggling it at the console recompiles one variant of the shader, swaps the pipelines that reference it, and the map keeps drawing — no material or entity is touched.
 
 ## The shader registry
 
