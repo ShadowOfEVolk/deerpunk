@@ -12,6 +12,7 @@ pub mod network_entity;
 pub mod network_replication;
 pub mod particles;
 pub mod pending_albedo_atlas;
+pub mod camera_controller;
 pub mod point_light;
 pub mod prefab_id;
 pub mod render_layer;
@@ -43,6 +44,7 @@ pub use network_replication::{
 pub use particles::ParticleEmitter;
 pub use pending_albedo_atlas::PendingAlbedoAtlas;
 pub use point_light::PointLight;
+pub use camera_controller::CameraController;
 pub use sprite::{Sprite3D, SpriteDepth, SpriteSizeMode};
 pub use prefab_id::{prefab_id_for, PrefabId};
 pub use render_layer::{

@@ -1367,6 +1367,27 @@ impl crate::Host {
             .unwrap_or(0)
     }
 
+    #[methoddb::bind(name = "spawn_prefab")]
+    pub fn api_client_world_spawn_prefab(&mut self, name: &str) -> u64 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            log::error!("[client_world] spawn_prefab '{name}': client engine not initialized");
+            return 0;
+        };
+        match deerpunk_engine_common::scene::spawn_prefab_entity(
+            &mut ce.world,
+            &mut self.mesh_registry,
+            self.fs.gamedir(),
+            &self.resources,
+            name,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                log::error!("[client_world] spawn_prefab '{name}': {}", e.message);
+                0
+            }
+        }
+    }
+
     #[methoddb::bind(name = "destroy")]
     pub fn api_client_world_destroy(&mut self, entity: u64) {
         if let Some(ce) = self.client_engine.as_mut() {

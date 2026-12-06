@@ -23,6 +23,7 @@ pub struct ClientWorldApi {
     get_parent_fn: extern "C" fn(*mut u8, u64) -> u64,
     set_parent_fn: extern "C" fn(*mut u8, u64, u64, bool),
     spawn_fn: extern "C" fn(*mut u8) -> u64,
+    spawn_prefab_fn: extern "C" fn(*mut u8, *const u8, usize) -> u64,
     destroy_fn: extern "C" fn(*mut u8, u64),
     remove_fn: extern "C" fn(*mut u8, u64, u64),
     is_alive_fn: extern "C" fn(*mut u8, u64) -> bool,
@@ -61,6 +62,9 @@ impl ClientWorldApi {
                 crate::fn_from_erased(resolve(r, "v1:client_world:set_parent"))
             },
             spawn_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:spawn")) },
+            spawn_prefab_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:client_world:spawn_prefab"))
+            },
             destroy_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:destroy")) },
             remove_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:remove")) },
             is_alive_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:client_world:is_alive")) },
@@ -141,6 +145,18 @@ impl ClientWorldApi {
 
     pub fn spawn(&self) -> EntityId {
         (self.spawn_fn)(self.ctx)
+    }
+
+    /// Spawn `{gamedir}/prefabs/{name}.prefab` into the client world
+    /// (prefab appliers run host-side). `0` on failure.
+    pub fn spawn_prefab(&self, name: &str) -> Result<EntityId, String> {
+        let bytes = name.as_bytes();
+        let id = (self.spawn_prefab_fn)(self.ctx, bytes.as_ptr(), bytes.len());
+        if id == 0 {
+            Err(format!("spawn_prefab '{name}' failed"))
+        } else {
+            Ok(id)
+        }
     }
 
     pub fn destroy(&self, entity: EntityId) {

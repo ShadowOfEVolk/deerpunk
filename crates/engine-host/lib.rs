@@ -1830,7 +1830,12 @@ impl Host {
         }
         {
             let _g = system_profiler::scope("client.pre_render");
-            if let Some(ref dll) = self.client_engine.as_mut().unwrap().dll {
+            let client = self.client_engine.as_mut().unwrap();
+            // Mouse look of `CameraController` cameras: before the gamelib
+            // frame, so a usercmd built in the same frame reads the fresh
+            // angles (mouse deltas reset at frame end — no double consume).
+            client.sync_camera_controllers(dt);
+            if let Some(ref dll) = client.dll {
                 unsafe {
                     dll.pre_render(dt);
                 }
