@@ -125,7 +125,7 @@ plumbing around it — you can predict exactly the state your client also simula
 - **Display smoothing.** After the gamelib's `pre_render`, the engine eases the display
   position toward the predicted feet (`cl_viewsmooth`, disabled by `cl_nosmooth`) and
   stamps it into the pawn's transform (`stamp_simorg_on_entity`). Camera and view rays
-  read this display position.
+  read this display position (see [Cameras and views](../rendering/cameras.mdx)).
 - **Correction.** When the game compares its predicted feet against authoritative ones it
   calls `v1:players:prediction_correction(predicted, authoritative)`; the engine eases the
   error out over `cl_smoothtime` — but only when it exceeds 0.45 units, so jitter is

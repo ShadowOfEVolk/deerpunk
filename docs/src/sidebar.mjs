@@ -43,6 +43,7 @@ export const SIDEBAR = [
     label: 'Rendering',
     items: [
       { slug: 'guide/rendering/frame-pipeline', label: 'The frame on the GPU' },
+      { slug: 'guide/rendering/cameras', label: 'Cameras and views' },
       { slug: 'guide/rendering/gpu-scene', label: 'The GPU scene' },
       { slug: 'guide/rendering/culling', label: 'Culling' },
       { slug: 'guide/rendering/draw-submission', label: 'Draw submission' },

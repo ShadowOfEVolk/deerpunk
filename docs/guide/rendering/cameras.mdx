@@ -1,0 +1,377 @@
+---
+description: "How deerpunk renders from a camera: the lens component, the child-camera pattern, the view binding handshake, prediction stamps, demo view stamps, and the freecam/possession handover as darkdemo implements it."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+# Cameras and views
+
+A camera in deerpunk is not a subsystem — it is an ordinary ECS entity: a
+`TransformComponent` for the pose plus a `CameraComponent` for the lens. Every
+frame the client extractor gathers all camera entities, gates them against the
+bound view entity, sorts them by order, and hands the list to the render graph
+([The frame on the GPU](frame-pipeline.mdx)). Nothing in the engine moves a
+camera; the game library owns all look state and writes transforms. This page
+covers the lens component, the transform cascade that gives child cameras their
+world pose, the view binding that gates the camera list, prediction and demo
+stamps, and the freecam/possession handover, using the darkdemo game library as
+the worked example.
+
+## The lens: `CameraComponent`
+
+The component lives in [`crates/engine-common/components/camera.rs`](../../../crates/engine-common/components/camera.rs):
+
+| Field | Meaning | Default |
+|---|---|---|
+| `fov_y` | Vertical field of view, **radians** | 60° |
+| `near` / `far` | Clip plane distances | 0.1 / 1024.0 |
+| `layer_mask` | Which `Mesh3D::layer_mask` bits this camera draws (bitwise AND) | bit 0 (`RENDER_LAYER_DEFAULT_CAMERA`) |
+| `order` | Sort key for the camera list and multi-camera compose; lower first | 0 |
+| `pass_mask` | `cam_pass` bitmask — which render passes run for this camera | `DEFAULT_WORLD` |
+| `color_load` | `Clear` the target to the scene clear color, or `Load` on top of prior passes | `Clear` |
+| `depth` | Which pooled depth target this camera uses, and its load policy | owned target 0, `Clear(1.0)` |
+
+Layer masks and pass bits are the same generic-mechanism idea as everywhere
+else in the engine: the engine ships the bitmask and one conventional default,
+never game-specific names. Layers are defined in
+[`render_layer.rs`](../../../crates/engine-common/components/render_layer.rs)
+(bit 0 = the default world layer); pass bits in
+[`cam_pass.rs`](../../../crates/engine-common/components/cam_pass.rs):
+`SKY`, `SPRITES_3D`, `MESH`, `TERRAIN`, `DEBUG`, composed into
+`DEFAULT_WORLD` (all of them) and `DEFAULT_OVERLAY` (mesh only — a viewmodel
+draws on top of the world without re-rendering sky, terrain or debug lines).
+
+Depth is pooled by an opaque `DepthTargetId`. Cameras sharing an id share one
+depth buffer; different ids get separate buffers, which is how an overlay
+camera with a much shorter near plane avoids z-fighting against the world
+camera (see [Multi-camera composition](#multi-camera-composition)).
+
+<Aside>
+Prefab and map JSON spell `fov_y` in **degrees**; the appliers convert
+(`crates/engine-common/scene/prefab_appliers.rs`, `scene/apply.rs`), and the
+inspector reports degrees again. In Rust code, `CameraComponent.fov_y` is
+always radians.
+</Aside>
+
+## The view math
+
+World space is Z-up, right-handed; a camera's local **+Y is forward**, and the
+identity rotation faces +Y ([`coord.rs`](../../../crates/engine-common/coord.rs),
+`view_matrix_z_up_rh`). The up hint is world +Z, falling back to +Y only when
+the camera looks straight up or down.
+
+The working angle convention — the one `pmove` (`basis_view`), the fly camera
+and the view camera all share — composes the pose as:
+
+```
+rotation = Rz(−yaw) · Rx(pitch)
+forward  = (cos(pitch)·sin(yaw), cos(pitch)·cos(yaw), sin(pitch))
+```
+
+Yaw turns the *body*, pitch tilts the *eye*; that split is the whole
+child-camera pattern described below. Angles are radians everywhere in code —
+darkdemo's usercmds carry `yaw`/`pitch` radians in exactly this convention (see
+[Prediction and interpolation](../networking/prediction-and-interpolation.mdx)).
+
+## The camera list: gather, gate, sort
+
+The extractor
+([`crates/engine-client/render_extractor.rs`](../../../crates/engine-client/render_extractor.rs))
+queries `TransformComponent, CameraComponent` — never ad-hoc queries — and for
+each match:
+
+1. **Gates on the view entity.** With no binding (`view_entity == None`) every
+   camera renders; with a binding, a camera renders only if it is the view
+   entity or a descendant of it (`camera_entity_in_view` →
+   `entity_in_subtree` in
+   [`camera_util.rs`](../../../crates/engine-client/camera_util.rs)). This is
+   what excludes a free-fly camera while a pawn is possessed, and vice versa.
+2. **Sorts by `(order, entity id)`** — deterministic tie-break by spawn order.
+3. **Resolves the world pose** from the row's `WorldTransformComponent`
+   (written by the transform cascade below), falling back to a parent-chain
+   walk (`camera_world_pose`) for rows the cascade has not reached.
+4. Pushes a `CameraDefinition` into the `RenderScene` (position, rotation,
+   lens, `layer_mask`, `order`, `pass_mask`, `color_load`, `depth`).
+
+Two things the camera list deliberately does *not* care about:
+
+- **`MeshDrawHidden` does not gate cameras.** Hiding is a mesh-scene concept
+  (`crates/engine-client/scene_sync.rs`): a hidden entity keeps its scene slot
+  and the row gains `SCENE_FLAG_HIDDEN`. A camera entity has no mesh, so there
+  is no "hidden camera" flag — retire a camera by destroying the entity or by
+  keeping it outside the view subtree.
+- **The gate is subtree-based, not child-based.** A viewmodel camera parented
+  under the eye camera (grandchild of the pawn) still renders;
+  `entity_in_subtree` walks the whole `(ChildOf, _)` chain.
+
+Everything that needs "where is the viewer looking" mirrors this pick rather
+than guessing: particle billboards orient toward the gated, lowest-order
+camera (`ClientEngine::particle_camera_pos`), the audio listener takes its
+pose from the lowest-order surface camera, and the MethodDB `view_ray` method
+(see below) resolves the same way.
+
+## Multi-camera composition
+
+The renderer packs one `CameraRenderSnapshot` per camera and composes surfaces
+in `order`. What a second camera typically looks like (the pattern in
+[`crates/engine-client/camera_compose.rs`](../../../crates/engine-client/camera_compose.rs)):
+
+- **World camera**: `order = 0`, layer bit 0, `pass_mask = DEFAULT_WORLD`,
+  `color_load = Clear`, own depth target.
+- **Overlay camera** (viewmodel, screen-space world UI): `order = 1`, its own
+  layer bit, `pass_mask = DEFAULT_OVERLAY`, `color_load = Load` (draws on top
+  of the world HDR), and a **different `DepthTargetId`** with its own near
+  plane. Same depth target would z-fight against the world camera's depth;
+  a separate target is the fix, and `pack_surface_camera` propagates the
+  per-camera load policy into the surface snapshot so the render graph honors
+  it.
+
+## The transform hierarchy cascade
+
+Camera entities are children; their world pose comes from the parent chain.
+[`crates/engine-common/transform_hierarchy.rs`](../../../crates/engine-common/transform_hierarchy.rs)
+owns this:
+
+- `world_pose` walks the native flecs `(ChildOf, _)` chain: `pos = parent_pos +
+  parent_rot · (parent_scale · pos)`, `rot = parent_rot · rot`, scale
+  accumulates. A parent's scale scales children's offsets; an entity's own
+  scale never scales its own translation.
+- `sync_world_transforms` runs once per frame inside render extract, **before**
+  camera gathering, and writes `WorldTransformComponent` mirrors. It is
+  change-detected: only tables Flecs flagged plus a dirty-subtree set (children
+  of every row whose pose changed) are visited, so a static scene visits zero
+  rows. Structural changes (`(ChildOf, _)` / `TransformComponent` add-remove
+  observers) cover the case table flags cannot express — a parent *losing* its
+  transform. Writes are collected and applied after the walks because `set`ing
+  a component an entity lacks moves it between tables mid-iteration.
+- `camera_world_pose` is the camera-shaped entry point: world eye position and
+  orientation for any `CameraComponent` entity, via the chain when parented,
+  the raw local transform otherwise.
+
+The practical consequence for games: **parent the camera, move the parent.**
+The pawn's transform moves, and the eye camera rides along with its local
+offset — the engine never needs a per-frame "attach camera" step.
+
+## The view binding handshake
+
+The view binding answers one question: *which entity's eyes is this client
+looking through?* It is client-side state — the server does not send it
+(darkdemo's single-player flow picks its own pawn; the comment in its
+possession code notes coop would want a server-set view).
+
+The flow, all in the engine:
+
+1. **The gamelib calls `v1:client:set_view_net_id`** (MethodDB, host-side
+   binding in
+   [`crates/engine-host/engine_methoddb.rs`](../../../crates/engine-host/engine_methoddb.rs);
+   the SDK surface is `api.net.client_set_view_net_id`, declared in
+   [`crates/engine-api/src/net.rs`](../../../crates/engine-api/src/net.rs)).
+2. **The host stores it** in `ClientPrefabReplication`
+   ([`crates/engine-client/network/prefab_rep.rs`](../../../crates/engine-client/network/prefab_rep.rs)):
+   `view_net_id` maps to a concrete client entity through the streaming
+   `net_id → (entity, generation)` table. `set_view_net_id(0)` clears the
+   binding — the gate opens and every camera renders again.
+3. **Every frame the host passes `rep.view_entity()` into
+   `extract_scene_view`**, which applies the gate described above.
+
+What the binding does **not** do is equally important: it does not spawn a
+camera, move anything, or pick lenses. It only narrows the camera list to the
+pawn's subtree. The pawn still needs a camera entity *under it* — spawned by
+the game (see [the darkdemo pattern](#the-gamelib-pattern-possession-camera)),
+or synthesized by the engine for demos (see below).
+
+<Aside>
+The same bookkeeping also drives the HUD (`cl_showpos` reports the stamped
+view yaw/pitch via `read_local_view_stamp`) and the `v1:client:view_ray`
+MethodDB method, which resolves the pawn's direct-child world-layer camera and
+returns eye position plus look direction (`rot · +Y`) — the ray games use for
+use-traces.
+</Aside>
+
+## Prediction and the display stamp
+
+The pawn is a replicated entity whose pose the *client* owns while
+`cl_predict` is on. The full loop is documented in
+[Prediction and interpolation](../networking/prediction-and-interpolation.mdx);
+the camera-relevant half lives in
+[`crates/engine-client/local_sim.rs`](../../../crates/engine-client/local_sim.rs):
+
+- The gamelib predicts movement locally and feeds the result every tick via
+  `v1:players:set_simorg` (`LocalSimOrg.feet`). It is the movement authority:
+  it runs the shared pmove against its own collider and reports the pose with
+  every usercmd (`claimed_feet`).
+- Replication **skips the pawn's `TransformComponent.position`** while
+  prediction owns it (server echoes trail the client; letting them through
+  would fight the local write). Incoming positions land in
+  `LocalSimOrg.server_feet` instead.
+- Per frame, in the host loop order: gamelib `pre_render` →
+  `local_sim.tick_display` → `stamp_simorg_on_entity` → scene extract.
+  `tick_display` eases `display` toward the predicted feet at
+  `cl_viewsmooth` (frame-rate-independent exponential), and a
+  `v1:players:prediction_correction` call arms a `cl_smoothtime`-long
+  correction window so an authoritative-vs-predicted error eases out instead
+  of teleporting.
+- `stamp_simorg_on_entity` writes `display` into the pawn entity's transform
+  (position only — rotation stays the gamelib's). Because the stamp happens
+  after `pre_render` and before extract, the camera parented under the pawn
+  reads the smoothed pose the same frame.
+
+View **rotation is never interpolated or smoothed by the engine**: view angles
+are client-owned and instant. In `prefab_rep.rs`, interpolation capture for the
+view entity excludes `TRANSFORM_ROTATION` outright, and with prediction on the
+position is excluded too — the sampler never owns the pawn's pose.
+
+## Demo view stamps
+
+Demos record the SVC stream plus a small per-frame view stamp — not full
+camera entities. [`crates/engine-client/demo.rs`](../../../crates/engine-client/demo.rs)
+defines `DemoView { yaw, pitch, roll, eye_height, fov_y }` packed as five
+`f32`s (`KIND_VIEW` records in the `DPD1` file next to `KIND_SVC` packets).
+
+- **Recording**: after the client world replicates each frame, the host reads
+  the live view via `read_local_view_stamp`
+  ([`camera_util.rs`](../../../crates/engine-client/camera_util.rs)) and
+  writes one `DemoView` (`demo_record_view_frame` in
+  [`engine-host/lib.rs`](../../../crates/engine-host/lib.rs)).
+  `read_local_view_stamp` decomposes the same transforms the game wrote: yaw
+  from the pawn body's euler Z (negated back to the yaw convention), pitch and
+  roll from the camera's local rotation euler, eye height from the camera's
+  local Z offset, `fov_y` from the lens.
+- **Playback**: `tick_demo_playback` replays the SVC packets through the
+  normal `parse_server_message` path and re-applies the last view stamp every
+  frame via `stamp_view_on_entity`
+  ([`crates/engine-client/local_view.rs`](../../../crates/engine-client/local_view.rs)).
+  That function makes demos self-contained: `ensure_child_world_camera`
+  idempotently spawns a world-layer child camera under the pawn if the game
+  did not provide one, writes the local camera transform
+  `(0, 0, eye_height)`, `Rx(pitch) · Rz(roll)` (pitch clamped to ±1.5 rad),
+  sets the body's `Rz(−yaw)` (position/scale untouched), and clamps `fov_y`
+  to at least 1°. If a real camera already exists, only its transform and fov
+  are overwritten.
+
+The stamp round-trips through the same rotation convention the game uses, so a
+demo of a darkdemo session replays its look exactly through engine-side math
+alone.
+
+## Freecam
+
+The engine ships a small self-contained camera pack in
+[`crates/engine-client/camera.rs`](../../../crates/engine-client/camera.rs) —
+`Camera` with `Overview` / `Follow` / `Freecam` modes, `FreecamController`
+(mouse deltas from `Input` → yaw/pitch → transform), and the top-down helper
+`tank_in_camera_view`. It is re-exported from the crate root for gamelibs but
+no deerpunk subsystem drives it; treat it as reference math and a reusable
+freecam controller.
+
+The production freecam pattern is the game's. darkdemo's
+[`crates/client/src/flycam.rs`](../../../crates/client/src/flycam.rs)
+implements `FlyCam` as pure math (no engine calls):
+
+- `look(dx, dy)` queues mouse deltas into `target_yaw` / `target_pitch`
+  (sensitivity `0.003` rad per device unit, pitch clamped to just under ±90°).
+- `advance(axes, smoothing, dt)` eases the view toward the queued deltas and
+  velocity toward the keys, both with first-order eases (`flycam_look_smoothing`,
+  `flycam_move_smoothing` cvars, `0` = raw input), with a hard stop threshold so
+  a released keyboard glides and then stops dead.
+- `look_step` is the view-only variant used during the possession handover
+  (movement keys belong to the server's usercmd there, not to the fly camera),
+  and `stop` parks velocity so nothing glides on across mode switches.
+
+The fly camera is a plain top-level entity with a `CameraComponent`
+(`fov_y` 75°, `near` 2, `far` 8192, `color_load: Load`) that the gamelib
+repositions every `pre_render`. It renders only while the view gate is open.
+
+## The gamelib pattern: possession camera
+
+darkdemo ties it all together ([`crates/client/src/lib.rs`](../../../crates/client/src/lib.rs) and
+[`crates/client/src/features/camera.rs`](../../../crates/client/src/features/camera.rs)).
+One pawn, one body-yaw camera, one dev fly camera, and a strict ownership split:
+
+| State | Camera that renders | Look owner |
+|---|---|---|
+| In game, no pawn yet | standalone fly camera entity | `FlyCam` (movement keys too) |
+| Possessed | child `view_camera` under the pawn | `ViewCamera` feature (yaw → body, pitch → eye) |
+| `freecam` dev toggle | standalone fly camera entity | `FlyCam`, no usercmd send |
+
+Every in-game `pre_render`:
+
+1. `ensure_possession` finds the pawn — the replicated entity whose
+   `NetworkEntity` names the `player` prefab with a nonzero `net_id` —
+   re-validating the cache every frame (respawn and stream-out re-acquire).
+   Once, it sends `client_set_view_net_id(pawn_net_id)` (suppressed while
+   `freecam` — the gate must stay open for the fly camera; the toggle re-arms
+   it by resetting `view_net_sent`).
+2. Possessed: `ViewCamera::ensure` spawns the `view_camera` prefab and parents
+   it under the pawn (respawning if the pawn — and with it the camera — died),
+   then `ViewCamera::apply` writes the angles: `Rz(−yaw)` onto the pawn body,
+   `Rx(pitch)` onto the camera. Both writes are conditional (skip when the
+   quaternion already matches) so the replication layer is not churned.
+3. Otherwise: `write_camera` repositions the standalone fly camera from the
+   shared `FlyCam` state.
+
+The look state itself (`yaw`, `pitch`, plus pre-smoothing targets) lives in
+the gamelib feature, not in the ECS — the engine knows nothing about mouse
+look. `view_cam.look` accumulates mouse deltas, `view_cam.step` eases toward
+the targets with the same `flycam_look_smoothing` cvar the fly camera uses,
+and `view_cam.angles` feeds both the usercmd and the transform writes.
+
+The child camera is spawned from
+[`gamedir/darkdemo/prefabs/view_camera.prefab`](../../../gamedir/darkdemo/prefabs/view_camera.prefab):
+
+```json
+{
+  "components": {
+    "TransformComponent": { "position": [0, 0, 64], "scale": [1, 1, 1] },
+    "CameraComponent":    { "fov_y": 75, "near": 2.0, "far": 8192.0 },
+    "PointLight": {
+      "color": [1.0, 0.92, 0.78], "intensity": 0.2, "range": 96.0
+    }
+  }
+}
+```
+
+Eye height 64 units (`CHAR_EYE_HEIGHT`), a 75° lens, and a weak warm
+`PointLight` riding the camera as a flashlight — a light parented under a
+camera is just an entity with a transform, nothing camera-specific.
+
+### The `freecam` toggle
+
+The console command performs the full handover in both directions:
+
+- **On**: seed the fly position from the pawn's eye (no view cut), send
+  `set_view_net_id(0)` to open the gate, **destroy the child view camera**
+  (with the gate open every camera renders — the pawn camera would overdraw
+  the fly view), and `clear_simorg` so the engine stops stamping the pawn
+  while flying.
+- **Off**: `cam.stop()` (no glide), re-seed prediction from the pawn's current
+  transform, and reset `view_net_sent` — the next `pre_render` re-sends the
+  binding and `ViewCamera::ensure` respawns the child camera, handing the
+  current view over via `set_angles`.
+
+Prediction seeds carefully at every transition (possession, freecam off,
+scene flush): from the pawn's *current* transform — the stream-in pose or the
+last engine-stamped display — never from the origin, so nothing jumps.
+
+### Ownership summary
+
+| Piece | Owner |
+|---|---|
+| Lens, layers, pass mask, depth/color policy | `CameraComponent` (engine) |
+| World pose of the camera and its ancestors | transform cascade (engine) |
+| Which cameras render | view binding + subtree gate (engine) |
+| Pawn feet display smoothing + stamp | engine (`local_sim`, cvars) |
+| Look state, mouse feel, eye height, flashlight | game library |
+| Body yaw (client write + server-authoritative echo) | game library both sides |
+| Freecam motion | game library (`FlyCam`), engine provides `Input` |
+
+## Where to read the code
+
+- Lens and passes: `crates/engine-common/components/camera.rs`, `cam_pass.rs`, `render_layer.rs`
+- Gathering and gating: `crates/engine-client/render_extractor.rs`, `camera_util.rs`
+- Multi-camera packing: `crates/engine-client/camera_compose.rs`
+- Transform cascade: `crates/engine-common/transform_hierarchy.rs`
+- View binding and replication interplay: `crates/engine-client/network/prefab_rep.rs`
+- Prediction display and stamping: `crates/engine-client/local_sim.rs`
+- Demo stamps: `crates/engine-client/demo.rs`, `local_view.rs`, `engine-host/lib.rs`
+- MethodDB surfaces: `crates/engine-host/engine_methoddb.rs` (`v1:client:set_view_net_id`, `v1:client:view_ray`, `v1:players:set_simorg`, `v1:players:prediction_correction`, `v1:players:server_feet`)
+- Consumer reference: darkdemo `crates/client/src/features/camera.rs`, `crates/client/src/flycam.rs`, `crates/client/src/lib.rs`, `gamedir/darkdemo/prefabs/view_camera.prefab`
