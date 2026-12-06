@@ -281,8 +281,12 @@ impl super::Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.hdr.format,
+                // COPY_SRC: readbacks must not poison the copy encoder — a
+                // texture without it fails the copy and drops every later
+                // command in the encoder.
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             self.hdr.view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));

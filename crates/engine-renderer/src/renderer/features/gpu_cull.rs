@@ -673,7 +673,12 @@ impl GpuCull {
                     group_bases: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_group_bases"),
                         size: 8,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        // COPY_SRC: readbacks must not poison the copy
+                        // encoder — a buffer without it fails the copy and
+                        // drops every later command in the encoder.
+                        usage: wgpu::BufferUsages::STORAGE
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
                         mapped_at_creation: false,
                     }),
                     stats: device.create_buffer(&wgpu::BufferDescriptor {
@@ -693,7 +698,12 @@ impl GpuCull {
                     params: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_params"),
                         size: u64::from(params_align) * PARAM_SLOTS as u64,
-                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        // COPY_SRC: readbacks must not poison the copy
+                        // encoder — a buffer without it fails the copy and
+                        // drops every later command in the encoder.
+                        usage: wgpu::BufferUsages::UNIFORM
+                            | wgpu::BufferUsages::COPY_DST
+                            | wgpu::BufferUsages::COPY_SRC,
                         mapped_at_creation: false,
                     }),
                     params_align,
@@ -761,7 +771,12 @@ impl GpuCull {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_scene_cull_positions"),
             size: u64::from(commands) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // COPY_SRC: readbacks must not poison the copy encoder — a
+            // buffer without it fails the copy and drops every later
+            // command in the encoder.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         })
     }

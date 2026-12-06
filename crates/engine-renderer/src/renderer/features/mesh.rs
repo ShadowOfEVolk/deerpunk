@@ -787,6 +787,7 @@ impl Renderer {
                 encoder,
                 MeshPassFlavour::SunShadow,
                 PassColor::None,
+                false,
                 &layer_views[cascade],
                 wgpu::LoadOp::Clear(1.0),
                 "sun shadow",
@@ -862,6 +863,7 @@ impl Renderer {
                 encoder,
                 MeshPassFlavour::Color,
                 PassColor::Hdr(ctx.hdr_view),
+                true,
                 &depth_view,
                 opaque_depth_load,
                 "static mesh pass",
@@ -881,6 +883,10 @@ impl Renderer {
                 encoder,
                 MeshPassFlavour::Color,
                 PassColor::Hdr(ctx.hdr_view),
+                // The opaque stream already wrote (and cleared) the HDR this
+                // frame; the transparent stream only owns the clear when it
+                // is the first colour writer (no opaque groups drew).
+                !drew,
                 &depth_view,
                 transparent_depth_load,
                 "transparent mesh pass",
@@ -984,6 +990,7 @@ impl Renderer {
                     normal: &normal,
                     albedo: &albedo,
                 },
+                false,
                 &depth_view,
                 depth_load,
                 "geometry prepass",
@@ -997,6 +1004,7 @@ impl Renderer {
                 encoder,
                 MeshPassFlavour::DepthPrepass,
                 PassColor::None,
+                false,
                 &depth_view,
                 depth_load,
                 "depth prepass",
@@ -1082,6 +1090,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         flavour: MeshPassFlavour,
         color: PassColor<'_>,
+        color_clear: bool,
         depth_view: &wgpu::TextureView,
         depth_load: wgpu::LoadOp<f32>,
         label: &'static str,
@@ -1110,8 +1119,14 @@ impl Renderer {
         // clear (the sky pass clears to the scene clear color itself), the
         // first HDR writer clears to black in place. wgpu 30 has no
         // LoadOp::None for color attachments — Clear(black) is the
-        // cheapest valid load.
+        // cheapest valid load. `color_clear` marks the pass as that first
+        // writer: the opaque stream runs before the transparent one, so a
+        // transparent-only frame clears here, while a normal frame's
+        // transparent stream must load over what the opaque stream drew —
+        // re-clearing would wipe the frame (the first sprite turned every
+        // frame into clear+sprite).
         let color_load = if !depth_only
+            && color_clear
             && ctx.snapshot.color_load == deerpunk_engine_common::components::ColorLoad::Clear
             && !(self.sky.draws_sky() && ctx.snapshot.sky.is_some())
         {
