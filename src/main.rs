@@ -125,7 +125,14 @@ fn main() {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     let log_dir = gamedir.join("logs");
-    deerpunk_engine_common::logger::init(LevelFilter::Info, &log_dir)
+    // Console/file log level: DEERPUNK_LOG (trace/debug/info/...), info by
+    // default. Trace is for renderer/network deep-dives (update_texture,
+    // replication packets).
+    let console_level = std::env::var("DEERPUNK_LOG")
+        .ok()
+        .and_then(|v| v.parse::<LevelFilter>().ok())
+        .unwrap_or(LevelFilter::Info);
+    deerpunk_engine_common::logger::init(console_level, &log_dir)
         .expect("failed to init logger");
 
     for problem in &arg_problems {
