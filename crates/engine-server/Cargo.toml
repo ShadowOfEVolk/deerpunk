@@ -7,6 +7,7 @@ edition = "2021"
 path = "lib.rs"
 
 [dependencies]
+deerpunk-engine-api = { path = "../engine-api" }
 deerpunk-engine-common = { path = "../engine-common" }
 deerpunk-engine-ffi = { path = "../engine-ffi" }
 

@@ -30,6 +30,29 @@ pub struct ClientDll {
 impl ClientDll {
     pub fn load(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let lib = unsafe { libloading::Library::new(path) }?;
+
+        // The DLL shares #[repr(C)] engine types with the host by raw memory;
+        // a stale build silently corrupts the host heap instead of failing to
+        // load. Refuse a mismatched fingerprint before any init runs.
+        type AbiFn = unsafe extern "C" fn() -> u64;
+        match unsafe { lib.get::<AbiFn>(b"deerpunk_gamelib_abi_fingerprint") } {
+            Ok(abi) => {
+                let dll_fingerprint = unsafe { abi() };
+                if let Err(err) =
+                    deerpunk_engine_api::version::check_gamelib_abi("client", dll_fingerprint)
+                {
+                    log::error!("[client] {err}");
+                    return Err(err.into());
+                }
+            }
+            Err(_) => {
+                log::warn!(
+                    "[client] DLL '{path}' has no deerpunk_gamelib_abi_fingerprint export \
+                     (pre-fingerprint build); rebuild the gamelib to enable the ABI check"
+                );
+            }
+        }
+
         let init_fn = unsafe { *lib.get::<ClientInitFn>(b"client_init")? };
         let frame_fn = unsafe { *lib.get::<ClientFrameFn>(b"client_frame")? };
         let post_frame_fn = unsafe {

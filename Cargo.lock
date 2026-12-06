@@ -761,6 +761,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "deerpunk-engine-animation",
+ "deerpunk-engine-api",
  "deerpunk-engine-common",
  "deerpunk-engine-ffi",
  "deerpunk-engine-particles",
@@ -945,6 +946,7 @@ dependencies = [
 name = "deerpunk-engine-server"
 version = "0.1.0"
 dependencies = [
+ "deerpunk-engine-api",
  "deerpunk-engine-common",
  "deerpunk-engine-ffi",
  "glam 0.33.3",
