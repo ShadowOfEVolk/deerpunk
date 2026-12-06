@@ -1,8 +1,8 @@
 //! Replication (ECS) + wire re-exports from [`deerpunk_engine_network`].
 
 pub use deerpunk_engine_network::{
-    self, decode_client_command_payload, decode_light_style, decode_map_name, decode_set_view,
-    encode_client_command_clc, encode_light_style, encode_map_name, encode_set_view,
+    self, decode_client_command_payload, decode_map_name, decode_set_view,
+    encode_client_command_clc, encode_map_name, encode_set_view,
     ClientSessionPhase, ComponentType, EntityState, FrameNumber, HostCommand, NetLoopback,
     SlotPlayGate, SoundPlayRpc, SoundStopRpc, UserCmd, UserCmdAckRpc, UserMessageRpc, AXIS_COUNT,
     AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP, BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3,

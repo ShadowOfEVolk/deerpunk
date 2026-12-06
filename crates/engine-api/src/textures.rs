@@ -32,7 +32,7 @@ impl TexturesApi {
 
     /// Rewrite the pixels of a texture the gamelib owns, keyed by the URI
     /// materials reference it with (e.g. a resource-loader texture like
-    /// `"bsp://maps/x.bsp#lightstyles"`). Every material sampling the URI
+    /// `"bsp://maps/x.bsp#rows"`). Every material sampling the URI
     /// picks up the new pixels on the next frame — no handle or slot
     /// bookkeeping, the slot identity (and its filter flag) is untouched.
     ///

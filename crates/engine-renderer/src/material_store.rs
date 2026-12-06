@@ -1356,7 +1356,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     fn reset_reclaim_reports_cached_but_unreferenced_slots() {
         let mut store = MaterialStore::new();
         store.texture_by_uri.insert(
-            (TextureRole::Orm, "bsp://m.bsp#lightstyles".to_string()),
+            (TextureRole::Orm, "bsp://m.bsp#rows".to_string()),
             MeshTexture(0x0001_0005),
         );
         let reclaim = store.reset_reclaim();

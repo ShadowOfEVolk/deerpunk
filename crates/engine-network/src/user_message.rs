@@ -56,16 +56,6 @@ pub fn decode_set_view(data: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([data[0], data[1]]))
 }
 
-pub fn encode_light_style(style: u8, pattern: &str) -> Vec<u8> {
-    let bytes = pattern.as_bytes();
-    let n = bytes.len().min(255);
-    let mut out = Vec::with_capacity(2 + n);
-    out.push(style);
-    out.push(n as u8);
-    out.extend_from_slice(&bytes[..n]);
-    out
-}
-
 pub fn encode_map_name(name: &str) -> Vec<u8> {
     let bytes = name.as_bytes();
     let n = bytes.len().min(u16::MAX as usize);
@@ -86,19 +76,6 @@ pub fn decode_map_name(data: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&data[2..2 + n]).into_owned())
 }
 
-pub fn decode_light_style(data: &[u8]) -> Option<(u8, String)> {
-    if data.len() < 2 {
-        return None;
-    }
-    let style = data[0];
-    let n = data[1] as usize;
-    if data.len() < 2 + n {
-        return None;
-    }
-    let pat = String::from_utf8_lossy(&data[2..2 + n]).into_owned();
-    Some((style, pat))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,13 +86,5 @@ mod tests {
         let back = UserMessageRpc::decode(&rpc.encode()).unwrap();
         assert_eq!(back.msg_id, 1);
         assert_eq!(decode_set_view(&back.data), Some(42));
-    }
-
-    #[test]
-    fn light_style_payload() {
-        let data = encode_light_style(7, "mmamam");
-        let (style, pat) = decode_light_style(&data).unwrap();
-        assert_eq!(style, 7);
-        assert_eq!(pat, "mmamam");
     }
 }

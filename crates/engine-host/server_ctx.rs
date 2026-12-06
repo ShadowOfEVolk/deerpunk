@@ -598,15 +598,18 @@ impl ServerThreadCtx {
                 dll.join_init(slot, 0);
             }
         }
-        self.deliver_s2c_to_slot(slot, &snap);
-        // Join snapshot = full state; the slot's AOI set starts at everything
-        // bound, then out-of-radius ticks trim it via `stream.out`.
-        self.engine.rep.mark_slot_full(slot);
+        // Phase 1 (gamelib) may send its join-time state sync (game-defined
+        // user messages) BEFORE the entity snapshot: streamed entities must
+        // spawn into the state the gamelib considers current.
         if let Some(ref dll) = self.engine.dll {
             unsafe {
                 dll.join_init(slot, 1);
             }
         }
+        self.deliver_s2c_to_slot(slot, &snap);
+        // Join snapshot = full state; the slot's AOI set starts at everything
+        // bound, then out-of-radius ticks trim it via `stream.out`.
+        self.engine.rep.mark_slot_full(slot);
         self.deliver_s2c_to_slot(slot, &[vec![SVC::InitDone as u8]]);
         self.engine.slots_play.mark_ready(slot);
         log::info!(
