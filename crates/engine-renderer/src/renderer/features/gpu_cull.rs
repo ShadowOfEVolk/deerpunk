@@ -1065,13 +1065,6 @@ impl GpuCull {
                         last_shadow_stats[cascade / FRAME_RING_SLOTS] =
                             Some((words[0], words[1], words[2]));
                     } else {
-                        static LAST: std::sync::atomic::AtomicU32 =
-                            std::sync::atomic::AtomicU32::new(u32::MAX);
-                        let sum = words[0].wrapping_add(words[1]).wrapping_add(words[2]);
-                        let prev = LAST.swap(sum, std::sync::atomic::Ordering::Relaxed);
-                        if prev != sum {
-                            log::info!("[gpu-cull] stats: {} {} {}", words[0], words[1], words[2]);
-                        }
                         *last_stats = Some((words[0], words[1], words[2]));
                         camera_words = Some(words);
                     }

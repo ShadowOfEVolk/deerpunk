@@ -495,12 +495,6 @@ impl RapierPhysicsBackend {
                 grounded: false,
             },
         );
-        log::info!(
-            "[physics] character entity={entity:#x} feet={:?} center_z={:.1} (bodies={})",
-            position,
-            position[2] + center_offset,
-            self.world.inner.bodies.len()
-        );
     }
 
     fn remove_character(&mut self, entity: u64) {
@@ -1552,10 +1546,6 @@ extern "C-unwind" fn observer_character_set(
         }
         let t = unsafe { &*(t_ptr as *const TransformView) };
         backend.upsert_character(e, t.position.to_array(), &c);
-        log::info!(
-            "[physics] CharacterController OnAdd entity={e:#x} feet={:?}",
-            t.position
-        );
     }
 }
 

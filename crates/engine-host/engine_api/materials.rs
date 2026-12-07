@@ -136,7 +136,7 @@ fn materials_create(
 
     match ce.create_runtime_material(&asset, &host.resources) {
         Ok(handle) => {
-            log::info!("[materials] created '{shader_path}' -> handle {}", handle.0);
+            log::debug!("[materials] created '{shader_path}' -> handle {}", handle.0);
             handle.0
         }
         Err(e) => {

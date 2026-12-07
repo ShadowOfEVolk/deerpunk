@@ -57,7 +57,7 @@ pub fn spawn_prefab_entity(
     resources: &ResourceManager,
     name: &str,
 ) -> Result<EntityId, SceneLoadError> {
-    log::info!("[scene] spawning prefab '{name}'");
+    log::debug!("[scene] spawning prefab '{name}'");
     let prefab = load_prefab_file(gamedir, name)?;
     if prefab.components.is_empty() && prefab.children.is_empty() {
         return Err(format!("prefab '{name}': no components").into());
@@ -77,7 +77,7 @@ pub fn spawn_prefab_entity(
         name,
     )?;
     stamp_network_prefab_name(world, entity, name);
-    log::info!("[scene] spawned prefab '{name}' entity={entity:#x}");
+    log::debug!("[scene] spawned prefab '{name}' entity={entity:#x}");
     Ok(entity)
 }
 
@@ -221,7 +221,7 @@ pub fn spawn_prefab_filtered_with_component_overrides_cached(
     }
     stamp_network_prefab_name(world, entity, name);
     resolve_client_mesh_components(world, meshes, gamedir, resources, entity);
-    log::info!(
+    log::debug!(
         "[scene] spawned prefab '{name}' entity={entity:#x} stream_overrides={}",
         component_overrides.len()
     );
@@ -303,7 +303,7 @@ pub fn spawn_prefab_filtered_with_overrides_cached(
     }
     stamp_network_prefab_name(world, entity, name);
     resolve_client_mesh_components(world, meshes, gamedir, resources, entity);
-    log::info!(
+    log::debug!(
         "[scene] spawned prefab '{name}' entity={entity:#x} filtered={}",
         allow.is_some()
     );

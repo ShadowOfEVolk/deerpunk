@@ -233,7 +233,7 @@ impl ClientPrefabReplication {
                         log::warn!("[stream] PrefabDef id: {e}");
                     }
                     self.network_prefabs.insert_cached(&rpc.name, rpc.def);
-                    log::info!("[stream] PrefabDef id={} '{}'", rpc.prefab_id.0, rpc.name);
+                    log::debug!("[stream] PrefabDef id={} '{}'", rpc.prefab_id.0, rpc.name);
                     true
                 }
                 None => {
@@ -259,17 +259,6 @@ impl ClientPrefabReplication {
             .name_of(rpc.prefab_id)
             .ok_or_else(|| format!("unknown prefab_id {}", rpc.prefab_id.0))?
             .to_string();
-        let trace_drop = prefab == "item_drop";
-        if trace_drop {
-            log::info!(
-                "[stream/item_drop] 1 begin net_id={} gen={} prefab_id={} cold={} hot={}",
-                rpc.net_id,
-                rpc.generation,
-                rpc.prefab_id.0,
-                rpc.cold.len(),
-                rpc.hot.len()
-            );
-        }
         if rpc.net_id != 0 {
             if let Some((old, gen)) = self.map.get(&rpc.net_id) {
                 if gen == &rpc.generation {
@@ -297,9 +286,6 @@ impl ClientPrefabReplication {
         let allow: Vec<&str> = allow_keys.iter().map(|s| s.as_str()).collect();
         let empty_overrides = HashMap::new();
 
-        if trace_drop {
-            log::info!("[stream/item_drop] 2 spawn_prefab allow={allow_keys:?}");
-        }
         let entity = spawn_prefab_filtered_with_component_overrides_cached(
             &client.world,
             meshes,
@@ -311,10 +297,6 @@ impl ClientPrefabReplication {
             Some(&self.network_prefabs),
         )
         .map_err(|e| e.message)?;
-
-        if trace_drop {
-            log::info!("[stream/item_drop] 3 spawned ent={entity:#x}");
-        }
 
         if rpc.net_id != 0 {
             let ne_id = client.world.component_init::<NetworkEntity>();
@@ -332,28 +314,11 @@ impl ClientPrefabReplication {
             self.static_entities.push(entity);
         }
 
-        if trace_drop {
-            log::info!("[stream/item_drop] 4 cold_fields");
-        }
         self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.cold, true);
-
-        if trace_drop {
-            log::info!("[stream/item_drop] 5 hot_fields");
-        }
         self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.hot, true);
-
-        if trace_drop {
-            log::info!("[stream/item_drop] 6 resolve_draw_material");
-        }
         let _ = resolve_draw_material_uri(client, resources, entity, false);
-        if trace_drop {
-            log::info!("[stream/item_drop] 7 mesh_adopt");
-        }
         client.mesh_adopt_entity(meshes, entity);
-        if trace_drop {
-            log::info!("[stream/item_drop] 8 done");
-        }
-        log::info!(
+        log::debug!(
             "[stream] in prefab='{}' id={} net_id={} gen={} ent={:#x} cold={} hot={}",
             prefab,
             rpc.prefab_id.0,
@@ -384,7 +349,7 @@ impl ClientPrefabReplication {
     ) {
         if let Some((entity, _)) = self.map.remove(&net_id) {
             Self::destroy_client_entity(client, meshes, entity);
-            log::info!("[stream] out net_id={}", net_id);
+            log::debug!("[stream] out net_id={}", net_id);
         }
     }
 
