@@ -187,7 +187,7 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 
 ## The in-game console
 
-`~` toggles the console overlay (`cl_console_show`), Esc or `~` closes it while it is open. It is a Source-style drop-down: the log on top (level-colored, wrapped, scrollable, following the tail until you scroll up), the autocomplete suggestions in their own block under the log, and the `] <input>` line at the bottom. The console font scales with the screen — an integer multiple of the 13 px ProggyClean design size, one step per full 720 px of the shorter screen side, clamped to 1..4 steps (13 px at 720p, 26 px at 1440p, 39 px at 4K) — so the pixel font stays crisp at every size.
+`~` toggles the console overlay (`cl_console_show`), Esc or `~` closes it while it is open. The drop-down keeps the compact, severity-colored log on top, with autocomplete in its own block below. The command field spans the bottom row and stays focused while the console is open, so you can type immediately after scrolling the log or picking a suggestion. The console font scales with the screen — an integer multiple of the 13 px ProggyClean design size, one step per full 720 px of the shorter screen side, clamped to 1..4 steps (13 px at 720p, 26 px at 1440p, 39 px at 4K) — so the pixel font stays crisp at every size.
 
 | Key | Effect |
 |---|---|

@@ -38,8 +38,8 @@ impl CompressedFormat {
 
 /// Block-compressed image with a pre-baked mip chain: uploads to a GPU
 /// texture without any CPU decode. Produced by the KTX2 reader
-/// (`engine-gltf/src/ktx2.rs`) and consumed by the texture arrays
-/// (`engine-renderer/src/texture_array.rs`).
+/// (`engine-gltf/src/ktx2.rs`) and consumed by the texture pool
+/// (`engine-renderer/src/texture_pool.rs`).
 #[derive(Clone, Debug)]
 pub struct CompressedImage {
     pub format: CompressedFormat,

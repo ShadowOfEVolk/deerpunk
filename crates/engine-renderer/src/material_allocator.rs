@@ -1,6 +1,6 @@
 use deerpunk_engine_common::MeshTexture;
 
-use crate::texture_array::{DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM};
+use crate::texture_pool::{DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM};
 
 /// Material GPU data array — SSBO backing storage.
 const INITIAL_CAP: usize = 64;

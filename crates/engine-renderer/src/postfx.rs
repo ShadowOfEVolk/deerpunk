@@ -272,14 +272,19 @@ impl PostFx {
 pub(crate) const MAX_VARS: usize = 256;
 
 /// Rust mirror of the generated WGSL `FxEnv` struct: `screen.xy`, `time`,
-/// `frame` — 16 bytes, byte-identical to the shader struct (the uniform block
-/// is this header followed by the `FxVars` slots, one `vec4<f32>` each).
+/// `frame`, `luma_log_avg` — 32 bytes, byte-identical to the shader struct
+/// (the uniform block is this header followed by the `FxVars` slots, one
+/// `vec4<f32>` each; the vec4 keeps every later slot 16-byte aligned).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct FxEnvC {
     screen: [f32; 2],
     time: f32,
     frame: f32,
+    /// Scene average log-luminance in `.x` (natural log, the auto-exposure
+    /// probe's measurement before exposure compensation) — the input the
+    /// scotopic effect gates on. `.yzw` unused.
+    luma_log_avg: [f32; 4],
 }
 
 /// Map an arbitrary name to a WGSL identifier: every non-alphanumeric char
@@ -683,7 +688,9 @@ impl PostFxChain {
     /// Encode the single compositor pass: sample the tonemapped LDR target,
     /// run the enabled effect chain in registration order, write the surface.
     /// Skips entirely (the tonemap output already on the surface stands) when
-    /// the chain is inactive or the pipeline failed to build.
+    /// the chain is inactive or the pipeline failed to build. `luma_log_avg`
+    /// is the auto-exposure probe's measurement (natural log) — effects gate
+    /// on it (see the scotopic effect).
     #[allow(clippy::too_many_arguments)] // mirrors `encode_tonemap_chain`
     pub(crate) fn encode(
         &mut self,
@@ -696,6 +703,7 @@ impl PostFxChain {
         surface_view: &wgpu::TextureView,
         time: f32,
         frame: f32,
+        luma_log_avg: f32,
     ) {
         if !self.active() {
             return;
@@ -723,6 +731,7 @@ impl PostFxChain {
             screen: [w as f32, h as f32],
             time,
             frame,
+            luma_log_avg: [luma_log_avg, 0.0, 0.0, 0.0],
         };
         let mut bytes =
             Vec::with_capacity(size_of::<FxEnvC>() + size_of::<[f32; 4]>() * self.staging.len());
@@ -783,7 +792,7 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> FragIn {
 /// and its call is guarded by its gate variable when it has one.
 fn generate_chain_source(vars: &[PostFxVar], effects: &[PostFxEffect]) -> String {
     let mut src = String::new();
-    src.push_str("struct FxEnv {\n    screen: vec2<f32>,\n    time: f32,\n    frame: f32,\n}\n");
+    src.push_str("struct FxEnv {\n    screen: vec2<f32>,\n    time: f32,\n    frame: f32,\n    luma_log_avg: vec4<f32>,\n}\n");
     if !vars.is_empty() {
         src.push_str("struct FxVars {\n");
         for var in vars {

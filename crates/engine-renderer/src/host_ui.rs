@@ -27,6 +27,9 @@ struct HostUiCmd {
     h: f32,
     elem_count: i32,
     index_offset: i32,
+    /// Link-time texture id from the draw command: 0/1 = baked atlas,
+    /// anything else = an image texture uploaded via [`HostUi::set_image_rgba`].
+    tex: i32,
 }
 
 unsafe extern "C" {
@@ -63,14 +66,14 @@ unsafe extern "C" {
     fn host_ui_group_scroll_get(ui: *mut HostUiOpaque, id: *const i8, x: *mut u32, y: *mut u32);
     fn host_ui_group_scroll_set(ui: *mut HostUiOpaque, id: *const i8, x: u32, y: u32);
     fn host_ui_console_font_height(ui: *mut HostUiOpaque) -> f32;
-    fn host_ui_console_text_width(ui: *mut HostUiOpaque, text: *const i8) -> f32;
+    fn host_ui_console_wrap_lines(ui: *mut HostUiOpaque, text: *const i8, avail: f32) -> i32;
     fn host_ui_label_wrap(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32, a: f32);
-    fn host_ui_prompt_edit(
+    fn host_ui_console_edit(
         ui: *mut HostUiOpaque,
-        prompt: *const i8,
         buf: *mut i8,
         cap: i32,
         h: f32,
+        caret_glyph_index: i32,
     ) -> i32;
     fn host_ui_selectable(ui: *mut HostUiOpaque, label: *const i8, selected: i32) -> i32;
     fn host_ui_checkbox(ui: *mut HostUiOpaque, label: *const i8, active: *mut i32) -> i32;
@@ -78,11 +81,20 @@ unsafe extern "C" {
     fn host_ui_slide_float(ui: *mut HostUiOpaque, min: f32, val: f32, max: f32, step: f32) -> f32;
     fn host_ui_enum_row(ui: *mut HostUiOpaque, value: *const i8, h: f32) -> i32;
     fn host_ui_flags_fastpanel() -> i32;
-    fn host_ui_edit_focus(ui: *mut HostUiOpaque);
-    fn host_ui_edit_set_cursor(ui: *mut HostUiOpaque, pos: i32);
     fn host_ui_edit(ui: *mut HostUiOpaque, buf: *mut i8, cap: i32) -> i32;
     fn host_ui_edit_committed() -> i32;
     fn host_ui_bar(ui: *mut HostUiOpaque, n: i32, x0: *const f32, x1: *const f32, rgba: *const u8);
+    fn host_ui_image(
+        ui: *mut HostUiOpaque,
+        tex_id: i32,
+        img_w: i32,
+        img_h: i32,
+        rx: i32,
+        ry: i32,
+        rw: i32,
+        rh: i32,
+        row_h: f32,
+    );
     fn host_ui_convert(
         ui: *mut HostUiOpaque,
         cmds: *mut HostUiCmd,
@@ -172,6 +184,13 @@ pub struct HostUi {
     ui: *mut HostUiOpaque,
     pipeline: wgpu::RenderPipeline,
     font_bg: wgpu::BindGroup,
+    /// Layout and sampler shared by image bind groups. wgpu validates bind
+    /// groups against the exact layout object in the pipeline's layout, so
+    /// image bind groups must reuse this same object.
+    bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Link-time image texture bound as tex id 2 (see [`HostUi::set_image_rgba`]).
+    image_bg: Option<wgpu::BindGroup>,
     vb: wgpu::Buffer,
     ib: wgpu::Buffer,
     vb_cap: u64,
@@ -378,6 +397,9 @@ impl HostUi {
             ui,
             pipeline,
             font_bg,
+            bgl,
+            sampler,
+            image_bg: None,
             vb,
             ib,
             vb_cap,
@@ -390,6 +412,75 @@ impl HostUi {
 
     pub fn set_input(&mut self, input: UiFrameInput) {
         self.input = input;
+    }
+
+    /// Upload an RGBA8 image and bind it as the link-time image texture
+    /// (tex id 2 for [`image`]). Subsequent calls are no-ops; the texture is
+    /// recreated whenever this `HostUi` is, so callers should invoke this
+    /// every frame they draw an image and let the early-out absorb the cost.
+    pub fn set_image_rgba(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: &[u8],
+        w: u32,
+        h: u32,
+    ) {
+        if self.image_bg.is_some() || rgba.len() < (w as usize) * (h as usize) * 4 {
+            return;
+        }
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("host-ui-image"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.image_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("host-ui-image-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.screen_buf.as_entire_binding(),
+                },
+            ],
+        }));
     }
 
     pub fn begin_frame(&mut self, width: f32, height: f32) {
@@ -461,7 +552,8 @@ impl HostUi {
                 w: 0.0,
                 h: 0.0,
                 elem_count: 0,
-                index_offset: 0
+                index_offset: 0,
+                tex: 0
             };
             8192
         ];
@@ -484,6 +576,7 @@ impl HostUi {
                     h: 0.0,
                     elem_count: 0,
                     index_offset: 0,
+                    tex: 0,
                 },
             );
             n = unsafe {
@@ -517,7 +610,7 @@ impl HostUi {
                 });
                 let _ = device;
                 pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.font_bg, &[]);
+                let mut pass = pass;
                 pass.set_vertex_buffer(0, self.vb.slice(..));
                 let index_fmt = if unsafe { host_ui_index_size() } == 4 {
                     wgpu::IndexFormat::Uint32
@@ -541,6 +634,11 @@ impl HostUi {
                     let w = w.min(sw.saturating_sub(x));
                     let h = h.min(sh.saturating_sub(y));
                     pass.set_scissor_rect(x, y, w, h);
+                    let bg = match self.image_bg.as_ref() {
+                        Some(image_bg) if cmd.tex >= 2 => image_bg,
+                        _ => &self.font_bg,
+                    };
+                    pass.set_bind_group(0, bg, &[]);
                     let start = cmd.index_offset as u32;
                     let end = start + cmd.elem_count as u32;
                     pass.draw_indexed(start..end, 0, 0..1);
@@ -691,14 +789,20 @@ pub fn console_font_height() -> f32 {
     unsafe { host_ui_console_font_height(ui) }
 }
 
-/// Advance width of `text` in the console font, for wrap layout.
-pub fn console_text_width(text: &str) -> f32 {
+/// Lines `text` occupies at wrap width `avail` under nuklear's word wrap —
+/// greedy fill, break after a space, an overlong word split per glyph — the
+/// same split [`label_wrap_colored`] draws when its row is tall enough; at
+/// least one line. Wrap preflight for log row sizing: never relies on a
+/// ceil-of-total-advance estimate, so long records cannot lose continuation
+/// lines. Call while a window is open so the console font is live.
+pub fn console_log_rows(text: &str, avail: f32) -> u32 {
     let ui = current();
     if ui.is_null() {
-        return 0.0;
+        return 1;
     }
     let t = cstr(text);
-    unsafe { host_ui_console_text_width(ui, t.as_ptr().cast()) }
+    let n = unsafe { host_ui_console_wrap_lines(ui, t.as_ptr().cast(), avail) };
+    n.max(1) as u32
 }
 
 /// Reserve one widget row of the given height in the current layout.
@@ -708,12 +812,6 @@ pub fn row_height(h: f32) {
         return;
     }
     unsafe { host_ui_layout_dynamic(ui, h, 1) };
-}
-
-/// Label row with an explicit row height (console text rows).
-pub fn label_colored_h(text: &str, rgba: [f32; 4], h: f32) {
-    row_height(h);
-    label_colored(text, rgba);
 }
 
 /// Wrapped label within a row the caller sized for its line count.
@@ -737,22 +835,26 @@ pub fn selectable_h(label_text: &str, selected: bool, h: f32) -> bool {
     unsafe { host_ui_selectable(ui, t.as_ptr().cast(), if selected { 1 } else { 0 }) != 0 }
 }
 
-/// `] <input>` row: prompt label plus edit field of the given height; true on
-/// Enter (edit commit flags include `NK_EDIT_COMMITED`).
-pub fn prompt_edit(prompt: &str, buf: &mut [u8], h: f32) -> bool {
+/// Full-width command input row of `h` px, always keyboard-focused while the
+/// console is open: a press on the log / suggestions / scrollbar (or another
+/// window) is masked from the edit on its click frame, so text and Enter
+/// typed on that frame survive, while a click inside the field keeps
+/// nuklear's native caret placement and selection. `caret` parks the caret at
+/// a glyph index after the text was replaced programmatically (nuklear's edit
+/// cursor counts glyphs, not bytes — pass `text.chars().count()` to place it
+/// after the whole text); `None` keeps the user's caret. True on Enter.
+pub fn console_edit(buf: &mut [u8], h: f32, caret: Option<usize>) -> bool {
     let ui = current();
     if ui.is_null() || buf.is_empty() {
         return false;
     }
-    let t = cstr(prompt);
+    let caret = match caret {
+        Some(glyphs) => glyphs.min(i32::MAX as usize) as i32,
+        None => -1,
+    };
     let flags = unsafe {
-        host_ui_prompt_edit(
-            ui,
-            t.as_ptr().cast(),
-            buf.as_mut_ptr().cast(),
-            buf.len() as i32,
-            h,
-        ) & host_ui_edit_committed()
+        host_ui_console_edit(ui, buf.as_mut_ptr().cast(), buf.len() as i32, h, caret)
+            & host_ui_edit_committed()
     };
     flags != 0
 }
@@ -810,22 +912,6 @@ pub fn enum_row(value: &str, h: f32) -> i32 {
     }
     let t = cstr(value);
     unsafe { host_ui_enum_row(ui, t.as_ptr().cast(), h) }
-}
-
-pub fn edit_focus() {
-    let ui = current();
-    if !ui.is_null() {
-        unsafe { host_ui_edit_focus(ui) };
-    }
-}
-
-/// Park the edit caret at a byte offset (see the console's programmatic text
-/// replacement). Call while the window is open, before the edit widget.
-pub fn edit_set_cursor(pos: usize) {
-    let ui = current();
-    if !ui.is_null() {
-        unsafe { host_ui_edit_set_cursor(ui, pos as i32) };
-    }
 }
 
 pub fn edit_line(buf: &mut [u8]) -> bool {
@@ -902,9 +988,28 @@ fn vs_main(in: VsIn) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let t = textureSample(font_tex, font_samp, in.uv);
-  return vec4<f32>(in.col.rgb, in.col.a * t.a);
+  // texture × color: the font atlas stores white glyphs (col is the tint),
+  // nk_image widgets pass nk_white — so the sampled rgb reaches the screen.
+  return vec4<f32>(t.rgb * in.col.rgb, t.a * in.col.a);
 }
 "#;
+
+/// Sub-image row: reserves one static-layout widget row of height `row_h`
+/// and width following the region aspect (`row_h · rw/rh`), then draws the
+/// given texel region of link-time tex id `tex_id` into those bounds — a
+/// square region draws square regardless of the window width. Valid only
+/// while a window is open.
+pub fn image(tex_id: i32, img_w: i32, img_h: i32, region: [i32; 4], row_h: f32) {
+    let ui = current();
+    if ui.is_null() {
+        return;
+    }
+    unsafe {
+        host_ui_image(
+            ui, tex_id, img_w, img_h, region[0], region[1], region[2], region[3], row_h,
+        );
+    }
+}
 
 pub fn screen() -> [f32; 2] {
     SCREEN.with(|s| s.get())

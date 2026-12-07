@@ -53,8 +53,9 @@ pub use layout_meta::{
     WireKind,
 };
 pub use material::{
-    DrawMaterial, GpuMaterialIndex, MaterialAsset, MaterialHandle, PropertyValueSer, SceneLighting,
-    ShaderError, ShaderId, ShaderMeta, ShaderPreprocessor, VertexLayoutSpec,
+    DrawMaterial, GpuMaterialIndex, MaterialAsset, MaterialHandle, MeshUniformAux,
+    PropertyValueSer, SceneLighting, ShaderError, ShaderId, ShaderMeta, ShaderPreprocessor,
+    VertexLayoutSpec,
 };
 pub use property::{
     read as property_read, read_by_path as property_read_by_path,

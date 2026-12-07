@@ -4,10 +4,13 @@
 //! One persistent scene slot per `WorldTransformComponent + Mesh3D +
 //! DrawMaterial` entity (statics), one per `WorldTransformComponent +
 //! SkinnedMesh3D + DrawMaterial` entity (skinned: the slot flags
-//! [`SCENE_FLAG_SKINNED`], `aux` = the bone palette handle, one bind family
-//! per palette), and one per `WorldTransformComponent + Mesh3D +
+//! [`SCENE_FLAG_SKINNED`], the family carries the bone palette, one bind
+//! family per palette), and one per `WorldTransformComponent + Mesh3D +
 //! TerrainSplatMaterial` entity (terrain splat: the built-in
 //! [`SHADER_TERRAIN_SPLAT`] pass, one bind family per splat material).
+//!
+//! `uniform_aux` per slot: an optional per-entity `?MeshUniformAux` override
+//! wins, else `DrawMaterial::material_data_y` (reveal/crack).
 //!
 //! No query filters `MeshDrawHidden` on purpose: a hidden entity keeps its
 //! slot and its scene row only gains [`SCENE_FLAG_HIDDEN`]. Each frame
@@ -22,7 +25,7 @@ use deerpunk_engine_common::components::terrain_splat::TerrainSplatMaterial;
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::{MeshDrawHidden, WorldTransformComponent};
 use deerpunk_engine_common::material::DrawMaterial;
-use deerpunk_engine_common::material::{MaterialHandle, ShaderId};
+use deerpunk_engine_common::material::{MaterialHandle, MeshUniformAux, ShaderId};
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::world::{ComponentId, EntityId, QueryId, World};
@@ -124,6 +127,16 @@ impl BakedBounds for SkinnedMesh3D {
     }
 }
 
+/// `uniform_aux` for one drawn entity: the per-entity [`MeshUniformAux`]
+/// override when the entity carries it, else [`DrawMaterial::material_data_y`]
+/// (reveal/crack semantics).
+fn resolve_uniform_aux(aux: Option<MeshUniformAux>, dm: &DrawMaterial) -> u32 {
+    match aux {
+        Some(a) => a.value,
+        None => dm.material_data_y(),
+    }
+}
+
 /// Values one persistent slot was built from; the diff source for [`SceneSync`].
 #[derive(Clone)]
 struct SyncedSlot {
@@ -152,6 +165,7 @@ struct SkinnedInput {
     shader_id: ShaderId,
     layer_mask: u32,
     bone_buffer: u32,
+    uniform_aux: u32,
     hidden: bool,
 }
 
@@ -174,6 +188,7 @@ enum SkinnedAction {
         transform: bool,
         palette: bool,
         material: bool,
+        aux: bool,
         hidden: Option<bool>,
     },
 }
@@ -191,6 +206,7 @@ fn skinned_action(prev: Option<&SkinnedInput>, cur: &SkinnedInput) -> SkinnedAct
         transform: prev.model != cur.model || prev.bounds != cur.bounds,
         palette: prev.bone_buffer != cur.bone_buffer,
         material: prev.material != cur.material || prev.material_row != cur.material_row,
+        aux: prev.uniform_aux != cur.uniform_aux,
         hidden: (prev.hidden != cur.hidden).then_some(cur.hidden),
     }
 }
@@ -257,15 +273,20 @@ impl SceneSync {
         let skinned3d_id =
             world.component_init::<deerpunk_engine_common::components::SkinnedMesh3D>();
         let _ = world.component_init::<DrawMaterial>();
+        // Per-draw `uniform_aux` override (`MeshUniform.material_data.y`).
+        // Registered before the queries so their `?MeshUniformAux` term
+        // resolves by name.
+        let _ = world.component_init::<MeshUniformAux>();
         let _ = world.component_init::<TerrainSplatMaterial>();
         Self {
             slots: HashMap::new(),
             skinned: HashMap::new(),
             terrain_slots: HashMap::new(),
-            q_static: world
-                .query_prepare_detect_changes("WorldTransformComponent, Mesh3D, DrawMaterial"),
+            q_static: world.query_prepare_detect_changes(
+                "WorldTransformComponent, Mesh3D, DrawMaterial, ?MeshUniformAux",
+            ),
             q_skinned: world.query_prepare_detect_changes(
-                "WorldTransformComponent, SkinnedMesh3D, DrawMaterial",
+                "WorldTransformComponent, SkinnedMesh3D, DrawMaterial, ?MeshUniformAux",
             ),
             q_terrain: world.query_prepare_detect_changes(
                 "WorldTransformComponent, Mesh3D, TerrainSplatMaterial",
@@ -402,6 +423,13 @@ impl SceneSync {
                 let draw_mats = unsafe {
                     std::slice::from_raw_parts(batch.columns[2] as *const DrawMaterial, batch.count)
                 };
+                // Optional `?MeshUniformAux` term: the column pointer is null
+                // for tables without the component.
+                let aux_col = batch.columns.get(3).and_then(|&p| {
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const MeshUniformAux, batch.count)
+                    })
+                });
                 for i in 0..batch.count {
                     let ent = entities[i];
                     let wt = &world_xforms[i];
@@ -443,7 +471,7 @@ impl SceneSync {
                         wt.position,
                     )
                     .to_cols_array_2d();
-                    let uniform_aux = dm.material_data_y();
+                    let uniform_aux = resolve_uniform_aux(aux_col.and_then(|c| c.get(i)).copied(), dm);
                     let draw_layers = m.layer_mask;
                     let hidden = world.has(ent, self.mesh_draw_hidden_id);
                     let transparent = shaders
@@ -622,6 +650,13 @@ impl SceneSync {
                 let draw_mats = unsafe {
                     std::slice::from_raw_parts(batch.columns[2] as *const DrawMaterial, batch.count)
                 };
+                // Optional `?MeshUniformAux` term: the column pointer is null
+                // for tables without the component.
+                let aux_col = batch.columns.get(3).and_then(|&p| {
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const MeshUniformAux, batch.count)
+                    })
+                });
                 for i in 0..batch.count {
                     let ent = entities[i];
                     let wt = &world_xforms[i];
@@ -673,6 +708,10 @@ impl SceneSync {
                         shader_id,
                         layer_mask: sm.layer_mask,
                         bone_buffer: sm.bone_buffer,
+                        uniform_aux: resolve_uniform_aux(
+                            aux_col.and_then(|c| c.get(i)).copied(),
+                            dm,
+                        ),
                         hidden: world.has(ent, self.mesh_draw_hidden_id),
                     };
                     let transparent = shaders
@@ -714,6 +753,7 @@ impl SceneSync {
                             transform,
                             palette,
                             material,
+                            aux,
                             hidden,
                         } => {
                             let slot = self.skinned.get(&ent).unwrap().slot;
@@ -733,6 +773,9 @@ impl SceneSync {
                                     transparent,
                                 )
                             {
+                                updates += 1;
+                            }
+                            if aux && scene.update_aux(slot, cur.uniform_aux) {
                                 updates += 1;
                             }
                             if let Some(on) = hidden {
@@ -961,7 +1004,7 @@ impl SceneSync {
             mesh: cur.mesh,
             shader_id: cur.shader_id,
             material_id: cur.material_row,
-            uniform_aux: 0,
+            uniform_aux: cur.uniform_aux,
             layer_mask: cur.layer_mask,
             model: cur.model,
             bounds: cur.bounds,
@@ -1013,6 +1056,7 @@ mod tests {
             shader_id: shader,
             layer_mask: layer,
             bone_buffer: bone,
+            uniform_aux: 0,
             hidden,
         }
     }
@@ -1036,6 +1080,7 @@ mod tests {
                 transform: true,
                 palette: false,
                 material: false,
+                aux: false,
                 hidden: None,
             }
         );
@@ -1045,6 +1090,7 @@ mod tests {
                 transform: false,
                 palette: false,
                 material: false,
+                aux: false,
                 hidden: None,
             }
         );
@@ -1063,6 +1109,7 @@ mod tests {
                 transform: false,
                 palette: true,
                 material: false,
+                aux: false,
                 hidden: None,
             }
         );
@@ -1074,6 +1121,7 @@ mod tests {
                 transform: false,
                 palette: false,
                 material: true,
+                aux: false,
                 hidden: None,
             }
         );
@@ -1102,7 +1150,46 @@ mod tests {
                 transform: false,
                 palette: false,
                 material: false,
+                aux: false,
                 hidden: Some(true),
+            }
+        );
+    }
+
+    /// `MeshUniformAux` overrides the material's `material_data.y`; without
+    /// the component the reveal/crack value passes through.
+    #[test]
+    fn uniform_aux_prefers_the_entity_override() {
+        let dm = DrawMaterial::default();
+        assert_eq!(resolve_uniform_aux(None, &dm), 0);
+        let mut cracked = dm;
+        cracked.set_crack_stage(4);
+        assert_eq!(resolve_uniform_aux(None, &cracked), 4);
+        assert_eq!(
+            resolve_uniform_aux(
+                Some(MeshUniformAux {
+                    value: 0x1234_5678
+                }),
+                &cracked
+            ),
+            0x1234_5678
+        );
+    }
+
+    /// An aux change updates the skinned slot in place, like material changes.
+    #[test]
+    fn skinned_diff_tracks_aux_changes() {
+        let prev = input(1, 7, 1, 5, [0.0; 3], false);
+        let mut aux = prev.clone();
+        aux.uniform_aux = 0x00ff_00ff;
+        assert_eq!(
+            skinned_action(Some(&prev), &aux),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: false,
+                aux: true,
+                hidden: None,
             }
         );
     }

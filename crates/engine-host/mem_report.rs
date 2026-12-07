@@ -25,9 +25,9 @@ pub fn register_commands(cmd: &mut CmdSystem) {
             fmt_bytes(vram.scene)
         );
 
-        let (allocated, live, released, classes) = client.renderer().texture_pool_stats();
+        let (textures, free) = client.renderer().texture_pool_stats();
         log::info!(
-            "[memreport] tex pool: {live} live, {allocated} allocated, {released} released layers, {classes} classes"
+            "[memreport] tex pool: {textures} textures, {free} released slots"
         );
 
         let mats = client.material_store.stats();

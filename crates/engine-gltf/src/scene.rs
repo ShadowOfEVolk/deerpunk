@@ -14,14 +14,8 @@ use crate::textures::{
 };
 use crate::vertex::{pack_primitive, pack_skinned_primitive, PackedPrimitive};
 use deerpunk_engine_common::texture_image::{CompressedFormat, TextureImage};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-
-/// Engine texture arrays group textures of equal size into one array per
-/// role; a role holds at most 8 distinct size classes
-/// (`MAX_SIZE_CLASSES` in `engine-renderer/src/texture_array.rs`, enforced
-/// there by `TextureArrayError::SizeClassLimit`).
-pub(crate) const MAX_TEXTURE_SIZE_CLASSES: usize = 8;
 
 /// Heuristic glTF candela → engine point-light intensity. The engine shader
 /// multiplies by ~0.35 and windows the falloff (see `mesh.wgsl`), so 1000 cd
@@ -90,67 +84,6 @@ pub(crate) struct ParsedPrimitive {
     pub skinned: bool,
 }
 
-/// Distinct texture classes per role, for the engine array-class budget: a
-/// class is a `(format, size)` pair — RGBA8 and block-compressed textures of
-/// one size occupy separate array classes.
-#[derive(Default)]
-pub(crate) struct SizeSets {
-    albedo: BTreeSet<(u32, u32, u32)>,
-    normal: BTreeSet<(u32, u32, u32)>,
-    orm: BTreeSet<(u32, u32, u32)>,
-    emissive: BTreeSet<(u32, u32, u32)>,
-}
-
-/// Class-format tag of [`SizeSets`] entries: 0 = RGBA8, otherwise the
-/// [`CompressedFormat`] discriminant.
-fn class_tag(format: Option<CompressedFormat>) -> u32 {
-    match format {
-        None => 0,
-        Some(format) => 1 + format as u32,
-    }
-}
-
-fn class_tag_name(tag: u32) -> &'static str {
-    match tag {
-        0 => "rgba8",
-        1 => CompressedFormat::Astc4x4.name(),
-        _ => CompressedFormat::Bc7.name(),
-    }
-}
-
-impl SizeSets {
-    fn insert(
-        &mut self,
-        role: &'static str,
-        format: Option<CompressedFormat>,
-        dims: (u32, u32),
-    ) -> Result<(), GltfError> {
-        let set = match role {
-            "albedo" => &mut self.albedo,
-            "normal" => &mut self.normal,
-            "emissive" => &mut self.emissive,
-            _ => &mut self.orm,
-        };
-        let class = (class_tag(format), dims.0, dims.1);
-        set.insert(class);
-        if set.len() > MAX_TEXTURE_SIZE_CLASSES {
-            let classes: Vec<String> = set
-                .iter()
-                .map(|(tag, w, h)| format!("{w}x{h} ({})", class_tag_name(*tag)))
-                .collect();
-            return Err(GltfError::EngineLimit(format!(
-                "{role} textures span {} distinct classes ({}), the engine texture arrays \
-                 hold at most {MAX_TEXTURE_SIZE_CLASSES} (format, size) classes per role \
-                 (engine-renderer/src/texture_array.rs). Split the scene or set \
-                 GltfLoadOptions::with_max_texture_size to collapse classes.",
-                set.len(),
-                classes.join(", ")
-            )));
-        }
-        Ok(())
-    }
-}
-
 pub(crate) struct ParsedScene {
     /// Preorder DFS: a parent is always at a lower index than its children.
     pub nodes: Vec<ParsedNode>,
@@ -192,7 +125,6 @@ pub(crate) struct ParseState {
     published: HashSet<String>,
     orm: OrmComposer,
     orm_next: u32,
-    sizes: SizeSets,
     materials: Vec<MaterialBuild>,
     /// Parallel to `materials`: pushed `false` per parsed material, flipped
     /// by `parse_primitive` when a skinned primitive references it.
@@ -468,7 +400,7 @@ impl<'a> SceneParser<'a> {
         let metallic_factor = pbr.metallic_factor();
         let roughness_factor = pbr.roughness_factor();
         let occ_strength = mat.occlusion_texture().map_or(1.0, |ot| ot.strength());
-        let (orm_key, orm_dims, orm_format) = if mr_idx.is_none() && occ_idx.is_none() {
+        let (orm_key, ..) = if mr_idx.is_none() && occ_idx.is_none() {
             // No ORM sources: omit the prop; the shader falls back to the
             // `_Metallic` / `_Roughness` uniforms via the white-ORM trick.
             (None, None, None)
@@ -512,21 +444,6 @@ impl<'a> SceneParser<'a> {
             };
             (Some(key), Some(dims), None)
         };
-
-        // Texture-array size budget (per role, distinct (format, size)
-        // classes).
-        if let Some((_, dims, format)) = albedo {
-            self.state.sizes.insert("albedo", format, dims)?;
-        }
-        if let Some((_, dims, format)) = normal {
-            self.state.sizes.insert("normal", format, dims)?;
-        }
-        if let Some(dims) = orm_dims {
-            self.state.sizes.insert("orm", orm_format, dims)?;
-        }
-        if let Some((_, dims, format)) = emissive {
-            self.state.sizes.insert("emissive", format, dims)?;
-        }
 
         self.state.material_skinned.push(false);
         self.state.materials.push(MaterialBuild {

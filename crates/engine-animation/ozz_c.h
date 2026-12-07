@@ -57,8 +57,49 @@ int32_t ozc_skeleton_joint_rest_poses_soa(const ozc_skeleton* skeleton, float* o
 // range. May return "" for unnamed joints.
 const char* ozc_skeleton_joint_name(const ozc_skeleton* skeleton, int32_t index);
 
+// Builds a Skeleton at runtime from raw joint data (same result as loading an
+// `.ozz` archive built by the offline toolchain, without any file roundtrip).
+// - `parents`: `joint_count` int16 parent indices in depth-first order, -1 for
+//   a root. Depth-first ordering (a parent index is always smaller than its
+//   child's) is required and validated; anything else is OZC_ERR_BAD_DATA.
+// - `rest_soa`: SoA rest pose, `soa_count = (joint_count + 3) / 4` elements of
+//   40 floats, the exact layout `ozc_skeleton_joint_rest_poses_soa` writes
+//   (translation 3 float4 lanes, rotation quaternion 4 lanes, scale 3 lanes).
+//   The builder deinterleaves with scalar loads, so plain f32 (4-byte)
+//   alignment suffices here - only pose buffers fed to the runtime jobs must
+//   be 16-byte aligned.
+// - `names`: optional array of `joint_count` borrowed C strings; a NULL array
+//   or NULL entries yield empty names.
+// Returns OZC_OK and a handle the caller destroys with `ozc_skeleton_destroy`.
+int32_t ozc_skeleton_build(const int16_t* parents, int32_t joint_count,
+                           const float* rest_soa, int32_t soa_count,
+                           const char* const* names, ozc_skeleton** out);
+
 // Deserializes an Animation clip from an in-memory `.ozz` archive.
 int32_t ozc_animation_load(const uint8_t* data, size_t size, ozc_animation** out);
+
+// Builds an Animation clip at runtime from raw per-track keyframes.
+// - `duration`: clip duration in seconds. ozz requires duration >= the last
+//   key time; a shorter duration is clamped up - the effective value is read
+//   back via `ozc_animation_duration`.
+// - `track_count`: number of tracks (one per joint); 1..Skeleton::kMaxJoints.
+// - `keys_data`: flat keyframe records, `keys_count` records of 12 floats
+//   (48 bytes) each:
+//       [0]     track index (int32 stored in the first float slot)
+//       [1]     time in seconds
+//       [2..5]  translation (f32 x, y, z)
+//       [5..9]  rotation quaternion (f32 x, y, z, w)
+//       [9..12] scale (f32 x, y, z)
+//   Keys may arrive in any order; they are grouped by track first. Per track,
+//   times must be strictly ascending (ozz validates per-channel ordering);
+//   unsorted or duplicate times are OZC_ERR_BAD_DATA, as are non-finite times
+//   or values. Tracks with no keys are valid: the builder fills them with
+//   identity keys, so a bone without keys follows the identity transform, not
+//   the skeleton rest pose - send the rest transform as a key to hold it.
+// Returns OZC_OK and a handle the caller destroys with
+// `ozc_animation_destroy`.
+int32_t ozc_animation_build(float duration, int32_t track_count, const float* keys_data,
+                            int32_t keys_count, ozc_animation** out);
 void ozc_animation_destroy(ozc_animation* animation);
 
 float ozc_animation_duration(const ozc_animation* animation);

@@ -108,7 +108,13 @@ impl NetworkEntity {
     }
 
     /// Component keys allowed on the client for this entity.
+    ///
+    /// Path decoding (`PropertyId::decode`) takes the global registry lock
+    /// itself, so collect the path ids *before* taking the lock for the
+    /// component-key lookups — locking twice on the same non-reentrant mutex
+    /// self-deadlocks.
     pub fn client_component_keys(&self) -> Vec<String> {
+        let paths: Vec<PropertyId> = self.cold_paths().chain(self.hot_paths()).collect();
         let reg = crate::property::PropertyRegistry::global()
             .lock()
             .expect("net field registry lock poisoned");
@@ -116,7 +122,7 @@ impl NetworkEntity {
             "TransformComponent".to_string(),
             "NetworkEntity".to_string(),
         ];
-        for p in self.cold_paths().chain(self.hot_paths()) {
+        for p in paths {
             if let Some(k) = reg.component_key(p) {
                 if !keys.iter().any(|x| x == k) {
                     keys.push(k.to_string());

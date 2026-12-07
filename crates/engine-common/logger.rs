@@ -105,6 +105,17 @@ pub fn mark() -> u64 {
     LOG_RING.lock().map(|ring| ring.total).unwrap_or(0)
 }
 
+/// Ring line number of the oldest line still stored — lines below it were
+/// overwritten. A scalar read (one lock, no line copies) for readers that
+/// cache lines incrementally via [`mark`] / [`lines_since`]: when this moves
+/// past a cached line number, that line is gone for good.
+pub fn first_line_mark() -> u64 {
+    LOG_RING
+        .lock()
+        .map(|ring| ring.total.saturating_sub(ring.count as u64))
+        .unwrap_or(0)
+}
+
 /// Call `f` with every line pushed after `mark`, oldest first; lines the
 /// ring overwrote since are skipped. Returns the current mark. Callback must
 /// not log.

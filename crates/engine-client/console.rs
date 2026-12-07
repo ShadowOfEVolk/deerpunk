@@ -3,8 +3,16 @@
 //! Source-style layout, all heights derived from [`ConsoleLayout::compute`]
 //! before any widget call: the log (wrapped, level-colored, scrollable) on
 //! top, the autocomplete suggestions in their own block between log and
-//! input, the `] <input>` line at the bottom. The suggestion block reserves
-//! its own height, so rows can never spill onto the input line.
+//! input, and the full-width input line at the bottom. The suggestion block
+//! reserves its own height, so rows can never spill onto the input line.
+//!
+//! Frame cost is flat in the log history: [`LogCache`] decodes, colors and
+//! wrap-measures every record exactly once as it arrives (keyed by ring
+//! progression, the console font and both wrap widths), an unchanged frame
+//! costs one scalar `logger::mark()` read, and the draw submits only the
+//! cells intersecting the scrolled viewport plus head/tail spacer rows that
+//! preserve nuklear's exact content height — scrolling, the scrollbar and
+//! tail-following behave exactly as if every row were submitted.
 
 deerpunk_engine_common::cvar_def!(
     "cl_console_show",
@@ -36,7 +44,6 @@ const LINE_TMP: usize = 64;
 
 const LOG_ID: &str = "console-log";
 const SUGGESTION_ID: &str = "console-suggestions";
-const PROMPT: &str = "] ";
 
 /// Suggestion rows shown before the block scrolls.
 const MAX_SUGGESTION_ROWS: usize = 8;
@@ -62,16 +69,18 @@ const GROUP_CHROME_Y: f32 = 2.0 * GROUP_PAD_Y + GROUP_BORDER;
 const GROUP_CHROME_X: f32 = 2.0 * GROUP_PAD_X + GROUP_BORDER;
 /// Console scrollbar width (nuklear `window.scrollbar_size` in the style).
 const SCROLLBAR_W: f32 = 12.0;
-/// Vertical padding inside the edit field (matches ROW_PAD_Y so the input
-/// row is at least one text row tall).
-const INPUT_PAD_Y: f32 = 6.0;
-/// Vertical padding inside a text row (enough for glyph descenders at every
-/// baked size; the last row of a group clips against the group border).
+/// Vertical padding inside the edit field: the command row is font + 20 px
+/// (>= 33 px at 720p), deliberately roomier than a text row.
+const INPUT_PAD_Y: f32 = 10.0;
+/// Vertical padding inside a suggestion row (enough for glyph descenders at
+/// every baked size; the last row of a group clips against the group
+/// border). Log cells are tighter — see [`LOG_CELL_EPS`].
 const ROW_PAD_Y: f32 = 6.0;
-/// Safety margin under the input row, absorbed by the (internally clipped)
-/// log group, so the input line cannot clip if nuklear needs a pixel more
-/// than the arithmetic predicts.
-const EXTRA_SLACK: f32 = 4.0;
+/// Height added over a log cell's exact wrapped text height: nuklear drops
+/// the last visual line of a wrap label when the row height equals the text
+/// height, and this sets the log's ~2 px line pitch (row spacing adds
+/// [`ROW_GAP_Y`] between cells).
+const LOG_CELL_EPS: f32 = 2.0;
 
 /// Geometry for one console frame, computed before any widget call so the
 /// three blocks cannot overlap: `input_y >= log_y_end + ROW_GAP_Y +
@@ -86,8 +95,10 @@ struct ConsoleLayout {
     /// Width available to log text without / with the scrollbar visible.
     log_wrap_w: f32,
     log_wrap_w_scrollbar: f32,
-    /// Height of one text row (log lines and suggestion rows).
+    /// Height of one suggestion row (roomier than a log cell).
     line_h: f32,
+    /// Console font height; log cell heights derive from it directly.
+    font_h: f32,
     /// Suggestion rows shown before the block scrolls
     /// (`<= MAX_SUGGESTION_ROWS`).
     suggestion_visible: usize,
@@ -110,7 +121,7 @@ impl ConsoleLayout {
         let log_wrap_w = (inner_w - GROUP_CHROME_X).max(80.0);
         let log_wrap_w_scrollbar = (log_wrap_w - SCROLLBAR_W).max(80.0);
         let gaps = if suggestion_count > 0 { 2.0 } else { 1.0 } * ROW_GAP_Y;
-        let chrome = 2.0 * WINDOW_PAD_Y + 2.0 * GROUP_CHROME_Y + gaps + EXTRA_SLACK;
+        let chrome = 2.0 * WINDOW_PAD_Y + 2.0 * GROUP_CHROME_Y + gaps;
 
         // Suggestion rows: at most MAX_SUGGESTION_ROWS, and never so many
         // that the input line would not fit on the screen.
@@ -130,7 +141,7 @@ impl ConsoleLayout {
         };
 
         let top_pad = WINDOW_PAD_Y;
-        let bottom_pad = WINDOW_PAD_Y + EXTRA_SLACK;
+        let bottom_pad = WINDOW_PAD_Y;
         let fixed = top_pad + bottom_pad + gaps + suggestion_h + input_h;
         let min_window_h = fixed + MIN_LOG_ROWS as f32 * line_h;
         let window_h = (sh * SCREEN_FRACTION)
@@ -151,6 +162,7 @@ impl ConsoleLayout {
             log_wrap_w,
             log_wrap_w_scrollbar,
             line_h,
+            font_h,
             suggestion_visible,
             suggestion_h,
             input_h,
@@ -160,22 +172,307 @@ impl ConsoleLayout {
     }
 }
 
-/// Wrapped line count for a measured text width (at least one line).
-fn wrap_rows(width: f32, avail: f32) -> u32 {
-    if width <= 0.0 || avail <= 0.0 {
-        return 1;
-    }
-    ((width / avail).ceil() as u32).max(1)
+/// Reserved height for one log cell of `rows` visual lines: the exact text
+/// height plus [`LOG_CELL_EPS`] (a wrap label needs strictly more room than
+/// the text or nuklear drops its last line).
+fn log_row_height(font_h: f32, rows: u32) -> f32 {
+    rows.max(1) as f32 * font_h + LOG_CELL_EPS
 }
 
-/// One log line prepared for display: text, level color, measured width and
-/// the wrapped row count it occupies.
-#[derive(Default)]
-struct LogRow {
+/// Follow-tail state machine for one frame, given the group scroll offset
+/// nuklear stored at last frame's panel end (`sy`) and the offset seen then
+/// (`prev_sy`): while tailing, the bottom offset only grows, so a decrease
+/// can only be the user wheeling up (stops tailing); a page down whose
+/// target landed back on the stored offset hit the bottom (resumes tailing).
+/// Returns `(follow_tail, paged_down_consumed)`.
+fn tail_step(follow_tail: bool, paged_down: bool, sy: u32, prev_sy: u32) -> (bool, bool) {
+    let mut follow_tail = follow_tail;
+    if follow_tail && sy < prev_sy {
+        follow_tail = false;
+    }
+    if !follow_tail && paged_down && sy == prev_sy {
+        follow_tail = true;
+    }
+    (follow_tail, false)
+}
+
+/// Resolve the rows to submit for one frame: the cell range
+/// `[head, tail_start)` intersecting the viewport band `[band_top,
+/// band_bottom)` in content coordinates, plus the head/tail spacer heights
+/// replacing `[0, head)` and `[tail_start, count)`. Every row — spacer or
+/// cell — contributes its height plus one `gap` to nuklear's content cursor,
+/// except a final row's spacing, which only materializes when another row
+/// starts; the spacer heights keep that total identical to drawing every
+/// cell. A cell straddling a band edge is included whole (nuklear clips the
+/// off-screen part). An empty intersection splits at the first cell at or
+/// below the band bottom. Whole-log-fits resolves to `(0, count, 0, 0)` —
+/// the plain all-rows path.
+fn visible_band(
+    count: usize,
+    cell_h: impl Fn(usize) -> f32,
+    band_top: f32,
+    band_bottom: f32,
+    gap: f32,
+) -> (usize, usize, f32, f32) {
+    // Content offset of each cell top: every earlier row advances the cursor
+    // by its height plus one gap, mirroring nuklear's row allocation.
+    let mut y = 0.0f32;
+    let (mut head, mut last) = (count, usize::MAX);
+    for i in 0..count {
+        let h = cell_h(i);
+        if y + h > band_top && y < band_bottom {
+            if last == usize::MAX {
+                head = i;
+            }
+            last = i;
+        }
+        y += h + gap;
+    }
+    let split = if last != usize::MAX {
+        last + 1
+    } else {
+        // Empty band: everything at or above `band_bottom` goes to the head
+        // spacer, the rest to the tail spacer.
+        let mut y = 0.0;
+        let mut split = count;
+        for i in 0..count {
+            if y >= band_bottom {
+                split = i;
+                break;
+            }
+            y += cell_h(i) + gap;
+        }
+        split
+    };
+    let tail_start = split;
+    let head = if last != usize::MAX { head } else { split };
+    // Head spacer: content up to the first submitted row's top, minus the
+    // gap the next row's own spacing provides.
+    let mut y_head = 0.0;
+    for i in 0..head {
+        y_head += cell_h(i) + gap;
+    }
+    let head_h = if head > 0 { y_head - gap } else { 0.0 };
+    // Tail spacer: aggregate height of the skipped tail (its heights plus
+    // its internal gaps).
+    let mut tail_sum = 0.0;
+    for i in tail_start..count {
+        tail_sum += cell_h(i);
+    }
+    let tail_h = if tail_start < count {
+        tail_sum + (count - tail_start - 1) as f32 * gap
+    } else {
+        0.0
+    };
+    (head, tail_start, head_h, tail_h)
+}
+
+/// Severity of a ring record without allocating: borrows the same
+/// `[HH:MM:SS.mmm LEVEL] scope: message` header
+/// [`logger::parse_plain_log_line`] parses, so the console never disagrees
+/// with the logger's own line classification.
+fn log_level_of(line: &str) -> Option<log::Level> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    if !line.starts_with('[') {
+        return None;
+    }
+    let close = line.find("] ")?;
+    let header = &line[1..close];
+    let sp = header.rfind(' ')?;
+    let level = match &header[sp + 1..] {
+        "ERROR" => log::Level::Error,
+        "WARN" => log::Level::Warn,
+        "INFO" => log::Level::Info,
+        "DEBUG" => log::Level::Debug,
+        "TRACE" => log::Level::Trace,
+        _ => return None,
+    };
+    // Same `scope: message` gate as the logger's parser: legacy lines that
+    // merely look like headers stay unparsed.
+    if line[close + 2..].split_once(": ").is_none() {
+        return None;
+    }
+    Some(level)
+}
+
+/// Console color for one log record, reusing the logger palette: amber
+/// warning, coral error, muted blue debug, dim trace; info and unparsed
+/// (legacy) lines are neutral text.
+fn record_ui_color(line: &str) -> [f32; 4] {
+    match log_level_of(line) {
+        Some(log::Level::Info) => logger::console_message_ui_color(),
+        Some(level) => logger::level_ui_color(level),
+        None => logger::console_legacy_ui_color(),
+    }
+}
+
+/// One display cell of the log: a segment of a ring record (records with
+/// embedded newlines split into cells; blank segments render as empty rows),
+/// its severity color and cached wrapped line counts. The text is owned —
+/// the ring may overwrite its slot later, the console keeps showing it.
+struct LogCell {
+    /// Ring line number of the owning record; cells of one record share it.
+    line_no: u64,
     text: String,
     color: [f32; 4],
-    width: f32,
-    rows: u32,
+    /// Wrapped line counts at the wide (no scrollbar) and narrow (scrollbar)
+    /// text columns, measured once per record and re-measured only when the
+    /// console font or the wrap widths change.
+    rows_wide: u32,
+    rows_narrow: u32,
+}
+
+impl LogCell {
+    fn rows(&self, narrow: bool) -> u32 {
+        if narrow {
+            self.rows_narrow
+        } else {
+            self.rows_wide
+        }
+    }
+}
+
+/// Frame-cost cache for the log, keyed by ring progression (`seen`/`base`),
+/// the console font height and both wrap widths. An unchanged frame costs
+/// one scalar `logger::mark()` read — no ring iteration, no text copies, no
+/// wrap measurement. Overwritten ring lines are dropped from the head of
+/// [`Self::cells`] without ring access (the text is owned).
+struct LogCache {
+    cells: Vec<LogCell>,
+    /// Ring line number of `cells[0]`'s record (the smallest cached one).
+    base: u64,
+    /// Ring mark of the last record folded in; the next record is `seen`.
+    seen: u64,
+    /// Font height and wrap widths the cached row counts were measured at.
+    font_h: f32,
+    wide_w: f32,
+    narrow_w: f32,
+}
+
+impl LogCache {
+    fn new() -> Self {
+        Self {
+            cells: Vec::new(),
+            base: 0,
+            seen: 0,
+            font_h: 0.0,
+            wide_w: 0.0,
+            narrow_w: 0.0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cells.clear();
+        self.base = 0;
+        self.seen = 0;
+    }
+
+    /// Fold ring progression into the cache: drop cells whose records the
+    /// ring overwrote, append every record `records` yields for
+    /// `[max(seen, first_line), total)` — decoded, colored and wrap-measured
+    /// exactly once — and re-measure all rows when the font or the wrap
+    /// widths changed. Lines arriving while `records` runs are left for the
+    /// next call, so `seen` counts what was actually appended.
+    fn advance(
+        &mut self,
+        first_line: u64,
+        font_h: f32,
+        wide_w: f32,
+        narrow_w: f32,
+        records: &mut dyn FnMut(u64, &mut dyn FnMut(&[u8])),
+        measure: &mut dyn FnMut(&str, f32) -> u32,
+    ) {
+        if self.font_h != font_h || self.wide_w != wide_w || self.narrow_w != narrow_w {
+            self.remeasure(font_h, wide_w, narrow_w, measure);
+        }
+        self.drop_overwritten(first_line);
+        let mut next = self.seen.max(first_line);
+        records(next, &mut |bytes| {
+            self.push_record(next, bytes, wide_w, narrow_w, measure);
+            next += 1;
+        });
+        self.seen = next;
+    }
+
+    /// Forget cells whose ring records were overwritten: the ring moved its
+    /// first stored line past them. Cached text is owned, so this needs no
+    /// ring access and no re-measure.
+    fn drop_overwritten(&mut self, first_line: u64) {
+        if first_line <= self.base {
+            return;
+        }
+        let keep = self.cells.partition_point(|cell| cell.line_no < first_line);
+        self.cells.drain(..keep);
+        self.base = first_line;
+    }
+
+    /// Decode one raw ring record into cells (segments on embedded newlines),
+    /// color and wrap-measure it once. `line_no` is the record's ring line
+    /// number.
+    fn push_record(
+        &mut self,
+        line_no: u64,
+        bytes: &[u8],
+        wide_w: f32,
+        narrow_w: f32,
+        measure: &mut dyn FnMut(&str, f32) -> u32,
+    ) {
+        let record = String::from_utf8_lossy(bytes);
+        // The ring stores records without trailing newlines; trim again
+        // in case one slips through.
+        let record = record.trim_end_matches(['\n', '\r']);
+        let color = record_ui_color(record);
+        if self.cells.is_empty() {
+            self.base = line_no;
+        }
+        for segment in record.split('\n') {
+            let segment = segment.strip_suffix('\r').unwrap_or(segment);
+            self.cells.push(LogCell {
+                line_no,
+                text: segment.to_string(),
+                color,
+                rows_wide: measure(segment, wide_w).max(1),
+                rows_narrow: measure(segment, narrow_w).max(1),
+            });
+        }
+    }
+
+    /// Re-run the wrap measurement for every cached cell (the console font
+    /// or a wrap width changed). Runs once per change, not per frame.
+    fn remeasure(
+        &mut self,
+        font_h: f32,
+        wide_w: f32,
+        narrow_w: f32,
+        measure: &mut dyn FnMut(&str, f32) -> u32,
+    ) {
+        for cell in &mut self.cells {
+            cell.rows_wide = measure(&cell.text, wide_w).max(1);
+            cell.rows_narrow = measure(&cell.text, narrow_w).max(1);
+        }
+        self.font_h = font_h;
+        self.wide_w = wide_w;
+        self.narrow_w = narrow_w;
+    }
+
+    /// Nuklear content height of the whole log at the given width state:
+    /// every row contributes its height plus one [`ROW_GAP_Y`], except the
+    /// last row's spacing, which only materializes when another row starts
+    /// (nuklear adds row spacing at the start of the next row).
+    fn content_height(&self, font_h: f32, narrow: bool) -> f32 {
+        let n = self.cells.len();
+        if n == 0 {
+            return 0.0;
+        }
+        let mut total = 0.0f32;
+        for (i, cell) in self.cells.iter().enumerate() {
+            total += log_row_height(font_h, cell.rows(narrow));
+            if i + 1 < n {
+                total += ROW_GAP_Y;
+            }
+        }
+        total
+    }
 }
 
 pub struct Console {
@@ -205,8 +502,8 @@ pub struct Console {
     refocus_input: bool,
     /// Ctrl+L pressed this frame: clear the log before drawing.
     clear_log: bool,
-    /// Prepared log rows, reused across frames (`for_each_line` order).
-    log_rows: Vec<LogRow>,
+    /// Log cells cached across frames (see [`LogCache`]).
+    log_cache: LogCache,
     /// Visible last frame, for the opening transition (`cl_console_prefill`).
     was_visible: bool,
     prev_up: bool,
@@ -240,7 +537,7 @@ impl Console {
             sug_scroll_dirty: false,
             refocus_input: false,
             clear_log: false,
-            log_rows: Vec::new(),
+            log_cache: LogCache::new(),
             was_visible: false,
             prev_up: false,
             prev_down: false,
@@ -319,6 +616,11 @@ impl Console {
             // Opening transition (also covers `cl_console_show 1` without the
             // key): focus the input, seed the dev prefill, follow the tail.
             self.on_opened();
+            // Name pool once per open, not per frame: `cmd_names` and
+            // `CvarSystem::dump` clone and sort every entry they return.
+            // Commands registered while the console stays open (e.g. a map
+            // load) appear at the next open.
+            self.refresh_completion_names(cmd, cvar_sys);
             let prefill = cvar.get_string("cl_console_prefill").unwrap_or_default();
             if !prefill.is_empty() {
                 self.set_input_str(&prefill);
@@ -329,10 +631,10 @@ impl Console {
         if self.clear_log {
             logger::clear();
             self.clear_log = false;
+            self.log_cache.reset();
             self.log_follow_tail = true;
             self.log_prev_sy = 0;
         }
-        self.refresh_completion_names(cmd, cvar_sys);
         self.draw(cmd, cvar_sys);
     }
 
@@ -455,18 +757,19 @@ impl Console {
 
     /// Log scroll bookkeeping before the log group opens: detect the user
     /// scrolling up (stops tailing), a page down landing on the bottom
-    /// (resumes tailing) and apply pending PageUp/PageDown pages. Runs while
-    /// only the console window is open — group scroll offsets are window-level
+    /// (resumes tailing) and apply pending PageUp/PageDown pages. Returns the
+    /// content-space scroll offset nuklear places this frame's rows at — the
+    /// stored offset, or the pending page target when one was applied
+    /// (nuklear clamps only at panel end, after placement). Runs while only
+    /// the console window is open — group scroll offsets are window-level
     /// storage in nuklear.
-    fn resolve_log_scroll(&mut self, layout: &ConsoleLayout) {
+    fn resolve_log_scroll(&mut self, layout: &ConsoleLayout) -> u32 {
         let (sx, sy) = host_ui::group_scroll(LOG_ID);
-        if self.log_follow_tail && sy < self.log_prev_sy {
-            self.log_follow_tail = false;
-        }
-        if !self.log_follow_tail && self.paged_down && sy == self.log_prev_sy {
-            self.log_follow_tail = true;
-        }
+        let (follow_tail, _) =
+            tail_step(self.log_follow_tail, self.paged_down, sy, self.log_prev_sy);
+        self.log_follow_tail = follow_tail;
         self.paged_down = false;
+        let mut offset = sy;
         if self.pending_log_page != 0 {
             let page = self.pending_log_page as f32 * layout.log_h;
             if self.pending_log_page > 0 {
@@ -476,51 +779,84 @@ impl Console {
             }
             let target = (sy as f32 + page).max(0.0);
             host_ui::group_scroll_set(LOG_ID, sx, target as u32);
+            offset = target as u32;
             self.pending_log_page = 0;
         }
         self.log_prev_sy = sy;
+        offset
     }
 
-    /// Prepare [`Self::log_rows`] for this frame: text, level color, measured
-    /// width and wrapped row count.
-    fn update_log_rows(&mut self, layout: &ConsoleLayout) {
-        let mut idx = 0usize;
-        logger::for_each_line(|bytes| {
-            let text = String::from_utf8_lossy(bytes);
-            let color = match logger::parse_plain_log_line(&text) {
-                Some(parsed) => logger::level_ui_color(parsed.level),
-                None => logger::console_legacy_ui_color(),
-            };
-            if idx == self.log_rows.len() {
-                self.log_rows.push(LogRow::default());
-            }
-            let row = &mut self.log_rows[idx];
-            row.text.clear();
-            row.text.push_str(&text);
-            row.color = color;
-            row.width = host_ui::console_text_width(&row.text);
-            idx += 1;
-        });
-        self.log_rows.truncate(idx);
-        // Wrap against the full text column first; when the rows overflow the
-        // log the scrollbar appears and narrows the column, so re-wrap once.
-        // Nuklear puts ROW_GAP_Y between consecutive rows.
-        let total_rows = |avail: f32| -> u32 {
-            self.log_rows
-                .iter()
-                .map(|row| wrap_rows(row.width, avail))
-                .sum()
-        };
-        let content_h = |rows: u32| -> f32 {
-            rows as f32 * layout.line_h + rows.saturating_sub(1) as f32 * ROW_GAP_Y
-        };
-        let avail = if content_h(total_rows(layout.log_wrap_w)) > layout.log_h {
-            layout.log_wrap_w_scrollbar
-        } else {
-            layout.log_wrap_w
-        };
-        for row in &mut self.log_rows {
-            row.rows = wrap_rows(row.width, avail);
+    /// Fold the logger ring into [`Self::log_cache`] for this frame. The
+    /// unchanged-frame path is one `logger::mark()` read: no ring iteration,
+    /// no text copies, no wrap measurement. New records are decoded, colored
+    /// and wrap-measured exactly once, then reused across frames.
+    fn sync_log_cache(&mut self, layout: &ConsoleLayout) {
+        let (font_h, wide, narrow) =
+            (layout.font_h, layout.log_wrap_w, layout.log_wrap_w_scrollbar);
+        let total = logger::mark();
+        if total == self.log_cache.seen
+            && self.log_cache.font_h == font_h
+            && self.log_cache.wide_w == wide
+            && self.log_cache.narrow_w == narrow
+        {
+            return;
+        }
+        if total < self.log_cache.seen {
+            // Ring cleared (Ctrl+L): restart from whatever was logged since.
+            self.log_cache.reset();
+        }
+        let first_line = logger::first_line_mark();
+        let mut measure =
+            |text: &str, avail: f32| host_ui::console_log_rows(text, avail);
+        self.log_cache.advance(
+            first_line,
+            font_h,
+            wide,
+            narrow,
+            &mut |from, sink| {
+                logger::lines_since(from, sink);
+            },
+            &mut measure,
+        );
+    }
+
+    /// Submit the log group's rows for this frame: head/tail spacer rows plus
+    /// the cells intersecting the scrolled viewport. A spacer carries the
+    /// exact aggregate height of the cells it replaces (their heights plus
+    /// their internal [`ROW_GAP_Y`]s, minus the gap nuklear adds before the
+    /// next row), so nuklear's content height — and with it the scrollbar,
+    /// scroll clamping and tail-following — is identical to submitting every
+    /// row. Hidden cells cost nothing: no text copy, no wrap, no widget.
+    fn draw_log_band(&self, layout: &ConsoleLayout, sy: u32) {
+        let cells = &self.log_cache.cells;
+        let n = cells.len();
+        if n == 0 {
+            return;
+        }
+        let font_h = layout.font_h;
+        // Wrap against the full text column first; only when the wide-measured
+        // content overflows the log does the scrollbar appear and narrow the
+        // column — the same per-frame check as before, now over cached rows.
+        let narrow = self.log_cache.content_height(font_h, false) > layout.log_h;
+        let cell_h = |i: usize| log_row_height(font_h, cells[i].rows(narrow));
+        // Viewport in content coordinates, plus one row of slack per edge:
+        // the stored scroll offset and nuklear's panel-end clamp can differ
+        // by a row, and two extra edge cells cost nothing next to the
+        // hundreds of skipped ones.
+        let viewport = (layout.log_h - GROUP_CHROME_Y).max(font_h);
+        let sy = sy as f32;
+        let slack = layout.line_h + GROUP_PAD_Y;
+        let (head, tail_start, head_h, tail_h) =
+            visible_band(n, cell_h, sy - slack, sy + viewport + slack, ROW_GAP_Y);
+        if head > 0 {
+            host_ui::row_height(head_h);
+        }
+        for cell in &cells[head..tail_start] {
+            host_ui::row_height(log_row_height(font_h, cell.rows(narrow)));
+            host_ui::label_wrap_colored(&cell.text, cell.color);
+        }
+        if tail_start < n {
+            host_ui::row_height(tail_h);
         }
     }
 
@@ -584,18 +920,17 @@ impl Console {
             return;
         }
 
-        self.resolve_log_scroll(&layout);
-        self.update_log_rows(&layout);
+        let sy = self.resolve_log_scroll(&layout);
+        self.sync_log_cache(&layout);
         if host_ui::group_begin(LOG_ID, layout.log_h) {
-            for row in &self.log_rows {
-                let h = layout.line_h * row.rows as f32;
-                if row.rows > 1 {
-                    host_ui::row_height(h);
-                    host_ui::label_wrap_colored(&row.text, row.color);
-                } else {
-                    host_ui::label_colored_h(&row.text, row.color, h);
-                }
-            }
+            // One reserved row per display cell, sized to the exact wrapped
+            // text plus LOG_CELL_EPS. `label_wrap_colored` never pushes its
+            // own layout row, so each cell consumes just its height plus the
+            // nuklear row spacing (a colored label that pushed a second
+            // layout row would leave a phantom band under every line).
+            // Only the cells intersecting the viewport are submitted; spacer
+            // rows stand in for the rest at identical aggregate height.
+            self.draw_log_band(&layout, sy);
             host_ui::group_end(LOG_ID, self.log_follow_tail);
         }
 
@@ -612,18 +947,16 @@ impl Console {
             }
         }
 
-        // The edit keeps keyboard focus every frame; clicks on the suggestion
-        // rows above still land because mouse input does not need focus.
-        host_ui::edit_focus();
-        if self.refocus_input {
-            // The text was replaced programmatically this frame (prefill,
-            // Tab completion, history): park the caret after the new text —
-            // per-frame focus prevents nuklear's goto-end-on-activate from
-            // firing on its own.
-            host_ui::edit_set_cursor(self.input_str().len());
-            self.refocus_input = false;
-        }
-        if host_ui::prompt_edit(PROMPT, &mut self.input_buf, layout.input_h) {
+        // The edit self-focuses every frame; on programmatic replacement
+        // frames (prefill, Tab completion, history) park the caret at the
+        // text end — nuklear's edit cursor is glyph-indexed, so pass the
+        // char count, not the byte length.
+        let caret = if std::mem::take(&mut self.refocus_input) {
+            Some(self.input_str().chars().count())
+        } else {
+            None
+        };
+        if host_ui::console_edit(&mut self.input_buf, layout.input_h, caret) {
             self.submit(cmd);
         }
         host_ui::end_window();
@@ -639,9 +972,90 @@ impl Default for Console {
 #[cfg(test)]
 mod tests {
     use super::{
-        wrap_rows, ConsoleLayout, EXTRA_SLACK, GROUP_CHROME_Y, MAX_SUGGESTION_ROWS, MIN_LOG_ROWS,
-        ROW_GAP_Y, WINDOW_PAD_Y,
+        log_level_of, log_row_height, tail_step, visible_band, ConsoleLayout, GROUP_CHROME_Y,
+        MAX_SUGGESTION_ROWS, MIN_LOG_ROWS, ROW_GAP_Y, ROW_PAD_Y, WINDOW_PAD_Y, LogCache,
     };
+
+    /// Content height nuklear records for the rows `visible_band` submits:
+    /// every row adds its height plus one gap, except the last row's spacing,
+    /// which only materializes when another row starts.
+    fn submitted_content(
+        count: usize,
+        cell_h: impl Fn(usize) -> f32,
+        band: (usize, usize, f32, f32),
+        gap: f32,
+    ) -> f32 {
+        let (head, tail_start, head_h, tail_h) = band;
+        let mut heights = Vec::new();
+        if head > 0 {
+            heights.push(head_h);
+        }
+        for i in head..tail_start {
+            heights.push(cell_h(i));
+        }
+        if tail_start < count {
+            heights.push(tail_h);
+        }
+        let n = heights.len();
+        heights.iter().sum::<f32>()
+            + if n > 1 { (n - 1) as f32 * gap } else { 0.0 }
+    }
+
+    /// Full content height of drawing every cell (the pre-cache behavior).
+    fn full_content(count: usize, cell_h: impl Fn(usize) -> f32, gap: f32) -> f32 {
+        let mut total = 0.0;
+        for i in 0..count {
+            total += cell_h(i);
+            if i + 1 < count {
+                total += gap;
+            }
+        }
+        total
+    }
+
+    /// Content-space top edge of cell `i`.
+    fn cell_top(cell_h: impl Fn(usize) -> f32, i: usize, gap: f32) -> f32 {
+        (0..i).map(|j| cell_h(j) + gap).sum()
+    }
+
+    fn assert_band_selects(
+        count: usize,
+        cell_h: impl Fn(usize) -> f32 + Copy,
+        band_top: f32,
+        band_bottom: f32,
+        gap: f32,
+    ) {
+        let (head, tail_start, head_h, tail_h) =
+            visible_band(count, cell_h, band_top, band_bottom, gap);
+        assert!(head <= tail_start && tail_start <= count, "{head}..{tail_start}");
+        // Every skipped side sums to the height it replaces: the submitted
+        // rows reproduce nuklear's full content height exactly.
+        let emitted = submitted_content(count, cell_h, (head, tail_start, head_h, tail_h), gap);
+        let expected = full_content(count, cell_h, gap);
+        assert!(
+            (emitted - expected).abs() < 1e-3,
+            "band [{band_top}, {band_bottom}): emitted {emitted} != full {expected} \
+             (head {head}..{tail_start}, head_h {head_h}, tail_h {tail_h})"
+        );
+        for i in head..tail_start {
+            let top = cell_top(cell_h, i, gap);
+            let bottom = top + cell_h(i);
+            assert!(
+                bottom > band_top && top < band_bottom,
+                "submitted cell {i} [{top}, {bottom}) misses band [{band_top}, {band_bottom})"
+            );
+        }
+        for i in 0..count {
+            let top = cell_top(cell_h, i, gap);
+            let bottom = top + cell_h(i);
+            if bottom > band_top && top < band_bottom {
+                assert!(
+                    i >= head && i < tail_start,
+                    "visible cell {i} [{top}, {bottom}) outside submitted {head}..{tail_start}"
+                );
+            }
+        }
+    }
 
     fn assert_invariants(l: &ConsoleLayout, sh: f32) {
         // Non-negative log height, window within the screen.
@@ -665,9 +1079,12 @@ mod tests {
         } else {
             assert!(l.input_y >= l.log_y_end + ROW_GAP_Y);
         }
-        // All heights are real rows.
+        // All heights are real rows. Suggestion rows keep the padded
+        // ROW_PAD_Y height; log cells ride at the font plus LOG_CELL_EPS.
         assert!(l.line_h > 0.0);
+        assert_eq!(l.line_h, l.font_h + 2.0 * ROW_PAD_Y);
         assert!(l.input_h >= l.line_h);
+        assert!(log_row_height(l.font_h, 1) + ROW_GAP_Y < l.line_h);
     }
 
     #[test]
@@ -732,18 +1149,252 @@ mod tests {
     }
 
     #[test]
-    fn wrap_rows_counts_lines() {
-        assert_eq!(wrap_rows(0.0, 100.0), 1);
-        assert_eq!(wrap_rows(100.0, 100.0), 1);
-        assert_eq!(wrap_rows(100.1, 100.0), 2);
-        assert_eq!(wrap_rows(250.0, 100.0), 3);
-        assert_eq!(wrap_rows(100.0, 0.0), 1);
+    fn bottom_margin_matches_window_padding() {
+        // No artificial slack band under the input: the layout leaves exactly
+        // WINDOW_PAD_Y below the input row (nuklear's trailing row spacing
+        // eats a couple of pixels of it on screen), and the input never
+        // clips.
+        for sug in [0usize, 6] {
+            let l = ConsoleLayout::compute(1280.0, 720.0, 14.0, sug);
+            let margin = l.window_h - (l.input_y + l.input_h);
+            assert!((margin - WINDOW_PAD_Y).abs() < 0.01, "sug {sug}: {margin}");
+            assert!(l.window_h >= l.input_y + l.input_h);
+        }
     }
 
     #[test]
-    fn slack_keeps_input_inside_window() {
-        // EXTRA_SLACK exists so the input row cannot clip at the bottom.
-        let l = ConsoleLayout::compute(1280.0, 720.0, 14.0, 6);
-        assert!(l.window_h >= l.input_y + l.input_h + EXTRA_SLACK * 0.5);
+    fn log_row_height_clears_wrapped_text_strictly() {
+        // A wrap label drops its last visual line unless the row is strictly
+        // taller than the text: every line count must clear that bar while
+        // staying at the ~2 px log pitch, and a blank record (rows 0) still
+        // occupies one row.
+        for rows in [1u32, 2, 3, 8] {
+            let h = log_row_height(14.0, rows);
+            assert!(h > rows as f32 * 14.0, "rows {rows}: {h}");
+            assert!(h < rows as f32 * 14.0 + 3.0, "rows {rows}: {h}");
+        }
+        assert_eq!(log_row_height(14.0, 0), log_row_height(14.0, 1));
+    }
+
+    #[test]
+    fn log_level_probe_matches_logger_header() {
+        use log::Level;
+        assert_eq!(
+            log_level_of("[12:00:00.000 ERROR] net: dropped"),
+            Some(Level::Error)
+        );
+        assert_eq!(log_level_of("[12:00:00.000 WARN] net: retry"), Some(Level::Warn));
+        assert_eq!(log_level_of("[12:00:00.000 INFO] ui: ok"), Some(Level::Info));
+        assert_eq!(log_level_of("[12:00:00.000 DEBUG] ui: d"), Some(Level::Debug));
+        assert_eq!(log_level_of("[12:00:00.000 TRACE] ui: t"), Some(Level::Trace));
+        // Unparsed / legacy lines and garbage have no level: they render
+        // neutral-legacy, not in a severity color.
+        assert_eq!(log_level_of("] bare command"), None);
+        assert_eq!(log_level_of("[12:00 WARN] scopeless"), None);
+        assert_eq!(log_level_of("[INFO] no scope colon"), None);
+        assert_eq!(log_level_of(""), None);
+        assert_eq!(log_level_of("junk [INFO] scope: x"), None);
+    }
+
+    const BAND_GAP: f32 = ROW_GAP_Y;
+    const BAND_HEIGHTS: [f32; 5] = [10.0, 20.0, 30.0, 14.0, 26.0];
+
+    fn band_cell_h(i: usize) -> f32 {
+        BAND_HEIGHTS[i]
+    }
+
+    /// Every row the band submits reproduces the full content height, the
+    /// submitted range covers exactly the intersecting cells, and a
+    /// whole-log-fit resolves to the plain all-rows path.
+    #[test]
+    fn visible_band_preserves_content_height_and_range() {
+        let count = BAND_HEIGHTS.len();
+        // All visible.
+        assert_band_selects(count, band_cell_h, 0.0, 1000.0, BAND_GAP);
+        // Mid-log bands, including cuts inside cells and inside gaps.
+        assert_band_selects(count, band_cell_h, 12.0, 34.0, BAND_GAP);
+        assert_band_selects(count, band_cell_h, 31.0, 33.0, BAND_GAP);
+        assert_band_selects(count, band_cell_h, -5.0, 5.0, BAND_GAP);
+        assert_band_selects(count, band_cell_h, 70.0, 90.0, BAND_GAP);
+        // Band entirely beyond the content (stale scroll offset after a
+        // clear): spacers alone still reproduce the full height.
+        assert_band_selects(count, band_cell_h, 500.0, 600.0, BAND_GAP);
+        // Head-only and tail-only submissions.
+        assert_band_selects(count, band_cell_h, 0.0, 11.0, BAND_GAP);
+        assert_band_selects(count, band_cell_h, 90.0, 200.0, BAND_GAP);
+    }
+
+    #[test]
+    fn visible_band_includes_straddling_cells_whole() {
+        // One tall cell spanning the whole band: submitted, no spacers.
+        let (head, tail_start, head_h, tail_h) =
+            visible_band(1, |_| 100.0, 30.0, 40.0, BAND_GAP);
+        assert_eq!((head, tail_start), (0, 1));
+        assert_eq!((head_h, tail_h), (0.0, 0.0));
+        // The viewport smaller than one cell keeps that cell submitted.
+        let (head, tail_start, _, _) = visible_band(3, band_cell_h, 13.0, 15.0, BAND_GAP);
+        assert_eq!((head, tail_start), (1, 2));
+    }
+
+    #[test]
+    fn visible_band_empty_log_is_a_noop() {
+        let (head, tail_start, head_h, tail_h) =
+            visible_band(0, band_cell_h, 0.0, 100.0, BAND_GAP);
+        assert_eq!((head, tail_start, head_h, tail_h), (0, 0, 0.0, 0.0));
+    }
+
+    /// Drives `LogCache::advance` like the draw path does, with a fake ring
+    /// and a fake wrap measurement (rows 1 at the wide width, 2 at narrow).
+    fn advance_cache(
+        cache: &mut LogCache,
+        lines: &[&[u8]],
+        first_line: u64,
+        font_h: f32,
+        wide: f32,
+        narrow: f32,
+        measure_calls: &mut u32,
+    ) {
+        let mut measure = |_: &str, w: f32| {
+            *measure_calls += 1;
+            if w > narrow {
+                1
+            } else {
+                2
+            }
+        };
+        let mut records = |from: u64, sink: &mut dyn FnMut(&[u8])| {
+            for line in lines.iter().skip(from as usize) {
+                sink(line);
+            }
+        };
+        cache.advance(
+            first_line,
+            font_h,
+            wide,
+            narrow,
+            &mut records,
+            &mut measure,
+        );
+    }
+
+    #[test]
+    fn log_cache_appends_once_then_steady_state_costs_nothing() {
+        let mut cache = LogCache::new();
+        let lines: &[&[u8]] = &[b"alpha", b"beta\nbeta2", b""];
+        let mut calls = 0;
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        // 4 cells (the multiline record splits; the blank record is one empty
+        // row), each measured once per width, exactly once overall.
+        assert_eq!(cache.cells.len(), 4);
+        assert_eq!(calls, 8);
+        assert_eq!((cache.base, cache.seen), (0, 3));
+        assert_eq!(cache.cells[0].text, "alpha");
+        assert_eq!(cache.cells[1].text, "beta");
+        assert_eq!(cache.cells[2].text, "beta2");
+        assert_eq!(cache.cells[3].text, "");
+        assert_eq!(cache.cells[0].rows_wide, 1);
+        assert_eq!(cache.cells[0].rows_narrow, 2);
+        // Unchanged frame: the same progression feeds nothing new and no
+        // measurement runs — the flat per-frame cost.
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!(calls, 8);
+        // Record colors classify once at insert: the shared record color.
+        assert_eq!(cache.cells[1].color, cache.cells[2].color);
+    }
+
+    #[test]
+    fn log_cache_drops_overwritten_lines_without_ring_access() {
+        let mut cache = LogCache::new();
+        let lines: &[&[u8]] = &[b"one", b"two", b"three", b"four", b"five"];
+        let mut calls = 0;
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!((cache.base, cache.seen), (0, 5));
+        // The ring moved its first stored line to 2: cells of records 0 and 1
+        // are gone, the rest survive with their measured rows.
+        advance_cache(&mut cache, lines, 2, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!((cache.base, cache.seen), (2, 5));
+        assert_eq!(cache.cells.len(), 3);
+        assert_eq!(cache.cells[0].line_no, 2);
+        assert_eq!(cache.cells[0].text, "three");
+        // No re-measure on a drop: owned text keeps its row counts.
+        assert_eq!(calls, 10);
+        // A hidden gap past the whole ring rebuilds from the oldest store.
+        advance_cache(&mut cache, lines, 9, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!((cache.base, cache.seen), (9, 9));
+        assert!(cache.cells.is_empty());
+    }
+
+    #[test]
+    fn log_cache_remeasures_only_on_font_or_width_change() {
+        let mut cache = LogCache::new();
+        let lines: &[&[u8]] = &[b"one", b"two"];
+        let mut calls = 0;
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!(calls, 4);
+        // Font change: every cached cell re-measured (both widths), rows
+        // follow the fake's font-independent rule here but the count proves
+        // the sweep.
+        advance_cache(&mut cache, lines, 0, 28.0, 200.0, 188.0, &mut calls);
+        assert_eq!(calls, 8);
+        assert_eq!(cache.font_h, 28.0);
+        // Same frame again: nothing re-measured.
+        advance_cache(&mut cache, lines, 0, 28.0, 200.0, 188.0, &mut calls);
+        assert_eq!(calls, 8);
+        // A wrap width change re-measures too (window resized at equal font).
+        advance_cache(&mut cache, lines, 0, 28.0, 220.0, 208.0, &mut calls);
+        assert_eq!(calls, 12);
+        assert_eq!(cache.wide_w, 220.0);
+    }
+
+    #[test]
+    fn log_cache_reset_clears_progression() {
+        let mut cache = LogCache::new();
+        let lines: &[&[u8]] = &[b"one", b"two"];
+        let mut calls = 0;
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!(cache.cells.len(), 2);
+        cache.reset();
+        assert!(cache.cells.is_empty());
+        assert_eq!((cache.base, cache.seen), (0, 0));
+        // The ring restarted below the old mark (Ctrl+L): nothing stale.
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        assert_eq!(cache.cells.len(), 2);
+        assert_eq!(cache.cells[0].line_no, 0);
+    }
+
+    #[test]
+    fn log_cache_content_height_matches_row_layout() {
+        let mut cache = LogCache::new();
+        let lines: &[&[u8]] = &[b"a", b"b\nc", b""];
+        let mut calls = 0;
+        advance_cache(&mut cache, lines, 0, 14.0, 200.0, 188.0, &mut calls);
+        // Four cells ("a", "b", "c", the blank record's empty row). Wide rows
+        // are all 1: every cell = 14 + LOG_CELL_EPS, three gaps.
+        let wide = cache.content_height(14.0, false);
+        let eps = 2.0; // LOG_CELL_EPS
+        assert!((wide - (4.0 * (14.0 + eps) + 3.0 * ROW_GAP_Y)).abs() < 1e-4);
+        // Narrow rows are 2 across the board: every cell = 2·14 + eps.
+        let narrow = cache.content_height(14.0, true);
+        assert!((narrow - (4.0 * (28.0 + eps) + 3.0 * ROW_GAP_Y)).abs() < 1e-4);
+        assert!(narrow > wide);
+    }
+
+    /// While tailing, the clamped bottom offset only grows: a decrease is the
+    /// user wheeling up and stops the tail.
+    #[test]
+    fn tail_step_follows_growth_and_stops_on_scroll_up() {
+        assert_eq!(tail_step(true, false, 60, 50), (true, false));
+        assert_eq!(tail_step(true, false, 50, 50), (true, false));
+        assert_eq!(tail_step(true, false, 40, 50), (false, false));
+    }
+
+    /// A page down that lands back on the stored offset hit the bottom and
+    /// resumes the tail; one that scrolled stays un-followed.
+    #[test]
+    fn tail_step_resumes_tail_when_page_down_hits_bottom() {
+        assert_eq!(tail_step(false, true, 40, 40), (true, false));
+        assert_eq!(tail_step(false, true, 80, 40), (false, false));
+        // No page in flight: nothing resumes on its own.
+        assert_eq!(tail_step(false, false, 40, 40), (false, false));
     }
 }

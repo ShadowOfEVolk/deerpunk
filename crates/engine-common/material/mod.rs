@@ -20,7 +20,7 @@ pub mod shader_meta;
 pub mod vertex_layout;
 
 pub use asset::{MaterialAsset, PropertyValueSer};
-pub use component::DrawMaterial;
+pub use component::{DrawMaterial, MeshUniformAux};
 pub use handle::{
     GpuMaterialIndex, MaterialHandle, ShaderId, MATERIAL_HANDLE_NONE, SHADER_ID_NONE,
 };

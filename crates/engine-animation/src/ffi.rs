@@ -36,6 +36,10 @@ pub(crate) const SOA_LANES: usize = 10;
 /// f32 lanes per SoA element.
 pub(crate) const SOA_ELEMENT_F32: usize = SOA_LANES * 4;
 
+/// f32 lanes per raw keyframe record fed to [`animation_build`]: track index
+/// (i32 lane), time, translation (3), rotation quaternion (4), scale (3).
+pub const KEY_ELEMENT_F32: usize = 12;
+
 // Opaque C++ handles declared in ozz_c.h. The definitions live on the C++
 // side; Rust only ever holds pointers to them.
 #[repr(C)]
@@ -57,6 +61,14 @@ pub(crate) use ozc_skeleton as OzcSkeleton;
 
 extern "C" {
     fn ozc_skeleton_load(data: *const u8, size: usize, out: *mut *mut ozc_skeleton) -> i32;
+    fn ozc_skeleton_build(
+        parents: *const i16,
+        joint_count: i32,
+        rest_soa: *const f32,
+        soa_count: i32,
+        names: *const *const c_char,
+        out: *mut *mut ozc_skeleton,
+    ) -> i32;
     fn ozc_skeleton_destroy(skeleton: *mut ozc_skeleton);
     fn ozc_skeleton_num_joints(skeleton: *const ozc_skeleton) -> i32;
     fn ozc_skeleton_num_soa_joints(skeleton: *const ozc_skeleton) -> i32;
@@ -69,6 +81,13 @@ extern "C" {
     fn ozc_skeleton_joint_name(skeleton: *const ozc_skeleton, index: i32) -> *const c_char;
 
     fn ozc_animation_load(data: *const u8, size: usize, out: *mut *mut ozc_animation) -> i32;
+    fn ozc_animation_build(
+        duration: f32,
+        track_count: i32,
+        keys_data: *const f32,
+        keys_count: i32,
+        out: *mut *mut ozc_animation,
+    ) -> i32;
     fn ozc_animation_destroy(animation: *mut ozc_animation);
     fn ozc_animation_duration(animation: *const ozc_animation) -> f32;
     fn ozc_animation_num_tracks(animation: *const ozc_animation) -> i32;
@@ -236,6 +255,51 @@ pub(crate) fn skeleton_joint_name(
     unsafe { borrowed_c_str(ozc_skeleton_joint_name(handle.as_ptr(), index as i32)) }
 }
 
+/// Builds a skeleton from raw joint data instead of an `.ozz` archive.
+/// `parents` are depth-first parent indices (-1 root); `rest_soa` holds
+/// `soa_count` SoA elements; `names` is `None` or one borrowed pointer per
+/// joint (NULL entries allowed, built by the caller from live `CString`s).
+pub(crate) fn skeleton_build(
+    parents: &[i16],
+    rest_soa: &[f32],
+    names: Option<&[*const c_char]>,
+) -> Result<NonNull<ozc_skeleton>, AnimationError> {
+    let joint_count = parents.len();
+    if rest_soa.len() % SOA_ELEMENT_F32 != 0
+        || rest_soa.len() / SOA_ELEMENT_F32 != (joint_count + 3) / 4
+    {
+        return Err(AnimationError::InvalidArgument);
+    }
+    let names_ptr = match names {
+        Some(names) => {
+            if names.len() != joint_count {
+                return Err(AnimationError::InvalidArgument);
+            }
+            names.as_ptr()
+        }
+        None => std::ptr::null(),
+    };
+    let mut ptr: *mut ozc_skeleton = std::ptr::null_mut();
+    // SAFETY: `parents`/`rest_soa` are valid readable slices sized per the
+    // layout documented in ozz_c.h (`soa_count` derived above); `names_ptr` is
+    // null or points to `joint_count` valid C strings owned by the caller for
+    // the duration of the call. On success the C side stores a heap handle
+    // that the returned `NonNull` takes ownership of.
+    let code = unsafe {
+        ozc_skeleton_build(
+            parents.as_ptr(),
+            joint_count as i32,
+            rest_soa.as_ptr(),
+            (rest_soa.len() / SOA_ELEMENT_F32) as i32,
+            names_ptr,
+            &mut ptr,
+        )
+    };
+    check(code)?;
+    // SAFETY: OZC_OK guarantees `ptr` is a valid handle.
+    Ok(NonNull::new(ptr).expect("success code implies non-null handle"))
+}
+
 // --- Animation wrappers -----------------------------------------------------
 
 pub(crate) fn animation_load(bytes: &[u8]) -> Result<NonNull<ozc_animation>, AnimationError> {
@@ -267,6 +331,36 @@ pub(crate) fn animation_name(handle: NonNull<ozc_animation>) -> Option<&'static 
     // SAFETY: handle is a live animation; the string is owned by it and the
     // caller ties the borrow to `&self`.
     unsafe { borrowed_c_str(ozc_animation_name(handle.as_ptr())) }
+}
+
+/// Builds an animation clip from raw per-track keyframes instead of an
+/// `.ozz` archive. `keys` holds flat records of [`KEY_ELEMENT_F32`] f32 lanes
+/// (track index i32, time, translation xyz, rotation quaternion xyzw, scale
+/// xyz); see `ozz_c.h` for the exact layout and validation rules.
+pub(crate) fn animation_build(
+    duration: f32,
+    track_count: usize,
+    keys: &[f32],
+) -> Result<NonNull<ozc_animation>, AnimationError> {
+    if keys.len() % KEY_ELEMENT_F32 != 0 {
+        return Err(AnimationError::InvalidArgument);
+    }
+    let mut ptr: *mut ozc_animation = std::ptr::null_mut();
+    // SAFETY: `keys` is a valid readable slice of `keys.len() / 12` records;
+    // scalar C-side reads need no alignment beyond f32's. On success the C
+    // side stores a heap handle that the returned `NonNull` owns.
+    let code = unsafe {
+        ozc_animation_build(
+            duration,
+            track_count as i32,
+            keys.as_ptr(),
+            (keys.len() / KEY_ELEMENT_F32) as i32,
+            &mut ptr,
+        )
+    };
+    check(code)?;
+    // SAFETY: OZC_OK guarantees `ptr` is a valid handle.
+    Ok(NonNull::new(ptr).expect("success code implies non-null handle"))
 }
 
 // --- Sampler wrappers -------------------------------------------------------

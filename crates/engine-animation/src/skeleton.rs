@@ -30,6 +30,45 @@ impl Skeleton {
         })
     }
 
+    /// Builds a skeleton at runtime from raw joint data instead of an `.ozz`
+    /// archive: `parents` are depth-first parent indices (-1 for a root; a
+    /// parent index is always smaller than its child's, which is validated),
+    /// `rest_soa` is the same SoA layout [`Skeleton::rest_pose`] reads
+    /// (`ceil(joints / 4)` elements of 40 f32), `names` optionally names every
+    /// joint. Returns the same owned handle `from_bytes` produces; joints past
+    /// `num_joints` in the last SoA group get an identity rest pose (ozz
+    /// semantics).
+    pub fn build(
+        parents: &[i16],
+        rest_soa: &[f32],
+        names: Option<&[&str]>,
+    ) -> Result<Self, AnimationError> {
+        let handle = match names {
+            None => ffi::skeleton_build(parents, rest_soa, None)?,
+            Some(names) => {
+                if names.len() != parents.len() {
+                    return Err(AnimationError::InvalidArgument);
+                }
+                // C strings for the FFI call; interior NUL bytes cannot cross
+                // as C strings, so they are rejected up front.
+                let owned: Vec<std::ffi::CString> = names
+                    .iter()
+                    .map(|name| {
+                        std::ffi::CString::new(*name).map_err(|_| AnimationError::InvalidArgument)
+                    })
+                    .collect::<Result<_, _>>()?;
+                let ptrs: Vec<*const std::ffi::c_char> =
+                    owned.iter().map(|name| name.as_ptr()).collect();
+                ffi::skeleton_build(parents, rest_soa, Some(&ptrs))?
+            }
+        };
+        Ok(Self {
+            num_joints: ffi::skeleton_num_joints(handle),
+            num_soa_joints: ffi::skeleton_num_soa_joints(handle),
+            handle,
+        })
+    }
+
     pub(crate) fn handle(&self) -> NonNull<ffi::OzcSkeleton> {
         self.handle
     }

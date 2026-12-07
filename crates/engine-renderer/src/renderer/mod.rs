@@ -25,7 +25,7 @@ use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
 use crate::frame::context::{FrameCtx, FrameResources};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_array::{TextureArrayPool, COLOR_TEX_FORMAT, MAX_SIZE_CLASSES};
+use crate::texture_pool::{TexturePool, COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES};
 
 pub(crate) mod feature;
 pub(crate) mod features;
@@ -531,16 +531,16 @@ pub struct Renderer {
     /// Splat material → family id interning (`SceneSync` reports slots through it).
     pub terrain_families: crate::renderer::features::terrain_splat::TerrainFamilies,
     mesh_pipeline_layout: wgpu::PipelineLayout,
-    /// Group 1 of every mesh pipeline: material SSBO + one texture array per size class.
+    /// Group 1 of every mesh pipeline: material SSBO + one flat texture array.
     texture_set_bg_layout: wgpu::BindGroupLayout,
     /// Group-1 mesh bind group provider (`features/texture_set.rs`): the
     /// bind group + the generation key it was built at, refreshed by the
     /// provider's `prepare` and published into `FrameCtx::res`.
     texture_set: features::texture_set::TextureSet,
-    /// The one texture pool: every mesh texture lives in one of its
-    /// `(format, size)` classes (see `texture_array`).
-    texture_pool: TextureArrayPool,
-    /// Stand-in array view for size classes the pool has not created yet.
+    /// The one texture pool: every mesh texture is one of its independent
+    /// `texture_2d` entries (see `texture_pool`).
+    texture_pool: TexturePool,
+    /// Stand-in view for pool slots that hold no texture yet.
     texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
     /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
@@ -972,18 +972,19 @@ impl Renderer {
         let mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
             mesh_view_bufs.try_into().expect("mesh view ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
-        // Binding 1: one binding array of size classes. Classes may carry
-        // different wgpu formats (sRGB colour, linear data, compressed) — all
-        // are float-filterable, and the hardware decodes sRGB per view.
-        let texture_array_entry = wgpu::BindGroupLayoutEntry {
+        // Binding 1: one flat binding array of individual textures
+        // (bindless-style). Entries may carry different wgpu formats (sRGB
+        // colour, linear data, compressed) — all are float-filterable, and
+        // the hardware decodes sRGB per view.
+        let texture_set_textures_entry = wgpu::BindGroupLayoutEntry {
             binding: 1,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: wgpu::TextureViewDimension::D2Array,
+                view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
-            count: std::num::NonZeroU32::new(MAX_SIZE_CLASSES),
+            count: std::num::NonZeroU32::new(MAX_TEXTURE_SET_ENTRIES),
         };
         let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1007,7 +1008,7 @@ impl Renderer {
                         },
                         count: None,
                     },
-                    texture_array_entry,
+                    texture_set_textures_entry,
                     sampler_entry(2),
                     sampler_entry(3),
                 ],
@@ -1022,9 +1023,9 @@ impl Renderer {
         // (a material without an emissive map keeps glowing with its
         // `_Emission` color alone; the per-property default mapping lives in
         // the material store).
-        let texture_pool = TextureArrayPool::new(device, queue, "texture pool");
+        let texture_pool = TexturePool::new(device, queue, "texture pool");
         let texture_unused = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("unused texture class"),
+            label: Some("unused texture slot"),
             size: wgpu::Extent3d {
                 width: 1,
                 height: 1,
@@ -1037,11 +1038,8 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        // One layer: the default view would be `D2`, the binding array takes `D2Array`.
-        let texture_unused_view = texture_unused.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let texture_unused_view =
+            texture_unused.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Group 2 of every mesh pipeline: lights uniform (binding 0) + the sun
         // shadow receiver bindings (1 depth array, 2 comparison sampler,
@@ -2342,6 +2340,14 @@ impl Renderer {
             let input = std::mem::take(&mut self.pending_ui_input);
             ui.set_input(input);
             ui.begin_frame(width, height);
+        }
+    }
+
+    /// Link-time image texture for host-UI sub-image widgets (tex id 2).
+    /// No-op when the host UI is skipped (headless runs) or already uploaded.
+    pub fn host_ui_set_image(&mut self, rgba: &[u8], w: u32, h: u32) {
+        if let Some(ui) = self.host_ui.as_mut() {
+            ui.set_image_rgba(&self.gpu.device, &self.gpu.queue, rgba, w, h);
         }
     }
 

@@ -709,6 +709,32 @@ impl UiPass {
         let mut lap = std::time::Instant::now();
         let w = frame.screen[0].max(1);
         let h = frame.screen[1].max(1);
+        if frame.draws.is_empty() {
+            // No visible UI (e.g. the menu was just hidden): the hud RT still
+            // holds the previous frame's pixels — clear it instead of blitting
+            // stale content, and apply pending resource deltas so the mesh /
+            // texture caches stay coherent.
+            if upload {
+                render_scope!("tonemap_ui/ui_sync");
+                self.sync_textures(device, queue, frame);
+                for id in &frame.released_meshes {
+                    self.meshes.remove(id);
+                }
+                for mesh in &frame.meshes {
+                    upload_mesh_into(device, queue, &mut self.meshes, mesh);
+                }
+            }
+            if self.hud.is_some() {
+                self.clear_hud(device, encoder, w, h);
+                self.write_blit(queue, w, h);
+                if let Some(p) = prof.as_mut() {
+                    p.tonemap_ui.ui_draw_ms = lap_ms(&mut lap);
+                }
+                render_scope!("tonemap_ui/ui_blit");
+                self.blit(device, encoder, target, format, w, h);
+            }
+            return;
+        }
         if upload && !frame.is_empty() {
             {
                 render_scope!("tonemap_ui/ui_sync");
@@ -727,18 +753,6 @@ impl UiPass {
                 }
             }
             render_scope!("tonemap_ui/ui_draw");
-            if frame.draws.is_empty() {
-                render_scope!("tonemap_ui/ui_blit");
-                if let Some(p) = prof.as_mut() {
-                    p.tonemap_ui.ui_draw_ms = lap_ms(&mut lap);
-                }
-                let blit_at = std::time::Instant::now();
-                self.blit(device, encoder, target, format, w, h);
-                if let Some(p) = prof.as_mut() {
-                    p.tonemap_ui.ui_blit_ms = blit_at.elapsed().as_secs_f32() * 1000.0;
-                }
-                return;
-            }
             self.ensure_hud(device, w, h);
             // Per-draw translations only: geometry lives in per-mesh GPU
             // buffers and the vertex shader adds `draws[instance_index]`.
@@ -1042,6 +1056,39 @@ impl UiPass {
             bg,
             size: (w, h),
         });
+    }
+
+    /// Wipe the hud RT (transparent). Used when the draw list is empty —
+    /// blitting would composite the previous frame's pixels forever.
+    fn clear_hud(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        w: u32,
+        h: u32,
+    ) {
+        self.ensure_hud(device, w, h);
+        let Some(hud) = self.hud.as_ref() else {
+            return;
+        };
+        let view = hud.view.clone();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ui hud clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        drop(pass);
     }
 
     fn write_blit(&self, queue: &wgpu::Queue, w: u32, h: u32) {

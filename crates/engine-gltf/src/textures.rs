@@ -1,12 +1,12 @@
 //! In-memory texture store served to the engine through a resource loader.
 //!
-//! The engine's texture arrays live in per-role pools (albedo / normal / ORM
-//! / emissive, `engine-renderer/src/texture_array.rs`), and `upload_texture_raw` only
-//! fills the albedo pool. Materials instead reference textures as
+//! The engine's texture pool (`engine-renderer/src/texture_pool.rs`) holds
+//! every mesh texture as its own pool entry, and `upload_texture_raw` only
+//! fills the albedo role. Materials instead reference textures as
 //! `gltf://<scene path>/<tag>` URIs; the engine's material resolution loads
-//! each URI through the loader registered here, uploads into the correct
-//! role pool, and dedups by `(role, uri)` — one payload per source image,
-//! whatever role it plays.
+//! each URI through the loader registered here, uploads it under the
+//! requesting property's format, and dedups by `(format, uri)` — one
+//! payload per source image, whatever role it plays.
 //!
 //! Identity is stable per scene **file**: re-loading the same file reuses
 //! the engine's `ResourceManager` cache (per URI) and the material content

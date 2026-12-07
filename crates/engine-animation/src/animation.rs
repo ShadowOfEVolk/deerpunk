@@ -24,6 +24,21 @@ impl Animation {
         })
     }
 
+    /// Builds a clip at runtime from raw per-track keyframes instead of an
+    /// `.ozz` archive. `keys` holds flat records of 12 f32 lanes (see
+    /// `ozz_c.h`): track index (i32), time, translation xyz, rotation
+    /// quaternion xyzw, scale xyz. Keys may arrive in any order (grouped by
+    /// track internally), but per-track times must be strictly ascending;
+    /// tracks without keys get identity keys (ozz semantics). `duration` is
+    /// clamped up to the last key time - read the effective value with
+    /// [`Animation::duration`]. `track_count` is the number of tracks, at
+    /// most ozz's `kMaxJoints` (1024).
+    pub fn build(duration: f32, track_count: usize, keys: &[f32]) -> Result<Self, AnimationError> {
+        Ok(Self {
+            handle: ffi::animation_build(duration, track_count, keys)?,
+        })
+    }
+
     pub(crate) fn handle(&self) -> NonNull<ffi::OzcAnimation> {
         self.handle
     }

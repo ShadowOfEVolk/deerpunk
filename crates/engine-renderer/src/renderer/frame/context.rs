@@ -83,10 +83,10 @@ pub struct FrameResources {
     /// Group-1 mesh bind group, refreshed and published by the texture-set
     /// provider's `prepare` (the mesh passes bind it).
     pub texture_set: Option<wgpu::BindGroup>,
-    /// A texture array was rebuilt this frame: layer views the particle
-    /// bind groups hold are gone (the particle feature consumes and clears
-    /// the flag).
-    pub texture_arrays_rebuilt: bool,
+    /// A pool texture (and its view) was recreated this frame: the views
+    /// the particle bind groups hold are gone (the particle feature
+    /// consumes and clears the flag).
+    pub texture_pool_rebuilt: bool,
 }
 
 /// Depth views of one ring slot: the render-attachment view the mesh passes

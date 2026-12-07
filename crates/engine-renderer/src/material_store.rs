@@ -15,7 +15,7 @@ use deerpunk_engine_common::MeshTexture;
 
 use crate::material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 use crate::shader_registry::ShaderRegistry;
-use crate::texture_array::{
+use crate::texture_pool::{
     is_default_slot, with_linear_filter, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_EMISSIVE,
     DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT,
 };
@@ -27,7 +27,7 @@ pub enum PropertyValue {
     Color([f32; 4]),
     Vec3([f32; 3]),
     Vec4([f32; 4]),
-    /// Resolved texture slot in the renderer's texture array.
+    /// Resolved texture slot in the renderer's texture pool.
     Texture(MeshTexture),
 }
 
@@ -64,7 +64,7 @@ pub struct MaterialEntry {
 impl MaterialEntry {
     /// Create a default entry: every texture slot at the pool's fixed
     /// default for its property (white sRGB albedo, flat normal, white ORM,
-    /// white emissive — see `texture_array::DEFAULT_*`).
+    /// white emissive — see `texture_pool::DEFAULT_*`).
     fn white() -> Self {
         Self {
             shader: 0,
@@ -98,8 +98,7 @@ pub struct MaterialStore {
     /// content hash → MaterialHandle (dedup by content).
     by_hash: HashMap<u64, MaterialHandle>,
     /// GPU texture slots by (format, resource URI): one URI can exist in
-    /// both colour spaces (e.g. the same map read as albedo and as ORM data),
-    /// and each `(format, size)` pair is its own pool class.
+    /// both colour spaces (e.g. the same map read as albedo and as ORM data).
     texture_by_uri: HashMap<(wgpu::TextureFormat, String), MeshTexture>,
     /// Live owner count per material handle (see [`Self::retain`] /
     /// [`Self::release`]). Every handle minted by a create path starts with
@@ -338,7 +337,7 @@ impl MaterialStore {
                 if *count == 0 {
                     self.slot_refs.remove(&slot.0);
                     // Forget the URI cache entry so a later resolve of the
-                    // same URI uploads into a fresh (possibly reused) layer
+                    // same URI uploads into a fresh (possibly reused) slot
                     // instead of aliasing a freed one.
                     self.texture_by_uri.retain(|_, s| raw_slot(*s) != slot.0);
                     textures.push(slot);
@@ -609,9 +608,9 @@ impl MaterialStore {
     /// Full-texture replace keyed by resource URI (gamelib
     /// `v1:textures:update_texture`): rewrite the pixels of every slot the
     /// URI is already uploaded under (one per colour space), in place. The
-    /// slot keys stay valid — materials keep sampling the same array layer
-    /// with the same filter flag, so every material referencing the URI
-    /// picks up the new pixels on the next frame.
+    /// slot keys stay valid — materials keep sampling the same texture with
+    /// the same filter flag, so every material referencing the URI picks up
+    /// the new pixels on the next frame.
     ///
     /// A URI the store has never uploaded is materialized now with `format`
     /// — the texture's colour space, a property of the texture at creation
@@ -620,8 +619,8 @@ impl MaterialStore {
     /// uploads its own copy (the cache is keyed by `(format, uri)`); later
     /// calls rewrite every copy.
     ///
-    /// `pixels` — `width * height * 4` RGBA8 bytes. Resizing an
-    /// already-uploaded URI is an error (v1 rewrites in place only).
+    /// `pixels` — `width * height * 4` RGBA8 bytes. A resize retargets the
+    /// slot's texture (the pool is size-agnostic); the slot keys stay valid.
     pub fn update_texture_uri(
         &mut self,
         uri: &str,
@@ -663,10 +662,9 @@ impl MaterialStore {
             for slot in cached {
                 rewritten += 1;
                 log::trace!(
-                    "[renderer] update_texture: rewriting slot {:#x} (class {} layer {})",
+                    "[renderer] update_texture: rewriting slot {:#x} (texture {})",
                     slot.0,
-                    slot.0 >> 16,
-                    slot.0 & 0x7FFF
+                    slot.0 >> 16
                 );
                 if let Err(err) = renderer.rewrite_texture_slot(slot, width, height, pixels) {
                     last_error = Some(err);
@@ -1103,9 +1101,9 @@ fn fs_main() -> @location(0) vec4<f32> {
 }
 "#;
 
-    /// One slot per distinct texture URI; no GPU. Slots start at class 2
-    /// layer 1 — past the pool's two fixed default classes, whose slots
-    /// (`texture_array::DEFAULT_*`) are never refcounted.
+    /// One slot per distinct texture URI; no GPU. Slots start at index 4 —
+    /// past the pool's four fixed default slots, whose slots
+    /// (`texture_pool::DEFAULT_*`) are never refcounted.
     struct FakeResolver(HashMap<String, MeshTexture>);
 
     impl TextureResolver for FakeResolver {
@@ -1118,7 +1116,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             Ok(*self
                 .0
                 .entry(path.to_owned())
-                .or_insert(MeshTexture(0x0002_0000 + next)))
+                .or_insert(MeshTexture((next + 3) << 16)))
         }
 
         fn load_shader_source(&mut self, path: &str) -> Result<String, String> {
@@ -1172,8 +1170,8 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         assert_ne!(a, b, "different textures must not share a material");
         assert_eq!(a, a_again, "identical content reuses the material");
-        assert_eq!(store.get(a).unwrap().albedo, MeshTexture(0x0002_0001));
-        assert_eq!(store.get(b).unwrap().albedo, MeshTexture(0x0002_0002));
+        assert_eq!(store.get(a).unwrap().albedo, MeshTexture(0x0004_0000));
+        assert_eq!(store.get(b).unwrap().albedo, MeshTexture(0x0005_0000));
         assert_eq!(store.len(), 2);
     }
 
@@ -1228,7 +1226,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(
             raw_slot(store.get(a).unwrap().albedo),
             raw_slot(store.get(other).unwrap().albedo),
-            "both materials reference the same array layer"
+            "both materials reference the same texture slot"
         );
 
         // Content-dedup handles carry two owners: one release keeps them.
@@ -1240,7 +1238,7 @@ fn fs_main() -> @location(0) vec4<f32> {
             matches!(store.release(a), MaterialReleaseOutcome::StillOwned),
             "a second owner holds the material alive"
         );
-        assert_eq!(store.get(a_again).unwrap().albedo, MeshTexture(0x0002_0001));
+        assert_eq!(store.get(a_again).unwrap().albedo, MeshTexture(0x0004_0000));
 
         let release = match store.release(a_again) {
             MaterialReleaseOutcome::Freed(release) => release,
@@ -1257,7 +1255,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         };
         assert_eq!(
             release.textures,
-            vec![MeshTexture(0x0002_0001)],
+            vec![MeshTexture(0x0004_0000)],
             "each reference is refcounted once per material"
         );
     }
@@ -1282,7 +1280,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         slots.sort_unstable();
         assert_eq!(
             slots,
-            vec![0x0002_0001, 0x0002_0002],
+            vec![0x0004_0000, 0x0005_0000],
             "both referenced slots are returned (retained handle included)"
         );
         assert!(reclaim.rows.is_empty(), "nothing was resolved to GPU");
@@ -1295,7 +1293,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     /// nearest shader leaves them plain, and `set_texture` keeps the mark.
     #[test]
     fn shader_filter_marks_texture_slots() {
-        use crate::texture_array::slot_layer;
+        use crate::texture_pool::slot_index;
 
         let mut store = MaterialStore::new();
         let mut shaders = ShaderRegistry::new();
@@ -1312,7 +1310,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         let slot = store.get(linear).unwrap().albedo.0;
         assert_ne!(slot & FILTER_LINEAR_BIT, 0, "linear shader marks its slots");
-        assert_eq!(slot_layer(slot), 1, "the layer stays readable");
+        assert_eq!(slot_index(slot), 4, "the texture index stays readable");
         assert_eq!(
             store.get(nearest).unwrap().albedo.0 & FILTER_LINEAR_BIT,
             0,
@@ -1326,7 +1324,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         ));
         let slot = store.get(linear).unwrap().albedo.0;
         assert_ne!(slot & FILTER_LINEAR_BIT, 0, "set_texture keeps the mark");
-        assert_eq!(slot_layer(slot), 7);
+        assert_eq!(slot & !FILTER_LINEAR_BIT, 7);
     }
 
     /// `_EmissionMap` resolves into its own (emissive) role and lands in the
@@ -1350,7 +1348,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         let entry = store.get(handle).unwrap();
         assert_eq!(
             entry.emissive,
-            MeshTexture(0x0002_0002),
+            MeshTexture(0x0005_0000),
             "second distinct URI, its own slot"
         );
         assert_ne!(entry.albedo, entry.emissive);
@@ -1373,18 +1371,18 @@ fn fs_main() -> @location(0) vec4<f32> {
 
     /// A URI-cache slot no material references (seeded by
     /// `update_texture_uri`, or left behind by a failed create) is still
-    /// returned by the full teardown, so its array layer is freed.
+    /// returned by the full teardown, so its slot is freed.
     #[test]
     fn reset_reclaim_reports_cached_but_unreferenced_slots() {
         let mut store = MaterialStore::new();
         store.texture_by_uri.insert(
             (DATA_TEX_FORMAT, "bsp://m.bsp#rows".to_string()),
-            MeshTexture(0x0001_0005),
+            MeshTexture(0x0005_0000),
         );
         let reclaim = store.reset_reclaim();
         assert_eq!(
             reclaim.textures,
-            vec![MeshTexture(0x0001_0005)],
+            vec![MeshTexture(0x0005_0000)],
             "the cached slot is freed even though no material references it"
         );
     }

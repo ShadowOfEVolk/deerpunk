@@ -3,12 +3,17 @@
 // handles.
 #include "ozz_c.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <exception>
 #include <new>
 #include <vector>
 
+#include "ozz/animation/offline/animation_builder.h"
+#include "ozz/animation/offline/raw_animation.h"
+#include "ozz/animation/offline/raw_skeleton.h"
+#include "ozz/animation/offline/skeleton_builder.h"
 #include "ozz/animation/runtime/animation.h"
 #include "ozz/animation/runtime/blending_job.h"
 #include "ozz/animation/runtime/local_to_model_job.h"
@@ -17,7 +22,10 @@
 #include "ozz/base/containers/vector.h"
 #include "ozz/base/io/archive.h"
 #include "ozz/base/io/stream.h"
+#include "ozz/base/maths/quaternion.h"
 #include "ozz/base/maths/soa_transform.h"
+#include "ozz/base/maths/transform.h"
+#include "ozz/base/maths/vec_float.h"
 
 // Handle type definitions. These live at global scope to complete the opaque
 // types forward-declared in ozz_c.h.
@@ -205,6 +213,92 @@ const char* ozc_skeleton_joint_name(const ozc_skeleton* skeleton, int32_t index)
     return skeleton->skeleton.joint_names()[static_cast<size_t>(index)];
 }
 
+int32_t ozc_skeleton_build(const int16_t* parents, int32_t joint_count, const float* rest_soa,
+                           int32_t soa_count, const char* const* names, ozc_skeleton** out) {
+    if (!parents || !rest_soa || !out || joint_count <= 0 ||
+        joint_count > ozz::animation::Skeleton::kMaxJoints ||
+        soa_count != (joint_count + 3) / 4) {
+        return OZC_ERR_INVALID_ARGUMENT;
+    }
+    *out = nullptr;
+    return ozc_guard([&]() -> int32_t {
+        // ozz stores joints in depth-first order, so the caller's indices must
+        // already be depth-first: a parent index is always smaller than its
+        // child's. Enforced here so the builder reproduces the caller's joint
+        // indices exactly.
+        for (int32_t i = 0; i < joint_count; ++i) {
+            const int16_t parent = parents[i];
+            if (parent != ozz::animation::Skeleton::kNoParent &&
+                (parent < 0 || parent >= static_cast<int16_t>(i))) {
+                return OZC_ERR_BAD_DATA;
+            }
+        }
+        const int32_t soa_lanes = soa_count * 10 * 4;
+        for (int32_t i = 0; i < soa_lanes; ++i) {
+            if (!std::isfinite(rest_soa[i])) {
+                return OZC_ERR_BAD_DATA;
+            }
+        }
+
+        // Fill the offline skeleton tree from the flat parent list. Every
+        // children list is sized once, up front, so joint addresses stay
+        // stable while the hierarchy is filled (no reallocation moves a joint
+        // its children were already linked to).
+        ozz::animation::offline::RawSkeleton raw;
+        std::vector<int32_t> child_counts(static_cast<size_t>(joint_count), 0);
+        std::vector<int32_t> child_slots(static_cast<size_t>(joint_count), 0);
+        int32_t root_count = 0;
+        for (int32_t i = 0; i < joint_count; ++i) {
+            const int16_t parent = parents[i];
+            if (parent == ozz::animation::Skeleton::kNoParent) {
+                ++root_count;
+            } else {
+                ++child_counts[static_cast<size_t>(parent)];
+            }
+        }
+        raw.roots.resize(static_cast<size_t>(root_count));
+
+        std::vector<ozz::animation::offline::RawSkeleton::Joint*> nodes(
+            static_cast<size_t>(joint_count), nullptr);
+        int32_t next_root = 0;
+        for (int32_t i = 0; i < joint_count; ++i) {
+            const int16_t parent = parents[i];
+            ozz::animation::offline::RawSkeleton::Joint& joint =
+                parent == ozz::animation::Skeleton::kNoParent
+                    ? raw.roots[static_cast<size_t>(next_root++)]
+                    : nodes[static_cast<size_t>(parent)]
+                          ->children[static_cast<size_t>(child_slots[static_cast<size_t>(parent)]++)];
+            nodes[static_cast<size_t>(i)] = &joint;
+            // Deinterleave the SoA rest pose: component c of joint i lives in
+            // element i / 4 at lane c * 4 + i % 4 (translation 0-2, rotation
+            // 3-6, scale 7-9).
+            const float* element = rest_soa + static_cast<ptrdiff_t>(i / 4) * 40;
+            const int32_t lane = i % 4;
+            joint.transform.translation = ozz::math::Float3(
+                element[0 * 4 + lane], element[1 * 4 + lane], element[2 * 4 + lane]);
+            joint.transform.rotation = ozz::math::Quaternion(element[3 * 4 + lane],
+                                                             element[4 * 4 + lane],
+                                                             element[5 * 4 + lane],
+                                                             element[6 * 4 + lane]);
+            joint.transform.scale = ozz::math::Float3(element[7 * 4 + lane],
+                                                      element[8 * 4 + lane],
+                                                      element[9 * 4 + lane]);
+            joint.name = (names && names[i]) ? names[i] : "";
+            joint.children.resize(static_cast<size_t>(child_counts[static_cast<size_t>(i)]));
+        }
+
+        ozz::animation::offline::SkeletonBuilder builder;
+        ozz::unique_ptr<ozz::animation::Skeleton> skeleton = builder(raw);
+        if (!skeleton) {
+            return OZC_ERR_BAD_DATA;  // RawSkeleton::Validate() failure.
+        }
+        ozc_skeleton* handle = new ozc_skeleton();
+        handle->skeleton = std::move(*skeleton);
+        *out = handle;
+        return OZC_OK;
+    });
+}
+
 int32_t ozc_animation_load(const uint8_t* data, size_t size, ozc_animation** out) {
     if (!data || !out || size == 0) {
         return OZC_ERR_INVALID_ARGUMENT;
@@ -238,6 +332,67 @@ int32_t ozc_animation_load(const uint8_t* data, size_t size, ozc_animation** out
 
 void ozc_animation_destroy(ozc_animation* animation) {
     delete animation;
+}
+
+int32_t ozc_animation_build(float duration, int32_t track_count, const float* keys_data,
+                            int32_t keys_count, ozc_animation** out) {
+    if (!out || track_count <= 0 || track_count > ozz::animation::Skeleton::kMaxJoints ||
+        keys_count < 0 || (keys_count > 0 && !keys_data) || !std::isfinite(duration) ||
+        duration < 0.f) {
+        return OZC_ERR_INVALID_ARGUMENT;
+    }
+    *out = nullptr;
+    return ozc_guard([&]() -> int32_t {
+        ozz::animation::offline::RawAnimation raw;
+        raw.tracks.resize(static_cast<size_t>(track_count));
+
+        // Group the flat keyframe records by track. Each record is 12 floats:
+        // track index (int32), time, translation xyz, rotation quaternion
+        // xyzw, scale xyz. Tracks keep the caller's arrival order per channel;
+        // RawAnimation::Validate rejects out-of-order or duplicate times.
+        float last_key_time = 0.f;
+        for (int32_t k = 0; k < keys_count; ++k) {
+            const float* key = keys_data + static_cast<ptrdiff_t>(k) * 12;
+            int32_t track;
+            std::memcpy(&track, key, sizeof(track));
+            const float time = key[1];
+            if (track < 0 || track >= track_count || !std::isfinite(time)) {
+                return OZC_ERR_BAD_DATA;
+            }
+            for (int32_t f = 2; f < 12; ++f) {
+                if (!std::isfinite(key[f])) {
+                    return OZC_ERR_BAD_DATA;
+                }
+            }
+            last_key_time = std::max(last_key_time, time);
+            ozz::animation::offline::RawAnimation::JointTrack& dst =
+                raw.tracks[static_cast<size_t>(track)];
+            dst.translations.push_back({time, {key[2], key[3], key[4]}});
+            dst.rotations.push_back({time, {key[5], key[6], key[7], key[8]}});
+            dst.scales.push_back({time, {key[9], key[10], key[11]}});
+        }
+
+        // ozz requires duration >= the last key time; clamp up silently - the
+        // caller reads the effective value via ozc_animation_duration.
+        raw.duration = std::max(duration, last_key_time);
+        if (raw.duration <= 0.f) {
+            // No keys (or all at t = 0) and a non-positive duration: nothing
+            // playable can be built.
+            return OZC_ERR_INVALID_ARGUMENT;
+        }
+
+        ozz::animation::offline::AnimationBuilder builder;
+        ozz::unique_ptr<ozz::animation::Animation> animation = builder(raw);
+        if (!animation) {
+            // RawAnimation::Validate() failure (unsorted/duplicate times) or
+            // an ozz internal limit (time points / key count) exceeded.
+            return OZC_ERR_BAD_DATA;
+        }
+        ozc_animation* handle = new ozc_animation();
+        handle->animation = std::move(*animation);
+        *out = handle;
+        return OZC_OK;
+    });
 }
 
 float ozc_animation_duration(const ozc_animation* animation) {

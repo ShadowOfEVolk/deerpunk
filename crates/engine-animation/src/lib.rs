@@ -25,6 +25,7 @@ mod skeleton;
 
 pub use animation::Animation;
 pub use error::AnimationError;
+pub use ffi::KEY_ELEMENT_F32;
 pub use pose::{blend, local_to_model, Pose};
 pub use sampler::Sampler;
 pub use skeleton::Skeleton;

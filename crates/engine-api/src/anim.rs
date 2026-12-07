@@ -21,6 +21,8 @@ type FreeFn = extern "C" fn(*mut u8, u32);
 type BindSetFn = extern "C" fn(*mut u8, u32, *const f32) -> u32;
 type ClipFindFn = extern "C" fn(*mut u8, *const u64, usize, *const u8, usize) -> i32;
 type StatsFn = extern "C" fn(*mut u8) -> usize;
+type SkeletonBuildFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> u32;
+type AnimationBuildFn = extern "C" fn(*mut u8, f32, u32, *const u8, usize) -> u32;
 
 pub struct AnimApi {
     ctx: *mut u8,
@@ -32,6 +34,8 @@ pub struct AnimApi {
     bind_free_fn: Option<FreeFn>,
     clip_find_fn: Option<ClipFindFn>,
     stats_fn: Option<StatsFn>,
+    skeleton_build_fn: Option<SkeletonBuildFn>,
+    animation_build_fn: Option<AnimationBuildFn>,
 }
 
 unsafe impl Send for AnimApi {}
@@ -56,6 +60,10 @@ impl AnimApi {
             clip_find_fn: resolve(r, "v1:anim:clip_find")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             stats_fn: resolve(r, "v1:anim:stats").map(|p| unsafe { crate::fn_from_erased(p) }),
+            skeleton_build_fn: resolve(r, "v1:anim:skeleton_build")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            animation_build_fn: resolve(r, "v1:anim:animation_build")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -74,6 +82,56 @@ impl AnimApi {
             return 0;
         };
         f(self.ctx, path.as_ptr(), path.len())
+    }
+
+    /// Build a skeleton at runtime from raw joint data → handle, `0` on
+    /// failure. `parents` are depth-first parent indices (`-1` = root, a
+    /// parent index is always smaller than its child's), `rest_soa` the SoA
+    /// rest pose: `ceil(joints / 4)` elements of 40 f32 (translation 3
+    /// float4 lanes, rotation quaternion 4 lanes, scale 3 lanes). `names`
+    /// optionally holds one name per joint; `Some`/`None` with an empty
+    /// slice means unnamed joints.
+    pub fn skeleton_build(&self, parents: &[i16], rest_soa: &[f32], names: Option<&[&str]>) -> u32 {
+        let Some(f) = self.skeleton_build_fn else {
+            return 0;
+        };
+        let parents: Vec<u8> = parents.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let rest_soa: Vec<u8> = rest_soa.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // NUL-terminated name blob; empty means "no names" on the wire.
+        let names: Vec<u8> = match names {
+            None | Some(&[]) => Vec::new(),
+            Some(names) => names
+                .iter()
+                .flat_map(|n| n.as_bytes().iter().copied().chain(std::iter::once(0)))
+                .collect(),
+        };
+        f(
+            self.ctx,
+            parents.as_ptr(),
+            parents.len(),
+            rest_soa.as_ptr(),
+            rest_soa.len(),
+            names.as_ptr(),
+            names.len(),
+        )
+    }
+
+    /// Build a clip at runtime from raw per-track keyframes → handle, `0` on
+    /// failure. `keys` holds flat records of 12 f32 per key: track index
+    /// (i32), time, translation xyz, rotation quaternion xyzw, scale xyz.
+    /// Keys may arrive in any order; per-track times must be strictly
+    /// ascending. `track_count` is the number of covered tracks (tracks
+    /// without keys are valid); `duration` is clamped up to the last key
+    /// time.
+    pub fn animation_build(&self, duration: f32, track_count: u32, keys: &[f32]) -> u32 {
+        let Some(f) = self.animation_build_fn else {
+            return 0;
+        };
+        if keys.len() % 12 != 0 {
+            return 0;
+        }
+        let keys: Vec<u8> = keys.iter().flat_map(|v| v.to_le_bytes()).collect();
+        f(self.ctx, duration, track_count, keys.as_ptr(), keys.len())
     }
 
     /// Store one skin's inverse-bind matrices (glTF joint-list order,

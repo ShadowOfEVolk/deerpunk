@@ -84,9 +84,9 @@ pub(crate) struct Particles {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Particle `tex_uri` → texture slot (`None` = known unresolvable).
     pub(crate) tex_slots: HashMap<Arc<str>, Option<crate::MeshTexture>>,
-    /// Per-slot `texture_2d` bind groups; cleared when a texture array is
+    /// Per-slot `texture_2d` bind groups; cleared when a pool texture is
     /// rebuilt (the texture-set provider publishes that through
-    /// `FrameResources::texture_arrays_rebuilt`).
+    /// `FrameResources::texture_pool_rebuilt`).
     texture_bgs: HashMap<crate::MeshTexture, wgpu::BindGroup>,
 }
 
@@ -252,12 +252,12 @@ impl Renderer {
     }
 
     /// Bind group for a particle texture URI: the URI resolves to a mesh
-    /// texture slot, whose albedo layer of the texture array is bound. Bind
-    /// groups are cached per slot in `Particles::texture_bgs` and dropped
-    /// when a texture array was rebuilt (the texture-set provider publishes
-    /// that through `FrameResources::texture_arrays_rebuilt`, consumed at
-    /// the top of the pass). Unresolvable textures are remembered as failed
-    /// so a bad URI skips its ranges without repeated warnings.
+    /// texture slot, whose pool texture is bound. Bind groups are cached per
+    /// slot in `Particles::texture_bgs` and dropped when a pool texture was
+    /// rebuilt (the texture-set provider publishes that through
+    /// `FrameResources::texture_pool_rebuilt`, consumed at the top of the
+    /// pass). Unresolvable textures are remembered as failed so a bad URI
+    /// skips its ranges without repeated warnings.
     fn particle_texture_bg(&mut self, uri: &Arc<str>) -> Option<wgpu::BindGroup> {
         if !self.particles.tex_slots.contains_key(uri) {
             let slot = resolve_particle_slot(uri.as_ref());
@@ -275,7 +275,7 @@ impl Renderer {
             return Some(bg.clone());
         }
         // Cloned so the pool borrow ends before the bind group enters the cache.
-        let Some(view) = self.texture_layer_view(slot).cloned() else {
+        let Some(view) = self.texture_view(slot).cloned() else {
             return None;
         };
         let bg = self
@@ -458,10 +458,10 @@ impl RenderFeature for Particles {
         _token: PassToken,
     ) {
         debug_assert_eq!(pass, ForwardPass::Particles);
-        // A rebuilt texture array dropped the layer views the cached bind
-        // groups hold: start the cache over (the texture-set provider sets
-        // the flag when its rebuild happened).
-        if std::mem::take(&mut ctx.res.texture_arrays_rebuilt) {
+        // A rebuilt pool texture dropped the view the cached bind groups
+        // hold: start the cache over (the texture-set provider sets the
+        // flag when its rebuild happened).
+        if std::mem::take(&mut ctx.res.texture_pool_rebuilt) {
             r.particles.texture_bgs.clear();
         }
         r.particles_pass(ctx, enc);

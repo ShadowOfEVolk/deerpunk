@@ -97,17 +97,16 @@
 //! the textures (the engine dedups GPU uploads by `(role, uri)` and
 //! materials by content hash). The scene owns the material handles it
 //! created: [`unload_scene`] releases them, and a release by the last owner
-//! frees the material, its GPU row and its texture-array layers for reuse by
+//! frees the material, its GPU row and its texture-pool slots for reuse by
 //! the next scene. After an engine-side `ResourceManager::evict` of a scene
 //! URI the engine cannot resolve that texture until the scene is loaded
 //! again. When the occlusion
 //! and metallicRoughness textures are the same image and all factors are
 //! neutral, the source is referenced directly under the ORM role instead of
-//! composing a duplicate. Because the arrays group textures by size (at
-//! most 8 size classes per role, `MAX_TEXTURE_SIZE_CLASSES`), a scene
-//! exceeding that fails with [`GltfError::EngineLimit`] instead of silently
-//! degrading textures to white; [`GltfLoadOptions::max_texture_size`] can
-//! collapse classes.
+//! composing a duplicate. The engine's texture pool holds every texture at
+//! its own size (one flat bindless binding array), so no per-scene size
+//! budget applies; [`GltfLoadOptions::max_texture_size`] remains available
+//! to clamp oversized source images.
 //!
 //! # Lights
 //!

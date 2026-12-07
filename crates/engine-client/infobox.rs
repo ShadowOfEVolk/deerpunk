@@ -1,5 +1,6 @@
 //! Client debug infobox (`cl_showfps` / `cl_showpos` / `net_show`) — Nuklear overlay.
 
+use crate::compass;
 use deerpunk_engine_common::components::TransformComponent;
 use deerpunk_engine_common::physics::CharacterController;
 use deerpunk_engine_common::world::World;
@@ -14,6 +15,9 @@ pub struct NetHudInfo {
 /// Draw top-left HUD. Call only inside the host UI frame.
 ///
 /// `view_yaw` / `view_pitch` — client view stamp (radians).
+/// `compass_frame` — dial frame from [`crate::compass::prepare`]; `Some`
+/// adds the compass dial as a final image row (and keeps the overlay alive
+/// when there are no text lines).
 pub fn tick(
     show_fps: bool,
     show_pos: i32,
@@ -23,10 +27,16 @@ pub fn tick(
     view_pitch: f32,
     net: Option<&NetHudInfo>,
     render: Option<&[String]>,
+    compass_frame: Option<usize>,
 ) {
     let net_lines = net.map(|n| n.lines.as_slice()).unwrap_or(&[]);
     let render_lines = render.unwrap_or(&[]);
-    if !show_fps && show_pos <= 0 && net_lines.is_empty() && render_lines.is_empty() {
+    if !show_fps
+        && show_pos <= 0
+        && net_lines.is_empty()
+        && render_lines.is_empty()
+        && compass_frame.is_none()
+    {
         return;
     }
 
@@ -74,6 +84,7 @@ pub fn tick(
         && pos_lines.is_empty()
         && net_lines.is_empty()
         && render_lines.is_empty()
+        && compass_frame.is_none()
     {
         return;
     }
@@ -89,8 +100,20 @@ pub fn tick(
     if !net_lines.is_empty() && !render_lines.is_empty() {
         seps += 1;
     }
-    let h = lines as f32 * 14.0 + seps as f32 * 7.0 + 8.0;
-    if !begin_overlay("##infobox", 8.0, 8.0, h) {
+    // The compass dial rides below the text lines as its own image row.
+    let dial_h = compass_frame.map(|_| compass::DIAL_ROW).unwrap_or(0.0);
+    if compass_frame.is_some() && lines > 0 {
+        seps += 1;
+    }
+    let h = lines as f32 * 14.0 + seps as f32 * 7.0 + 8.0 + dial_h;
+    // Full width once text joins the dial; snug around the square dial when
+    // it is the only content (the image row keeps its own width either way).
+    let w = if lines > 0 {
+        420.0
+    } else {
+        compass::DIAL_ROW + 16.0
+    };
+    if !begin_overlay("##infobox", 8.0, 8.0, w, h) {
         return;
     }
     for line in &fps_lines {
@@ -113,6 +136,12 @@ pub fn tick(
     }
     for line in render_lines {
         text(line);
+    }
+    if let Some(frame) = compass_frame {
+        if lines > 0 {
+            separator();
+        }
+        compass::draw(frame);
     }
     end_window();
 }
@@ -162,8 +191,8 @@ fn smoothed_fps() -> f32 {
     })
 }
 
-fn begin_overlay(name: &str, x: f32, y: f32, h: f32) -> bool {
-    deerpunk_engine_renderer::host_ui::begin_overlay(name, x, y, 420.0, h)
+fn begin_overlay(name: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+    deerpunk_engine_renderer::host_ui::begin_overlay(name, x, y, w, h)
 }
 
 fn end_window() {

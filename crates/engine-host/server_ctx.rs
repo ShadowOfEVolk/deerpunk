@@ -307,11 +307,26 @@ impl ServerThreadCtx {
     pub fn tick_replicate(&mut self) {
         let aoi_radius = self.aoi_radius();
         let out = self.engine.replication_packets_aoi(aoi_radius);
-        if !out.broadcast.is_empty() {
-            self.deliver_s2c_broadcast(&out.broadcast);
+        // Play gate: a connected-but-not-play slot receives nothing here (its
+        // world state comes exclusively from the join bundle). Per-slot output
+        // is already staged only for play slots; broadcast packets (dormant
+        // binds, destroys) are re-split per play slot so they cannot reach a
+        // slot still inside join init.
+        let ready: Vec<u32> = self
+            .engine
+            .players
+            .list()
+            .iter()
+            .map(|p| p.slot)
+            .filter(|&slot| self.engine.slots_play.is_ready(slot))
+            .collect();
+        for slot in &ready {
+            self.deliver_s2c_to_slot(*slot, &out.broadcast);
         }
         for (slot, packets) in out.per_slot {
-            self.deliver_s2c_to_slot(slot, &packets);
+            if self.engine.slots_play.is_ready(slot) {
+                self.deliver_s2c_to_slot(slot, &packets);
+            }
         }
         self.deliver_usercmd_acks();
     }
@@ -443,9 +458,41 @@ impl ServerThreadCtx {
     }
 
     fn disconnect_all_server_net(&mut self) {
+        self.detach_all_players_for_disable();
         self.engine.network.disconnect();
         self.enabled_flag
             .store(self.engine.enabled, Ordering::Relaxed);
+    }
+
+    /// Engine teardown of one slot, then a single gamelib
+    /// `player_disconnected` callback — but only when the slot was actually
+    /// connected (UDP pending disconnects and explicit disables can race or
+    /// duplicate; a gone slot is not reported twice). The DLL call is scoped
+    /// like [`Self::finish_client_join`]'s: the borrow ends before re-entrant
+    /// MethodDB calls through the stored facade pointer can alias the ctx.
+    pub(crate) fn on_player_left(&mut self, slot: u32) {
+        let was_active = self.engine.players.get(slot).is_some();
+        self.engine.on_udp_player_disconnected(slot);
+        if was_active {
+            if let Some(dll) = &self.engine.dll {
+                unsafe {
+                    dll.player_disconnected(slot);
+                }
+            }
+        }
+    }
+
+    /// Explicit host disable (`ServerThreadCmd::SetEnabled(false)` —
+    /// `net_disconnect`, loopback stop): every attached slot leaves for real
+    /// and the gamelib is told once, while the world is still enabled.
+    /// Deliberately NOT part of [`Self::apply_set_server_enabled`]: game map
+    /// transitions call that synchronously over MethodDB and retain players.
+    /// Idempotent — loopback stop sends the disable twice; the second pass
+    /// finds no attached slots and notifies nothing.
+    pub fn detach_all_players_for_disable(&mut self) {
+        for slot in self.engine.players.slots() {
+            self.on_player_left(slot);
+        }
     }
 
     /// Server simulation net tick: listen socket + LAN + C2S.
@@ -478,7 +525,7 @@ impl ServerThreadCtx {
 
         let disconnects = std::mem::take(&mut self.engine.network.pending_player_disconnect);
         for slot in disconnects {
-            self.engine.on_udp_player_disconnected(slot);
+            self.on_player_left(slot);
         }
 
         for (slot, packet) in c2s {

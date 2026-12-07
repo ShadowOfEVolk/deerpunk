@@ -1,18 +1,19 @@
 //! wgpu instance handles. Surface, depth targets, and passes live on [`crate::renderer::Renderer`].
 
-use crate::texture_array::MAX_SIZE_CLASSES;
+use crate::texture_pool::MAX_TEXTURE_SET_ENTRIES;
 
 /// Device features the GPU-driven scene path is built on.
 ///
-/// There is no fallback renderer: every mesh texture is a layer of a texture
-/// array sampled by material index, multi-draw indirect addresses scene slots
-/// through `first_instance`, and line rasterization draws the wireframe mode.
+/// There is no fallback renderer: every mesh texture is one entry of a single
+/// flat binding array sampled by slot index, multi-draw indirect addresses
+/// scene slots through `first_instance`, and line rasterization draws the
+/// wireframe mode.
 const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::POLYGON_MODE_LINE
     .union(wgpu::Features::INDIRECT_FIRST_INSTANCE)
     .union(wgpu::Features::TEXTURE_BINDING_ARRAY)
     .union(wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING);
 
-/// Block-compression families the texture arrays may upload, enabled when
+/// Block-compression families the texture pool may upload, enabled when
 /// the adapter decodes them (Apple GPUs: both; desktop: at least BC).
 /// Compressed textures from machines without a family degrade to the white
 /// slot with a logged error instead of failing the device request.
@@ -23,15 +24,18 @@ const COMPRESSION_FEATURES: wgpu::Features =
 /// `INDIRECT_EXECUTION` carries multi-draw indirect and compute dispatch.
 const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_EXECUTION;
 
-/// Device limits above the WebGPU baseline: the mesh texture set binds one
-/// [`MAX_SIZE_CLASSES`]-entry array of size classes (plus the shadow, HIZ
-/// and postprocess arrays other passes bind), all in the fragment stage of a
-/// mesh pipeline. The 4× headroom keeps the request stable while the pool
-/// layout evolves.
+/// Device limits above the WebGPU baseline: the mesh fragment stage binds
+/// one [`MAX_TEXTURE_SET_ENTRIES`]-entry flat texture array. The array
+/// travels as a single bindless argument buffer (Metal: one pointer-table
+/// slot), so only the array length hits
+/// `max_binding_array_elements_per_shader_stage`; the few non-array textures
+/// of the same stage (shadow map, AO, DDGI atlases) count separately toward
+/// `max_sampled_textures_per_shader_stage`. The value is Metal's per-stage
+/// floor for Apple GPUs.
 fn required_limits() -> wgpu::Limits {
     wgpu::Limits {
-        max_binding_array_elements_per_shader_stage: 4 * MAX_SIZE_CLASSES,
-        max_sampled_textures_per_shader_stage: 4 * MAX_SIZE_CLASSES,
+        max_binding_array_elements_per_shader_stage: MAX_TEXTURE_SET_ENTRIES,
+        max_sampled_textures_per_shader_stage: MAX_TEXTURE_SET_ENTRIES,
         ..wgpu::Limits::default()
     }
 }

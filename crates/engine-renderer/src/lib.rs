@@ -28,7 +28,7 @@ mod shader_fallback;
 pub mod shader_registry;
 pub mod snapshot;
 pub mod text_util;
-pub mod texture_array;
+pub mod texture_pool;
 pub mod tracy_lifecycle;
 pub mod ui_pass;
 pub mod upload_log;
@@ -106,9 +106,9 @@ pub use snapshot::{
 pub use text_util::{
     color_f32, push_rect, push_text_centered, push_text_centered_f32, push_text_centered_parts,
 };
-pub use texture_array::{
-    is_default_slot, TextureArrayError, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO,
-    DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM, MAX_SIZE_CLASSES,
+pub use texture_pool::{
+    is_default_slot, TexturePoolError, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO,
+    DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM, MAX_TEXTURE_SET_ENTRIES,
 };
 pub use ui_pass::ScreenSprite;
 

@@ -314,6 +314,33 @@ impl ClientPrefabReplication {
             self.static_entities.push(entity);
         }
 
+        // Replicated fields may target components the prefab def does not list
+        // as sections (server-authored state, e.g. a hot `StudioAnim` on a
+        // prop): the spawn above instantiates only `def.components`, so a
+        // field write would otherwise find no storage and drop silently.
+        // Materialize every client-allowed component named by the entity's own
+        // NetworkEntity hot/cold paths (zero-initialized; the field values
+        // applied below carry the current state).
+        {
+            let ne_id = client.world.component_init::<NetworkEntity>();
+            let ptr = client.world.get_raw(entity, ne_id) as *const NetworkEntity;
+            if !ptr.is_null() {
+                // SAFETY: `get_raw` returned non-null for this live entity, and
+                // the pointer targets the registered `NetworkEntity` layout.
+                for key in unsafe { &*ptr }.client_component_keys() {
+                    if !client_prefab_component_allowed(&client.world, &key) {
+                        continue;
+                    }
+                    let Some(cid) = client.world.component_lookup(&key) else {
+                        continue;
+                    };
+                    if !client.world.has(entity, cid) {
+                        client.world.add_component(entity, cid);
+                    }
+                }
+            }
+        }
+
         self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.cold, true);
         self.apply_net_fields(client, meshes, gamedir, resources, entity, &rpc.hot, true);
         let _ = resolve_draw_material_uri(client, resources, entity, false);

@@ -1452,6 +1452,23 @@ impl ClientEngine {
         self.anim.animation_load(bytes)
     }
 
+    /// Builds a skeleton from raw joint data (depth-first parents + SoA rest
+    /// pose). `0` on failure (engine log has the cause).
+    pub fn anim_skeleton_build(
+        &mut self,
+        parents: &[i16],
+        rest_soa: &[f32],
+        names: Option<&[&str]>,
+    ) -> u32 {
+        self.anim.skeleton_build(parents, rest_soa, names)
+    }
+
+    /// Builds a clip from raw per-track keyframes (flat 12-f32 records).
+    /// `0` on failure (engine log has the cause).
+    pub fn anim_animation_build(&mut self, duration: f32, track_count: usize, keys: &[f32]) -> u32 {
+        self.anim.animation_build(duration, track_count, keys)
+    }
+
     /// Stores one skin's inverse-bind matrices (glTF joint-list order,
     /// column-major). `0` for an empty set.
     pub fn anim_bind_set(&mut self, inverse_binds: Vec<glam::Mat4>) -> u32 {

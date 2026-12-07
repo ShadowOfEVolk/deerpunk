@@ -31,4 +31,11 @@ impl SlotPlayGate {
     pub fn accepts_usercmd(&self, slot: u32) -> bool {
         self.ready.contains(&slot)
     }
+
+    /// Slot reached the play phase (past join init: defs → snapshot → InitDone).
+    /// Per-tick replication delivers only to play-phase slots; everything a
+    /// slot sees before this comes from its join bundle.
+    pub fn is_ready(&self, slot: u32) -> bool {
+        self.ready.contains(&slot)
+    }
 }

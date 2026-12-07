@@ -25,6 +25,7 @@ pub mod app;
 pub mod camera_compose;
 pub mod camera_util;
 pub mod client_engine;
+pub mod compass;
 pub mod console;
 pub mod fastpanel;
 pub mod local_sim;

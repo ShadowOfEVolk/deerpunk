@@ -15,8 +15,9 @@ use super::backend::{CapsuleCastHit, PhysicsBackend, RayCastHit};
 use super::character::CharacterController;
 use super::world::{categories, BodyType, PhysicsWorld};
 use super::{
-    Collider as PodCollider, PhysBodyHandle, RigidBody, TransformView, Velocity,
-    SHAPE_DESC_KIND_BALL, SHAPE_DESC_KIND_BOX, SHAPE_DESC_KIND_CAPSULE,
+    ArenaCollider, ArenaColliders, Collider as PodCollider, PhysBodyHandle, RigidBody,
+    RigidBodyMotion, TransformView, Velocity, ARENA_COLLIDERS_MAX, SHAPE_DESC_KIND_BALL,
+    SHAPE_DESC_KIND_BOX, SHAPE_DESC_KIND_CAPSULE,
 };
 use deerpunk_engine_world::{ComponentDescriptor, World};
 
@@ -112,6 +113,23 @@ struct CharacterEntry {
     grounded: bool,
 }
 
+/// Last velocity values applied from the `Velocity` component, per entity.
+/// Change detection compares against this cache, never against the
+/// solver-owned body velocities (which change legitimately every substep).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct AppliedVelocity {
+    linear: [f32; 3],
+    angular: [f32; 3],
+}
+
+/// Last [`RigidBodyMotion`] override applied to a body, per entity.
+#[derive(Clone, Copy, PartialEq)]
+struct MotionOverride {
+    gravity_scale: f32,
+    /// 0 or 1.
+    lock_rotations: u32,
+}
+
 /// Rapier backend + shape/parts arenas + kinematic characters.
 pub struct RapierPhysicsBackend {
     world: PhysicsWorld,
@@ -136,6 +154,8 @@ pub struct RapierPhysicsBackend {
     pod_collider_id: u64,
     velocity_id: u64,
     phys_handle_id: u64,
+    arena_colliders_id: u64,
+    motion_id: u64,
     /// Server ECS world (for Flecs sync systems invoked from prepare/writeback).
     pub(crate) world_view: *const deerpunk_engine_world::World,
     sys_sync_in: u64,
@@ -145,12 +165,17 @@ pub struct RapierPhysicsBackend {
     sys_rigid_body_writeback: u64,
     /// Leftover server time for the fixed-timestep physics loop (`advance`).
     step_accumulator: f32,
-    /// Last velocity value applied from the `Velocity` component, per entity.
+    /// Last velocity values applied from the `Velocity` component, per entity.
     /// Change detection: the component is only pushed into Rapier when it
-    /// differs from this, never compared against the solver-owned body linvel
-    /// (which changes legitimately every substep — comparing against it made
-    /// prepare resurrect stale writeback values and fight the contacts).
-    applied_linvel: HashMap<u64, [f32; 3]>,
+    /// differs from this, never compared against the solver-owned body
+    /// velocities (which change legitimately every substep — comparing against
+    /// them made prepare resurrect stale writeback values and fight the
+    /// contacts).
+    applied_velocity: HashMap<u64, AppliedVelocity>,
+    /// Last [`RigidBodyMotion`] override applied to a body, per entity. An
+    /// entry without the component present means "override was removed —
+    /// revert to the `RigidBody` baseline".
+    applied_motion: HashMap<u64, MotionOverride>,
     attached: bool,
     /// Contact skin (`target_distance`) for swept capsule casts. Smaller for
     /// voxel (1-unit) scale, larger for HL scale. Set via cvar `ph_capsule_skin`.
@@ -176,6 +201,8 @@ impl RapierPhysicsBackend {
             pod_collider_id: 0,
             velocity_id: 0,
             phys_handle_id: 0,
+            arena_colliders_id: 0,
+            motion_id: 0,
             world_view: std::ptr::null(),
             sys_sync_in: 0,
             sys_rigid_body_prepare: 0,
@@ -183,7 +210,8 @@ impl RapierPhysicsBackend {
             sys_writeback_dynamics: 0,
             sys_rigid_body_writeback: 0,
             step_accumulator: 0.0,
-            applied_linvel: HashMap::new(),
+            applied_velocity: HashMap::new(),
+            applied_motion: HashMap::new(),
             attached: false,
             capsule_skin: 0.5,
         }
@@ -197,6 +225,10 @@ impl RapierPhysicsBackend {
                 half_extents[2],
             )),
             ShapeGeom::Ball { radius } => Some(SharedShape::ball(*radius)),
+            ShapeGeom::Cylinder {
+                radius,
+                half_height,
+            } => Some(SharedShape::cylinder(*half_height, *radius)),
             ShapeGeom::Convex { vertices } => {
                 if vertices.len() < 4 {
                     log::warn!("[physics] convex needs ≥4 verts, got {}", vertices.len());
@@ -338,14 +370,28 @@ impl RapierPhysicsBackend {
         }
     }
 
-    fn part_pose(part: &ColliderPart) -> Pose {
-        let rot = Quat::from_xyzw(
+    fn resolve_part(&self, part: &ColliderPart) -> Option<(Pose, SharedShape)> {
+        let mut rot = Quat::from_xyzw(
             part.local_rot[0],
             part.local_rot[1],
             part.local_rot[2],
             part.local_rot[3],
         );
-        Pose::from_parts(Vec3::from_array(part.local_pos), rot)
+        let shape = if part.shape & VOXEL_HANDLE_FLAG != 0 {
+            self.voxels_shape_by_handle(part.shape)?
+        } else {
+            let Some(geom) = self.shapes.get(part.shape) else {
+                log::warn!("[physics] missing shape handle {}", part.shape);
+                return None;
+            };
+            if matches!(geom, ShapeGeom::Cylinder { .. }) {
+                // Orient Rapier's Y-up primitive in the part pose. Wrapping
+                // the primitive first would nest compounds for multi-part shapes.
+                rot *= Quat::from_rotation_x(core::f32::consts::FRAC_PI_2);
+            }
+            Self::shared_shape(geom)?
+        };
+        Some((Pose::from_parts(Vec3::from_array(part.local_pos), rot), shape))
     }
 
     fn build_shared_shape(&self, parts_handle: PartsHandle) -> Option<SharedShape> {
@@ -357,36 +403,14 @@ impl RapierPhysicsBackend {
             return None;
         }
         if parts.len() == 1 {
-            let p = &parts[0];
-            let shape = if p.shape & VOXEL_HANDLE_FLAG != 0 {
-                self.voxels_shape_by_handle(p.shape)?
-            } else {
-                let geom = self.shapes.get(p.shape)?;
-                Self::shared_shape(geom)?
-            };
-            if p.local_pos == [0.0; 3] && p.local_rot == [0.0, 0.0, 0.0, 1.0] {
+            let (pose, shape) = self.resolve_part(&parts[0])?;
+            if pose.translation == Vec3::ZERO && pose.rotation == Quat::IDENTITY {
                 return Some(shape);
             }
-            return Some(SharedShape::compound(vec![(Self::part_pose(p), shape)]));
+            return Some(SharedShape::compound(vec![(pose, shape)]));
         }
         let mut compound = Vec::with_capacity(parts.len());
-        for p in parts {
-            let shape = if p.shape & VOXEL_HANDLE_FLAG != 0 {
-                self.voxels_shape_by_handle(p.shape)
-            } else {
-                match self.shapes.get(p.shape) {
-                    Some(geom) => Self::shared_shape(geom),
-                    None => {
-                        log::warn!("[physics] missing shape handle {}", p.shape);
-                        None
-                    }
-                }
-            };
-            let Some(shape) = shape else {
-                continue;
-            };
-            compound.push((Self::part_pose(p), shape));
-        }
+        compound.extend(parts.iter().filter_map(|part| self.resolve_part(part)));
         if compound.is_empty() {
             None
         } else {
@@ -665,9 +689,14 @@ impl RapierPhysicsBackend {
     /// arbitrary order, so `RigidBody` may land before its `TransformComponent`;
     /// instead of an OnSet observer, this runs every prepare and:
     /// 1. creates any missing Rapier body (idempotent via body_map /
-    ///    character / voxel checks) from Transform + `Collider` + `Velocity`,
+    ///    character / voxel checks) from Transform + `ArenaColliders` (one
+    ///    collider per valid entry, each parts list resolved once) or
+    ///    `Collider` + `Velocity`,
     /// 2. teleports static/kinematic bodies to Transform (Transform authority),
-    /// 3. writes `Velocity.linear` → body linvel for dynamic bodies (wakes).
+    /// 3. writes `Velocity.linear`/`Velocity.angular` → body velocities for
+    ///    dynamic bodies (wakes) when gameplay changed them,
+    /// 4. syncs the `RigidBodyMotion` override (apply on change, revert on
+    ///    removal; both wake the body).
     pub(crate) fn prepare_rigid_body(&mut self, world: &World, entity: u64) {
         let Some(rb_desc) = world.get::<RigidBody>(entity, self.rigid_body_id) else {
             return;
@@ -677,27 +706,45 @@ impl RapierPhysicsBackend {
             return;
         }
         let t = unsafe { &*(t_ptr as *const TransformView) };
+        let arena = world.get::<ArenaColliders>(entity, self.arena_colliders_id);
+        let motion = world.get::<RigidBodyMotion>(entity, self.motion_id);
         if self.world.body_map.contains_key(&entity)
             || self.characters.contains_key(&entity)
             || self.voxel_entities.contains_key(&entity)
         {
             // Body already exists: static/kinematic teleports to Transform,
-            // dynamic gets its Velocity component copied in (set_linvel wakes).
+            // dynamic gets its Velocity component copied in (set_*vel wakes).
             let Some(&handle) = self.world.body_map.get(&entity) else {
-                return;
-            };
-            let Some(body) = self.world.inner.bodies.get_mut(handle) else {
                 return;
             };
             match rb_desc.body_type {
                 BODY_TYPE_DYNAMIC => {
                     // Apply the Velocity component only when gameplay CHANGED it
                     // since the last application (change detection against the
-                    // last-applied value, not the solver-owned body linvel).
+                    // last-applied values, not the solver-owned body velocities).
                     if let Some(v) = world.get::<Velocity>(entity, self.velocity_id) {
-                        if self.applied_linvel.get(&entity) != Some(&v.linear) {
-                            body.set_linvel(Vec3::from_array(v.linear), true);
-                            self.applied_linvel.insert(entity, v.linear);
+                        let applied = self
+                            .applied_velocity
+                            .get(&entity)
+                            .copied()
+                            .unwrap_or_default();
+                        let mut next = applied;
+                        if applied.linear != v.linear {
+                            if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                                body.set_linvel(Vec3::from_array(v.linear), true);
+                            }
+                            next.linear = v.linear;
+                        }
+                        // Angular drives the engine the same way; non-finite
+                        // gameplay values are never pushed into the solver.
+                        if applied.angular != v.angular && v.angular.iter().all(|c| c.is_finite()) {
+                            if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                                body.set_angvel(Vec3::from_array(v.angular), true);
+                            }
+                            next.angular = v.angular;
+                        }
+                        if next != applied {
+                            self.applied_velocity.insert(entity, next);
                         }
                     }
                 }
@@ -705,44 +752,239 @@ impl RapierPhysicsBackend {
                     // Static/kinematic: Transform is authority, but skip the
                     // teleport when the body already matches (keeps fixed
                     // geometry out of the broad-phase update path).
-                    let moved = (t.position - body.translation()).length_squared() > 1e-12
-                        || 1.0 - body.rotation().dot(t.rotation) > 1e-6;
-                    if moved {
-                        body.set_position(Pose::from_parts(t.position, t.rotation), true);
+                    if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                        let moved = (t.position - body.translation()).length_squared() > 1e-12
+                            || 1.0 - body.rotation().dot(t.rotation) > 1e-6;
+                        if moved {
+                            body.set_position(Pose::from_parts(t.position, t.rotation), true);
+                        }
                     }
                 }
             }
+            self.sync_motion_override(entity, handle, &rb_desc, motion);
             return;
         }
-        // Fresh creation: shape comes from the POD `Collider` if present.
+        // Fresh creation: colliders come from `ArenaColliders` (multi-collider
+        // body, each parts list resolved once here) or the POD `Collider`.
         let pod_collider = world.get::<PodCollider>(entity, self.pod_collider_id);
-        let initial_vel = world
-            .get::<Velocity>(entity, self.velocity_id)
-            .map(|v| v.linear);
-        let shape = pod_collider.as_ref().and_then(pod_shared_shape);
+        let initial_vel = world.get::<Velocity>(entity, self.velocity_id);
+        let motion_override = motion.map(|m| Self::sanitize_motion(&rb_desc, m));
         let rot = t.rotation.to_array();
-        let handle = self.insert_rigid_body(
-            entity,
-            t.position.to_array(),
-            [rot[0], rot[1], rot[2], rot[3]],
-            &rb_desc,
-            pod_collider.as_ref(),
-            shape,
-        );
+        let arena_resolved = arena
+            .filter(|a| a.count > 0)
+            .map(|a| (a, self.resolve_arena_colliders(&a)));
+        let handle = match arena_resolved {
+            Some((_arena, resolved)) if !resolved.is_empty() => self.insert_arena_body(
+                entity,
+                t.position.to_array(),
+                [rot[0], rot[1], rot[2], rot[3]],
+                &rb_desc,
+                motion_override,
+                &resolved,
+            ),
+            _ => {
+                if arena_resolved.is_some() {
+                    // A present-but-unusable arena must not silently kill the
+                    // entity's collision: fall back to the ordinary path.
+                    log::warn!(
+                        "[physics] entity={entity:#x}: ArenaColliders has no valid entries, falling back to Collider"
+                    );
+                }
+                let shape = pod_collider.as_ref().and_then(pod_shared_shape);
+                let handle = self.insert_rigid_body(
+                    entity,
+                    t.position.to_array(),
+                    [rot[0], rot[1], rot[2], rot[3]],
+                    &rb_desc,
+                    pod_collider.as_ref(),
+                    shape,
+                );
+                // Motion override on the fresh body (no wake needed at
+                // creation; the body is active).
+                if let Some(ovr) = motion_override {
+                    if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                        body.set_gravity_scale(ovr.gravity_scale, false);
+                        body.lock_rotations(ovr.lock_rotations != 0, false);
+                    }
+                }
+                handle
+            }
+        };
+        if let Some(ovr) = motion_override {
+            self.applied_motion.insert(entity, ovr);
+        }
         world.set(
             entity,
             self.phys_handle_id,
             PhysBodyHandle(PhysBodyHandle::encode(handle)),
         );
-        // Initial linear velocity from `Velocity` if present (dynamic only).
+        // Initial velocities from `Velocity` if present (dynamic only).
         if rb_desc.body_type == BODY_TYPE_DYNAMIC {
-            if let Some(linvel) = initial_vel {
+            if let Some(v) = initial_vel {
+                let mut applied = AppliedVelocity::default();
                 if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                    body.set_linvel(Vec3::from_array(linvel), true);
+                    body.set_linvel(Vec3::from_array(v.linear), true);
+                    if v.angular.iter().all(|c| c.is_finite()) {
+                        body.set_angvel(Vec3::from_array(v.angular), true);
+                        applied.angular = v.angular;
+                    }
                 }
-                self.applied_linvel.insert(entity, linvel);
+                applied.linear = v.linear;
+                self.applied_velocity.insert(entity, applied);
             }
         }
+    }
+
+    /// Sync the [`RigidBodyMotion`] override against the applied cache: apply
+    /// (and wake) on change, revert to the `RigidBody` baseline gravity and
+    /// unlock rotation (and wake) when the component is gone.
+    fn sync_motion_override(
+        &mut self,
+        entity: u64,
+        handle: RigidBodyHandle,
+        rb_desc: &RigidBody,
+        motion: Option<RigidBodyMotion>,
+    ) {
+        match motion.map(|m| Self::sanitize_motion(rb_desc, m)) {
+            Some(ovr) => {
+                if self.applied_motion.get(&entity) == Some(&ovr) {
+                    return;
+                }
+                if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                    body.set_gravity_scale(ovr.gravity_scale, true);
+                    body.lock_rotations(ovr.lock_rotations != 0, true);
+                }
+                self.applied_motion.insert(entity, ovr);
+            }
+            None => {
+                if self.applied_motion.remove(&entity).is_some() {
+                    // Override removed: back to the authored baseline.
+                    if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+                        body.set_gravity_scale(Self::sane_gravity(rb_desc.gravity_scale), true);
+                        body.lock_rotations(false, true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Non-finite values must never reach the solver; the neutral fallback for
+    /// a broken gravity scale is "no gravity".
+    fn sane_gravity(v: f32) -> f32 {
+        if v.is_finite() {
+            v
+        } else {
+            0.0
+        }
+    }
+
+    /// Validated [`RigidBodyMotion`]: gravity finite (non-finite → the
+    /// `RigidBody` baseline), lock flag normalized to 0/1.
+    fn sanitize_motion(rb_desc: &RigidBody, m: RigidBodyMotion) -> MotionOverride {
+        MotionOverride {
+            gravity_scale: if m.gravity_scale.is_finite() {
+                m.gravity_scale
+            } else {
+                Self::sane_gravity(rb_desc.gravity_scale)
+            },
+            lock_rotations: u32::from(m.lock_rotations != 0),
+        }
+    }
+
+    /// Resolve each valid [`ArenaColliders`] entry's parts list once into an
+    /// owned shape. Invalid entries (no parts, unresolvable parts, beyond the
+    /// 4-slot count) are skipped with a warning. The game keeps the shape/
+    /// parts arena entries alive until its map is cleared — bodies own the
+    /// resolved shapes.
+    fn resolve_arena_colliders(&self, arena: &ArenaColliders) -> Vec<(SharedShape, ArenaCollider)> {
+        let count = (arena.count as usize).min(ARENA_COLLIDERS_MAX);
+        let mut out = Vec::with_capacity(count);
+        for entry in &arena.entries[..count] {
+            if entry.parts == PARTS_HANDLE_INVALID {
+                continue;
+            }
+            match self.build_shared_shape(entry.parts) {
+                Some(shape) => out.push((shape, *entry)),
+                None => log::warn!(
+                    "[physics] arena collider: unresolvable parts {} (entry skipped)",
+                    entry.parts
+                ),
+            }
+        }
+        out
+    }
+
+    /// Insert a rigid body with one independent collider per resolved arena
+    /// entry (own groups, mass, contact skin). The body owns the resolved
+    /// shapes; arena entries stay game-owned.
+    fn insert_arena_body(
+        &mut self,
+        entity: u64,
+        position: [f32; 3],
+        rotation_xyzw: [f32; 4],
+        rb_desc: &RigidBody,
+        motion_override: Option<MotionOverride>,
+        resolved: &[(SharedShape, ArenaCollider)],
+    ) -> rapier3d::prelude::RigidBodyHandle {
+        self.world.destroy_body(entity);
+        let rot = Quat::from_xyzw(
+            rotation_xyzw[0],
+            rotation_xyzw[1],
+            rotation_xyzw[2],
+            rotation_xyzw[3],
+        );
+        let pose = Pose::from_parts(Vec3::from_array(position), rot);
+        let (gravity, lock_rotations) = match motion_override {
+            Some(ovr) => (ovr.gravity_scale, ovr.lock_rotations != 0),
+            None => (Self::sane_gravity(rb_desc.gravity_scale), false),
+        };
+        let mut rb = match Self::body_type(rb_desc.body_type) {
+            BodyType::Static => RigidBodyBuilder::fixed(),
+            BodyType::Dynamic => RigidBodyBuilder::dynamic(),
+            BodyType::Kinematic => RigidBodyBuilder::kinematic_position_based(),
+        }
+        .pose(pose)
+        .gravity_scale(gravity)
+        .linear_damping(rb_desc.linear_damping)
+        .angular_damping(rb_desc.angular_damping)
+        .can_sleep(rb_desc.can_sleep != 0);
+        if rb_desc.ccd_enabled != 0 {
+            rb = rb.ccd_enabled(true);
+        }
+        if lock_rotations {
+            rb = rb.lock_rotations();
+        }
+        let handle = self.world.inner.insert_body(rb);
+        for (shape, entry) in resolved {
+            let groups = InteractionGroups {
+                memberships: Group::from(entry.category_bits),
+                filter: Group::from(entry.mask_bits),
+                test_mode: InteractionTestMode::default(),
+            };
+            let mut cb = ColliderBuilder::new(shape.clone()).collision_groups(groups);
+            // Unset fields fall back to the Rapier/engine defaults; invalid
+            // gameplay input must degrade, never poison the solver.
+            if entry.friction.is_finite() {
+                cb = cb.friction(entry.friction);
+            }
+            if entry.restitution.is_finite() {
+                cb = cb.restitution(entry.restitution);
+            }
+            if entry.mass.is_finite() && entry.mass > 0.0 {
+                cb = cb.mass(entry.mass);
+            }
+            if entry.contact_skin.is_finite() && entry.contact_skin > 0.0 {
+                cb = cb.contact_skin(entry.contact_skin);
+            }
+            self.world.inner.insert_collider(cb, Some(handle));
+        }
+        self.world.body_map.insert(entity, handle);
+        self.apply_units_sleep_threshold(handle);
+        log::info!(
+            "[physics] arena body entity={entity:#x} handle={handle:?} colliders={}",
+            resolved.len()
+        );
+        handle
     }
 
     /// Bridge writeback pass for POD `RigidBody` entities (manual system, query
@@ -772,20 +1014,28 @@ impl RapierPhysicsBackend {
                 world.set(entity, self.transform_id, t);
             }
         }
+        let lin = [linvel.x, linvel.y, linvel.z];
+        let ang = [angvel.x, angvel.y, angvel.z];
         if let Some(mut v) = world.get::<Velocity>(entity, self.velocity_id) {
-            let lin = [linvel.x, linvel.y, linvel.z];
-            let ang = [angvel.x, angvel.y, angvel.z];
+            // Skip the write when the component already mirrors the solver
+            // (bit-identical while resting): no component churn, and the body
+            // is never touched here, so resting bodies stay asleep.
             if v.linear != lin || v.angular != ang {
                 v.linear = lin;
                 v.angular = ang;
                 world.set(entity, self.velocity_id, v);
             }
         }
-        // The component now mirrors the solver-owned linvel; record it as the
-        // last-applied value so prepare does not treat the writeback as a
-        // gameplay change and re-apply it over the next substeps.
-        self.applied_linvel
-            .insert(entity, [linvel.x, linvel.y, linvel.z]);
+        // The component now mirrors the solver-owned velocities; record them
+        // as the last-applied values so prepare does not treat the writeback
+        // as a gameplay change and re-apply them over the next substeps.
+        self.applied_velocity.insert(
+            entity,
+            AppliedVelocity {
+                linear: lin,
+                angular: ang,
+            },
+        );
     }
 
     /// Insert a Rapier rigid body from the bridge's POD descriptor path
@@ -985,7 +1235,8 @@ impl PhysicsBackend for RapierPhysicsBackend {
         self.shapes.clear();
         self.voxel_shapes.clear();
         self.voxel_entities.clear();
-        self.applied_linvel.clear();
+        self.applied_velocity.clear();
+        self.applied_motion.clear();
         self.parts.clear();
         self.world.body_map.clear();
         self.world.tile_body_map.clear();
@@ -1375,6 +1626,8 @@ impl PhysicsBackend for RapierPhysicsBackend {
         self.pod_collider_id = world.component_init::<PodCollider>();
         self.velocity_id = world.component_init::<Velocity>();
         self.phys_handle_id = world.component_init::<PhysBodyHandle>();
+        self.arena_colliders_id = world.component_init::<ArenaColliders>();
+        self.motion_id = world.component_init::<RigidBodyMotion>();
         // Transform: layout-compatible raw registration (no engine-common dep).
         self.transform_id = world.component_init_raw(&ComponentDescriptor {
             name: "TransformComponent".to_string(),
@@ -1624,7 +1877,8 @@ extern "C-unwind" fn observer_rigid_body_remove(
     for i in 0..count as usize {
         let e = unsafe { *entities.add(i) };
         backend.remove_body(e);
-        backend.applied_linvel.remove(&e);
+        backend.applied_velocity.remove(&e);
+        backend.applied_motion.remove(&e);
         // PhysBodyHandle is removed together with the body.
         world.remove(e, backend.phys_handle_id);
     }
@@ -1845,5 +2099,672 @@ mod tests {
         // Removing an empty-volume entity must not panic.
         backend.remove_body(ENTITY);
         assert!(!backend.voxel_entities.contains_key(&ENTITY));
+    }
+
+    // ── ArenaColliders / RigidBodyMotion / Velocity.angular bridge ──
+
+    use crate::{encode_shape_cylinder, ColliderShapeDesc, SHAPE_DESC_KIND_BOX};
+
+    /// Fresh flecs world + attached backend, ready for prepare-path tests.
+    /// Both are boxed: `attach_ecs` stores raw `&self` in the observer contexts
+    /// and a raw `&World` (`world_view`) in the backend, so neither may move
+    /// afterwards.
+    fn attached_backend() -> (Box<RapierPhysicsBackend>, Box<World>) {
+        let mut backend = Box::new(RapierPhysicsBackend::new());
+        let world = Box::new(World::new());
+        backend.attach_ecs(&world);
+        (backend, world)
+    }
+
+    fn transform_at(p: [f32; 3]) -> TransformView {
+        TransformView {
+            position: p.into(),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+        }
+    }
+
+    fn dynamic_body(gravity_scale: f32) -> RigidBody {
+        RigidBody {
+            body_type: BODY_TYPE_DYNAMIC,
+            gravity_scale,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            ccd_enabled: 0,
+            can_sleep: 1,
+        }
+    }
+
+    /// Single-entry arena (authored prop collider).
+    fn arena_single(parts: u32, category_bits: u32) -> ArenaColliders {
+        ArenaColliders {
+            entries: [
+                ArenaCollider {
+                    parts,
+                    category_bits,
+                    mask_bits: 0xFFFF,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    mass: 0.0,
+                    contact_skin: 0.0,
+                },
+                ArenaCollider::default(),
+                ArenaCollider::default(),
+                ArenaCollider::default(),
+            ],
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn cylinder_abi_roundtrip_and_zup_orientation() {
+        let geom = decode_shape(&encode_shape_cylinder(2.0, 1.0)).expect("valid cylinder ABI");
+        let ShapeGeom::Cylinder {
+            radius,
+            half_height,
+        } = geom
+        else {
+            panic!("expected Cylinder, got {geom:?}");
+        };
+        assert_eq!(radius, 2.0);
+        assert_eq!(half_height, 1.0);
+
+        // Authored Z-up: height spans Z, diameter spans X/Y (rapier cylinders
+        // are Y-aligned; the builder bakes the quarter-turn).
+        let mut physics = RapierPhysicsBackend::new();
+        let cylinder = physics.create_shape(&encode_shape_cylinder(2.0, 1.0));
+        let box_shape = physics.create_shape(&encode_shape_box([0.25; 3]));
+        let parts = physics.create_parts(&[
+            ColliderPart::identity(cylinder),
+            ColliderPart::with_pos(box_shape, [0.5, 0.0, 0.0]),
+        ]);
+        let shape = physics.build_shared_shape(parts).expect("compound builds");
+        let aabb = shape.compute_local_aabb();
+        assert!(
+            (aabb.maxs.z - aabb.mins.z - 2.0).abs() < 1e-3,
+            "height along Z, got {aabb:?}"
+        );
+        assert!(
+            (aabb.maxs.x - aabb.mins.x - 4.0).abs() < 1e-3,
+            "diameter along X, got {aabb:?}"
+        );
+        assert!((aabb.maxs.y - aabb.mins.y - 4.0).abs() < 1e-3);
+
+        // Untrusted geometry is rejected at decode, never panics downstream.
+        for (r, h) in [
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (1.0, -0.5),
+            (f32::NAN, 1.0),
+            (1.0, f32::INFINITY),
+        ] {
+            assert!(
+                decode_shape(&encode_shape_cylinder(r, h)).is_none(),
+                "r={r} h={h} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn arena_colliders_dynamic_body_gets_separate_colliders() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+
+        let s_box = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+        let s_cyl = backend.create_shape(&encode_shape_cylinder(0.5, 1.0));
+        let p_box = backend.create_parts(&[ColliderPart::identity(s_box)]);
+        let p_cyl = backend.create_parts(&[ColliderPart::identity(s_cyl)]);
+
+        let arena = ArenaColliders {
+            entries: [
+                ArenaCollider {
+                    parts: p_box,
+                    category_bits: categories::PROJECTILE,
+                    mask_bits: 0xFFFF,
+                    friction: 0.25,
+                    restitution: 0.1,
+                    mass: 3.0,
+                    contact_skin: 0.05,
+                },
+                ArenaCollider {
+                    parts: p_cyl,
+                    category_bits: categories::TANK,
+                    mask_bits: 0xFFFF,
+                    friction: 0.7,
+                    restitution: 0.0,
+                    mass: 0.0,
+                    contact_skin: 0.0,
+                },
+                ArenaCollider::default(),
+                ArenaCollider::default(),
+            ],
+            count: 2,
+        };
+
+        world.set(e, backend.transform_id, transform_at([10.0, 20.0, 30.0]));
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(e, backend.arena_colliders_id, arena);
+
+        backend.prepare_rigid_body(&world, e);
+
+        let &handle = backend.world.body_map.get(&e).expect("body created");
+        let rb = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(rb.is_dynamic(), "arena body is dynamic");
+        assert_eq!(rb.colliders().len(), 2, "one collider per valid entry");
+        assert!(
+            (rb.gravity_scale() - 1.0).abs() < 1e-6,
+            "baseline gravity comes from RigidBody"
+        );
+        assert!(
+            (rb.translation().z - 30.0).abs() < 1e-6,
+            "posed from Transform"
+        );
+
+        let props: Vec<_> = rb
+            .colliders()
+            .iter()
+            .map(|&ch| backend.world.inner.colliders.get(ch).unwrap())
+            .collect();
+        let (c_box, c_cyl) = (props[0], props[1]);
+        assert!((c_box.mass() - 3.0).abs() < 1e-4, "explicit mass respected");
+        assert!((c_box.friction() - 0.25).abs() < 1e-6);
+        assert!((c_box.restitution() - 0.1).abs() < 1e-6);
+        assert!((c_box.contact_skin() - 0.05).abs() < 1e-6);
+        assert_eq!(
+            c_box.collision_groups().memberships,
+            Group::from(categories::PROJECTILE)
+        );
+        // Zero mass → density default (box 2×2×2... here cylinder r=.5 h=2: π·r²·h).
+        assert!(
+            (c_cyl.mass() - std::f32::consts::PI * 0.25 * 2.0).abs() < 1e-3,
+            "mass 0 falls back to density, got {}",
+            c_cyl.mass()
+        );
+        assert_eq!(
+            c_cyl.collision_groups().memberships,
+            Group::from(categories::TANK)
+        );
+        // Authored cylinder stays Z-up through the arena path.
+        let cyl_aabb = c_cyl.shape().compute_local_aabb();
+        assert!(
+            (cyl_aabb.maxs.z - cyl_aabb.mins.z - 2.0).abs() < 1e-3,
+            "cylinder height along Z, got {cyl_aabb:?}"
+        );
+
+        let h = world
+            .get::<PhysBodyHandle>(e, backend.phys_handle_id)
+            .expect("PhysBodyHandle set");
+        assert_eq!(PhysBodyHandle::decode(h.0), handle);
+
+        // Destroy entities while the world is alive: the OnRemove RigidBody
+        // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e);
+    }
+
+    #[test]
+    fn rigid_body_motion_override_change_and_revert() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+        let s = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+        let p = backend.create_parts(&[ColliderPart::identity(s)]);
+        world.set(e, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(e, backend.arena_colliders_id, arena_single(p, 1));
+        // Override present at creation: gravity + rotation lock.
+        world.set(
+            e,
+            backend.motion_id,
+            RigidBodyMotion {
+                gravity_scale: 0.25,
+                lock_rotations: 1,
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+
+        let &handle = backend.world.body_map.get(&e).unwrap();
+        {
+            let rb = backend.world.inner.bodies.get(handle).unwrap();
+            assert!((rb.gravity_scale() - 0.25).abs() < 1e-6);
+            assert!(rb.locked_axes().contains(LockedAxes::ROTATION_LOCKED));
+        }
+
+        // Sleeping body: an override change must wake it.
+        backend.world.inner.bodies.get_mut(handle).unwrap().sleep();
+        assert!(backend
+            .world
+            .inner
+            .bodies
+            .get(handle)
+            .unwrap()
+            .is_sleeping());
+        world.set(
+            e,
+            backend.motion_id,
+            RigidBodyMotion {
+                gravity_scale: 2.0,
+                lock_rotations: 0,
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        {
+            let rb = backend.world.inner.bodies.get(handle).unwrap();
+            assert!(
+                (rb.gravity_scale() - 2.0).abs() < 1e-6,
+                "override change applied"
+            );
+            assert!(
+                !rb.locked_axes().contains(LockedAxes::ROTATION_LOCKED),
+                "override change unlocks rotation"
+            );
+            assert!(!rb.is_sleeping(), "override change wakes the body");
+        }
+
+        // Removal: revert to the RigidBody baseline, stay unlocked, wake.
+        backend.world.inner.bodies.get_mut(handle).unwrap().sleep();
+        world.remove(e, backend.motion_id);
+        backend.prepare_rigid_body(&world, e);
+        {
+            let rb = backend.world.inner.bodies.get(handle).unwrap();
+            assert!(
+                (rb.gravity_scale() - 1.0).abs() < 1e-6,
+                "baseline gravity restored on override removal"
+            );
+            assert!(!rb.locked_axes().contains(LockedAxes::ROTATION_LOCKED));
+            assert!(!rb.is_sleeping(), "override removal wakes the body");
+        }
+
+        // Invalid override gravity degrades to the baseline, never NaN.
+        world.set(
+            e,
+            backend.motion_id,
+            RigidBodyMotion {
+                gravity_scale: f32::NAN,
+                lock_rotations: 0,
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        assert!(
+            (backend
+                .world
+                .inner
+                .bodies
+                .get(handle)
+                .unwrap()
+                .gravity_scale()
+                - 1.0)
+                .abs()
+                < 1e-6,
+            "NaN override gravity falls back to baseline"
+        );
+
+        // Lock flag is normalized to 0/1 (any nonzero locks).
+        world.set(
+            e,
+            backend.motion_id,
+            RigidBodyMotion {
+                gravity_scale: 1.0,
+                lock_rotations: 5,
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        assert!(
+            backend
+                .world
+                .inner
+                .bodies
+                .get(handle)
+                .unwrap()
+                .locked_axes()
+                .contains(LockedAxes::ROTATION_LOCKED),
+            "nonzero lock flag locks rotation"
+        );
+
+        // Destroy entities while the world is alive: the OnRemove RigidBody
+        // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e);
+    }
+
+    #[test]
+    fn velocity_angular_drives_engine_and_writeback_mirrors() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+        let s = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+        let p = backend.create_parts(&[ColliderPart::identity(s)]);
+        world.set(e, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(e, backend.arena_colliders_id, arena_single(p, 1));
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [1.0, 0.0, 0.0],
+                angular: [0.0, 0.0, 3.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+
+        let &handle = backend.world.body_map.get(&e).unwrap();
+        let body = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(
+            (body.linvel().x - 1.0).abs() < 1e-6,
+            "initial linear applied"
+        );
+        assert!(
+            (body.angvel().z - 3.0).abs() < 1e-6,
+            "initial angular applied"
+        );
+
+        // Solver moves on (what a substep's contact response does).
+        backend
+            .world
+            .inner
+            .bodies
+            .get_mut(handle)
+            .unwrap()
+            .set_linvel([0.5, 0.0, 0.0].into(), false);
+        backend
+            .world
+            .inner
+            .bodies
+            .get_mut(handle)
+            .unwrap()
+            .set_angvel([0.0, 0.0, 1.5].into(), false);
+
+        // Writeback mirrors BOTH channels into the component + cache.
+        backend.writeback_rigid_body(&world, e);
+        let v = world.get::<Velocity>(e, backend.velocity_id).unwrap();
+        assert!((v.linear[0] - 0.5).abs() < 1e-6, "linear mirrored");
+        assert!((v.angular[2] - 1.5).abs() < 1e-6, "angular mirrored");
+
+        // Prepare with the mirrored component must NOT resurrect the stale
+        // gameplay values into the solver (the cache contract).
+        backend.prepare_rigid_body(&world, e);
+        let body = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(
+            (body.linvel().x - 0.5).abs() < 1e-6,
+            "linvel untouched by no-op prepare"
+        );
+        assert!(
+            (body.angvel().z - 1.5).abs() < 1e-6,
+            "angvel untouched by no-op prepare"
+        );
+
+        // Gameplay change on the angular channel drives the engine (and wakes).
+        backend.world.inner.bodies.get_mut(handle).unwrap().sleep();
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [0.5, 0.0, 0.0],
+                angular: [0.0, 0.0, 9.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let body = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(
+            (body.angvel().z - 9.0).abs() < 1e-6,
+            "angular change applied"
+        );
+        assert!(
+            !body.is_sleeping(),
+            "velocity change wakes the resting body"
+        );
+
+        // Non-finite gameplay angular is never pushed into the solver.
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [0.5, 0.0, 0.0],
+                angular: [f32::NAN, 0.0, 9.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let body = backend.world.inner.bodies.get(handle).unwrap();
+        assert!(
+            (body.angvel().z - 9.0).abs() < 1e-6,
+            "NaN angular ignored, solver state preserved"
+        );
+
+        // Destroy entities while the world is alive: the OnRemove RigidBody
+        // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e);
+    }
+
+    #[test]
+    fn arena_colliders_invalid_entries_degrade_safely() {
+        let (mut backend, world) = attached_backend();
+
+        // count > ARENA_COLLIDERS_MAX: clamped (no slice panic), all 4 slots resolve.
+        let e1 = world.spawn();
+        let parts: Vec<u32> = (0..4)
+            .map(|_| {
+                let s = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+                backend.create_parts(&[ColliderPart::identity(s)])
+            })
+            .collect();
+        let entries: [ArenaCollider; 4] = std::array::from_fn(|i| ArenaCollider {
+            parts: parts[i],
+            category_bits: 1,
+            mask_bits: 0xFFFF,
+            friction: 0.5,
+            restitution: 0.0,
+            mass: 0.0,
+            contact_skin: 0.0,
+        });
+        world.set(e1, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e1, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(
+            e1,
+            backend.arena_colliders_id,
+            ArenaColliders { entries, count: 7 },
+        );
+        backend.prepare_rigid_body(&world, e1);
+        let &h1 = backend.world.body_map.get(&e1).unwrap();
+        assert_eq!(
+            backend
+                .world
+                .inner
+                .bodies
+                .get(h1)
+                .unwrap()
+                .colliders()
+                .len(),
+            4,
+            "count clamped to ARENA_COLLIDERS_MAX"
+        );
+
+        // Invalid entries are skipped, valid ones keep sane defaults.
+        let e2 = world.spawn();
+        let s = backend.create_shape(&encode_shape_box([2.0, 2.0, 2.0]));
+        let p = backend.create_parts(&[ColliderPart::identity(s)]);
+        let bad = [
+            ArenaCollider {
+                parts: PARTS_HANDLE_INVALID,
+                ..Default::default()
+            },
+            ArenaCollider {
+                parts: 0xDEAD,
+                ..Default::default()
+            },
+            ArenaCollider {
+                parts: p,
+                category_bits: categories::SENSOR,
+                mask_bits: 0xFFFF,
+                friction: f32::NAN,
+                restitution: 0.0,
+                mass: -1.0,
+                contact_skin: -0.5,
+            },
+            ArenaCollider::default(),
+        ];
+        world.set(e2, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e2, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(
+            e2,
+            backend.arena_colliders_id,
+            ArenaColliders {
+                entries: bad,
+                count: 3,
+            },
+        );
+        backend.prepare_rigid_body(&world, e2);
+        let &h2 = backend.world.body_map.get(&e2).unwrap();
+        let rb2 = backend.world.inner.bodies.get(h2).unwrap();
+        assert_eq!(rb2.colliders().len(), 1, "invalid entries skipped");
+        let c = backend
+            .world
+            .inner
+            .colliders
+            .get(rb2.colliders()[0])
+            .unwrap();
+        assert!(
+            (c.friction() - 0.5).abs() < 1e-6,
+            "NaN friction → engine default"
+        );
+        assert!(
+            (c.mass() - 64.0).abs() < 1e-3,
+            "negative mass → density default (4×4×4 box), got {}",
+            c.mass()
+        );
+        assert!(
+            (c.contact_skin() - 0.0).abs() < 1e-6,
+            "negative skin → default 0"
+        );
+
+        // All-invalid arena falls back to the ordinary Collider path.
+        let e3 = world.spawn();
+        world.set(e3, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e3, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(
+            e3,
+            backend.arena_colliders_id,
+            ArenaColliders {
+                entries: [
+                    ArenaCollider {
+                        parts: 0,
+                        ..Default::default()
+                    },
+                    ArenaCollider::default(),
+                    ArenaCollider::default(),
+                    ArenaCollider::default(),
+                ],
+                count: 1,
+            },
+        );
+        world.set(
+            e3,
+            backend.pod_collider_id,
+            PodCollider {
+                shapes: std::array::from_fn(|i| {
+                    if i == 0 {
+                        ColliderShapeDesc {
+                            kind: SHAPE_DESC_KIND_BOX,
+                            params: [2.0, 2.0, 2.0, 0.0],
+                            local_pos: [0.0; 3],
+                        }
+                    } else {
+                        ColliderShapeDesc {
+                            kind: 0,
+                            params: [0.0; 4],
+                            local_pos: [0.0; 3],
+                        }
+                    }
+                }),
+                shape_count: 1,
+                category_bits: 1,
+                mask_bits: 0xFFFF,
+                friction: 0.5,
+                restitution: 0.0,
+                density: 0.0,
+                sensor: 0,
+            },
+        );
+        backend.prepare_rigid_body(&world, e3);
+        let &h3 = backend.world.body_map.get(&e3).unwrap();
+        let rb3 = backend.world.inner.bodies.get(h3).unwrap();
+        assert_eq!(rb3.colliders().len(), 1, "fallback to Collider path");
+        assert!(matches!(
+            backend
+                .world
+                .inner
+                .colliders
+                .get(rb3.colliders()[0])
+                .unwrap()
+                .shape()
+                .shape_type(),
+            rapier3d::parry::shape::ShapeType::Cuboid
+        ));
+
+        // Destroy entities while the world is alive: the OnRemove RigidBody
+        // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e1);
+        world.destroy(e2);
+        world.destroy(e3);
+    }
+
+    #[test]
+    fn drop_control_transition_rebuilds_body_and_reapplies_velocity() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+        let s = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+        let p = backend.create_parts(&[ColliderPart::identity(s)]);
+        world.set(e, backend.transform_id, transform_at([5.0, 0.0, 40.0]));
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(
+            e,
+            backend.arena_colliders_id,
+            arena_single(p, categories::PROJECTILE),
+        );
+        backend.prepare_rigid_body(&world, e);
+        let handle_a = *backend.world.body_map.get(&e).unwrap();
+
+        // Drop: the carried Velocity (linear + angular) drives the fresh body.
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [0.0, 0.0, -7.0],
+                angular: [0.0, 2.0, 0.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let body = backend.world.inner.bodies.get(handle_a).unwrap();
+        assert!((body.linvel().z + 7.0).abs() < 1e-6, "drop linear applied");
+        assert!((body.angvel().y - 2.0).abs() < 1e-6, "drop angular applied");
+
+        // Pickup: removing RigidBody destroys the body and clears the caches.
+        world.remove(e, backend.rigid_body_id);
+        assert!(
+            !backend.world.body_map.contains_key(&e),
+            "body destroyed on pickup"
+        );
+        assert!(
+            world
+                .get::<PhysBodyHandle>(e, backend.phys_handle_id)
+                .is_none(),
+            "PhysBodyHandle cleared with the body"
+        );
+
+        // Drop again: a fresh body is built from the same (game-owned) arena
+        // entries and the still-present Velocity component.
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        backend.prepare_rigid_body(&world, e);
+        let &handle_b = backend.world.body_map.get(&e).unwrap();
+        assert_ne!(handle_a, handle_b, "fresh body after pickup/drop cycle");
+        let body = backend.world.inner.bodies.get(handle_b).unwrap();
+        assert_eq!(body.colliders().len(), 1, "arena entries survive the cycle");
+        assert!(
+            (body.linvel().z + 7.0).abs() < 1e-6,
+            "drop velocity reapplied"
+        );
+        assert!(
+            (body.angvel().y - 2.0).abs() < 1e-6,
+            "drop angular reapplied"
+        );
+
+        // Destroy entities while the world is alive: the OnRemove RigidBody
+        // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e);
     }
 }

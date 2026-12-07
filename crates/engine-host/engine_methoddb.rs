@@ -2001,6 +2001,101 @@ impl crate::Host {
         }
     }
 
+    /// Build a skeleton from raw joint data → handle, `0` on failure.
+    /// `parents` holds little-endian i16 pairs, one per joint, in depth-first
+    /// MDL order (`-1` = root; a parent index is always smaller than its
+    /// child's). `rest_soa` holds the SoA rest pose as little-endian f32:
+    /// `ceil(joints / 4)` elements of 40 floats - translation (3 float4
+    /// lanes), rotation quaternion (4 lanes), scale (3 lanes); the engine
+    /// copies it into its 16-byte aligned pose allocator. `names` is empty
+    /// for unnamed joints, else a NUL-separated blob with exactly one
+    /// NUL-terminated name per joint.
+    #[methoddb::bind(name = "skeleton_build")]
+    pub fn api_anim_skeleton_build(&mut self, parents: &[u8], rest_soa: &[u8], names: &[u8]) -> u32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        // The wire is a plain byte blob, decoded lane by lane so no alignment
+        // is demanded from the caller (little-endian on every target).
+        if parents.len() % 2 != 0 {
+            log::error!("[anim] skeleton_build: parents buffer is not i16 pairs");
+            return 0;
+        }
+        let joint_count = parents.len() / 2;
+        let parents: Vec<i16> = parents
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        if rest_soa.len() % 4 != 0 {
+            log::error!("[anim] skeleton_build: rest_soa buffer is not f32 lanes");
+            return 0;
+        }
+        let rest_soa: Vec<f32> = rest_soa
+            .chunks_exact(4)
+            .map(|f| f32::from_le_bytes([f[0], f[1], f[2], f[3]]))
+            .collect();
+        let names: Option<Vec<String>> = if names.is_empty() {
+            None
+        } else {
+            // Each name is NUL-terminated, including the last one; the single
+            // trailing empty element the final NUL produces is the terminator,
+            // any further empty names are real empty names.
+            let mut split: Vec<String> = names
+                .split(|&b| b == 0)
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .collect();
+            if split.last().map(String::is_empty).unwrap_or(false) {
+                split.pop();
+            }
+            if split.len() != joint_count {
+                log::error!(
+                    "[anim] skeleton_build: {} names for {joint_count} joints",
+                    split.len()
+                );
+                return 0;
+            }
+            Some(split)
+        };
+        let name_refs: Option<Vec<&str>> =
+            names.as_deref().map(|n| n.iter().map(String::as_str).collect());
+        let handle = ce.anim_skeleton_build(&parents, &rest_soa, name_refs.as_deref());
+        if handle == 0 {
+            log::error!("[anim] skeleton_build failed (engine log has the cause)");
+        }
+        handle
+    }
+
+    /// Build a clip from raw per-track keyframes → handle, `0` on failure.
+    /// `keys` holds flat keyframe records as little-endian f32, 12 lanes
+    /// (48 bytes) per key: track index (i32), time, translation xyz, rotation
+    /// quaternion xyzw, scale xyz. `track_count` is the number of tracks
+    /// (bones) the clip covers; tracks without keys are valid. `duration` is
+    /// clamped up to the last key time (the engine's playback uses the
+    /// effective duration). Keys may arrive in any order; per-track times
+    /// must be strictly ascending.
+    #[methoddb::bind(name = "animation_build")]
+    pub fn api_anim_animation_build(&mut self, duration: f32, track_count: u32, keys: &[u8]) -> u32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        // 12 f32 lanes per record (deerpunk_engine_animation::KEY_ELEMENT_F32),
+        // 4 bytes each.
+        const KEY_BYTES: usize = 48;
+        if keys.len() % KEY_BYTES != 0 || keys.len() / KEY_BYTES > i32::MAX as usize {
+            log::error!("[anim] animation_build: keys buffer is not 48-byte records");
+            return 0;
+        }
+        let keys: Vec<f32> = keys
+            .chunks_exact(4)
+            .map(|f| f32::from_le_bytes([f[0], f[1], f[2], f[3]]))
+            .collect();
+        let handle = ce.anim_animation_build(duration, track_count as usize, &keys);
+        if handle == 0 {
+            log::error!("[anim] animation_build failed (engine log has the cause)");
+        }
+        handle
+    }
+
     /// Store one skin's inverse-bind palettes → handle, `0` on failure.
     /// `matrices_ptr` holds `count` column-major 4×4 matrices (16 floats per
     /// joint, glTF joint-list order). The engine copies the data.

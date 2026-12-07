@@ -15,6 +15,7 @@ pub const SHAPE_KIND_TRIMESH: u32 = 5;
 /// Voxel volume: a chunk-sized cube of unit solid/empty cells, queried by DDA
 /// (no Rapier colliders). See `encode_shape_voxel_volume`.
 pub const SHAPE_KIND_VOXEL_VOLUME: u32 = 6;
+pub const SHAPE_KIND_CYLINDER: u32 = 7;
 /// Side length of a voxel volume (cells per axis).
 pub const VOXEL_VOLUME_SIZE: usize = 16;
 /// Bytes in the solid bitset of a voxel volume (`VOXEL_VOLUME_SIZE`³ / 8).
@@ -131,6 +132,19 @@ pub fn encode_shape_ball(radius: f32) -> Vec<u8> {
     out
 }
 
+/// Encode a Z-up cylinder ABI blob. `half_height` is the half extent along the
+/// engine's +Z axis; the backend bakes the Y→Z quarter-turn (rapier cylinders
+/// are Y-aligned) into the built shape, so authored cylinders need no part-local
+/// rotation.
+pub fn encode_shape_cylinder(radius: f32, half_height: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&SHAPE_ABI_VERSION.to_le_bytes());
+    out.extend_from_slice(&SHAPE_KIND_CYLINDER.to_le_bytes());
+    out.extend_from_slice(&radius.to_le_bytes());
+    out.extend_from_slice(&half_height.to_le_bytes());
+    out
+}
+
 /// Encode a half-space (`outward_normal` unit-ish; solid is the side opposite the normal).
 pub fn encode_shape_halfspace(outward_normal: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 * 5);
@@ -203,6 +217,12 @@ pub enum ShapeGeom {
     Ball {
         radius: f32,
     },
+    /// Solid cylinder, Z-up: the axis is the engine +Z axis, `half_height` the
+    /// half extent along it.
+    Cylinder {
+        radius: f32,
+        half_height: f32,
+    },
     Convex {
         vertices: Vec<[f32; 3]>,
     },
@@ -253,6 +273,23 @@ pub fn decode_shape(abi: &[u8]) -> Option<ShapeGeom> {
             }
             Some(ShapeGeom::Ball {
                 radius: f32::from_le_bytes(rest[0..4].try_into().ok()?),
+            })
+        }
+        SHAPE_KIND_CYLINDER => {
+            if rest.len() < 8 {
+                return None;
+            }
+            let radius = f32::from_le_bytes(rest[0..4].try_into().ok()?);
+            let half_height = f32::from_le_bytes(rest[4..8].try_into().ok()?);
+            // Reject non-finite / degenerate geometry here so the parry shape
+            // builders downstream never see untrusted parameters.
+            if !radius.is_finite() || radius <= 0.0 || !half_height.is_finite() || half_height < 0.0
+            {
+                return None;
+            }
+            Some(ShapeGeom::Cylinder {
+                radius,
+                half_height,
             })
         }
         SHAPE_KIND_CONVEX => {

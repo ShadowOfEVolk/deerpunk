@@ -184,6 +184,31 @@ impl AnimationResources {
                 return 0;
             }
         };
+        self.insert_skeleton(skeleton)
+    }
+
+    /// Builds a skeleton at runtime from raw joint data (depth-first parent
+    /// indices + SoA rest pose, see `deerpunk_engine_animation::Skeleton`).
+    /// Returns `0` (with a log line) on invalid data.
+    pub fn skeleton_build(
+        &mut self,
+        parents: &[i16],
+        rest_soa: &[f32],
+        names: Option<&[&str]>,
+    ) -> u32 {
+        let skeleton = match Skeleton::build(parents, rest_soa, names) {
+            Ok(skeleton) => skeleton,
+            Err(e) => {
+                log::error!("[anim] skeleton build failed: {e}");
+                return 0;
+            }
+        };
+        self.insert_skeleton(skeleton)
+    }
+
+    /// Allocates the per-skeleton sampling scratch and inserts the skeleton
+    /// into the pool. Shared by the load and build paths.
+    fn insert_skeleton(&mut self, skeleton: Skeleton) -> u32 {
         let sampler = match Sampler::new(&skeleton, SAMPLER_SLOTS) {
             Ok(sampler) => sampler,
             Err(e) => {
@@ -222,6 +247,19 @@ impl AnimationResources {
             Ok(clip) => self.clips.insert(clip),
             Err(e) => {
                 log::error!("[anim] animation load failed: {e}");
+                0
+            }
+        }
+    }
+
+    /// Builds a clip at runtime from raw per-track keyframes (flat 12-f32
+    /// records, see `deerpunk_engine_animation::Animation::build`). Returns
+    /// `0` (with a log line) on invalid data.
+    pub fn animation_build(&mut self, duration: f32, track_count: usize, keys: &[f32]) -> u32 {
+        match Animation::build(duration, track_count, keys) {
+            Ok(clip) => self.clips.insert(clip),
+            Err(e) => {
+                log::error!("[anim] animation build failed: {e}");
                 0
             }
         }

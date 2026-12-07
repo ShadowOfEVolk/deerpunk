@@ -180,6 +180,15 @@ fn server_main(
                     }
                 }
                 ServerThreadCmd::SetEnabled(on) => {
+                    // Explicit host disable (net_disconnect / loopback stop):
+                    // attached slots leave for real and the gamelib is
+                    // notified once before the engine goes down. Map
+                    // transitions must NOT do this — they call
+                    // `apply_set_server_enabled(false)` synchronously over
+                    // MethodDB and retain players.
+                    if !on {
+                        ctx.detach_all_players_for_disable();
+                    }
                     ctx.apply_set_server_enabled(on);
                 }
                 ServerThreadCmd::ConnectLocal(name) => {

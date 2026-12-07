@@ -86,7 +86,9 @@ pub struct ServerPrefabReplication {
     next_net_id: u16,
     /// net_ids currently bound to a live server [`NetworkEntity`].
     bound: HashSet<u16>,
-    /// AOI: which net_ids each player slot currently holds (non-dormant entities).
+    /// Delivery sets: which net_ids each play-phase slot currently holds
+    /// (non-dormant entities via the AOI gate, dormant ones via the join
+    /// snapshot / bind broadcast).
     per_slot_spawned: HashMap<u32, HashSet<u16>>,
     prefab_ids: PrefabNetRegistry,
     /// Extra classnames registered before connect (dynamic spawns).
@@ -602,7 +604,7 @@ extern "C-unwind" fn rep_destroy_system(
 
 /// `rep.spawn_gate` — bind new [`NetworkEntity`] bindings, then per slot
 /// stream in / stream out non-dormant entities by pawn distance. Dormant
-/// entities broadcast once at bind (unchanged, never hot).
+/// entities broadcast once at bind; their hot paths still replicate.
 extern "C-unwind" fn rep_spawn_gate_system(
     entities: *const EntityId,
     count: u32,
@@ -626,10 +628,17 @@ extern "C-unwind" fn rep_spawn_gate_system(
             continue;
         };
         if bind.dormant {
-            // Always streamed in, never hot: broadcast once at bind.
+            // Streamed to everyone once at bind (no AOI spawn/stream-out);
+            // later hot-path changes flow through `rep.hot_delta`.
             if bind.newly_bound {
                 if let Some(packet) = rep.build_stream_in(world, entity, &bind) {
                     rep.output.broadcast.push(packet);
+                    // Every staged slot received the broadcast, so they all
+                    // hold the entity: its hot deltas deliver to them (join
+                    // slots are already recorded by `mark_slot_full`).
+                    for set in rep.per_slot_spawned.values_mut() {
+                        set.insert(bind.net_id);
+                    }
                 }
             }
             continue;
@@ -673,9 +682,16 @@ extern "C-unwind" fn rep_spawn_gate_system(
 
 /// `rep.hot_delta` — compare each tagged entity's hot paths against its
 /// [`NetworkBaseline`] and stage changed fields as updates. The tag is
-/// drained either way: an entity compared and found clean sends nothing, a
-/// dormant entity keeps its tag until it wakes, and an entity without a
-/// baseline was never streamed in (its updates could not be delivered).
+/// drained either way: an entity compared and found clean sends nothing,
+/// and an entity without a baseline was never streamed in (its updates
+/// could not be delivered).
+///
+/// Dormancy does not suppress hot deltas: a dormant entity opts out of the
+/// AOI spawn gate (streamed to everyone once at bind, never stream.out), but
+/// its `NetworkEntity` hot paths still replicate — e.g. a map-placed prop
+/// with an authored hot animation field. Its delivery set is the slots
+/// holding it (every joined slot, via the join snapshot or the bind
+/// broadcast).
 extern "C-unwind" fn rep_hot_delta_system(
     entities: *const EntityId,
     count: u32,
@@ -686,7 +702,7 @@ extern "C-unwind" fn rep_hot_delta_system(
         return;
     }
     // SAFETY: `ctx` is the `RepFfiCtx` leaked at registration (see its SAFETY
-    // contract); both pointers are address-stable for the server lifetime.
+    // contract); `world` is address-stable and alive for the server lifetime.
     let c = unsafe { &*(ctx as *const RepFfiCtx) };
     let world = unsafe { &*c.world };
     let rep = unsafe { &mut *c.rep };
@@ -703,10 +719,6 @@ extern "C-unwind" fn rep_hot_delta_system(
         // SAFETY: `get_raw` returned non-null for this live entity, and the
         // pointer targets the registered `NetworkEntity` layout.
         let net = unsafe { &*ne_ptr };
-        if net.is_dormant() {
-            // Keep the tag so the entity is re-checked once it wakes up.
-            continue;
-        }
         if net.net_id == 0 {
             // Not bound yet — the spawn gate streams full state on bind.
             world.remove(entity, c.dirty_id);

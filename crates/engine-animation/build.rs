@@ -28,6 +28,9 @@ fn main() {
     let mut sources = Vec::new();
     collect_cc_sources(ozz, Path::new("src/base"), &mut sources);
     collect_cc_sources(ozz, Path::new("src/animation/runtime"), &mut sources);
+    // Offline builders: runtime Skeleton/Animation can also be built at
+    // runtime from raw keyframe data (ozc_skeleton_build / ozc_animation_build).
+    collect_cc_sources(ozz, Path::new("src/animation/offline"), &mut sources);
     let mut build = cc::Build::new();
     build
         .cpp(true)

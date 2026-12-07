@@ -1037,6 +1037,17 @@ impl Host {
         client.console.tick_draw(&self.cvar, &self.cmd, &self.cvar);
         client.fastpanel.tick_draw(&self.cvar, &self.cmd);
         let (view_yaw, view_pitch) = view.map(|v| (v.yaw, v.pitch)).unwrap_or((0.0, 0.0));
+        let compass_frame = if self.cvar.get_usize_or("cl_showcompass", 0) != 0 {
+            deerpunk_engine_client::camera_util::active_world_camera_pose(
+                &client.world,
+                local_client_ent,
+            )
+            .and_then(|(_, rotation)| {
+                deerpunk_engine_client::compass::prepare(rotation, client.renderer_mut())
+            })
+        } else {
+            None
+        };
         deerpunk_engine_client::infobox::tick(
             show_fps,
             show_pos,
@@ -1046,6 +1057,7 @@ impl Host {
             view_pitch,
             net_hud.as_ref(),
             render_hud.as_deref(),
+            compass_frame,
         );
 
         let r_showalloc = self.cvar.get_usize_or("r_showalloc", 0) as i32;
@@ -1293,8 +1305,8 @@ impl Host {
                 "mesh: batches={} cmds={} submitted(arena)={} casters={}",
                 m.indirect_batches, m.indirect_commands, m.draws_submitted, m.caster_commands
             ));
-            let (layers, classes) = renderer.texture_array_stats();
-            lines.push(format!("tex arrays: {layers} layers/{classes} classes"));
+            let textures = renderer.texture_count();
+            lines.push(format!("tex pool: {textures} textures"));
             for bin in &m.shader_bins {
                 let path =
                     if bin.shader_id == deerpunk_engine_renderer::gpu_scene::SHADER_TERRAIN_SPLAT {

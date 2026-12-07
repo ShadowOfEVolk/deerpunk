@@ -288,10 +288,10 @@ impl Renderer {
             })
     }
 
-    /// Group 1 of one terrain family: the material's five splat layer views
+    /// Group 1 of one terrain family: the material's five splat texture views
     /// (colour slots) + a linear sampler. Cached per (family, pool
     /// generation); a slot whose texture was never uploaded draws the pool's
-    /// default layer.
+    /// default texture.
     pub(in crate::renderer) fn ensure_terrain_splat_bg(&mut self, family: u32) -> wgpu::BindGroup {
         let key_id = family_key(family);
         let generation = self.texture_pool.generation();
@@ -312,20 +312,12 @@ impl Renderer {
                 k.splat_map.0,
             ]
         });
-        let pool = &mut self.texture_pool;
-        // Create every missing layer view first (the `&mut` pass), then take
-        // the five views read-only.
-        for slot in slots {
-            if pool.layer_view(slot).is_none() {
+        let pool = &self.texture_pool;
+        let views: [Option<&wgpu::TextureView>; 5] = slots.map(|slot| {
+            pool.texture_view(slot)
                 // The pool's slot 0 is its default (white); a never-uploaded
                 // slot draws with it.
-                let _ = pool.layer_view(0);
-            }
-        }
-        let pool = &*pool;
-        let views: [Option<&wgpu::TextureView>; 5] = slots.map(|slot| {
-            pool.peek_layer_view(slot)
-                .or_else(|| pool.peek_layer_view(0))
+                .or_else(|| pool.texture_view(0))
         });
         let entries: Vec<wgpu::BindGroupEntry> = views
             .into_iter()

@@ -102,7 +102,7 @@ moving on. `DepthTargets`, `TextureSet`, `TerrainSplat` and `GpuCull` run ahead 
 camera passes; `ClusteredLights` sits between `geometry_prepass` and `hiz_build`.
 Providers publish into named `FrameResources` slots that passes read through
 `FrameCtx::res`: `depth` and `gbuffer` (the per-target rings), `hiz`, `bloom`,
-`texture_set`, `tonemap_replaced`, `shadow_debug_views`, `texture_arrays_rebuilt`. The
+`texture_set`, `tonemap_replaced`, `shadow_debug_views`, `texture_pool_rebuilt`. The
 `needs` edges are order declarations, not a scheduler: `validate_registry` runs as a
 debug assert in `Renderer::new` and three unit tests in feature.rs pin the graph (every
 pass exactly once, every `need` ordered earlier, the flattened list in sync), and the

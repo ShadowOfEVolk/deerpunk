@@ -199,6 +199,14 @@ fn pick_world_part(
                 ShapeGeom::Ball { radius } => {
                     ray_sphere(o, d, world_pos, *radius).map(|t| (t, o + d * t, Vec::new()))
                 }
+                ShapeGeom::Cylinder {
+                    radius,
+                    half_height,
+                } => {
+                    let half_extents = Vec3::new(*radius, *radius, *half_height);
+                    ray_obb(o, d, world_pos, half_extents, world_rot)
+                        .map(|t| (t, o + d * t, Vec::new()))
+                }
                 ShapeGeom::Convex { vertices } => {
                     let world_verts: Vec<[f32; 3]> = vertices
                         .iter()
@@ -261,6 +269,26 @@ fn draw_part(out: &mut DebugDrawBuf, hit: &PartHit, color: DebugColor) {
         }
         ShapeGeom::Ball { radius } => {
             out.sphere(hit.center, *radius, color);
+        }
+        ShapeGeom::Cylinder {
+            radius,
+            half_height,
+        } => {
+            let center = Vec3::from_array(hit.center);
+            let rotation = Quat::from_array(hit.rot_xyzw);
+            let height = rotation * Vec3::Z * *half_height;
+            let ring = |i: usize| {
+                let (s, c) = (i as f32 * (std::f32::consts::TAU / 16.0)).sin_cos();
+                center + rotation * Vec3::new(c * radius, s * radius, 0.0)
+            };
+            for i in 0..16 {
+                let (a, b) = (ring(i), ring(i + 1));
+                out.line((a - height).into(), (b - height).into(), color);
+                out.line((a + height).into(), (b + height).into(), color);
+                if i % 4 == 0 {
+                    out.line((a - height).into(), (a + height).into(), color);
+                }
+            }
         }
         ShapeGeom::Convex { .. } => {
             out.convex_wire(&hit.world_verts, color);

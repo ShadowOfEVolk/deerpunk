@@ -1,7 +1,7 @@
 //! Generic camera helpers (no FPS-specific tags). Games pick cameras via [`CameraComponent::layer_mask`] + hierarchy.
 
 use deerpunk_engine_common::components::render_layer::{render_layer_visible, RENDER_LAYER_WORLD};
-use deerpunk_engine_common::components::{CameraComponent, TransformComponent};
+use deerpunk_engine_common::components::{CameraComponent, TransformComponent, WorldTransformComponent};
 use deerpunk_engine_common::physics::CHAR_EYE_HEIGHT;
 use deerpunk_engine_common::transform_hierarchy::{camera_world_pose, entity_in_subtree};
 use deerpunk_engine_common::world::World;
@@ -44,6 +44,51 @@ pub fn camera_world_at_entity(world: &World, entity: u64) -> Option<(Vec3, Quat)
     let cid = world.component_init::<CameraComponent>();
     let local = world.get::<TransformComponent>(entity, tid)?;
     let _cam = world.get::<CameraComponent>(entity, cid)?;
+    Some(camera_world_pose(world, entity, &local))
+}
+
+/// World eye + rotation of the primary world-layer camera, matching the
+/// render extractor's camera selection (`render_extractor.rs`): cameras are
+/// gated by [`camera_entity_in_view`] against `view_root` (the replicated
+/// view entity), must have a valid [`TransformComponent`], are restricted to
+/// the world layer, and the lowest `(order, entity id)` wins. The pose comes
+/// from the cached [`WorldTransformComponent`] when present, falling back to
+/// [`camera_world_pose`] over the local transform. Unlike
+/// [`read_local_view_stamp`] this follows any active camera — a possessed
+/// pawn's view camera as well as a freecam fly camera that is not parented
+/// to the pawn. Powers overlays that must mirror the active view.
+pub fn active_world_camera_pose(
+    world: &World,
+    view_root: Option<u64>,
+) -> Option<(Vec3, Quat)> {
+    let tid = world.component_init::<TransformComponent>();
+    let cid = world.component_init::<CameraComponent>();
+    let wtid = world.component_init::<WorldTransformComponent>();
+    let mut best: Option<(u8, u64)> = None;
+    world.for_each_with_component(cid, |entity| {
+        if !camera_entity_in_view(world, view_root, entity) {
+            return;
+        }
+        if world.get::<TransformComponent>(entity, tid).is_none() {
+            return;
+        }
+        let Some(cam) = world.get::<CameraComponent>(entity, cid) else {
+            return;
+        };
+        if !render_layer_visible(cam.layer_mask, RENDER_LAYER_WORLD) {
+            return;
+        }
+        let key = (cam.order, entity);
+        best = Some(match best {
+            Some(prev) if prev <= key => prev,
+            _ => key,
+        });
+    });
+    let entity = best?.1;
+    if let Some(wt) = world.get::<WorldTransformComponent>(entity, wtid) {
+        return Some((wt.position, wt.rotation));
+    }
+    let local = world.get::<TransformComponent>(entity, tid)?;
     Some(camera_world_pose(world, entity, &local))
 }
 
@@ -174,6 +219,79 @@ mod tests {
         assert!(camera_entity_in_view(&world, Some(pawn), vm_cam));
         let other = world.spawn();
         assert!(!camera_entity_in_view(&world, Some(pawn), other));
+    }
+
+    fn spawn_flycam(world: &World, order: u8) -> u64 {
+        let tid = world.component_init::<TransformComponent>();
+        let cid = world.component_init::<CameraComponent>();
+        let fly = world.spawn();
+        world.set(
+            fly,
+            tid,
+            TransformComponent {
+                position: Vec3::new(10.0, 0.0, 5.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        );
+        world.set(
+            fly,
+            cid,
+            CameraComponent {
+                layer_mask: RENDER_LAYER_WORLD,
+                order,
+                ..CameraComponent::default()
+            },
+        );
+        fly
+    }
+
+    #[test]
+    fn active_world_camera_pose_lower_order_outside_view_root_loses_to_possessed() {
+        let world = World::new();
+        let (pawn, world_cam, _) = spawn_pawn_with_cameras(&world);
+        let cid = world.component_init::<CameraComponent>();
+        let mut cam = world.get::<CameraComponent>(world_cam, cid).unwrap();
+        cam.order = 5;
+        world.set(world_cam, cid, cam);
+        // Cached world transform differs from the local transform (1.6 eye):
+        // the helper must prefer the cached pose, like the extractor.
+        let wtid = world.component_init::<WorldTransformComponent>();
+        world.set(
+            world_cam,
+            wtid,
+            WorldTransformComponent {
+                position: Vec3::new(1.0, 2.0, 3.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+            },
+        );
+
+        // Lower order (0) but outside the possessed view root: must lose.
+        let fly = spawn_flycam(&world, 0);
+
+        let (pos, rot) = active_world_camera_pose(&world, Some(pawn)).unwrap();
+        assert_eq!(pos, Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(rot, Quat::IDENTITY);
+        assert_ne!(fly, 0);
+    }
+
+    #[test]
+    fn active_world_camera_pose_ungated_flycam_wins() {
+        let world = World::new();
+        let (_, world_cam, _) = spawn_pawn_with_cameras(&world);
+        let cid = world.component_init::<CameraComponent>();
+        let mut cam = world.get::<CameraComponent>(world_cam, cid).unwrap();
+        cam.order = 5;
+        world.set(world_cam, cid, cam);
+
+        // No view root: the ungated flycam with the lowest order wins, via
+        // the camera_world_pose fallback (no cached world transform).
+        spawn_flycam(&world, 0);
+
+        let (pos, rot) = active_world_camera_pose(&world, None).unwrap();
+        assert_eq!(pos, Vec3::new(10.0, 0.0, 5.0));
+        assert_eq!(rot, Quat::IDENTITY);
     }
 
     #[test]

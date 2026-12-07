@@ -41,6 +41,19 @@ impl Default for DrawMaterial {
     }
 }
 
+/// Per-entity override for `MeshUniform.material_data.y`.
+///
+/// Generic channel for gamelibs that pack per-draw aux data on ECS-drawn
+/// entities (e.g. a baked probe light packed client-side). When present on a
+/// drawn entity (`Mesh3D`/`SkinnedMesh3D` + `DrawMaterial`), `SceneSync`
+/// copies `value` into the scene slot's `uniform_aux` instead of
+/// [`DrawMaterial::material_data_y`] (reveal/crack semantics).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct MeshUniformAux {
+    pub value: u32,
+}
+
 impl DrawMaterial {
     pub fn with_uri(uri: &str) -> Self {
         let mut m = Self::default();

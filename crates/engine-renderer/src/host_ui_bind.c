@@ -36,9 +36,12 @@ struct HostUi {
     struct nk_style_item saved_win_bg;
     struct nk_color saved_win_bg_color;
     struct nk_color saved_win_border;
+    float saved_win_border_width;
     struct nk_vec2 saved_win_spacing;
     struct nk_vec2 saved_win_padding;
     struct nk_vec2 saved_win_scrollbar_size;
+    struct nk_vec2 saved_group_padding;
+    struct nk_style_scrollbar saved_scrollv;
     struct nk_style_edit saved_edit;
     struct nk_style_selectable saved_selectable;
 };
@@ -55,6 +58,9 @@ struct HostUiCmd {
     float x, y, w, h;
     int elem_count;
     int index_offset;
+    /* Link-time texture id from the draw command: 0/1 = baked atlas,
+     * anything else = a link-time image texture uploaded by the host. */
+    int tex;
 };
 
 struct HostUi *host_ui_create(float console_font_px) {
@@ -191,9 +197,12 @@ static void console_style_push(struct HostUi *ui) {
     ui->saved_win_bg = s->window.fixed_background;
     ui->saved_win_bg_color = s->window.background;
     ui->saved_win_border = s->window.border_color;
+    ui->saved_win_border_width = s->window.border;
     ui->saved_win_spacing = s->window.spacing;
     ui->saved_win_padding = s->window.padding;
     ui->saved_win_scrollbar_size = s->window.scrollbar_size;
+    ui->saved_group_padding = s->window.group_padding;
+    ui->saved_scrollv = s->scrollv;
     ui->saved_edit = s->edit;
     ui->saved_selectable = s->selectable;
 
@@ -224,13 +233,16 @@ static void console_style_push(struct HostUi *ui) {
     /* Rust console layout mirrors this: SCROLLBAR_W. */
     s->window.scrollbar_size = nk_vec2(12.0f, 12.0f);
 
-    /* Edit line: dark field, light text, bright caret on every state. */
+    /* Edit line: dark field, light text, bright icy caret; the focused state
+     * lifts the field a step so the always-focused command row reads as the
+     * keyboard owner. */
     struct nk_color field = nk_rgb(24, 26, 32);
+    struct nk_color field_active = nk_rgb(31, 35, 44);
     struct nk_color text = nk_rgb(232, 234, 240);
     struct nk_color caret = nk_rgb(122, 200, 255);
     s->edit.normal = nk_style_item_color(field);
     s->edit.hover = nk_style_item_color(field);
-    s->edit.active = nk_style_item_color(field);
+    s->edit.active = nk_style_item_color(field_active);
     s->edit.text_normal = text;
     s->edit.text_hover = text;
     s->edit.text_active = text;
@@ -245,7 +257,9 @@ static void console_style_push(struct HostUi *ui) {
     s->edit.border_color = nk_rgba(96, 104, 122, 150);
     s->edit.border = 1.0f;
     s->edit.rounding = 2.0f;
-    s->edit.cursor_size = 8.0f;
+    /* Caret width follows the console font so it stays one proportional
+     * block at every screen-scaled size (8 px at the 13 px base). */
+    s->edit.cursor_size = ui->console_font->handle.height * 8.0f / 13.0f;
     s->edit.padding = nk_vec2(6.0f, 4.0f);
     s->edit.row_padding = 2.0f;
 
@@ -277,9 +291,12 @@ static void console_style_pop(struct HostUi *ui) {
     s->window.fixed_background = ui->saved_win_bg;
     s->window.background = ui->saved_win_bg_color;
     s->window.border_color = ui->saved_win_border;
+    s->window.border = ui->saved_win_border_width;
     s->window.spacing = ui->saved_win_spacing;
     s->window.padding = ui->saved_win_padding;
+    s->window.group_padding = ui->saved_group_padding;
     s->window.scrollbar_size = ui->saved_win_scrollbar_size;
+    s->scrollv = ui->saved_scrollv;
     s->edit = ui->saved_edit;
     s->selectable = ui->saved_selectable;
     ui->console_style = 0;
@@ -341,6 +358,27 @@ int host_ui_flags_console(void) {
     return NK_WINDOW_NO_SCROLLBAR | NK_WINDOW_BORDER | NK_WINDOW_BACKGROUND;
 }
 
+/* Sub-image widget: reserves one static row of `row_h` whose width follows
+ * the region aspect (`row_h * rw/rh`), then draws the given link-time
+ * texture region (texel coords) into those bounds. nk_image stretches the
+ * region to the widget bounds, so a full-width dynamic row would distort
+ * the image; the static row keeps e.g. a square dial square. */
+void host_ui_image(struct HostUi *ui, int tex_id, int img_w, int img_h,
+                   int rx, int ry, int rw, int rh, float row_h) {
+    if (!ui) return;
+    nk_layout_row_begin(&ui->ctx, NK_STATIC, row_h, 1);
+    nk_layout_row_push(&ui->ctx, row_h * ((float)rw / (float)rh));
+    struct nk_image img;
+    img.handle = nk_handle_id(tex_id);
+    img.w = (nk_ushort)img_w;
+    img.h = (nk_ushort)img_h;
+    img.region[0] = (nk_ushort)rx;
+    img.region[1] = (nk_ushort)ry;
+    img.region[2] = (nk_ushort)rw;
+    img.region[3] = (nk_ushort)rh;
+    nk_image(&ui->ctx, img);
+}
+
 /* fastpanel: titled and bordered, anchored to a screen corner each
  * frame (not movable), scrolling happens in the inner group. */
 int host_ui_flags_fastpanel(void) {
@@ -396,22 +434,6 @@ int host_ui_selectable(struct HostUi *ui, const char *label, int selected) {
     nk_bool sel = selected ? nk_true : nk_false;
     int changed = nk_selectable_label(&ui->ctx, label, NK_TEXT_LEFT, &sel);
     return changed || (sel && !selected);
-}
-
-void host_ui_edit_focus(struct HostUi *ui) { if (ui) nk_edit_focus(&ui->ctx, NK_EDIT_ALWAYS_INSERT_MODE); }
-
-/* Park the edit caret at a byte offset. The console re-focuses the edit every
- * frame, so nuklear's goto-end-on-activate never fires on its own; after a
- * programmatic input replacement the console calls this with the new length
- * to keep the caret at the text end. Must run while the window is open and
- * before the edit widget of the frame. */
-void host_ui_edit_set_cursor(struct HostUi *ui, int pos) {
-    if (!ui || !ui->ctx.current) return;
-    struct nk_window *win = ui->ctx.current;
-    if (!win->edit.active) return;
-    win->edit.cursor = pos;
-    win->edit.sel_start = pos;
-    win->edit.sel_end = pos;
 }
 
 /* Command-pin panel widgets (fp_*): each sets its own single row. */
@@ -498,6 +520,7 @@ int host_ui_convert(struct HostUi *ui, struct HostUiCmd *cmds, int max_cmds, str
         cmds[n].h = cmd->clip_rect.h;
         cmds[n].elem_count = (int)cmd->elem_count;
         cmds[n].index_offset = offset;
+        cmds[n].tex = (int)cmd->texture.id;
         offset += (int)cmd->elem_count;
         n++;
     }
@@ -529,12 +552,35 @@ float host_ui_console_font_height(struct HostUi *ui) {
     return ui->console_font->handle.height;
 }
 
-/* Measured advance width with the console font — the Rust side uses it to
- * wrap log rows into per-row heights before laying them out. */
-float host_ui_console_text_width(struct HostUi *ui, const char *text) {
-    if (!ui || !text || !ui->console_font) return 0.0f;
+/* Lines `text` occupies at wrap width `avail` under nuklear's word wrap —
+ * the same greedy clamp loop nk_widget_text_wrap runs (fill up to the width,
+ * break after a space, split an overlong word per glyph), so the count
+ * matches what nk_label_colored_wrap draws when its row is tall enough.
+ * `avail` is the text column width (the label's widget bounds); the live
+ * text padding is applied here exactly like the label does. Never runs the
+ * label's height clip, so a row can be sized for every continuation line. */
+int host_ui_console_wrap_lines(struct HostUi *ui, const char *text, float avail) {
+    if (!ui || !text || !ui->console_font || avail <= 0.0f) return 1;
     const struct nk_user_font *f = &ui->console_font->handle;
-    return f->width(f->userdata, f->height, text, (int)strlen(text));
+    int len = (int)strlen(text);
+    if (len <= 0) return 1;
+    float line_w = avail - 2.0f * ui->ctx.style.text.padding.x;
+    if (line_w <= 0.0f) return 1;
+    nk_rune separator = ' ';
+    int lines = 1;
+    int done = 0;
+    int glyphs;
+    float width;
+    int fitting = nk_text_clamp(f, text, len, line_w, &glyphs, &width, &separator, 1);
+    while (done < len) {
+        if (fitting <= 0) break;
+        done += fitting;
+        if (done >= len) break;
+        lines++;
+        fitting = nk_text_clamp(f, text + done, len - done, line_w, &glyphs,
+                                &width, &separator, 1);
+    }
+    return lines;
 }
 
 /* Wrapped label: the caller sets the row height (multiple text lines). */
@@ -543,20 +589,68 @@ void host_ui_label_wrap(struct HostUi *ui, const char *text, float r, float g, f
     nk_label_colored_wrap(&ui->ctx, text, nk_rgba_f(r, g, b, a));
 }
 
-/* Prompt + edit on one row (`] <input>`); returns the edit commit flags. */
-int host_ui_prompt_edit(struct HostUi *ui, const char *prompt, char *buf, int cap, float h) {
-    if (!ui || !prompt || !buf || cap <= 1) return 0;
+/* Full-width console command row of `h` px: the edit field fills the whole
+ * row. The row is the console's only keyboard target, so the edit is focused
+ * every frame and keeps the keyboard on click frames: a press outside the
+ * edit field (log, suggestions, scrollbar, another window) is masked from
+ * the edit for that one call, so text and Enter typed on the click frame are
+ * not dropped — the clicked widget consumed the press independently, and
+ * clicks inside the field still use nuklear's native caret placement and
+ * selection. `caret_glyph_index` parks the caret at a glyph index after a
+ * programmatic text replacement (nuklear's edit cursor counts glyphs, not
+ * bytes — pass the glyph count to place it after the whole text); negative
+ * keeps the user's caret. Returns the edit flags (commit = NK_EDIT_COMMITED). */
+int host_ui_console_edit(struct HostUi *ui, char *buf, int cap, float h,
+                         int caret_glyph_index) {
+    if (!ui || !buf || cap <= 1) return 0;
     if (!ui->ctx.current || !ui->ctx.current->layout) return 0;
+    struct nk_window *win = ui->ctx.current;
+    /* The edit draws its text top-aligned inside the inner area while the
+     * caret is centered in it; pad so the text line centers in the
+     * caller-provided row height (nk_do_edit then derives its single-line
+     * row_height from the inner area again, keeping caret and selection
+     * aligned with the glyphs). */
     const struct nk_user_font *f = &ui->console_font->handle;
-    float pw = f->width(f->userdata, f->height, prompt, (int)strlen(prompt)) + 10.0f;
-    float full = ui->ctx.current->layout->bounds.w
-        - 2.0f * ui->ctx.style.window.padding.x - pw;
-    if (full < 40.0f) full = 40.0f;
-    nk_layout_row_begin(&ui->ctx, NK_STATIC, h, 2);
-    nk_layout_row_push(&ui->ctx, pw);
-    nk_label_colored(&ui->ctx, prompt, NK_TEXT_CENTERED, nk_rgba(118, 190, 132, 255));
-    nk_layout_row_push(&ui->ctx, full);
+    float pad_y = (h - f->height) * 0.5f - ui->ctx.style.edit.border;
+    if (pad_y < 0.0f) pad_y = 0.0f;
+    ui->ctx.style.edit.padding.y = pad_y;
+    nk_layout_row_dynamic(&ui->ctx, h, 1);
+    nk_edit_focus(&ui->ctx, NK_EDIT_ALWAYS_INSERT_MODE);
+    if (caret_glyph_index >= 0) {
+        /* Clamp a miscounting caller: past-the-end glyph indices are never
+         * drawn by nuklear (neither cursor branch matches). */
+        int glyphs = nk_utf_len(buf, (int)strlen(buf));
+        int pos = caret_glyph_index < glyphs ? caret_glyph_index : glyphs;
+        if (pos < 0) pos = 0;
+        win->edit.cursor = pos;
+        win->edit.sel_start = pos;
+        win->edit.sel_end = pos;
+    }
     nk_flags flags = NK_EDIT_FIELD | NK_EDIT_SIG_ENTER | NK_EDIT_SELECTABLE
         | NK_EDIT_CLIPBOARD | NK_EDIT_GOTO_END_ON_ACTIVATE;
-    return (int)nk_edit_string_zero_terminated(&ui->ctx, flags, buf, cap, nk_filter_default);
+    /* nk_begin marks a background window read-only when another window
+     * overlaps it (nuklear.h ~20781); scoped to this edit call only, the
+     * console keeps keyboard ownership while every other widget of the
+     * window stays ROM'd and reads no input. */
+    nk_flags saved_layout_flags = win->layout->flags;
+    win->layout->flags = saved_layout_flags & ~(nk_flags)NK_WINDOW_ROM;
+    /* A press outside the edit field (log, suggestions, scrollbar, another
+     * window) must not deactivate the edit on its click frame — that would
+     * drop the text and Enter typed on that same frame. The clicked widget
+     * consumed the press independently, so mask the click for the edit only
+     * and restore it right after; clicks inside the field keep nuklear's
+     * native caret placement and selection. */
+    struct nk_rect edit_bounds = nk_widget_bounds(&ui->ctx);
+    struct nk_input *in = &ui->ctx.input;
+    unsigned char saved_click = in->mouse.buttons[NK_BUTTON_LEFT].clicked;
+    if (saved_click && !NK_INBOX(in->mouse.pos.x, in->mouse.pos.y,
+                                 edit_bounds.x, edit_bounds.y,
+                                 edit_bounds.w, edit_bounds.h)) {
+        in->mouse.buttons[NK_BUTTON_LEFT].clicked = 0;
+    }
+    int ret = (int)nk_edit_string_zero_terminated(&ui->ctx, flags, buf, cap,
+                                                  nk_filter_default);
+    in->mouse.buttons[NK_BUTTON_LEFT].clicked = saved_click;
+    win->layout->flags = saved_layout_flags;
+    return ret;
 }

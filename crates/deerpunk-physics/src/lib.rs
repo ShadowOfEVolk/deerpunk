@@ -15,12 +15,12 @@ pub mod world;
 /// below and is a different type.
 pub use abi::Collider as PhysCollider;
 pub use abi::{
-    decode_shape, encode_shape_ball, encode_shape_box, encode_shape_convex, encode_shape_halfspace,
-    encode_shape_trimesh, encode_shape_voxel_volume, ColliderPart, PartsHandle, ShapeGeom,
-    ShapeHandle, BODY_TYPE_DYNAMIC, BODY_TYPE_KINEMATIC, BODY_TYPE_STATIC, COLLIDER_FLAG_SENSOR,
-    PARTS_HANDLE_INVALID, SHAPE_ABI_VERSION, SHAPE_HANDLE_INVALID, SHAPE_KIND_BALL, SHAPE_KIND_BOX,
-    SHAPE_KIND_CONVEX, SHAPE_KIND_HALFSPACE, SHAPE_KIND_TRIMESH, SHAPE_KIND_VOXEL_VOLUME,
-    VOXEL_VOLUME_BITSET_BYTES, VOXEL_VOLUME_SIZE,
+    decode_shape, encode_shape_ball, encode_shape_box, encode_shape_convex, encode_shape_cylinder,
+    encode_shape_halfspace, encode_shape_trimesh, encode_shape_voxel_volume, ColliderPart,
+    PartsHandle, ShapeGeom, ShapeHandle, BODY_TYPE_DYNAMIC, BODY_TYPE_KINEMATIC, BODY_TYPE_STATIC,
+    COLLIDER_FLAG_SENSOR, PARTS_HANDLE_INVALID, SHAPE_ABI_VERSION, SHAPE_HANDLE_INVALID,
+    SHAPE_KIND_BALL, SHAPE_KIND_BOX, SHAPE_KIND_CONVEX, SHAPE_KIND_CYLINDER, SHAPE_KIND_HALFSPACE,
+    SHAPE_KIND_TRIMESH, SHAPE_KIND_VOXEL_VOLUME, VOXEL_VOLUME_BITSET_BYTES, VOXEL_VOLUME_SIZE,
 };
 pub use backend::{CapsuleCastHit, NullPhysics, PhysicsBackend};
 pub use character::{
@@ -135,4 +135,53 @@ impl Velocity {
             angular: [0.0; 3],
         }
     }
+}
+
+/// Entry count of [`ArenaColliders`].
+pub const ARENA_COLLIDERS_MAX: usize = 4;
+
+/// One game-authored collider entry (POD). Each valid entry becomes a separate
+/// collider on the same rigid body, with its own collision groups, mass and
+/// contact skin.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArenaCollider {
+    /// Parts-list handle into the physics parts arena ([`PartsHandle`]; `0` =
+    /// no geometry, entry skipped). Resolved once at body creation; the body
+    /// then owns its shapes, so the game may keep the arena entries alive
+    /// until its prop/collider map is cleared.
+    pub parts: u32,
+    pub category_bits: u32,
+    pub mask_bits: u32,
+    /// Contact friction. Non-finite → engine default.
+    pub friction: f32,
+    /// Contact restitution. Non-finite → 0.
+    pub restitution: f32,
+    /// Absolute collider mass; `<= 0` or non-finite → density default.
+    pub mass: f32,
+    /// Parry contact skin (patch tolerance). Non-finite → 0.
+    pub contact_skin: f32,
+}
+
+/// Game-authored collider list for one body (POD). When present on an entity
+/// with a [`RigidBody`], it supersedes the single-shape [`Collider`]:
+/// every valid entry becomes a separate collider on that body.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArenaColliders {
+    pub entries: [ArenaCollider; ARENA_COLLIDERS_MAX],
+    /// Valid entry count; clamped to [`ARENA_COLLIDERS_MAX`].
+    pub count: u32,
+}
+
+/// Optional per-body motion override (POD). While present it overrides the
+/// [`RigidBody`] baseline `gravity_scale` and (when `lock_rotations != 0`)
+/// locks all rotation; changes apply on the next prepare and wake the body.
+/// Removing the component reverts gravity to the baseline and unlocks
+/// rotation (also waking the body).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RigidBodyMotion {
+    pub gravity_scale: f32,
+    pub lock_rotations: u32,
 }

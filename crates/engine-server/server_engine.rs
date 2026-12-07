@@ -110,10 +110,17 @@ impl ServerEngine {
         if !self.enabled {
             return ReplicationOutput::default();
         }
+        // Join has stages auth → init → play: a connected-but-not-play slot
+        // receives nothing from the per-tick path (its world state comes
+        // exclusively from the join bundle: defs → gamelib phases → snapshot
+        // → InitDone). Staging only play slots also keeps the replication
+        // systems from binding entities or draining dirty marks on behalf of
+        // a slot that cannot receive the result yet.
         let slots: Vec<AoiSlot> = self
             .players
             .list()
             .iter()
+            .filter(|p| self.slots_play.is_ready(p.slot))
             .map(|p| AoiSlot {
                 slot: p.slot,
                 anchor: p.entity.and_then(|entity| {
@@ -124,6 +131,13 @@ impl ServerEngine {
                 }),
             })
             .collect();
+        if slots.is_empty() {
+            // No slot in play: run nothing at all. Binding / baseline / dirty
+            // bookkeeping stays untouched so the next join snapshot (which
+            // streams full state and absorbs pending dirty marks) stays the
+            // single authoritative first delivery.
+            return ReplicationOutput::default();
+        }
         // Staged slots feed the replication systems; the three run in order
         // (destroy sweep → spawn gate → hot deltas) and accumulate packets.
         self.rep.stage_aoi(&slots, radius);

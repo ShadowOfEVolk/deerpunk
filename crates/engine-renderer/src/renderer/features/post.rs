@@ -346,6 +346,10 @@ impl Renderer {
                 surface_view,
                 time,
                 frame,
+                // The auto-exposure probe's scene measurement — the scotopic
+                // gate reads it (the tonemapped image itself is compensated,
+                // so it cannot tell darkness from here).
+                self.hdr.lum_log_avg,
             );
         }
         ctx.prof.tonemap_ui.post_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;

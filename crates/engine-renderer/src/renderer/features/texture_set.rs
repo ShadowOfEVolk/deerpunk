@@ -1,6 +1,6 @@
 //! Texture set: group 1 shared by every mesh draw of a pass (material SSBO +
-//! one binding array of texture-array size classes, two samplers), and
-//! uploads into the pool behind it.
+//! one flat binding array of pool textures, two samplers), and uploads into
+//! the pool behind it.
 //!
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
 //! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..3).
@@ -23,8 +23,8 @@ const TEXTURE_SET_FILTERED_SAMPLER_BINDING: u32 = 3;
 impl Renderer {
     /// Upload an RGBA8 texture with `format` — [`COLOR_TEX_FORMAT`] (sRGB
     /// colour, decoded by the sampler) or [`DATA_TEX_FORMAT`] (linear data).
-    /// Returns its slot; [`MeshTexture::WHITE`] (after an error log) when no
-    /// size class can take it.
+    /// Returns its slot; [`MeshTexture::WHITE`] (after an error log) when the
+    /// pool is full.
     pub fn upload_texture(
         &mut self,
         format: wgpu::TextureFormat,
@@ -63,9 +63,10 @@ impl Renderer {
         }
     }
 
-    /// Rewrite an uploaded slot's pixels in place (RGBA8 classes only).
-    /// Same size class and layer: the slot identity — and the filter flag
-    /// materials carry in it — is untouched, only the bytes change.
+    /// Rewrite an uploaded slot's pixels in place (RGBA8 slots only).
+    /// Same slot: the identity — and the filter flag materials carry in it —
+    /// is untouched, only the bytes change. A size change retargets the
+    /// slot's texture (new mip chain, rebuilt bind groups).
     pub(crate) fn rewrite_texture_slot(
         &mut self,
         slot: MeshTexture,
@@ -74,7 +75,14 @@ impl Renderer {
         pixels: &[u8],
     ) -> Result<(), String> {
         self.texture_pool
-            .rewrite_rgba(&self.gpu.queue, slot, width, height, pixels)
+            .rewrite_rgba(
+                &self.gpu.device,
+                &self.gpu.queue,
+                slot,
+                width,
+                height,
+                pixels,
+            )
             .map_err(|err| format!("slot {:#x}: {err}", slot.0))
     }
 
@@ -135,48 +143,41 @@ impl Renderer {
         }
     }
 
-    /// `(layers, size classes)` of the texture pool (`r_speeds`).
-    pub fn texture_array_stats(&self) -> (usize, usize) {
-        (
-            self.texture_pool.layer_count(),
-            self.texture_pool.class_count(),
-        )
+    /// Textures in the pool (`r_speeds`).
+    pub fn texture_count(&self) -> usize {
+        self.texture_pool.texture_count()
     }
 
-    /// Release one texture slot's layer for reuse. The caller must guarantee
+    /// Release one texture slot for reuse. The caller must guarantee
     /// no live material references the slot (`MaterialStore::release` /
     /// `set_texture` decide that). `false` for the fixed default slots and
     /// unknown or already-released slots.
     pub fn release_texture_slot(&mut self, slot: MeshTexture) -> bool {
-        self.texture_pool.release_layer(slot)
+        self.texture_pool.release(slot)
     }
 
-    /// `(allocated, live, released, classes)` of the texture pool, for
-    /// `memreport` / leak diagnostics.
-    pub fn texture_pool_stats(&self) -> (usize, usize, usize, usize) {
+    /// `(textures, released slots)` of the texture pool, for `memreport` /
+    /// leak diagnostics.
+    pub fn texture_pool_stats(&self) -> (usize, usize) {
         let pool = &self.texture_pool;
-        (
-            pool.layer_count(),
-            pool.live_layer_count(),
-            pool.released_layer_count(),
-            pool.class_count(),
-        )
+        (pool.texture_count(), pool.free_count())
     }
 
-    /// `texture_2d` view of one slot's layer, for pipelines that sample a
+    /// `texture_2d` view of one slot's texture, for pipelines that bind a
     /// single texture (particles). `None` when the slot was never uploaded.
-    pub(in crate::renderer) fn texture_layer_view(
-        &mut self,
+    pub(in crate::renderer) fn texture_view(
+        &self,
         slot: MeshTexture,
     ) -> Option<&wgpu::TextureView> {
-        self.texture_pool.layer_view(slot.0)
+        self.texture_pool.texture_view(slot.0)
     }
 }
 
 /// The texture-set provider: the group-1 mesh bind group (material SSBO +
-/// one binding array of size classes + samplers) and the generation key it
-/// was built at. The provider's `prepare` refreshes it after upload prep
-/// and publishes it into `FrameCtx::res.texture_set` for the mesh passes.
+/// one flat binding array of pool textures + samplers) and the generation
+/// key it was built at. The provider's `prepare` refreshes it after upload
+/// prep and publishes it into `FrameCtx::res.texture_set` for the mesh
+/// passes.
 pub(crate) struct TextureSet {
     bg: Option<wgpu::BindGroup>,
     key: Option<(u64, u64)>,
@@ -197,8 +198,8 @@ impl RenderFeature for TextureSet {
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
         let key = (r.texture_pool.generation(), r.material_allocator.generation);
         if r.texture_set.key != Some(key) {
-            // A binding array is one entry whose resource lists every class view.
-            let class_views: Vec<&wgpu::TextureView> =
+            // A binding array is one entry whose resource lists every pool view.
+            let slot_views: Vec<&wgpu::TextureView> =
                 r.texture_pool.array_views(&r.texture_unused_view).collect();
             let entries = [
                 wgpu::BindGroupEntry {
@@ -207,7 +208,7 @@ impl RenderFeature for TextureSet {
                 },
                 wgpu::BindGroupEntry {
                     binding: TEXTURE_SET_TEXTURES_BINDING,
-                    resource: wgpu::BindingResource::TextureViewArray(&class_views),
+                    resource: wgpu::BindingResource::TextureViewArray(&slot_views),
                 },
                 wgpu::BindGroupEntry {
                     binding: TEXTURE_SET_SAMPLER_BINDING,
@@ -224,10 +225,10 @@ impl RenderFeature for TextureSet {
                 entries: &entries,
             }));
             r.texture_set.key = Some(key);
-            // Recreated arrays dropped the layer views those bind groups
+            // Recreated pool textures dropped the views those bind groups
             // hold (the particle feature consumes this through the frame
             // slots and clears its cache).
-            ctx.res.texture_arrays_rebuilt = true;
+            ctx.res.texture_pool_rebuilt = true;
         }
         ctx.res.texture_set = r.texture_set.bg.clone();
     }
