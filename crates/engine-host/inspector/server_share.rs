@@ -26,6 +26,9 @@ pub struct ServerInspectShare {
     /// cost one atomic load each.
     entities_request: AtomicBool,
     players_request: AtomicBool,
+    /// Set when an RPC asked for the signal-bus snapshot (full, no `since`:
+    /// counters move every flowing tick, so deltas never go quiet).
+    signals_request: AtomicBool,
     /// `since` revision carried by the pending list request (0 = full).
     entities_since: AtomicU64,
     players_since: AtomicU64,
@@ -37,6 +40,8 @@ pub struct ServerInspectShare {
     gen: AtomicU64,
     entities: Mutex<Option<Snapshot>>,
     players: Mutex<Option<Snapshot>>,
+    /// Final `signals.list` reply payload (full snapshot; no delta ring).
+    signals: Mutex<Option<Snapshot>>,
     /// Final `{col}.list` reply payloads (already diffed for the request's
     /// `since` on the sim thread), keyed like the snapshots above.
     entities_list: Mutex<Option<Snapshot>>,
@@ -66,6 +71,12 @@ impl ServerInspectShare {
         self.players_since.store(since, Ordering::Relaxed);
     }
 
+    /// Ask for the signal-bus snapshot (full; no `since` — see
+    /// [`Self::take_signals_request`]).
+    pub fn request_signals(&self) {
+        self.signals_request.store(true, Ordering::Relaxed);
+    }
+
     /// Ask the sim thread for a single entity's component detail.
     pub fn request_detail(&self, entity: u64) -> u64 {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
@@ -90,6 +101,12 @@ impl ServerInspectShare {
         } else {
             None
         }
+    }
+
+    /// Consume the pending signals request (`true` when one was pending).
+    /// No `since`: `signals.list` always serves a full snapshot.
+    pub(crate) fn take_signals_request(&self) -> bool {
+        self.signals_request.swap(false, Ordering::Relaxed)
     }
 
     pub(crate) fn take_pending_detail(&self) -> Option<(u64, u64)> {
@@ -135,6 +152,15 @@ impl ServerInspectShare {
             .map(|s| (s.gen, Arc::clone(&s.value)))
     }
 
+    /// Final `signals.list` reply payload (full snapshot).
+    pub fn signals_list_reply(&self) -> Option<(u64, Arc<Value>)> {
+        self.signals
+            .lock()
+            .expect("signals list reply")
+            .as_ref()
+            .map(|s| (s.gen, Arc::clone(&s.value)))
+    }
+
     /// Completed detail payload for a request seq (consumed once).
     pub fn poll_detail(&self, seq: u64) -> Option<Value> {
         self.details.lock().expect("details").remove(&seq)
@@ -168,11 +194,21 @@ impl ServerInspectShare {
         });
     }
 
-    /// Publish a final `players.list` reply (already diffed for the request's
-    /// `since`); bumps the shared generation.
+    /// Publish a final `players.list` reply (already diffed for the
+    /// request's `since`); bumps the shared generation.
     pub(crate) fn publish_players_list(&self, value: Value) {
         let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
         *self.players_list.lock().expect("players list reply") = Some(Snapshot {
+            gen,
+            value: Arc::new(value),
+        });
+    }
+
+    /// Publish the `signals.list` reply (full snapshot); bumps the shared
+    /// generation.
+    pub(crate) fn publish_signals_list(&self, value: Value) {
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.signals.lock().expect("signals list reply") = Some(Snapshot {
             gen,
             value: Arc::new(value),
         });
@@ -211,6 +247,21 @@ mod tests {
         let wait_gen = share.gen_now();
         share.publish_entities(json!({ "count": 0 }));
         let (gen, value) = share.entities_snapshot().expect("published");
+        assert!(gen > wait_gen, "publish must land after the queued request");
+        assert_eq!(value.get("count").and_then(|v| v.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn signals_list_roundtrip_consumed_once() {
+        let share = ServerInspectShare::new();
+        assert!(!share.take_signals_request(), "idle: no request pending");
+        share.request_signals();
+        assert!(share.take_signals_request(), "first take after request");
+        assert!(!share.take_signals_request(), "consumed");
+        assert!(share.signals_list_reply().is_none(), "not published yet");
+        let wait_gen = share.gen_now();
+        share.publish_signals_list(json!({ "count": 0 }));
+        let (gen, value) = share.signals_list_reply().expect("published");
         assert!(gen > wait_gen, "publish must land after the queued request");
         assert_eq!(value.get("count").and_then(|v| v.as_i64()), Some(0));
     }

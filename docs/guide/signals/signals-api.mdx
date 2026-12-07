@@ -1,0 +1,283 @@
+---
+description: "The signal bus SDK and ABI: register, publish, set_drain and with_batch, the SignalRecord layout, and a full publish/drain example."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Sequence } from '@/components/fig';
+
+# Signal API
+
+The methods a gamelib links are the `api.signal` surface of the engine API crate
+(`deerpunk_engine_api::signal` for the shared types). Four calls cover the whole bus:
+`register`, `publish`, `set_drain`, `with_batch`. Everything else — the FIFO, the caps,
+the stale-target rules — is engine behavior described in [the signal bus guide](./signals.mdx).
+
+All calls belong to the sim thread, like the rest of the server gamelib: the API captures
+the thread at init and rejects off-thread use with `SignalError::WrongThread`. The bus is
+server-only — on a client gamelib (or an older host without the `v1:signal` namespace) the
+resolver exposes no signal methods and every call returns `SignalError::Unsupported`;
+initializing the API never fails on that account. `SignalApi::available()` tells you
+which case you are in.
+
+## The SDK surface
+
+```rust
+// Names and shapes a game works with, deerpunk_engine_api::signal:
+impl SignalApi {
+    /// Whether the host exposes the signal namespace at all.
+    fn available(&self) -> bool;
+
+    /// Register a named topic once; returns its u32 id for publish/pull use.
+    fn register(&self, name: &str, metadata_json: &str) -> Result<u32, SignalError>;
+
+    /// Append one event: topic id, optional target entity, opaque bytes.
+    fn publish(&self, id: u32, target: Option<EntityId>, bytes: &[u8]) -> Result<(), SignalError>;
+
+    /// Register the one drain notification (an `extern "C" fn()`), fired when
+    /// the drain phase opens each tick. Not per-event — it carries no data.
+    fn set_drain(&self, callback: extern "C" fn()) -> Result<(), SignalError>;
+
+    /// Pull one bounded wave and run the closure over it. Returns Ok(true)
+    /// when a wave was delivered; Ok(false) when the queue is empty or the
+    /// drain phase's delivery budget is spent — the tail stays for next tick.
+    /// Records and bytes are released when the closure returns.
+    fn with_batch(&self, f: impl for<'a> FnOnce(SignalBatch<'a>)) -> Result<bool, SignalError>;
+}
+```
+
+<Aside title="with_batch is a loan, not a handle">
+The SDK pulls and releases through the FFI internally: it owns a private RAII loan and
+hands the `SignalBatch` to the closure by value, so records and bytes cannot outlive it —
+the loan is released right after the closure returns, panic-safe. There is no public batch
+guard to hold on to; calling `with_batch` again while a loan is open returns
+`SignalError::LoanActive`. Pulling is only legal inside the registered drain callback —
+from anywhere else it fails with `OutsidePhase`. If a handler needs data after the closure
+returns, copy it there.
+</Aside>
+
+## Registration and metadata
+
+Register every topic at init, before the first tick can publish or drain it:
+
+```rust
+// a game, crates/server/src/signals.rs
+use deerpunk_engine_api::signal::SignalError;
+
+pub const ID_GATE_OPENED: u32 = 1;
+pub const ID_DAY_ADVANCED: u32 = 2;
+
+pub fn init(api: &EngineApi) -> Result<(), SignalError> {
+    api.signal.register(
+        "gate_opened",
+        r#"{"summary":"a gate opened","payload":{"entity":"target u64"}}"#,
+    )?;
+    api.signal.register(
+        "day_advanced",
+        r#"{"summary":"the day counter ticked over","payload":{"day":"u32"}}"#,
+    )?;
+    api.signal.set_drain(drain_signals)
+}
+```
+
+The metadata string is free-form JSON the engine canonicalizes and stores — describe the payload
+shape so tooling (and future you) can decode events without reading your encoder. The
+engine never interprets it. Names are for humans and tooling; on the queue and across the
+FFI only the `u32` id travels, which is why ids are constants in game code and names are
+registered in one place.
+
+Re-registering is idempotent by `(name, metadata)`: the engine canonicalizes the metadata
+JSON at registration, so the same name with canonically equal metadata returns the
+existing id, while the same name with different metadata fails with
+`TopicConflict` — so shared registration modules between gamelibs are safe, and silently
+changed payloads are not. The same holds for the drain callback: registering the same
+function pointer again is `Ok`, a *different* pointer while one is registered fails with
+`DrainConflict` — a new callback requires a DLL reload, which resets the bus.
+
+## Publishing
+
+```rust
+// a game, gate handler
+let mut payload = Vec::with_capacity(8);
+// encode the payload in your own format — here: the target's u64, little-endian
+payload.extend_from_slice(&entity_id_u64(gate_entity).to_le_bytes());
+api.signal.publish(ID_GATE_OPENED, Some(gate_entity), &payload)?;
+
+// broadcast: no target, every handler sees it
+api.signal.publish(ID_DAY_ADVANCED, None, &day.to_le_bytes())?;
+```
+
+`publish` appends and returns immediately — it never waits for a consumer. It fails
+explicitly with `SignalError::QueueFull` when the event would exceed the queue's byte or
+count cap: react by skipping, coalescing or retrying next tick, but never assume delivery.
+The
+payload is opaque bytes the engine copies in; alignment and field layout are the game's
+problem, so serialize field by field rather than casting a struct.
+
+## Draining: set_drain and with_batch
+
+`set_drain` registers exactly one `extern "C" fn()` — the phase notification. Once per
+tick, when the drain phase opens after `engine.frame`, the engine fires it — but only when
+the queue is non-empty; an idle tick costs nothing. The callback carries no data and is
+not called per event; its only job is to tell the game "pull now":
+
+```rust
+// a game, crates/server/src/signals.rs
+extern "C" fn drain_signals() {
+    let api = sv_api(); // the EngineApi handle the gamelib stored at init
+    loop {
+        match api.signal.with_batch(|batch| {
+            for (record, bytes) in batch.iter() {
+                match record.id {
+                    ID_GATE_OPENED => handle_gate_open(record, bytes),
+                    ID_DAY_ADVANCED => handle_day_advanced(record, bytes),
+                    _ => {}
+                }
+            }
+        }) {
+            Ok(true) => {}           // one wave handled; pull the next
+            Ok(false) => break,      // queue empty, or phase budget spent
+            Err(e) => {
+                log::warn!("[game-sv] signals: {e}");
+                break;
+            }
+        }
+    }
+}
+```
+
+Keep looping while `with_batch` returns `Ok(true)`: each call delivers one bounded wave —
+up to 256 records or 64 KiB. The whole phase runs against a delivery budget of 1024
+records / 256 KiB; when the budget is spent, `with_batch` returns `Ok(false)` even though
+the queue still has a tail — that tail stays in the FIFO and the next tick's drain phase
+delivers it. Never drop, never re-publish. Pulling is also only possible inside this
+callback: the host opens a phase window around it and rejects any pull from elsewhere
+with `OutsidePhase`.
+
+<Sequence
+  label="DRAIN CONVERSATION"
+  caption="One notification per tick; every wave is a pull/release pair scoped to the closure."
+  speed={2200}
+  actors={[
+    { id: 'game', label: 'Game (sim thread)', zone: 'server' },
+    { id: 'eng', label: 'Engine queue', zone: 'shared' },
+  ]}
+  messages={[
+    { from: 'game', to: 'eng', label: 'publish(id, target, bytes)', kind: 'data' },
+    { from: 'eng', to: 'game', label: 'drain notification (once per tick)', kind: 'control' },
+    { from: 'game', to: 'eng', label: 'with_batch(…)', kind: 'data' },
+    { from: 'eng', to: 'game', label: 'wave: records + bytes', kind: 'return' },
+    { from: 'game', to: 'eng', label: 'closure returns → release', kind: 'return' },
+  ]}
+/>
+
+## The ABI: what crosses the FFI
+
+Under the SDK, the bus is a MethodDB facade namespace, `v1:signal`, bound only for the
+server context (`ctx = "server"`). There are no per-event callbacks across the boundary —
+one `extern "C" fn()` notification and whole batches:
+
+| FFI call | Shape | Result |
+|---|---|---|
+| `v1:signal:register(engine, name_ptr, name_len, meta_ptr, meta_len)` | `-> i32` | topic id, or negative `SignalError` |
+| `v1:signal:publish(engine, id, target, bytes_ptr, bytes_len)` | `-> i32` | `0` ok / negative error; `target 0` = broadcast |
+| `v1:signal:set_drain(engine, callback)` | `-> i32` | `0` ok / negative error; one `extern "C" fn()` |
+| `v1:signal:pull(engine, out)` | `-> i32` | `1` batch delivered, `0` queue empty, negative error; writes `*mut SignalBatchRaw` |
+| `v1:signal:release(engine, batch)` | `-> i32` | `0` ok / negative error; returns the batch to the engine |
+
+A batch header is two slices — the record table and the payload byte slab:
+
+```rust
+// deerpunk_engine_api::signal
+#[repr(C)]
+pub struct SignalBatchRaw {
+    pub records: *const SignalRecord,
+    pub record_count: u32,
+    pub bytes: *const u8,
+    pub byte_len: u32,
+}
+
+#[repr(C)]
+pub struct SignalRecord {
+    pub id: u32,       // registered topic id
+    pub target: u64,   // generational entity id, 0 = broadcast
+    pub sequence: u64, // host-assigned monotonic
+    pub offset: u32,   // payload offset in the batch's byte slice
+    pub len: u32,      // payload length in bytes
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | The `u32` returned by `register`. The only topic identity on the wire. |
+| `target` | The target as a packed `u64`, `0` for broadcast. Resolved by the *game* against its own entities; the engine only discards records whose target entity no longer exists (generation mismatch) during delivery. |
+| `sequence` | Host-assigned monotonic number; records deliver in FIFO order. Use it to order or correlate events in logs, never to guess timing. |
+| `offset`, `len` | The payload is a `len`-byte view into the batch's shared byte slab, starting at `offset`. |
+
+`with_batch` wraps that raw header into `SignalBatch<'_>`, whose `iter()` yields
+`(SignalRecord, &[u8])` pairs — the slice already points at this record's
+`offset..offset+len`.
+
+<Aside title="Target 0 is reserved">
+`0` means broadcast at the ABI level; a real entity id is never `0`, so publishers never
+encode it. From Rust, pass `None` rather than `Some(EntityId 0)`.
+</Aside>
+
+## Errors
+
+Every SDK call returns `Result<_, SignalError>`. The error type is `repr(i32)` and doubles
+as the negative status code of the raw `v1:signal` FFI calls. Typical game code just logs
+the `Display` value and reacts to the failed call, but the variants are public and each
+says exactly which rule fired:
+
+| Variant | Meaning |
+|---|---|
+| `Unsupported` | The host (or side) exposes no signal namespace — e.g. a client gamelib. |
+| `WrongThread` | Called off the sim thread the API was created on. |
+| `InvalidTopic` | Registration rejected: empty name, or name/metadata over the size limits. |
+| `TopicConflict` | The name is already registered with different metadata (canonically equal metadata re-registers idempotently). |
+| `UnknownTopic` | `publish` with an id that was never registered. |
+| `PayloadTooLarge` | The payload exceeds `MAX_SIGNAL_PAYLOAD_BYTES`. |
+| `QueueFull` | The publish would exceed the queue's record or byte cap — the event is refused explicitly, not queued, not dropped silently. Skip, coalesce or retry next tick. |
+| `LoanActive` | `with_batch` called while a previous wave's loan is still open. |
+| `InvalidBatch` | The batch header the SDK would release does not match an open loan. |
+| `OutsidePhase` | A pull (or its paired release) attempted outside the execution of the registered drain callback. |
+| `DrainConflict` | `set_drain` with a different callback while one is registered; re-registering the same pointer is idempotent. |
+| `InvalidCallback` | `set_drain` received a null callback. |
+
+The one outcome to design for is `QueueFull`: it is normal backpressure, not a bug — the
+[guide](./signals.mdx#waves-and-backpressure) covers the reaction patterns.
+
+## A complete tick of signals
+
+Putting it together — init registers and arms the notification, gameplay publishes during
+`server_frame` and ECS systems, the drain phase pulls it all back after `engine.frame`,
+and replication carries any handler effects out in the same tick:
+
+```rust
+// during the tick, anywhere on the sim thread:
+api.signal.publish(ID_GATE_OPENED, Some(gate), &payload)?;
+
+// once per tick, in the drain phase, via the registered notification:
+//   with_batch → handle_gate_open(record, bytes)
+//     → despawn/respawn entities, mutate components …
+// after the drain phase, replication runs and ships the results.
+```
+
+## Where it lives in the source
+
+| Piece | Where |
+|---|---|
+| Shared types, caps and the safe SDK (`SignalRecord`, `SignalBatchRaw`, `SignalApi`) | [crates/engine-api/src/signal.rs](../../../crates/engine-api/src/signal.rs) |
+| `EngineApi.signal` field | [crates/engine-api/src/lib.rs](../../../crates/engine-api/src/lib.rs) |
+| Bus core: FIFO, caps, waves | [crates/engine-host/signal_bus.rs](../../../crates/engine-host/signal_bus.rs) |
+| `v1:signal` bindings, drain phase, DLL/map lifecycle | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| `signals` inspector collection | [crates/engine-host/inspector/signals.rs](../../../crates/engine-host/inspector/signals.rs) |
+| Server thread construction | [crates/engine-host/server_thread.rs](../../../crates/engine-host/server_thread.rs) |
+
+## Related pages
+
+- [The signal bus](./signals.mdx) — how events travel, where the drain phase sits in the
+  tick, and the backpressure rules behind these signatures.
+- [Game library lifecycle](../gamelib/lifecycle.mdx) — the tick and frame hooks around the
+  drain phase.
+- [MethodDB API](../gamelib/methoddb-api.mdx) — the rest of the gamelib-facing surface.

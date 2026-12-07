@@ -30,9 +30,12 @@ use crate::inspector::ServerInspectShare;
 use crate::lan;
 use crate::net;
 use crate::schedule::{CallbackSystem, Schedule};
+use crate::signal_bus::SignalBus;
 use crate::system_profiler;
 use crate::user_messages::UserMessageRegistry;
 use crate::{ServerDll, ServerEngine};
+
+use deerpunk_engine_api::signal::{SignalBatchRaw, SignalError};
 
 /// Messages from the sim thread to the main-thread Host.
 pub enum ServerToMain {
@@ -60,6 +63,9 @@ pub struct ServerThreadCtx {
     pub um: UserMessageRegistry,
     /// Gamelib systems from `v1:schedule:add_system` (ticked from [`Self::tick`]).
     pub gamelib_schedule: Schedule,
+    /// Server-only SignalBus (topics, FIFO, drain callback). Lives on the sim
+    /// thread; drained once per tick after the engine sim, before replication.
+    pub signal_bus: SignalBus,
     /// Server-side resource manager. `ResourceManager` is `RefCell`-based
     /// (not `Sync`), so the thread keeps its own loader set like the old
     /// server-thread Host did.
@@ -128,6 +134,10 @@ impl ServerThreadCtx {
     /// [`ServerToMain::ServerDllStarted`].
     pub fn load_server_dll(&mut self, path: &str) {
         log::info!("[server-thread] loading gamelib: {path}");
+        // A new DLL is a new identity: stale topics, the old gamelib's drain
+        // callback (a fn pointer into code about to be replaced) and queued
+        // events must never reach or fire into it.
+        self.signal_bus.reset_dll();
         let ctx_ptr = self as *mut ServerThreadCtx as *mut u8;
         let resolver = MethodDB::new_facade().into_resolver();
         match ServerDll::load(path) {
@@ -154,6 +164,10 @@ impl ServerThreadCtx {
             log::error!("[host] StartMap '{world}': server DLL not loaded");
             return;
         };
+        // Same DLL identity, new map: drop queued events from the old world
+        // so none of them reach the new one. Topic registrations and the
+        // drain callback are DLL-owned and survive.
+        self.signal_bus.reset_map();
         unsafe {
             dll.start_map(world, seed);
         }
@@ -213,14 +227,23 @@ impl ServerThreadCtx {
             .store(self.engine.enabled, Ordering::Relaxed);
     }
 
-    /// One fixed server tick. Order matters: loopback drain → net → inspector
-    /// publish → gamelib DLL → schedule → sim → replication → usercmd acks.
-    /// One fixed server tick. Deliberately NO profiler scopes around the long
-    /// phases: system_profiler/puffin zones hold a global lock, and wrapping
+    /// Pre-drain half of one fixed server tick: loopback drain → net →
+    /// inspector publish → gamelib DLL → schedule → sim. Returns `true` when
+    /// the server is enabled and the signal drain phase plus replication
+    /// ([`Self::signal_phase_begin`] / [`Self::signal_phase_end`] /
+    /// [`Self::tick_replicate`]) should follow.
+    ///
+    /// The signal drain phase deliberately does NOT run inside this method:
+    /// the caller invokes the copied drain `fn()` between completed `ctx`
+    /// borrows, so the DLL re-entering through its stored facade pointer
+    /// cannot alias a live Rust `&mut` reference.
+    ///
+    /// Deliberately NO profiler scopes around the long phases:
+    /// system_profiler/puffin zones hold a global lock, and wrapping
     /// `dll.frame` / `engine.frame` stalled every main-thread zone behind it
     /// (client.ecs / client.inspector ~1.4ms). The old server thread scoped
     /// only the schedule — same here, same name.
-    pub fn tick(&mut self, dt: f32) {
+    pub fn tick_sim(&mut self, dt: f32) -> bool {
         self.drain_loopback_client_packets();
         self.tick_net_server(dt);
         // Publish server-world inspector snapshots when the main-thread poll
@@ -229,7 +252,7 @@ impl ServerThreadCtx {
         self.enabled_flag
             .store(self.engine.enabled, Ordering::Relaxed);
         if !self.engine.enabled {
-            return;
+            return false;
         }
         self.engine.sim_time_secs += dt as f64;
         let skin = self.cvar.get_f32_or("ph_capsule_skin", 0.5);
@@ -244,6 +267,44 @@ impl ServerThreadCtx {
             self.gamelib_schedule.run(dt);
         }
         let _ = self.engine.frame(dt);
+        true
+    }
+
+    /// Opens the signal drain phase (after the sim, before replication) and
+    /// hands back the copied drain callback, or `None` when the phase is
+    /// skipped: server disabled, empty FIFO, or no callback registered. The
+    /// callback pulls through `v1:signal:pull` until the queue is empty or
+    /// the per-phase budget is spent; whatever remains stays queued for the
+    /// next tick. Pulls outside this window are rejected (`OutsidePhase`).
+    ///
+    /// The caller must invoke the returned `fn()` with no live borrow into
+    /// the facade and then call [`Self::signal_phase_end`].
+    pub fn signal_phase_begin(&mut self) -> Option<extern "C" fn()> {
+        if !self.engine.enabled || !self.signal_bus.has_pending() {
+            return None;
+        }
+        let drain = self.signal_bus.registered_drain()?;
+        self.signal_bus.phase_begin();
+        Some(drain)
+    }
+
+    /// Closes the signal drain phase: warns (throttled) when the per-phase
+    /// budget stopped delivery with data still queued, then clears the
+    /// phase-active gate (and any leftover loan, per the bus contract).
+    pub fn signal_phase_end(&mut self) {
+        if self.signal_bus.has_pending() && self.warn_throttled() {
+            log::warn!(
+                "[signal] drain budget reached, {} record(s) / {} byte(s) still queued",
+                self.signal_bus.pending_records(),
+                self.signal_bus.pending_bytes()
+            );
+        }
+        self.signal_bus.phase_end();
+    }
+
+    /// Replication half of one fixed server tick: AOI packets → delivery →
+    /// usercmd acks. Runs after the signal drain phase.
+    pub fn tick_replicate(&mut self) {
         let aoi_radius = self.aoi_radius();
         let out = self.engine.replication_packets_aoi(aoi_radius);
         if !out.broadcast.is_empty() {
@@ -283,6 +344,10 @@ impl ServerThreadCtx {
 
     /// Persist nothing (configs live on the main Host); tear the DLL down.
     pub fn shutdown(&mut self) {
+        // Kill the bus first: the drain callback must never fire into a DLL
+        // that is being torn down, and queued events die with it. A pull
+        // attempted from inside `dll.shutdown` reports `OutsidePhase`.
+        self.signal_bus.reset_dll();
         if let Some(dll) = self.engine.dll.as_ref() {
             unsafe {
                 dll.shutdown();
@@ -680,7 +745,9 @@ impl ServerThreadCtx {
     /// Build server-side inspector snapshots the main-thread poll asked for.
     /// Reply JSON shapes are identical to the old synchronous server path,
     /// plus `revision`/`full`/`added`/`updated`/`removed` for delta-capable
-    /// collections and `parent`/`rev` on entity rows.
+    /// collections and `parent`/`rev` on entity rows. `signals` is a fresh
+    /// full snapshot per request (no delta history — the cumulative topic
+    /// counters move every flowing tick).
     fn pump_server_inspector(&mut self) {
         if !self.inspect_world_ready {
             // No map yet: never publish, so deferred requests hit the 2s cap
@@ -739,6 +806,15 @@ impl ServerThreadCtx {
             };
             self.inspect_share.publish_players(value);
             self.inspect_share.publish_players_list(reply);
+        }
+        if self.inspect_share.take_signals_request() {
+            // Fresh full snapshot per request (no delta ring): topic counters
+            // are cumulative and move every flowing tick, so `since` diffs
+            // would never go quiet. Observer-only read; the bus's per-event
+            // path is untouched.
+            let snap = self.signal_bus.snapshot();
+            let value = crate::inspector::signals_value(&snap, self.engine.sim_time_secs as f32);
+            self.inspect_share.publish_signals_list(value);
         }
         if let Some((seq, entity)) = self.inspect_share.take_pending_detail() {
             let world = &self.engine.world;
@@ -1217,6 +1293,97 @@ impl ServerThreadCtx {
     #[methoddb::bind(name = "sim_time_secs")]
     pub fn api_server_sim_time_secs(&self) -> f32 {
         self.engine.sim_time_secs as f32
+    }
+}
+
+#[methoddb::namespace(name = "v1:signal", on_host, ctx = "server", scope = ["server"])]
+impl ServerThreadCtx {
+    /// Registers a runtime topic. Returns the topic id, or a negative
+    /// [`SignalError`] status. Re-registering the same name with byte-equal
+    /// metadata is idempotent; different metadata is a conflict.
+    #[methoddb::bind(name = "register")]
+    pub fn api_signal_register(&mut self, name: &str, metadata_json: &str) -> i32 {
+        match self.signal_bus.register(name, metadata_json) {
+            Ok(id) => id as i32,
+            Err(e) => e as i32,
+        }
+    }
+
+    /// Registers the drain phase callback, passed as an opaque pointer:
+    /// the tramp ABI has no bare fn-pointer type.
+    #[methoddb::bind(name = "set_drain")]
+    pub fn api_signal_set_drain(&mut self, callback: *mut c_void) -> i32 {
+        if callback.is_null() {
+            return SignalError::InvalidCallback as i32;
+        }
+        // SAFETY: the SDK passes a valid `extern "C" fn()` as an opaque
+        // pointer (same layout as the pointer); the host casts it back. The
+        // alternative would require a new MethodDB ABI type for one call.
+        let callback = unsafe { std::mem::transmute::<*mut c_void, extern "C" fn()>(callback) };
+        match self.signal_bus.set_drain(callback) {
+            Ok(()) => 0,
+            Err(e) => e as i32,
+        }
+    }
+
+    /// Queues a signal on the topic FIFO. 0 on success, negative status on
+    /// failure (unknown topic, payload/queue caps, ...). Targets are not
+    /// liveness-checked here — stale generational targets are discarded at
+    /// pull time.
+    #[methoddb::bind(name = "publish")]
+    pub fn api_signal_publish(&mut self, topic_id: u32, target: u64, bytes: &[u8]) -> i32 {
+        match self.signal_bus.publish(topic_id, target, bytes) {
+            Ok(()) => 0,
+            Err(e) => e as i32,
+        }
+    }
+
+    /// Fills `out` (`*mut SignalBatchRaw`) with one delivery-capped batch
+    /// from the FIFO head: 1 = batch delivered, 0 = queue empty or the
+    /// per-phase budget is spent, negative = [`SignalError`]. The loaned
+    /// records/bytes stay valid and unmodified until `v1:signal:release`
+    /// with the same batch.
+    #[methoddb::bind(name = "pull")]
+    pub fn api_signal_pull(&mut self, out: *mut c_void) -> i32 {
+        let out_ptr = out as *mut SignalBatchRaw;
+        if out_ptr.is_null()
+            || out_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0
+        {
+            return SignalError::InvalidBatch as i32;
+        }
+        // SAFETY: non-null and aligned, validated above; the SDK owns the
+        // pointee (a local `SignalBatchRaw`) for the duration of the call.
+        let out = unsafe { &mut *out_ptr };
+        match self
+            .signal_bus
+            .pull_raw(&mut |entity| self.engine.world.is_alive(entity))
+        {
+            Ok(Some(raw)) => {
+                *out = raw;
+                1
+            }
+            Ok(None) => 0,
+            Err(e) => e as i32,
+        }
+    }
+
+    /// Releases the loan identified by `batch` (`*const SignalBatchRaw`).
+    /// 0 on success, negative status for a missing or mismatched loan.
+    #[methoddb::bind(name = "release")]
+    pub fn api_signal_release(&mut self, batch: *const c_void) -> i32 {
+        let raw_ptr = batch as *const SignalBatchRaw;
+        if raw_ptr.is_null()
+            || raw_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0
+        {
+            return SignalError::InvalidBatch as i32;
+        }
+        // SAFETY: non-null and aligned, validated above; the SDK owns the
+        // pointee for the duration of the call.
+        let raw = unsafe { &*raw_ptr };
+        match self.signal_bus.release_raw(raw) {
+            Ok(()) => 0,
+            Err(e) => e as i32,
+        }
     }
 }
 

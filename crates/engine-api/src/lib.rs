@@ -23,6 +23,7 @@ pub mod resources;
 pub mod scene;
 pub mod schedule;
 pub mod server;
+pub mod signal;
 pub mod textures;
 pub mod ui;
 pub mod version;
@@ -56,6 +57,9 @@ pub struct EngineApi {
     pub client_world: client_world::ClientWorldApi,
     pub schedule: schedule::ScheduleApi,
     pub server: server::ServerApi,
+    /// Server-only SignalBus; resolves nothing on clients and older hosts
+    /// (all methods report [`signal::SignalError::Unsupported`] there).
+    pub signal: signal::SignalApi,
     pub input: input::InputApi,
     pub physics: physics::PhysicsApiResolved,
     pub renderer: renderer::RendererApiResolved,
@@ -106,6 +110,7 @@ impl EngineApi {
             client_world: client_world::ClientWorldApi::new(ctx, resolver),
             schedule: schedule::ScheduleApi::new(ctx, resolver),
             server: server::ServerApi::new(ctx, resolver),
+            signal: signal::SignalApi::new(ctx, resolver),
             input: input::InputApi::new(ctx, resolver),
             physics: physics::PhysicsApiResolved::new(ctx, resolver),
             renderer: renderer::RendererApiResolved::new(ctx, resolver),

@@ -40,6 +40,8 @@ pub mod schedule;
 mod screenshot;
 #[cfg(any(feature = "client", feature = "full"))]
 mod server_ctx;
+#[cfg(any(feature = "client", feature = "full"))]
+mod signal_bus;
 mod server_thread;
 pub mod stdin_cmd;
 pub mod system_profiler;

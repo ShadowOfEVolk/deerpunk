@@ -141,6 +141,7 @@ fn server_main(
         gamedir: gamedir.clone(),
         um: Default::default(),
         gamelib_schedule: Schedule::new(),
+        signal_bus: crate::signal_bus::SignalBus::new(),
         resources,
         mesh_registry: MeshRegistry::new(),
         server_to_host,
@@ -214,7 +215,18 @@ fn server_main(
             tick_accum -= tick_dt;
             let dt = tick_dt.as_secs_f32();
             let tick_t0 = Instant::now();
-            ctx.tick(dt);
+            if ctx.tick_sim(dt) {
+                // Signal drain phase between completed ctx borrows: the
+                // copied drain fn runs with no live borrow into the facade,
+                // so the DLL re-entering through its stored ctx pointer
+                // cannot alias a Rust `&mut`. Data still queued after the
+                // callback stays queued for the next tick.
+                if let Some(drain) = ctx.signal_phase_begin() {
+                    drain();
+                    ctx.signal_phase_end();
+                }
+                ctx.tick_replicate();
+            }
             ticks += 1;
             ticks_this_loop += 1;
             if profile {

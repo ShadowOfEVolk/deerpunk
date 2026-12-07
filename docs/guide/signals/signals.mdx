@@ -1,0 +1,286 @@
+---
+description: "The server-side signal bus: named topics with metadata, opaque byte payloads, one FIFO queue, and bounded delivery waves once per tick."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Fig, Pipeline } from '@/components/fig';
+
+# The signal bus
+
+The signal bus is the engine's server-side event queue. Game code and scripts publish
+events as *named topics* — a name registered once, a JSON metadata blob, and an opaque
+byte payload — and the engine hands them back to the game in bounded waves, once per tick,
+in FIFO order. The engine routes and buffers; it never parses a payload and never runs
+game logic of its own. Signals are server-only: nothing here crosses the network.
+
+Use the bus for everything the game decides on its own that other server-side systems (or
+the inspector) should react to — gameplay events, world transitions, debug markers. For
+client-bound traffic you want [user messages](../networking/user-messages.mdx); for
+replicated state you want [replication](../networking/replication.mdx).
+
+## How a signal travels
+
+<Fig
+  label="SIGNAL DATA PATH"
+  caption="Publishers append to one FIFO; the engine notifies once per tick and the game pulls the bytes back out."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 176"
+    role="img"
+    aria-label="Signal data path: game code and Lua scripts call publish, which appends a record to the engine-side signal queue, one FIFO shared through the FFI. Once per tick, after engine.frame, the drain phase fires the game's registered notification callback; the game loops with_batch, pulling bounded waves out of the queue and running its handlers. Each wave's bytes are released back to the engine when its closure returns. A read-only inspector tap snapshots topics and counters from the same queue."
+  >
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="16" y="48" width="100" height="56" />
+      <text class="dp-mono" x="66" y="74" text-anchor="middle">publish</text>
+      <text class="dp-dim" x="66" y="90" text-anchor="middle">game · Lua</text>
+      <text class="dp-dim dp-zonetag" x="66" y="120" text-anchor="middle">game</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="136" y="48" width="100" height="56" />
+      <text class="dp-mono" x="186" y="74" text-anchor="middle">queue</text>
+      <text class="dp-dim" x="186" y="90" text-anchor="middle">one FIFO</text>
+      <text class="dp-dim dp-zonetag" x="186" y="120" text-anchor="middle">engine</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="256" y="48" width="100" height="56" />
+      <text class="dp-mono" x="306" y="74" text-anchor="middle">drain</text>
+      <text class="dp-dim" x="306" y="90" text-anchor="middle">after engine.frame</text>
+      <text class="dp-dim dp-zonetag" x="306" y="120" text-anchor="middle">game</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="376" y="48" width="100" height="56" />
+      <text class="dp-mono" x="426" y="74" text-anchor="middle">pull</text>
+      <text class="dp-dim" x="426" y="90" text-anchor="middle">bounded waves</text>
+      <text class="dp-dim dp-zonetag" x="426" y="120" text-anchor="middle">engine</text>
+    </g>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="496" y="48" width="100" height="56" />
+      <text class="dp-mono" x="546" y="74" text-anchor="middle">handlers</text>
+      <text class="dp-dim" x="546" y="90" text-anchor="middle">game code</text>
+      <text class="dp-dim dp-zonetag" x="546" y="120" text-anchor="middle">game</text>
+    </g>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="616" y="48" width="100" height="56" />
+      <text class="dp-mono" x="666" y="74" text-anchor="middle">inspector</text>
+      <text class="dp-dim" x="666" y="90" text-anchor="middle">snapshots</text>
+      <text class="dp-dim dp-zonetag" x="666" y="120" text-anchor="middle">tooling</text>
+    </g>
+    <line class="dp-arrow dp-arrow--data" x1="118" y1="76" x2="134" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="238" y1="76" x2="254" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="358" y1="76" x2="374" y2="76" />
+    <line class="dp-arrow dp-arrow--data" x1="478" y1="76" x2="494" y2="76" />
+    <path class="dp-arrow dp-arrow--dashed" d="M 186 46 V 25 H 666 V 46" />
+    <text class="dp-dim" x="426" y="17" text-anchor="middle">snapshot on request</text>
+    <path class="dp-flow" d="M 118 76 H 134 M 238 76 H 254 M 358 76 H 374 M 478 76 H 494" />
+    <path class="dp-arrow dp-arrow--dashed" d="M 576 106 V 146 H 214 V 106" />
+    <text class="dp-dim" x="366" y="164" text-anchor="middle">release after wave</text>
+  </svg>
+</Fig>
+
+Three things to take from the shape of this path:
+
+- **Publishing never blocks on a consumer.** `publish` appends a record to the queue and
+  returns; whoever consumes the event does so later, in the drain phase.
+- **Delivery is pull-based.** The engine never calls game code per event — it registers
+  exactly one notification callback (`set_drain`) that fires when the drain phase opens.
+  Everything after that is the game looping `with_batch`: each call delivers one bounded
+  wave to a closure and releases the bytes as soon as the closure returns.
+- **The queue lives engine-side, on the sim thread.** The FFI boundary carries whole
+  batches, not individual events.
+
+## Where delivery happens in the tick
+
+The sim thread runs one drain phase per tick, after `engine.frame` (ECS and physics) and
+before replication:
+
+<Pipeline
+  label="TICK ORDER"
+  caption="One drain phase per tick, after the simulation and before replication."
+  speed={2000}
+  stages={[
+    { id: 'net', label: 'net step', hint: 'The server processes incoming user commands.', zone: 'server' },
+    { id: 'frame', label: 'server_frame', hint: 'Game rules run.', zone: 'server' },
+    { id: 'ecs', label: 'engine.frame', hint: 'ECS systems and the physics step.', zone: 'server' },
+    { id: 'drain', label: 'drain phase', hint: 'The notification callback fires; the game pulls and handles events.', zone: 'server' },
+    { id: 'repl', label: 'replication', hint: 'Dirty fields go out — effects of handlers replicate in the same tick.', zone: 'shared' },
+  ]}
+/>
+
+The placement is deliberate. Events published anywhere earlier in the tick — in
+`server_frame`, in an ECS system, in a console command — are visible to handlers the same
+tick, and anything handlers do to replicated state still goes out with this tick's
+replication. The full tick order is documented in [lifecycle](../gamelib/lifecycle.mdx).
+
+<Aside title="No drain callback, no delivery">
+The game receives events only by pulling during the drain phase, and the drain callback is
+the only notification the engine sends — it fires once per tick, and only when the queue
+is non-empty. Register it once at init with `set_drain`; without it published events
+accumulate until `publish` starts failing with `QueueFull`. See
+[the API page](./signals-api.mdx) for the exact calls.
+</Aside>
+
+## Waves and backpressure
+
+Delivery and publishing are both bounded, by two independent caps. The limits are public
+constants in `deerpunk_engine_api::signal`:
+
+| Constant | Value | Side |
+|---|---|---|
+| `MAX_QUEUE_RECORDS` | 4096 | queue |
+| `MAX_QUEUE_BYTES` | 256 KiB | queue |
+| `MAX_SIGNAL_PAYLOAD_BYTES` | 64 KiB | one publish |
+| `MAX_PULL_RECORDS` | 256 | one wave |
+| `MAX_PULL_BYTES` | 64 KiB | one wave |
+| `MAX_PHASE_RECORDS` | 1024 | one drain phase |
+| `MAX_PHASE_BYTES` | 256 KiB | one drain phase |
+| `MAX_TOPIC_NAME_BYTES` | 128 | registration |
+| `MAX_TOPIC_METADATA_BYTES` | 4 KiB | registration |
+
+- **Queue cap (publish side).** When a publish would push the queue past 4096 records or
+  256 KiB of bytes, it fails *explicitly* with `SignalError::QueueFull` — nothing is
+  enqueued, nothing is dropped silently, and it is the publisher's job to react (skip,
+  coalesce, retry next tick). A single payload larger than 64 KiB is refused up front
+  (`PayloadTooLarge`).
+- **Delivery cap (pull side).** Each `with_batch` call delivers one bounded *wave* — up to
+  256 records or 64 KiB. The whole drain phase runs against a delivery budget (1024
+  records / 256 KiB): once it is spent, `with_batch` reports `Ok(false)` and the queue's
+  tail **stays in the queue** — the FIFO is never truncated on delivery. The tail drains
+  over the following ticks.
+
+<Fig
+  label="BACKPRESSURE"
+  caption="Publish fails with an explicit error at the queue cap; a wave that hits the delivery cap leaves its tail in the queue for the next tick."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 176"
+    role="img"
+    aria-label="Backpressure, two panels. Publish cap: when the queue is at its byte or count cap, publish returns an error instead of dropping or blocking. Delivery cap: each pull delivers a bounded wave; records that do not fit are retained in the queue and delivered on the next tick."
+  >
+    <text class="dp-mono" x="16" y="24">PUBLISH CAP</text>
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="16" y="40" width="104" height="50" />
+      <text class="dp-mono" x="68" y="62" text-anchor="middle">publish</text>
+      <text class="dp-dim" x="68" y="78" text-anchor="middle">bytes · target</text>
+      <text class="dp-dim dp-zonetag" x="68" y="106" text-anchor="middle">game</text>
+    </g>
+    <line class="dp-arrow dp-arrow--data" x1="122" y1="65" x2="152" y2="65" />
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="156" y="40" width="180" height="50" />
+      <text class="dp-mono" x="246" y="62" text-anchor="middle">queue at cap</text>
+      <text class="dp-dim" x="246" y="78" text-anchor="middle">byte / count limit</text>
+      <text class="dp-dim dp-zonetag" x="246" y="106" text-anchor="middle">engine</text>
+    </g>
+    <line class="dp-arrow dp-arrow--control" x1="200" y1="140" x2="120" y2="140" />
+    <text class="dp-dim" x="160" y="132" text-anchor="middle">Err(QueueFull)</text>
+    <text class="dp-dim" x="246" y="164" text-anchor="middle">nothing dropped, publisher reacts</text>
+
+    <text class="dp-mono" x="376" y="24">DELIVERY CAP</text>
+    <g class="dp-zone--shared">
+      <rect class="dp-box dp-box--zone" x="376" y="40" width="160" height="50" />
+      <text class="dp-mono" x="456" y="62" text-anchor="middle">signal queue</text>
+      <text class="dp-dim" x="456" y="78" text-anchor="middle">head … tail</text>
+      <text class="dp-dim dp-zonetag" x="456" y="106" text-anchor="middle">engine</text>
+    </g>
+    <line class="dp-arrow dp-arrow--data" x1="538" y1="65" x2="566" y2="65" />
+    <g class="dp-zone--server">
+      <rect class="dp-box dp-box--zone" x="570" y="40" width="104" height="50" />
+      <text class="dp-mono" x="622" y="62" text-anchor="middle">pull</text>
+      <text class="dp-dim" x="622" y="78" text-anchor="middle">one wave</text>
+      <text class="dp-dim dp-zonetag" x="622" y="106" text-anchor="middle">game</text>
+    </g>
+    <path class="dp-arrow dp-arrow--dashed" d="M 456 106 V 140 H 622 V 92" />
+    <text class="dp-dim" x="536" y="132" text-anchor="middle">tail stays for next tick</text>
+    <text class="dp-dim" x="456" y="164" text-anchor="middle">FIFO never truncated on delivery</text>
+  </svg>
+</Fig>
+
+Together the two caps give the bus a worst case instead of a failure mode: an overloaded
+tick delivers what fits and defers the rest; a publisher that would overflow the queue is
+told so, by return value, the moment it happens.
+
+## Targets: broadcast and entity-scoped
+
+A publish carries an optional target entity. `None` broadcasts — every handler for the
+topic sees the event. A target is a generational entity id, packed as `u64`; the record
+stores it verbatim. The engine does **not** resolve the target at publish time: if the
+entity is destroyed before the drain phase, its generation no longer matches and the
+record is discarded during delivery — a stale target is dropped, not delivered and not
+retained. This keeps a dying entity from ghosting events into handlers that would
+re-check and reject them anyway. The guarantee for a handler: a delivered record's target
+is always either `0` (broadcast) or an entity that was live at delivery time.
+
+## Publishing from scripts
+
+The engine SDK is Rust-only; scripts publish through the game's own bindings on top of it.
+A server Lua binding looks like this (from a game's `server-lua` library):
+
+```lua
+-- registering: the metadata table is encoded to the same JSON metadata
+local topic = signals.register("gate_opened", { summary = "a gate opened" })
+
+-- emitting: the table is encoded to bytes (CBOR here), engine-opaque as ever;
+-- nil target = broadcast
+signals.emit(topic, target_entity, { door = "east" })
+```
+
+Delivery back into scripts also stays game-level: the game's drain callback pulls the
+wave and dispatches records to named hooks — an `on_<topic>` function on the script
+module. Same FIFO, same caps, no second queue and no raw handles across the FFI.
+
+## Byte ownership and metadata
+
+| Rule | Detail |
+|---|---|
+| Payloads are opaque | The engine routes `id + target + bytes` and never reads what is inside. Field alignment and encoding are the game's problem — serialize field by field, like with user messages. |
+| Bytes are engine-owned until release | `with_batch` *loans* the payload bytes to the closure; the engine keeps ownership. The loan ends when the closure returns and the SDK releases the wave back — references scoped in the closure cannot outlive it. Copy out anything a handler needs to keep. |
+| Names travel once | Registration maps name → id for the process lifetime; ids are stable and never reused, records on the queue and in batches carry the `u32` id only. A name is at most 128 bytes. |
+| Metadata is JSON | `register` takes a free-form JSON string (up to 4 KiB) describing the topic — field names, units, expected payload shape. The engine canonicalizes it and stores it for tooling; it never interprets it. |
+| One FIFO | All topics share one queue in publish order; a topic's events never overtake another's. |
+| Sim thread only | Everything belongs to the sim thread, like the rest of the server gamelib; the API rejects off-thread calls. Pulling is legal only inside the drain callback — anywhere else fails with `OutsidePhase`. |
+
+## Inspecting the bus
+
+The inspector exposes the bus as a read-only collection, `signals`, served through the
+Studio inspector like the other runtime collections. `signals.list` returns a full
+snapshot on every request:
+
+- `{ time, count, items, health }` — the `items` array holds one row per registered
+  topic, in topic-id order: `{ id, name, metadata, stats }`. `metadata` is the registered
+  canonical JSON decoded as an arbitrary value — object, array or scalar, exactly as
+  registered (`null` when the topic registered none) — and `stats` holds cumulative
+  counters: `published`, `delivered`, `dropped_stale`, `rejected_full`,
+  `rejected_too_large`, `bytes_published`, `bytes_delivered`, `queued_records`,
+  `queued_bytes`;
+- a `health` object with the queue-level view: `queued_records`, `queued_bytes`,
+  `next_sequence`, `loans_leased`, `phases_run`, `drain_installed`.
+
+This is a *snapshot* surface, not a trace: the bus has no per-event observation hook, and
+the collection has no `get` mode and no delta stream — `since` is accepted but ignored.
+Counters are cumulative since DLL load (`reset_dll` zeroes them; `reset_map` clears the
+queued occupancy only). The snapshot is served deferred, like `serverentities`/`players`:
+the request flags the sim thread, which builds the reply at its next drain point (capped
+at 2 s, and it needs a loaded map). Watching `rejected_full` and `queued_records` while a
+game runs is the quickest way to see the backpressure rules of the previous section
+actually firing.
+
+## Where it lives in the source
+
+| Piece | Where |
+|---|---|
+| Shared types, caps and the safe SDK (`SignalRecord`, `SignalBatchRaw`, `SignalApi`) | [crates/engine-api/src/signal.rs](../../../crates/engine-api/src/signal.rs) |
+| Bus core: FIFO, caps, waves | [crates/engine-host/signal_bus.rs](../../../crates/engine-host/signal_bus.rs) |
+| `v1:signal` bindings, drain phase, DLL/map lifecycle | [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) |
+| `signals` inspector collection | [crates/engine-host/inspector/signals.rs](../../../crates/engine-host/inspector/signals.rs) |
+
+## Related pages
+
+- [Signal API](./signals-api.mdx) — the exact SDK calls, the ABI records and a full
+  publish/drain example.
+- [Game library lifecycle](../gamelib/lifecycle.mdx) — where the drain phase sits in the
+  tick, and every other server hook.
+- [Inspector and MCP](../tooling/inspector-and-mcp.mdx) — how tooling reads the `signals`
+  collection, and the wire protocol around it.
+- [User messages](../networking/user-messages.mdx) — the client-bound counterpart with the
+  same opaque-payload philosophy.

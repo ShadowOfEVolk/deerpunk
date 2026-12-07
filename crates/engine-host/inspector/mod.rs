@@ -1,8 +1,8 @@
 //! WebSocket inspector (deerpunk-inspector-protocol).
 //! Polled non-blocking from [`Host::frame`] on the main thread; server-world
-//! collections (`serverentities`, `players`) are served from snapshots the
-//! sim thread publishes into [`ServerInspectShare`] (request flag → thread
-//! builds → later poll replies, 2s cap, latest-wins). `cliententities` reads
+//! collections (`serverentities`, `players`, `signals`) are served from
+//! snapshots the sim thread publishes into [`ServerInspectShare`] (request
+//! flag → thread builds → later poll replies, 2s cap, latest-wins). `cliententities` reads
 //! the client world synchronously — same thread.
 
 // ARCHIVE. `--inspector-port` / `--inspector-host` never write this cvar
@@ -23,16 +23,19 @@ deerpunk_engine_common::cvar_def!(
 mod collection_delta;
 mod facts;
 mod server_share;
+mod signals;
 mod ws;
 
 pub(crate) use collection_delta::{CollectionDelta, ListReply};
 pub(crate) use server_share::ServerInspectShare;
+pub(crate) use signals::signals_value;
 
 pub(crate) use ws::{WsConnection, WsIncoming};
 
 use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::TcpListener;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deerpunk_engine_common::components::{EntityName, PrefabId, TransformComponent};
@@ -118,8 +121,8 @@ struct PendingGet {
     not_found_msg: &'static str,
 }
 
-/// `serverentities`/`players` list request awaiting a fresh snapshot
-/// (latest-wins: a second list supersedes the queued request id).
+/// `serverentities`/`players`/`signals` list request awaiting a fresh
+/// snapshot (latest-wins: a second list supersedes the queued request id).
 struct PendingList {
     request_id: Value,
     /// Snapshot generation at queue time; the reply waits for a publish
@@ -137,6 +140,7 @@ struct ClientState {
     socket: WsConnection,
     pending_entities_list: Option<PendingList>,
     pending_players_list: Option<PendingList>,
+    pending_signals_list: Option<PendingList>,
     pending_entities_get: Option<PendingGet>,
     pending_players_get: Option<PendingPlayersGet>,
 }
@@ -212,6 +216,14 @@ impl Inspector {
             group: proto::CollectionGroup::Runtime,
             modes: vec![proto::CollectionMode::List],
             id_field: "name".into(),
+            nested_in: None,
+        });
+        extra_collections.push(proto::CollectionDescriptor {
+            id: "signals".into(),
+            label: "Signals".into(),
+            group: proto::CollectionGroup::Runtime,
+            modes: vec![proto::CollectionMode::List],
+            id_field: "id".into(),
             nested_in: None,
         });
         Self {
@@ -346,6 +358,7 @@ impl Inspector {
                                 socket: ws,
                                 pending_entities_list: None,
                                 pending_players_list: None,
+                                pending_signals_list: None,
                                 pending_entities_get: None,
                                 pending_players_get: None,
                             },
@@ -425,81 +438,32 @@ impl Inspector {
             return;
         };
 
-        // Deliver deferred `serverentities` list replies once the sim thread
-        // published a diffed reply for the request's `since` (latest-wins, 2s
-        // cap). Note: two clients queueing list requests in the same tick
-        // share one `since` slot — the later request wins (pre-existing
-        // latest-wins behavior).
+        // Deliver deferred list replies (`serverentities` / `players` /
+        // `signals`) once the sim thread published a snapshot newer than the
+        // request (latest-wins, 2s cap). Note: two clients queueing list
+        // requests in the same tick share one request slot per collection —
+        // the later request wins (pre-existing latest-wins behavior).
         for (&id, client) in insp.clients.iter_mut() {
-            let Some(pending) = client.pending_entities_list.as_ref() else {
-                continue;
-            };
-            let fresh = share
-                .entities_list_reply()
-                .map(|(g, _)| g > pending.wait_gen);
-            match (fresh, share.entities_list_reply()) {
-                (Some(true), Some((_, value))) => {
-                    if client
-                        .socket
-                        .send_text(&proto::ok(&pending.request_id, (*value).clone()))
-                        .is_err()
-                    {
-                        disconnected.push(id);
-                    }
-                    client.pending_entities_list = None;
+            if let Some(msg) =
+                take_list_reply(&mut client.pending_entities_list, share.entities_list_reply())
+            {
+                if client.socket.send_text(&msg).is_err() {
+                    disconnected.push(id);
                 }
-                _ if pending.since.elapsed() >= PENDING_GET_TIMEOUT => {
-                    if client
-                        .socket
-                        .send_text(&proto::err(
-                            &pending.request_id,
-                            proto::ERR_INTERNAL,
-                            pending.timeout_what,
-                        ))
-                        .is_err()
-                    {
-                        disconnected.push(id);
-                    }
-                    client.pending_entities_list = None;
-                }
-                _ => {}
             }
-        }
-
-        // Same for `players` list replies (diffed on the sim thread).
-        for (&id, client) in insp.clients.iter_mut() {
-            let Some(pending) = client.pending_players_list.as_ref() else {
-                continue;
-            };
-            let fresh = share
-                .players_list_reply()
-                .map(|(g, _)| g > pending.wait_gen);
-            match (fresh, share.players_list_reply()) {
-                (Some(true), Some((_, value))) => {
-                    if client
-                        .socket
-                        .send_text(&proto::ok(&pending.request_id, (*value).clone()))
-                        .is_err()
-                    {
-                        disconnected.push(id);
-                    }
-                    client.pending_players_list = None;
+            if let Some(msg) =
+                take_list_reply(&mut client.pending_players_list, share.players_list_reply())
+            {
+                if client.socket.send_text(&msg).is_err() {
+                    disconnected.push(id);
                 }
-                _ if pending.since.elapsed() >= PENDING_GET_TIMEOUT => {
-                    if client
-                        .socket
-                        .send_text(&proto::err(
-                            &pending.request_id,
-                            proto::ERR_INTERNAL,
-                            pending.timeout_what,
-                        ))
-                        .is_err()
-                    {
-                        disconnected.push(id);
-                    }
-                    client.pending_players_list = None;
+            }
+            if let Some(msg) =
+                take_list_reply(&mut client.pending_signals_list, share.signals_list_reply())
+            {
+                if client.socket.send_text(&msg).is_err() {
+                    disconnected.push(id);
                 }
-                _ => {}
             }
         }
 
@@ -603,8 +567,31 @@ impl Inspector {
     }
 }
 
-/// `serverentities.*` / `players.*` — deferred through [`ServerInspectShare`]
-/// (the server world lives on the sim thread). Reply JSON shapes unchanged.
+/// Resolve one deferred `{col}.list` reply: `Some(message)` when the sim
+/// thread published a snapshot newer than the queued request (or the 2s cap
+/// expired), with the pending slot consumed; `None` while still waiting.
+fn take_list_reply(
+    pending: &mut Option<PendingList>,
+    reply: Option<(u64, Arc<Value>)>,
+) -> Option<String> {
+    let p = pending.as_ref()?;
+    let fresh = reply.as_ref().is_some_and(|(gen, _)| *gen > p.wait_gen);
+    let msg = match (fresh, reply) {
+        (true, Some((_, value))) => proto::ok(&p.request_id, (*value).clone()),
+        (false, _) if p.since.elapsed() >= PENDING_GET_TIMEOUT => proto::err(
+            &p.request_id,
+            proto::ERR_INTERNAL,
+            p.timeout_what,
+        ),
+        _ => return None,
+    };
+    *pending = None;
+    Some(msg)
+}
+
+/// `serverentities.*` / `players.*` / `signals.*` — deferred through
+/// [`ServerInspectShare`] (the server world and the signal bus live on the
+/// sim thread). Reply JSON shapes unchanged.
 fn server_collection_rpc(
     col_id: &str,
     action: &str,
@@ -624,13 +611,23 @@ fn server_collection_rpc(
                     since: Instant::now(),
                     timeout_what: "server world did not answer entities list",
                 });
-            } else {
+            } else if col_id == "players" {
                 share.request_players(since);
                 client.pending_players_list = Some(PendingList {
                     request_id: id.clone(),
                     wait_gen: share.gen_now(),
                     since: Instant::now(),
                     timeout_what: "server world did not answer players list",
+                });
+            } else {
+                // "signals" — full snapshots only, `since` ignored (counters
+                // are cumulative; see [`ServerInspectShare::request_signals`]).
+                share.request_signals();
+                client.pending_signals_list = Some(PendingList {
+                    request_id: id.clone(),
+                    wait_gen: share.gen_now(),
+                    since: Instant::now(),
+                    timeout_what: "server world did not answer signals list",
                 });
             }
             // Reply is sent from a later poll once the sim thread publishes.
@@ -655,7 +652,7 @@ fn server_collection_rpc(
                     since: Instant::now(),
                     not_found_msg: "entity not found",
                 });
-            } else {
+            } else if col_id == "players" {
                 share.request_players(0);
                 client.pending_players_get = Some(PendingPlayersGet {
                     request_id: id.clone(),
@@ -663,6 +660,13 @@ fn server_collection_rpc(
                     wait_gen: share.gen_now(),
                     since: Instant::now(),
                 });
+            } else {
+                // List-only collection (e.g. `signals`): no per-row get.
+                return Ok(vec![proto::err(
+                    id,
+                    proto::ERR_METHOD_NOT_FOUND,
+                    format!("unknown method: {col_id}.get"),
+                )]);
             }
             Ok(Vec::new())
         }
@@ -776,7 +780,7 @@ fn handle_message(
     if col_id == "cliententities" {
         return client_entities_rpc(action, &id, &params, ctx, client_delta);
     }
-    if col_id == "serverentities" || col_id == "players" {
+    if col_id == "serverentities" || col_id == "players" || col_id == "signals" {
         let Some(ctx) = ctx else {
             return Ok(vec![proto::err(
                 &id,

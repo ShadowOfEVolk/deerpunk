@@ -148,4 +148,6 @@ and `encode_map_name` (u16-prefixed UTF-8). A gamelib can reuse the same shapes.
 
 - [Replication](replication.mdx) — where user messages sit in the packet stream, and the
   join hooks that fire around them.
+- [The signal bus](../signals/signals.mdx) — the server-side counterpart: events that
+  never cross the network, delivered back to the game through a FIFO each tick.
 - [MethodDB API reference](../gamelib/methoddb-api.mdx) — the full `v1:net` method table.

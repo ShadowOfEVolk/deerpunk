@@ -23,6 +23,13 @@ export const SIDEBAR = [
     ],
   },
   {
+    label: 'Signals',
+    items: [
+      { slug: 'guide/signals/signals', label: 'The signal bus' },
+      { slug: 'guide/signals/signals-api', label: 'Signal API' },
+    ],
+  },
+  {
     label: 'World',
     items: [
       { slug: 'guide/world/world-and-scenes', label: 'Worlds and scenes' },

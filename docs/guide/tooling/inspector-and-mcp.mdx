@@ -79,10 +79,10 @@ Read-only state is organized in collections. `collections` in the initialize rep
 | `<collection>.list` | `since?` (revision number) | `{time, count, <rowsField>: [rows], revision?}` — or a delta, see below |
 | `<collection>.get` | `index` (the collection's `idField` value) | the full row, entity gets include component snapshots |
 
-The engine registers these collections: `serverentities`, `cliententities`, `prefabs`, `assets`, `systems` (frame profile), `players`, `fmod_events`, `methoddb`, and `facts`. The `facts` collection answers `list` with flat `{name, group, value}` rows grouped `frame`/`surface`/`scene`/`render`/`memory`/`gpu`/`cvars`, computed on demand on the main thread — the numbers behind [Debugging](../advanced/debugging.mdx).
+The engine registers these collections: `serverentities`, `cliententities`, `prefabs`, `assets`, `systems` (frame profile), `players`, `signals` (the [signal bus](../signals/signals.mdx)), `fmod_events`, `methoddb`, and `facts`. The `facts` collection answers `list` with flat `{name, group, value}` rows grouped `frame`/`surface`/`scene`/`render`/`memory`/`gpu`/`cvars`, computed on demand on the main thread — the numbers behind [Debugging](../advanced/debugging.mdx).
 
 <Aside type="note">
-Entity collections answer from live ECS worlds: `cliententities` synchronously on the main thread, `serverentities` and `players` from snapshots the sim thread publishes (a reply may take one extra poll, capped at 2 s). Both entity collections support deltas: pass the `revision` from a previous list as `since` and the reply becomes `{full: false, added: [], updated: [], removed: [], revision}` — removed rows are bare ids. A stale or unknown `since` silently falls back to a full snapshot. The other collections ignore `since` and always answer full.
+Entity collections answer from live ECS worlds: `cliententities` synchronously on the main thread, `serverentities` and `players` from snapshots the sim thread publishes (a reply may take one extra poll, capped at 2 s). Both entity collections support deltas: pass the `revision` from a previous list as `since` and the reply becomes `{full: false, added: [], updated: [], removed: [], revision}` — removed rows are bare ids. A stale or unknown `since` silently falls back to a full snapshot. The `signals` collection is served the same deferred way — the sim thread builds the snapshot when the request flag reaches it — and, like the other non-entity collections, ignores `since` and always answers full.
 </Aside>
 
 ### Control methods

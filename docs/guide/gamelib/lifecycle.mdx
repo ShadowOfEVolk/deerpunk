@@ -27,8 +27,9 @@ during init are visible to the startup scripts.
 
 After that, the two sides run on their own clocks. The sim thread ticks at
 `sv_tickrate` (default 20, clamped 1–240) and calls the server hooks once per tick; inside
-a tick the order is the net step, `server_frame`, `engine.frame` (ECS and physics), then
-replication — so mutations made in `server_frame`
+a tick the order is the net step, `server_frame`, `engine.frame` (ECS and physics), the
+signal drain phase (see [the signal bus](../signals/signals.mdx)), then replication — so
+mutations made in `server_frame`
 reach the same ECS pass and replicate in the same tick. The main thread runs its loop at
 the display rate with wall-clock `dt` and calls the client hooks twice per frame. In the
 logic half, console commands and net are processed first, the world sync applies the
