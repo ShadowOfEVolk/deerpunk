@@ -20,6 +20,7 @@ use deerpunk_engine_common::network::user_message::UserMessageRpc;
 use deerpunk_engine_common::network::{
     HostCommand, NetLoopback, UserCmd, UserCmdAckRpc, USERCMD_SIZE,
 };
+use deerpunk_engine_common::physics::{PhysicsStats, PhysicsUnits};
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::world::World;
 
@@ -46,6 +47,32 @@ pub enum ServerToMain {
     RegisterProxyCommand(String),
     /// Server DLL finished `init` — main execs configs + starts the inspector.
     ServerDllStarted,
+}
+
+/// Physics stats snapshot shared sim-thread → host UI (`phys_speeds` infobox
+/// block). The sim thread publishes each tick while the cvar is on; the main
+/// thread reads without touching the engine — same shape as the enabled
+/// mirror / inspector share.
+pub struct PhysStatsShare {
+    stats: parking_lot::Mutex<PhysicsStats>,
+}
+
+impl PhysStatsShare {
+    pub fn new() -> Self {
+        Self {
+            stats: parking_lot::Mutex::new(PhysicsStats::default()),
+        }
+    }
+
+    /// Replace the snapshot (sim thread, per tick while `phys_speeds` is on).
+    pub fn publish(&self, stats: PhysicsStats) {
+        *self.stats.lock() = stats;
+    }
+
+    /// Copy for formatting on the main thread (small: counts + ≤5 rows).
+    pub fn snapshot(&self) -> PhysicsStats {
+        self.stats.lock().clone()
+    }
 }
 
 /// Everything the server simulation genuinely needs on its thread.
@@ -79,6 +106,8 @@ pub struct ServerThreadCtx {
     pub enabled_flag: Arc<AtomicBool>,
     /// Inspector publisher for server-world collections (rows, players, detail).
     pub inspect_share: Arc<ServerInspectShare>,
+    /// `phys_speeds` infobox feed, published by the sim thread each tick.
+    pub phys_stats: Arc<PhysStatsShare>,
     /// Server gamelib console commands, registered thread-side and executed
     /// here (old server-thread CmdSystem semantics).
     pub console_commands: Vec<ConsoleCommand>,
@@ -257,6 +286,16 @@ impl ServerThreadCtx {
         self.engine.sim_time_secs += dt as f64;
         let skin = self.cvar.get_f32_or("ph_capsule_skin", 0.5);
         self.engine.physics.set_capsule_skin(skin);
+        // World-unit tuning, read every tick so console changes apply live
+        // (the backend writes only what changed). Floors guard the values
+        // Rapier cannot survive: length_unit 0 zeroes the solver epsilons,
+        // zero solver iterations would skip the solver entirely.
+        self.engine.physics.set_units(PhysicsUnits {
+            gravity: self.cvar.get_f32_or("ph_gravity", 9.0),
+            length_unit: self.cvar.get_f32_or("ph_length_unit", 1.0).max(0.001),
+            solver_iterations: self.cvar.get_f32_or("ph_solver_iterations", 2.0).max(1.0) as usize,
+            sleep_threshold: self.cvar.get_f32_or("ph_sleep_threshold", 0.2),
+        });
         if let Some(ref dll) = self.engine.dll {
             unsafe {
                 dll.frame(dt);
@@ -267,6 +306,12 @@ impl ServerThreadCtx {
             self.gamelib_schedule.run(dt);
         }
         let _ = self.engine.frame(dt);
+        // `phys_speeds` feed: publish only while the cvar is on — the body
+        // walk + top-N sort is cheap, but nobody reads it otherwise.
+        if self.cvar.get_f32_or("phys_speeds", 0.0) != 0.0 {
+            self.phys_stats
+                .publish(self.engine.physics.stats_snapshot());
+        }
         true
     }
 
@@ -1393,9 +1438,7 @@ impl ServerThreadCtx {
     #[methoddb::bind(name = "pull")]
     pub fn api_signal_pull(&mut self, out: *mut c_void) -> i32 {
         let out_ptr = out as *mut SignalBatchRaw;
-        if out_ptr.is_null()
-            || out_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0
-        {
+        if out_ptr.is_null() || out_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0 {
             return SignalError::InvalidBatch as i32;
         }
         // SAFETY: non-null and aligned, validated above; the SDK owns the
@@ -1419,9 +1462,7 @@ impl ServerThreadCtx {
     #[methoddb::bind(name = "release")]
     pub fn api_signal_release(&mut self, batch: *const c_void) -> i32 {
         let raw_ptr = batch as *const SignalBatchRaw;
-        if raw_ptr.is_null()
-            || raw_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0
-        {
+        if raw_ptr.is_null() || raw_ptr as usize % std::mem::align_of::<SignalBatchRaw>() != 0 {
             return SignalError::InvalidBatch as i32;
         }
         // SAFETY: non-null and aligned, validated above; the SDK owns the

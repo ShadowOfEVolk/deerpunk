@@ -42,6 +42,13 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "phys_speeds",
+    "0",
+    "Infobox physics block: awake/total bodies, Rapier step timings, fastest \
+     awake dynamic bodies (1=on). Source: server sim thread snapshot.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "cl_render_thread",
     "0",
     "Async render pipeline: 0=sync submit/present on main, 1=encode on main + async submit/present (`deerpunk-submit`). Values >1 treated as 1.",

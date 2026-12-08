@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 
 use crate::inspector::ServerInspectShare;
 use crate::schedule::Schedule;
-use crate::server_ctx::{ServerThreadCtx, ServerToMain};
+use crate::server_ctx::{PhysStatsShare, ServerThreadCtx, ServerToMain};
 use crate::ServerEngine;
 
 pub struct ServerThread {
@@ -51,6 +51,7 @@ impl ServerThread {
         shared_cvar: Arc<CvarSystem>,
         enabled_flag: Arc<AtomicBool>,
         inspect_share: Arc<ServerInspectShare>,
+        phys_stats: Arc<PhysStatsShare>,
     ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -66,6 +67,7 @@ impl ServerThread {
                     shared_cvar,
                     enabled_flag,
                     inspect_share,
+                    phys_stats,
                     running_t,
                     cmd_rx,
                     to_main_tx,
@@ -115,6 +117,7 @@ fn server_main(
     shared_cvar: Arc<CvarSystem>,
     enabled_flag: Arc<AtomicBool>,
     inspect_share: Arc<ServerInspectShare>,
+    phys_stats: Arc<PhysStatsShare>,
     running: Arc<AtomicBool>,
     cmd_rx: crossbeam_channel::Receiver<ServerThreadCmd>,
     server_to_host: crossbeam_channel::Sender<ServerToMain>,
@@ -147,6 +150,7 @@ fn server_main(
         server_to_host,
         enabled_flag,
         inspect_share,
+        phys_stats,
         console_commands: Vec::new(),
         inspect_world_ready: false,
         entities_delta: crate::inspector::CollectionDelta::new(),
@@ -245,6 +249,16 @@ fn server_main(
                     eprintln!(
                         "[server-thread] Can't keep up! tick={ticks} wall={wall_ms:.1}ms budget={tick_budget_ms:.1}ms \
                          loop_ticks={ticks_this_loop} accum_ms={accum_ms:.1}"
+                    );
+                }
+                // Sleep diagnostics: a settled scene must decay to ~0 awake
+                // bodies. awake stuck at total = sleep broken — that, not
+                // solver cost, is the usual sustained-tick killer.
+                if ticks % 60 == 0 {
+                    let (awake, total, max_lv, max_av) = ctx.engine.physics.awake_bodies();
+                    log::info!(
+                        "[physics] tick={ticks} awake {awake}/{total} bodies, \
+                         max |v|={max_lv:.3} u/s, max |w|={max_av:.3} rad/s"
                     );
                 }
             }

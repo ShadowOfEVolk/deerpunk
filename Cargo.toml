@@ -73,11 +73,14 @@ sdl2-sys = { path = "third_party/sdl2-sys-0.37.0-patched" }
 
 # Lean build artifacts: dependencies get line tables only (their debuginfo is
 # the bulk of target/), own crates keep light debug info with working
-# breakpoints. Deps rebuild once after changing this.
+# breakpoints. Deps rebuild once after changing this. Dependencies are also
+# optimized (`opt-level = 2`): without it heavy sim deps (rapier, wgpu,
+# symphonia) run at opt-level 0 in every dev run — a server-tick killer.
 [profile.dev]
 debug = 1
 
 [profile.dev.package."*"]
+opt-level = 2
 debug = "line-tables-only"
 
 [profile.release]

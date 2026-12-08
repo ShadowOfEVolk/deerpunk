@@ -11,6 +11,30 @@ deerpunk_engine_common::cvar_def!(
      Smaller = tighter collision (voxel 1-unit scale), larger = air cushion (HL scale)."
 );
 
+deerpunk_engine_common::cvar_def!(
+    "ph_gravity",
+    "9",
+    "World gravity magnitude along -Z in engine units/s² (HL-like scale; was \
+     hard-coded 9.81 meter units). Applied live each sim tick."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_length_unit",
+    "1",
+    "Rapier solver length_unit: engine units per meter. Scales solver epsilons \
+     only; must be > 0."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_solver_iterations",
+    "2",
+    "Rapier num_solver_iterations (>= 1)."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_sleep_threshold",
+    "0.2",
+    "Rigid-body sleep threshold in engine units/s, translated to Rapier's \
+     normalized scale via ph_length_unit."
+);
+
 use deerpunk_engine_common::network::field_apply::read_field;
 use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::SlotPlayGate;

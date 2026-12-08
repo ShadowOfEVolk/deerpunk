@@ -11,7 +11,10 @@ use super::abi::{
     decode_shape, Collider, ColliderPart, PartsHandle, ShapeGeom, ShapeHandle, BODY_TYPE_DYNAMIC,
     BODY_TYPE_KINEMATIC, PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID, VOXEL_VOLUME_SIZE,
 };
-use super::backend::{CapsuleCastHit, PhysicsBackend, RayCastHit};
+use super::backend::{
+    CapsuleCastHit, PhysicsBackend, PhysicsBodyStat, PhysicsStats, PhysicsUnits, RayCastHit,
+    PHYS_STATS_TOP_BODIES,
+};
 use super::character::CharacterController;
 use super::world::{categories, BodyType, PhysicsWorld};
 use super::{
@@ -180,6 +183,11 @@ pub struct RapierPhysicsBackend {
     /// Contact skin (`target_distance`) for swept capsule casts. Smaller for
     /// voxel (1-unit) scale, larger for HL scale. Set via cvar `ph_capsule_skin`.
     capsule_skin: f32,
+    /// World-unit tuning last applied via [`PhysicsBackend::set_units`]
+    /// (cvars `ph_gravity` / `ph_length_unit` / `ph_solver_iterations` /
+    /// `ph_sleep_threshold`). Baseline for the write-only-what-changed tick
+    /// apply; `sleep_threshold` also feeds body-creation paths.
+    units: PhysicsUnits,
 }
 
 // Flecs world pointer is only touched on the server sim thread.
@@ -214,6 +222,14 @@ impl RapierPhysicsBackend {
             applied_motion: HashMap::new(),
             attached: false,
             capsule_skin: 0.5,
+            // Mirrors `PhysicsWorld::new` + the pre-cvar sleep constant, so
+            // the first `set_units` writes exactly what the cvars changed.
+            units: PhysicsUnits {
+                gravity: 9.81,
+                length_unit: 64.0,
+                solver_iterations: 2,
+                sleep_threshold: 0.2,
+            },
         }
     }
 
@@ -359,14 +375,26 @@ impl RapierPhysicsBackend {
     /// velocities and gravity in raw world units (length_unit=64 exists only to
     /// scale solver epsilons). The default normalized threshold (0.05) therefore
     /// equals 3.2 units/s and force-sleeps bodies mid-fall (~0.5 s after spawn).
-    /// Translate the desired engine-units threshold into the normalized scale.
+    /// Translate the desired engine-units threshold (cvar `ph_sleep_threshold`,
+    /// carried in `self.units`) into the normalized scale.
     fn apply_units_sleep_threshold(&mut self, handle: RigidBodyHandle) {
-        const SLEEP_THRESHOLD_UNITS: f32 = 0.2; // units/s, well below walk speed
-        let lu = self.world.inner.integration_parameters.length_unit;
+        let units = self.units;
+        let lu = units.length_unit;
         if lu > 0.0 {
             if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                body.activation_mut().normalized_linear_threshold = SLEEP_THRESHOLD_UNITS / lu;
+                body.activation_mut().normalized_linear_threshold = units.sleep_threshold / lu;
             }
+        }
+    }
+
+    /// Re-translate the sleep threshold for every registered body after the
+    /// cvars changed at runtime: the normalized threshold is
+    /// `sleep_threshold / length_unit`, so either input invalidates what the
+    /// live bodies already carry. Only called from `set_units` on a change.
+    fn reapply_sleep_thresholds(&mut self) {
+        let handles: Vec<RigidBodyHandle> = self.world.body_map.values().copied().collect();
+        for handle in handles {
+            self.apply_units_sleep_threshold(handle);
         }
     }
 
@@ -1225,6 +1253,98 @@ impl Default for RapierPhysicsBackend {
 impl PhysicsBackend for RapierPhysicsBackend {
     fn init(&mut self) -> bool {
         true
+    }
+
+    fn set_units(&mut self, units: PhysicsUnits) {
+        if units == self.units {
+            return;
+        }
+        if (units.gravity - self.units.gravity).abs() > f32::EPSILON {
+            self.world.inner.gravity = Vec3::new(0.0, 0.0, -units.gravity);
+        }
+        let length_unit_changed = (units.length_unit - self.units.length_unit).abs() > f32::EPSILON;
+        if length_unit_changed {
+            self.world.inner.integration_parameters.length_unit = units.length_unit;
+        }
+        if units.solver_iterations != self.units.solver_iterations {
+            self.world
+                .inner
+                .integration_parameters
+                .num_solver_iterations = units.solver_iterations;
+        }
+        let threshold_changed =
+            (units.sleep_threshold - self.units.sleep_threshold).abs() > f32::EPSILON;
+        if threshold_changed || length_unit_changed {
+            self.reapply_sleep_thresholds();
+        }
+        self.units = units;
+    }
+
+    fn awake_bodies(&self) -> (usize, usize, f32, f32) {
+        // Cheap full walk (~hundreds of bodies): only read by the throttled
+        // `sv_thread_profile` tick log. Fixed bodies always report asleep.
+        let mut awake = 0;
+        let mut total = 0;
+        let mut max_linvel = 0.0f32;
+        let mut max_angvel = 0.0f32;
+        for (_, body) in self.world.inner.bodies.iter() {
+            total += 1;
+            if body.is_sleeping() {
+                continue;
+            }
+            awake += 1;
+            if body.is_dynamic() {
+                let lv = body.linvel().length();
+                let av = body.angvel().length();
+                max_linvel = max_linvel.max(lv);
+                max_angvel = max_angvel.max(av);
+            }
+        }
+        (awake, total, max_linvel, max_angvel)
+    }
+
+    fn stats_snapshot(&self) -> PhysicsStats {
+        let profile = self.world.last_profile();
+        // Every creation path registers in `body_map` (tiles under entity 0),
+        // so walking it gives the same awake/total as `awake_bodies` plus the
+        // entity ids the infobox rows need. Fixed bodies never report awake.
+        let mut awake = 0usize;
+        let mut total = 0usize;
+        let mut moving: Vec<PhysicsBodyStat> = Vec::new();
+        for (&entity, &handle) in &self.world.body_map {
+            let Some(body) = self.world.inner.bodies.get(handle) else {
+                continue;
+            };
+            total += 1;
+            if body.is_sleeping() || !body.is_dynamic() {
+                continue;
+            }
+            awake += 1;
+            let z = body.translation().z;
+            moving.push(PhysicsBodyStat {
+                entity,
+                lin_speed: body.linvel().length(),
+                ang_speed: body.angvel().length(),
+                z,
+            });
+        }
+        // Full sort of the awake set (usually small) beats a partial selection
+        // in clarity at this scale; the output is capped infobox rows anyway.
+        moving.sort_by(|a, b| {
+            b.lin_speed
+                .partial_cmp(&a.lin_speed)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        moving.truncate(PHYS_STATS_TOP_BODIES);
+        PhysicsStats {
+            awake_bodies: awake,
+            total_bodies: total,
+            broad_phase_ms: profile.broad_phase_ms,
+            narrow_phase_ms: profile.narrow_phase_ms,
+            solver_ms: profile.solver_ms,
+            total_ms: profile.total_ms,
+            top_bodies: moving,
+        }
     }
 
     fn shutdown(&mut self) {

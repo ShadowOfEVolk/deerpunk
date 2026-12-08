@@ -31,11 +31,82 @@ pub struct RayCastHit {
     pub entity: u64,
 }
 
+/// World-unit tuning the sim thread reads from cvars each tick (`ph_gravity`,
+/// `ph_length_unit`, `ph_solver_iterations`, `ph_sleep_threshold`) and hands
+/// to [`PhysicsBackend::set_units`]. All values are in engine units; Rapier
+/// works in meters/normalized scales internally, so the backend translates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhysicsUnits {
+    /// Gravity magnitude along -Z (units/s²).
+    pub gravity: f32,
+    /// Rapier solver `length_unit`: engine units per meter. Scales solver
+    /// epsilons only — engine velocities/gravity stay in raw world units.
+    pub length_unit: f32,
+    /// Rapier `num_solver_iterations`.
+    pub solver_iterations: usize,
+    /// Rigid-body sleep threshold (units/s).
+    pub sleep_threshold: f32,
+}
+
+/// One fast awake dynamic body row for [`PhysicsStats::top_bodies`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysicsBodyStat {
+    /// ECS entity id (0 = world/tile body).
+    pub entity: u64,
+    /// |linear velocity| (units/s).
+    pub lin_speed: f32,
+    /// |angular velocity| (rad/s).
+    pub ang_speed: f32,
+    /// Body origin Z (units) — falling-into-the-void detector: a huge
+    /// negative Z with a huge |v| means the body is below the collision
+    /// world, not resting on it.
+    pub z: f32,
+}
+
+/// Rows kept in [`PhysicsStats::top_bodies`], linear speed descending.
+pub const PHYS_STATS_TOP_BODIES: usize = 5;
+
+/// Per-tick physics snapshot for the `phys_speeds` infobox block. The server
+/// sim thread fills it while the cvar is on; the host UI renders it from a
+/// shared `Arc<Mutex<_>>` (engine-host side). Not replicated.
+#[derive(Clone, Debug, Default)]
+pub struct PhysicsStats {
+    pub awake_bodies: usize,
+    pub total_bodies: usize,
+    /// Last completed step's Rapier pipeline timings (ms; 0 before any step).
+    pub broad_phase_ms: f32,
+    pub narrow_phase_ms: f32,
+    pub solver_ms: f32,
+    pub total_ms: f32,
+    /// Fastest awake dynamic bodies (linear speed descending, ≤
+    /// [`PHYS_STATS_TOP_BODIES`] rows).
+    pub top_bodies: Vec<PhysicsBodyStat>,
+}
+
 /// Pluggable physics. Single-threaded (server sim thread).
 pub trait PhysicsBackend: Send {
     fn init(&mut self) -> bool;
 
     fn shutdown(&mut self);
+
+    /// Diagnostics for the `sv_thread_profile` tick log: (awake, total, max
+    /// awake linear speed, max awake angular speed) — engine units. Speeds
+    /// separate "contact jitter just above the sleep threshold" (small but
+    /// nonzero) from "kept awake by a per-tick touch" (~zero).
+    fn awake_bodies(&self) -> (usize, usize, f32, f32) {
+        (0, 0, 0.0, 0.0)
+    }
+
+    /// Apply world-unit tuning (see [`PhysicsUnits`]). The sim thread calls
+    /// this every tick with the current cvar values; backends write only what
+    /// actually changed. Default: ignore (no parameters to tune).
+    fn set_units(&mut self, _units: PhysicsUnits) {}
+
+    /// [`PhysicsStats`] snapshot for the `phys_speeds` infobox block. Called
+    /// once per tick while the cvar is on. Default: empty (nothing rendered).
+    fn stats_snapshot(&self) -> PhysicsStats {
+        PhysicsStats::default()
+    }
 
     /// Register geometry from an ABI blob ([`super::abi::encode_shape_*`]).
     /// Returns a non-zero handle, or [`super::abi::SHAPE_HANDLE_INVALID`] on failure.

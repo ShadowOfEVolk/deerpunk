@@ -197,6 +197,9 @@ pub struct Host {
     server_enabled_flag: Arc<std::sync::atomic::AtomicBool>,
     /// Server-world inspector snapshots (published by the sim thread).
     server_inspector_share: Arc<inspector::ServerInspectShare>,
+    /// `phys_speeds` infobox feed, published by the sim thread each tick.
+    #[cfg(any(feature = "client", feature = "full"))]
+    server_phys_stats: Arc<server_ctx::PhysStatsShare>,
     /// `--headless` (`DEERPUNK_HEADLESS=1`): hidden window; frames render only
     /// through the inspector's `frame.step`, and paused state survives a
     /// vanished tool (no auto-resume).
@@ -337,6 +340,8 @@ impl Host {
             next_client_sound_id: 1,
             server_enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
+            #[cfg(any(feature = "client", feature = "full"))]
+            server_phys_stats: Arc::new(server_ctx::PhysStatsShare::new()),
             headless,
             frames_paused: headless,
             frames_stepped_by_tool: false,
@@ -513,6 +518,7 @@ impl Host {
                 self.cvar.clone(),
                 self.server_enabled_flag.clone(),
                 self.server_inspector_share.clone(),
+                self.server_phys_stats.clone(),
             );
             self.server_thread = Some(server_thread);
             log::info!("[host] server simulation thread spawned");
@@ -1030,6 +1036,11 @@ impl Host {
         } else {
             None
         };
+        let phys_hud = if self.cvar.get_usize_or("phys_speeds", 0) != 0 {
+            Some(self.phys_hud_lines())
+        } else {
+            None
+        };
 
         let Some(client) = self.client_engine.as_mut() else {
             return;
@@ -1057,6 +1068,7 @@ impl Host {
             view_pitch,
             net_hud.as_ref(),
             render_hud.as_deref(),
+            phys_hud.as_deref(),
             compass_frame,
         );
 
@@ -1144,6 +1156,35 @@ impl Host {
                 self.loopback.send_server_packet(p.clone());
             }
         }
+    }
+
+    /// `phys_speeds` infobox block from the sim-thread snapshot (empty until
+    /// the sim thread published one — e.g. server disabled or not started).
+    #[cfg(any(feature = "client", feature = "full"))]
+    fn phys_hud_lines(&self) -> Vec<String> {
+        let stats = self.server_phys_stats.snapshot();
+        // Never-published default (no server / disabled): hide the block
+        // instead of showing a zeroed one.
+        if stats.total_bodies == 0 && stats.total_ms == 0.0 {
+            return Vec::new();
+        }
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "phys: {} awake / {} bodies  step {:.2} ms (bp {:.2} np {:.2} sol {:.2})",
+            stats.awake_bodies,
+            stats.total_bodies,
+            stats.total_ms,
+            stats.broad_phase_ms,
+            stats.narrow_phase_ms,
+            stats.solver_ms
+        ));
+        for b in &stats.top_bodies {
+            lines.push(format!(
+                "  ent {}: |v| {:.1} u/s  |w| {:.1} rad/s  z={:.1}",
+                b.entity, b.lin_speed, b.ang_speed, b.z
+            ));
+        }
+        lines
     }
 
     #[cfg(any(feature = "client", feature = "full"))]

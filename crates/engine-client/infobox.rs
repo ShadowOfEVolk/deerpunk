@@ -27,14 +27,17 @@ pub fn tick(
     view_pitch: f32,
     net: Option<&NetHudInfo>,
     render: Option<&[String]>,
+    phys: Option<&[String]>,
     compass_frame: Option<usize>,
 ) {
     let net_lines = net.map(|n| n.lines.as_slice()).unwrap_or(&[]);
     let render_lines = render.unwrap_or(&[]);
+    let phys_lines = phys.unwrap_or(&[]);
     if !show_fps
         && show_pos <= 0
         && net_lines.is_empty()
         && render_lines.is_empty()
+        && phys_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
@@ -84,20 +87,32 @@ pub fn tick(
         && pos_lines.is_empty()
         && net_lines.is_empty()
         && render_lines.is_empty()
+        && phys_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
     }
 
-    let lines = fps_lines.len() + pos_lines.len() + net_lines.len() + render_lines.len();
+    let lines =
+        fps_lines.len() + pos_lines.len() + net_lines.len() + render_lines.len() + phys_lines.len();
     let mut seps = 0;
-    if !fps_lines.is_empty() && (!pos_lines.is_empty() || !net_lines.is_empty()) {
+    if !fps_lines.is_empty()
+        && (!pos_lines.is_empty()
+            || !net_lines.is_empty()
+            || !render_lines.is_empty()
+            || !phys_lines.is_empty())
+    {
         seps += 1;
     }
-    if !pos_lines.is_empty() && (!net_lines.is_empty() || !render_lines.is_empty()) {
+    if !pos_lines.is_empty()
+        && (!net_lines.is_empty() || !render_lines.is_empty() || !phys_lines.is_empty())
+    {
         seps += 1;
     }
-    if !net_lines.is_empty() && !render_lines.is_empty() {
+    if !net_lines.is_empty() && (!render_lines.is_empty() || !phys_lines.is_empty()) {
+        seps += 1;
+    }
+    if !render_lines.is_empty() && !phys_lines.is_empty() {
         seps += 1;
     }
     // The compass dial rides below the text lines as its own image row.
@@ -119,22 +134,35 @@ pub fn tick(
     for line in &fps_lines {
         text(line);
     }
-    if !fps_lines.is_empty() && (!pos_lines.is_empty() || !net_lines.is_empty()) {
+    if !fps_lines.is_empty()
+        && (!pos_lines.is_empty()
+            || !net_lines.is_empty()
+            || !render_lines.is_empty()
+            || !phys_lines.is_empty())
+    {
         separator();
     }
     for line in &pos_lines {
         text(line);
     }
-    if !pos_lines.is_empty() && (!net_lines.is_empty() || !render_lines.is_empty()) {
+    if !pos_lines.is_empty()
+        && (!net_lines.is_empty() || !render_lines.is_empty() || !phys_lines.is_empty())
+    {
         separator();
     }
     for line in net_lines {
         text(line);
     }
-    if !net_lines.is_empty() && !render_lines.is_empty() {
+    if !net_lines.is_empty() && (!render_lines.is_empty() || !phys_lines.is_empty()) {
         separator();
     }
     for line in render_lines {
+        text(line);
+    }
+    if !render_lines.is_empty() && !phys_lines.is_empty() {
+        separator();
+    }
+    for line in phys_lines {
         text(line);
     }
     if let Some(frame) = compass_frame {

@@ -771,16 +771,6 @@ impl Ddgi {
         }
         r.ddgi.origin = origin;
         r.ddgi.spacing = spacing;
-        // Once per derived layout change: the headless capture loops have
-        // no other window into what the fit came up with.
-        log::info!(
-            "[ddgi] autofit: origin {:?} dims {:?} spacing {:.3} (scene {} .. {})",
-            origin,
-            dims,
-            spacing,
-            fmt_vec3(bounds.min),
-            fmt_vec3(bounds.max)
-        );
     }
 }
 
@@ -1100,6 +1090,7 @@ impl RenderFeature for Ddgi {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::DDGI;
 
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
+        return;
         // The uniform feeds the mesh sampling and all three passes; write
         // it on the primary camera's mesh frames, every frame (also while
         // the grid is off: the `enabled` flag must go low the same frame).

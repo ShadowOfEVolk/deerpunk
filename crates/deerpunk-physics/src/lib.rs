@@ -22,7 +22,10 @@ pub use abi::{
     SHAPE_KIND_BALL, SHAPE_KIND_BOX, SHAPE_KIND_CONVEX, SHAPE_KIND_CYLINDER, SHAPE_KIND_HALFSPACE,
     SHAPE_KIND_TRIMESH, SHAPE_KIND_VOXEL_VOLUME, VOXEL_VOLUME_BITSET_BYTES, VOXEL_VOLUME_SIZE,
 };
-pub use backend::{CapsuleCastHit, NullPhysics, PhysicsBackend};
+pub use backend::{
+    CapsuleCastHit, NullPhysics, PhysicsBackend, PhysicsBodyStat, PhysicsStats, PhysicsUnits,
+    PHYS_STATS_TOP_BODIES,
+};
 pub use character::{
     CharacterController, CHAR_EYE_HEIGHT, CHAR_FLAG_MANUAL_MOVE, CHAR_FLAG_NOCLIP,
     CHAR_HALF_HEIGHT, CHAR_RADIUS, CHAR_STEP_HEIGHT,
