@@ -10,11 +10,26 @@ fn resolve(r: Resolver, name: &str) -> *const () {
     ptr
 }
 
+/// One named parameter of a `v1:audio:play_3d` call.
+///
+/// Shared `#[repr(C)]` record: the gamelib-side wrapper builds the slice in
+/// DLL memory and the host trampoline reads it back, so the layout is hashed
+/// into [`crate::version::gamelib_abi_fingerprint`] like the other
+/// host ⇄ gamelib payload types.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AudioParam {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub value: f32,
+}
+
 pub struct AudioApi {
     ctx: *mut u8,
     play_2d_fn: extern "C" fn(*mut u8, *const u8, usize, u32) -> u32,
     play_3d_fn:
-        extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, u32, *const u8, usize, f32) -> u32,
+        extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, u32, *const AudioParam, usize)
+        -> u32,
     start_attached_fn: extern "C" fn(*mut u8, u64, *const u8, usize, f32, f32, f32, u32) -> u32,
     stop_sound_fn: extern "C" fn(*mut u8, u32) -> i32,
     set_world_mesh_fn: extern "C" fn(*mut u8, u64) -> i32,
@@ -54,7 +69,8 @@ impl AudioApi {
         )
     }
 
-    /// One-shot 3D at `origin`.
+    /// One-shot 3D at `origin`. Forwards up to 8 named parameters (the
+    /// `SoundPlayRpc` wire cap; extras are dropped).
     pub fn play_3d(
         &self,
         event: &str,
@@ -63,10 +79,20 @@ impl AudioApi {
         params: &[(&str, f32)],
     ) -> u32 {
         let ev = event.as_bytes();
-        let (pname, pvalue): (&[u8], f32) = match params.first() {
-            Some((n, v)) => (n.as_bytes(), *v),
-            None => (&[], 0.0),
-        };
+        let mut abi_params = [AudioParam {
+            name: std::ptr::null(),
+            name_len: 0,
+            value: 0.0,
+        }; 8];
+        let count = params.len().min(abi_params.len());
+        for (slot, (name, value)) in abi_params.iter_mut().zip(params).take(count) {
+            let bytes = name.as_bytes();
+            *slot = AudioParam {
+                name: bytes.as_ptr(),
+                name_len: bytes.len(),
+                value: *value,
+            };
+        }
         (self.play_3d_fn)(
             self.ctx,
             ev.as_ptr(),
@@ -75,9 +101,8 @@ impl AudioApi {
             origin[1],
             origin[2],
             (volume * 255.0).clamp(0.0, 255.0) as u32,
-            pname.as_ptr(),
-            pname.len(),
-            pvalue,
+            abi_params.as_ptr(),
+            count,
         )
     }
 

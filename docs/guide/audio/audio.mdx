@@ -259,13 +259,14 @@ Game code resolves the namespace through the SDK's
 | Method | Signature | Returns |
 |---|---|---|
 | `play_2d` | `(event, volume)` | `sound_id` |
-| `play_3d` | `(event, x, y, z, volume, param_name, param_value)` | `sound_id` |
+| `play_3d` | `(event, x, y, z, volume, params)` — up to 8 `(name, value)` pairs | `sound_id` |
 | `start_attached` | `(entity, event, x, y, z, volume)` | `sound_id` |
 | `stop_sound` | `(sound_id)` | `0`, or `-1` for id 0 |
 | `set_world_mesh` | `(entity)` — client scope only | `0` on success |
 
 `volume` goes over the wire as one byte; the wrapper takes `0.0..1.0` and scales it by 255.
-`play_3d` carries a single named parameter per call. `start_attached` starts a looping sound
+`play_3d` forwards up to 8 named `(name, value)` parameters per call (the `SoundPlayRpc`
+wire cap; extras are dropped). `start_attached` starts a looping sound
 that follows an entity: on the sim thread the host resolves the entity to its replicated
 `net_id`, so clients can keep the sound glued to the entity as it moves.
 

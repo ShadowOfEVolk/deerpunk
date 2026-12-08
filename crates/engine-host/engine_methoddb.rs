@@ -1203,14 +1203,21 @@ impl crate::Host {
         y: f32,
         z: f32,
         volume_u8: u32,
-        param_name: &str,
-        param_value: f32,
+        params_ptr: *const deerpunk_engine_api::audio::AudioParam,
+        param_count: usize,
     ) -> u32 {
-        let params = if param_name.is_empty() {
-            Vec::new()
-        } else {
-            vec![(param_name.to_string(), param_value)]
-        };
+        let mut params = Vec::new();
+        if !params_ptr.is_null() && param_count > 0 {
+            let abi_params = unsafe { std::slice::from_raw_parts(params_ptr, param_count) };
+            params.reserve(abi_params.len());
+            for param in abi_params {
+                if param.name.is_null() || param.name_len == 0 {
+                    continue;
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(param.name, param.name_len) };
+                params.push((String::from_utf8_lossy(bytes).into_owned(), param.value));
+            }
+        }
         let id = self.alloc_sound_id();
         audio_queue_play(
             self,

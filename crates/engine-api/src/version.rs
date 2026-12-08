@@ -269,6 +269,15 @@ pub fn gamelib_abi_fingerprint() -> u64 {
         ]
     );
 
+    // `v1:audio:play_3d` parameter record: the gamelib-side `AudioApi::play_3d`
+    // wrapper builds the slice in DLL memory; the host trampoline reads it back.
+    abi_type!(
+        &mut hash,
+        "AudioParam",
+        crate::audio::AudioParam,
+        [name, name_len, value]
+    );
+
     hash
 }
 
