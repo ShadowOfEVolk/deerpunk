@@ -251,16 +251,6 @@ fn server_main(
                          loop_ticks={ticks_this_loop} accum_ms={accum_ms:.1}"
                     );
                 }
-                // Sleep diagnostics: a settled scene must decay to ~0 awake
-                // bodies. awake stuck at total = sleep broken — that, not
-                // solver cost, is the usual sustained-tick killer.
-                if ticks % 60 == 0 {
-                    let (awake, total, max_lv, max_av) = ctx.engine.physics.awake_bodies();
-                    log::info!(
-                        "[physics] tick={ticks} awake {awake}/{total} bodies, \
-                         max |v|={max_lv:.3} u/s, max |w|={max_av:.3} rad/s"
-                    );
-                }
             }
             if ticks == 1 || ticks % 3600 == 0 {
                 log::debug!(
