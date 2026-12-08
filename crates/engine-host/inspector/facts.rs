@@ -292,7 +292,7 @@ pub(crate) fn gather(ctx: &InspectorRpcCtx<'_>) -> FactsSnapshot {
     // `cvars`: full dump (already sorted); the builder keeps `r_*`/`cl_render*`.
     snap.cvars = ctx.cvar.dump();
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     if let Some(client) = ctx.client_engine {
         let r = client.renderer();
         snap.surface = Some(SurfaceFacts {
@@ -343,7 +343,7 @@ fn push_scalar(scalars: &mut Vec<(String, f64)>, key: &str, v: impl Into<f64>) {
 /// Flatten the profile: every scalar field (top level + nested stat structs)
 /// plus graph node timings. One row per scalar; names are the field paths
 /// with `_` separators (`mesh_stats_indirect_batches`, …).
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts {
     let mut scalars: Vec<(String, f64)> = Vec::new();
     push_scalar(&mut scalars, "extract_ms", p.extract_ms);

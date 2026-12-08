@@ -53,7 +53,7 @@ pub(crate) fn build_component_descriptor(
 /// Main-thread bind: client-world registration only (server components
 /// register on the sim thread via the facade bind).
 pub(crate) fn register_component_desc(host: &mut crate::Host, desc: &ComponentRegisterDesc) -> u64 {
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     if host.client_engine.is_some() {
         return register_client_component_desc(host, desc);
     }

@@ -7,9 +7,8 @@ Folders are prefixed so engine vs gamelib SDK are easy to tell apart.
 | Directory | Cargo package | Role |
 |-----------|----------------|------|
 | `engine-api` | `deerpunk-engine-api` | Safe Rust facades over MethodDB for game libraries |
-| `engine-client` | `deerpunk-engine-client` | Window, input, client ECS, extract, audio backend trait |
-| `engine-client-fmod` | `deerpunk-engine-client-fmod` | FMOD audio backend |
-| `engine-client-kira` | `deerpunk-engine-client-kira` | Kira audio backend (default) |
+| `engine-client` | `deerpunk-engine-client` | Window, input, client ECS, extract, audio backend trait + SDL output |
+| `engine-client-kira` | `deerpunk-engine-client-kira` | Kira audio backend (default); gamelib middleware plugs in via `v1:audio:set_provider` |
 | `engine-common` | `deerpunk-engine-common` | ECS world, components, materials, network RPC types, cvar defs |
 | `deerpunk-physics` | `deerpunk-physics` | Rapier backend + voxel-volume collision, character controller |
 | `engine-world` | `deerpunk-engine-world` | Flecs ECS wrapper, layout meta, prefabs |

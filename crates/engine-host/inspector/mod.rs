@@ -45,7 +45,7 @@ use serde_json::{json, Value};
 
 use deerpunk_engine_common::resource::ResourceManager;
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 use deerpunk_engine_client::client_engine::ClientEngine;
 
 use crate::system_profiler;
@@ -67,7 +67,7 @@ pub struct InspectorRpcCtx<'a> {
     pub time_secs: f32,
     /// Cvar table (`r_*` / `cl_render*` facts read it on demand).
     pub cvar: &'a crate::cvar::CvarSystem,
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub client_engine: Option<&'a ClientEngine>,
     /// Server-world snapshots published by the sim thread.
     pub server: &'a ServerInspectShare,
@@ -101,9 +101,9 @@ pub(crate) fn entity_display_name(world: &World, entity: u64, native_fallback: &
     }
 }
 
-/// FMOD Studio event snapshot for `fmod_events.*` RPCs.
+/// Audio event snapshot for `audio_events.*` RPCs.
 #[derive(Clone, Debug, Default)]
-pub struct FmodEventSnap {
+pub struct AudioEventSnap {
     pub path: String,
     pub bank: String,
     pub is_3d: bool,
@@ -804,7 +804,7 @@ fn handle_message(
     let known = collections.iter().any(|c| c.id == col_id);
     if known {
         return match action {
-            // Main-thread collections (prefabs/assets/systems/fmod_events/
+            // Main-thread collections (prefabs/assets/systems/audio_events/
             // methoddb) have no delta history: `since` is ignored and every
             // list is a full snapshot. Entity collections carry revisions
             // (see `CollectionDelta`).
@@ -925,8 +925,8 @@ fn log_tail_value(since: u64, max_lines: usize) -> Value {
     json!({ "lines": lines.into_iter().collect::<Vec<_>>(), "mark": mark })
 }
 
-fn fmod_events(ctx: &InspectorRpcCtx<'_>) -> Vec<FmodEventSnap> {
-    #[cfg(any(feature = "client", feature = "full"))]
+fn audio_events(ctx: &InspectorRpcCtx<'_>) -> Vec<AudioEventSnap> {
+    #[cfg(feature = "client")]
     {
         return ctx
             .client_engine
@@ -934,7 +934,7 @@ fn fmod_events(ctx: &InspectorRpcCtx<'_>) -> Vec<FmodEventSnap> {
                 client
                     .audio_list_events()
                     .into_iter()
-                    .map(|e| FmodEventSnap {
+                    .map(|e| AudioEventSnap {
                         path: e.path,
                         bank: e.bank,
                         is_3d: e.is_3d,
@@ -945,7 +945,7 @@ fn fmod_events(ctx: &InspectorRpcCtx<'_>) -> Vec<FmodEventSnap> {
             })
             .unwrap_or_default();
     }
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     {
         let _ = ctx;
         Vec::new()
@@ -984,7 +984,7 @@ fn client_entities_rpc(
     ctx: Option<&InspectorRpcCtx<'_>>,
     delta: &mut CollectionDelta,
 ) -> Result<Vec<String>, String> {
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     {
         let client = ctx.and_then(|c| c.client_engine);
         match action {
@@ -1075,7 +1075,7 @@ fn client_entities_rpc(
             )]),
         }
     }
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     {
         let _ = (params, ctx, delta);
         match action {
@@ -1157,9 +1157,9 @@ fn collection_list(col_id: &str, ctx: &InspectorRpcCtx<'_>) -> Value {
             }
         }
         "facts" => facts::facts_collection(ctx),
-        "fmod_events" => {
-            let fmod = fmod_events(ctx);
-            let events: Vec<Value> = fmod
+        "audio_events" => {
+            let events_raw = audio_events(ctx);
+            let events: Vec<Value> = events_raw
                 .iter()
                 .enumerate()
                 .map(|(i, e)| {
@@ -1230,10 +1230,10 @@ fn collection_get(col_id: &str, id: &Value, params: &Value, ctx: &InspectorRpcCt
         }
     };
     match col_id {
-        "fmod_events" => {
-            let fmod = fmod_events(ctx);
-            let Some(e) = fmod.get(index as usize) else {
-                return proto::err(id, proto::ERR_ENTITY_NOT_FOUND, "fmod event not found");
+        "audio_events" => {
+            let events_raw = audio_events(ctx);
+            let Some(e) = events_raw.get(index as usize) else {
+                return proto::err(id, proto::ERR_ENTITY_NOT_FOUND, "audio event not found");
             };
             proto::ok(
                 id,

@@ -1,4 +1,5 @@
 use crate::Resolver;
+use deerpunk_engine_ffi::audio_provider::AudioProvider;
 
 fn resolve(r: Resolver, name: &str) -> *const () {
     let bytes = name.as_bytes();
@@ -17,6 +18,7 @@ pub struct AudioApi {
     start_attached_fn: extern "C" fn(*mut u8, u64, *const u8, usize, f32, f32, f32, u32) -> u32,
     stop_sound_fn: extern "C" fn(*mut u8, u32) -> i32,
     set_world_mesh_fn: extern "C" fn(*mut u8, u64) -> i32,
+    set_provider_fn: extern "C" fn(*mut u8, *const AudioProvider) -> i32,
 }
 
 unsafe impl Send for AudioApi {}
@@ -34,6 +36,9 @@ impl AudioApi {
             stop_sound_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:stop_sound")) },
             set_world_mesh_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:audio:set_world_mesh"))
+            },
+            set_provider_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:audio:set_provider"))
             },
         }
     }
@@ -98,6 +103,13 @@ impl AudioApi {
     /// Install client-world entity mesh as the audio simulation scene (mesh-only).
     pub fn set_world_mesh(&self, entity: u64) -> bool {
         (self.set_world_mesh_fn)(self.ctx, entity) == 0
+    }
+
+    /// Replace the client audio backend with the gamelib's provider. `true`
+    /// when the provider took over (a null pointer restores the engine
+    /// default and always succeeds).
+    pub fn set_provider(&self, provider: *const AudioProvider) -> bool {
+        (self.set_provider_fn)(self.ctx, provider) == 0
     }
 
     /// @deprecated — use [`Self::stop_sound`].

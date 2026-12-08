@@ -9,23 +9,23 @@ pub mod materials;
 pub mod net;
 pub mod physics;
 pub mod postfx;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod renderer;
 pub mod resources;
 pub mod resources_load;
 pub mod schedule;
 pub mod textures;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod ui;
 pub mod world;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod world_client;
 
 pub use audio::*;
 pub use net::*;
 pub use physics::*;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub use renderer::*;
 pub use schedule::*;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub use ui::*;

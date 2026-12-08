@@ -39,7 +39,7 @@ gamedir/
   dlls/server/  dlls/client/        the two game cdylibs, loaded by CLI/env or name search
   maps/  prefabs/  entities/        server reads: game formats — the engine only supplies the spawn path
   datapacks/<pack>/                 game code loads; the engine scans only sound_banks/ and sound_events/
-  sound/                            optional FMOD bank files, read when the FMOD backend is configured
+  sound/                            optional audio banks; a gamelib audio provider reads them at init (kira needs nothing here)
   shaders/  materials/  textures/   client reads: WGSL, .mat.json, images — hot reload via reload_shaders
   shaders/post_fx/                  effect modules the gamelib registers via the postfx API
   ui/widgets/  ui/styles/           RmlUi: widgets, styles
@@ -109,7 +109,7 @@ The engine owns the exec order at startup (through the rc file or its fallback) 
 | `sounds/`, `music/` | Ogg files referenced by the sound events. |
 | `sound_banks/`, `sound_events/` | **Engine-read**: event name → clip list, volume, pitch range, parameter ramps, `loop`, `stream`. |
 
-The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. The FMOD backend, when configured instead of Kira, reads its banks from `sound/` under the gamedir. Blocks, biomes, items and generation are loaded by the game's own datapack code during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
+The one automatic scan is audio: the Kira backend walks every `datapacks/*/sound_banks/*.json` (many events per file) and `sound_events/*.json` (one event per file, named after the file) up to six levels deep and merges them into the event registry at client init. A gamelib audio provider registered through `v1:audio:set_provider` replaces that backend wholesale and reads its own banks — conventionally `sound/` under the gamedir — during its `init`. Blocks, biomes, items and generation are loaded by the game's own datapack code during `server_init`. Particle effects are *not* in datapacks: the engine reads `particles/*.json` directly under the gamedir.
 
 <Aside type="caution">
 If a datapack folder contains no `pack.toml`, the game's datapack loader skips it with a warning; the engine's audio walk, in contrast, reads every JSON under `sound_banks/` and `sound_events/` regardless of manifests. A JSON file placed in the wrong subfolder is silently ignored by one and hard-parsed by the other.

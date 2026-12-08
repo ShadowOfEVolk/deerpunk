@@ -11,6 +11,8 @@ pub mod render_sync;
 pub mod systems;
 
 pub mod audio;
+pub mod audio_output;
+pub mod audio_provider;
 pub mod camera;
 
 pub mod common {
@@ -49,7 +51,9 @@ pub mod scene_sync;
 pub mod ui_controller;
 mod ui_rml_input;
 
-pub use audio::{AudioBackend, AudioInitContext, AudioListener, FmodEventInfo, NullAudio};
+pub use audio::{AudioBackend, AudioEventInfo, AudioInitContext, AudioListener, NullAudio};
+pub use audio_output::{AudioOutput, AudioOutputHandle, MixFn, SampleSource};
+pub use audio_provider::GamelibAudio;
 pub use ui_controller::UiController;
 
 pub use deerpunk_engine_renderer as renderer;

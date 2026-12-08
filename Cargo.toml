@@ -2,7 +2,6 @@
 members = [
     "crates/engine-api",
     "crates/engine-client",
-    "crates/engine-client-fmod",
     "crates/engine-client-kira",
     "crates/engine-common",
     "crates/deerpunk-physics",
@@ -25,6 +24,10 @@ members = [
     "examples/showcase/client",
     "examples/showcase/server",
 ]
+# FMOD moved out of the engine (the gamelib registers its own middleware
+# through `v1:audio:set_provider`); the dead crate stays on disk until the
+# user deletes it.
+exclude = ["crates/engine-client-fmod"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -48,7 +51,6 @@ path = "src/main.rs"
 
 [features]
 default = ["full-kira"]
-full = ["deerpunk-engine-host/full"]
 full-kira = ["deerpunk-engine-host/full-kira"]
 tracy = ["deerpunk-engine-host/tracy", "deerpunk-engine-renderer/tracy"]
 puffin = ["deerpunk-engine-host/puffin", "deerpunk-engine-renderer/puffin"]

@@ -25,6 +25,8 @@ use crate::physics_trace::PhysicsTraceResult;
 use crate::user_messages::UmHookFn;
 use deerpunk_engine_api::components::ComponentRegisterDesc;
 use deerpunk_engine_api::resources::ResourceLoaderDesc;
+#[cfg(feature = "client")]
+use deerpunk_engine_ffi::audio_provider::AudioProvider;
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::network::HostCommand;
@@ -154,12 +156,12 @@ impl crate::Host {
 
     #[methoddb::bind(name = "send_client_command")]
     pub fn api_net_send_client_command(&mut self, line: &str) -> i32 {
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             let _ = line;
             return -1;
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let Some(packet) = deerpunk_engine_common::network::encode_client_command_clc(line)
             else {
@@ -187,7 +189,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "set_simorg")]
     pub fn api_players_set_simorg(&mut self, x: f32, y: f32, z: f32) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             client.set_simorg(glam::Vec3::new(x, y, z));
             return 0;
@@ -197,7 +199,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "clear_simorg")]
     pub fn api_players_clear_simorg(&mut self) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             client.clear_simorg();
             return 0;
@@ -207,7 +209,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "usercmd_ack")]
     pub fn api_players_usercmd_ack(&self) -> u32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             return client.usercmd_channel.incoming_acknowledged;
         }
@@ -216,7 +218,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "usercmd_outgoing")]
     pub fn api_players_usercmd_outgoing(&self) -> u32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             return client.usercmd_channel.outgoing_sequence;
         }
@@ -226,7 +228,7 @@ impl crate::Host {
     /// Copy a previously sent cmd by absolute `sequence` into `out` (64 bytes).
     #[methoddb::bind(name = "usercmd_sent_time")]
     pub fn api_players_usercmd_sent_time(&self, sequence: u32) -> f32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             return client.usercmd_channel.sent_time(sequence).unwrap_or(-1.0);
         }
@@ -239,7 +241,7 @@ impl crate::Host {
         if out.is_null() {
             return -1;
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             use deerpunk_engine_common::components::TransformComponent;
             if client.local_sim.server_valid {
@@ -276,7 +278,7 @@ impl crate::Host {
         auth_z: f32,
     ) -> i32 {
         let smooth = self.cvar.get_f32_or("cl_smoothtime", 0.1);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             client.push_prediction_correction(
                 glam::Vec3::new(pred_x, pred_y, pred_z),
@@ -293,7 +295,7 @@ impl crate::Host {
         if out.is_null() || out_len < USERCMD_SIZE {
             return -1;
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             let Some(cmd) = client.usercmd_channel.get(sequence) else {
                 return -1;
@@ -330,7 +332,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:client", on_host, scope = ["client"])]
 impl crate::Host {
     #[methoddb::bind(name = "set_view_net_id")]
@@ -409,7 +411,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:client", on_host, scope = ["client"])]
 impl crate::Host {
     #[methoddb::bind(name = "set_view_net_id")]
@@ -443,7 +445,7 @@ impl crate::Host {
 
 /// Persistent scene objects. A slot stays until `remove` or until its
 /// `entity` is destroyed; submitter keeps the returned slot id.
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:scene", on_host, scope = ["client"])]
 impl crate::Host {
     /// One persistent scene object from a `SceneSubmit`. Returns the slot id, or -1.
@@ -515,7 +517,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:scene", on_host, scope = ["client"])]
 impl crate::Host {
     #[methoddb::bind(name = "insert")]
@@ -552,7 +554,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 fn ui_client_op<F>(host: &mut crate::Host, f: F) -> i32
 where
     F: FnOnce(&mut deerpunk_engine_client::client_engine::ClientEngine) -> Result<(), String>,
@@ -572,7 +574,7 @@ where
 
 /// FFI boundary conversion: validate raw ops and copy them into owned types
 /// before any engine logic sees them.
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 fn convert_data_model_ops(
     ops: *const deerpunk_engine_common::data_model_op::DataModelOp,
     ops_len: usize,
@@ -631,7 +633,7 @@ fn convert_data_model_ops(
     Ok(out)
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:ui", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "load")]
@@ -741,7 +743,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:ui", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "load")]
@@ -902,7 +904,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "load_texture")]
@@ -925,7 +927,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "load_texture")]
@@ -933,7 +935,7 @@ impl crate::Host {
         0
     }
 }
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:input", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "is_key_down")]
@@ -977,7 +979,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:input", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "is_key_down")]
@@ -1054,11 +1056,11 @@ impl crate::Host {
 
     #[methoddb::bind(name = "flush_pending_albedos")]
     pub fn api_host_flush_pending_albedos(&mut self) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             self.flush_pending_albedos() as i32
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             -1
         }
@@ -1066,7 +1068,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "refresh_stream_meshes")]
     pub fn api_host_refresh_stream_meshes(&mut self) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             if let Some(ce) = self.client_engine.as_mut() {
                 let gamedir = self.fs.gamedir().to_path_buf();
@@ -1074,7 +1076,7 @@ impl crate::Host {
             }
             0
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             -1
         }
@@ -1082,7 +1084,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "client_track_static")]
     pub fn api_host_client_track_static(&mut self, entity: u64) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             if let Some(client) = self.client_engine.as_mut() {
                 client.mesh_adopt_entity(&mut self.mesh_registry, entity);
@@ -1090,7 +1092,7 @@ impl crate::Host {
             }
             0
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             let _ = entity;
             -1
@@ -1105,7 +1107,7 @@ impl crate::Host {
         uri_ptr: *mut u8,
         uri_len: usize,
     ) -> i32 {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let uri = methoddb_read_cstr(uri_ptr, uri_len);
             if uri.is_empty() {
@@ -1154,7 +1156,7 @@ impl crate::Host {
                 }
             }
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             let _ = (entity, uri_ptr, uri_len);
             0
@@ -1247,7 +1249,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:audio", on_host, scope = ["client"])]
 impl crate::Host {
     #[methoddb::bind(name = "set_world_mesh")]
@@ -1263,8 +1265,19 @@ impl crate::Host {
             -1
         }
     }
+
+    /// Swap the client audio backend for the gamelib's provider (`null` →
+    /// engine default). `0` = the provider (or the fallback) is live.
+    #[methoddb::bind(name = "set_provider")]
+    pub fn api_audio_set_provider(&mut self, provider: *const AudioProvider) -> i32 {
+        if self.install_audio_provider(provider) {
+            0
+        } else {
+            -1
+        }
+    }
 }
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:client_world", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "get")]

@@ -3,7 +3,7 @@
 use crate::Host;
 
 impl Host {
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn sync_client_world(&mut self) {
         if self.client_engine.is_none() {
             return;
@@ -28,10 +28,10 @@ impl Host {
         self.flush_client_pending_albedo_slot();
     }
 
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     pub(crate) fn sync_client_world(&mut self) {}
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn drain_loopback_from_server(&mut self) {
         use deerpunk_engine_common::network::protocol::SVC;
         for packet in self.loopback.receive_server_packets() {
@@ -42,7 +42,7 @@ impl Host {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn flush_client_pending_albedo_slot(&mut self) {
         let Some(client) = self.client_engine.as_ref() else {
             return;

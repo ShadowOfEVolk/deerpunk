@@ -39,7 +39,8 @@ use std::collections::HashMap;
 pub use deerpunk_engine_renderer::{DebugColor, DebugDraw as DebugDrawBuf, DebugPrimitive};
 
 use crate::app::App;
-use crate::audio::{AudioBackend, AudioListener, FmodEventInfo};
+use crate::audio::{AudioBackend, AudioEventInfo, AudioListener};
+use crate::audio_output::AudioOutput;
 use crate::bone_buffer_pool::{BoneBufferHandle, BoneBufferPool};
 use crate::client_dll::ClientDll;
 use crate::console::Console;
@@ -121,13 +122,17 @@ pub struct ClientEngine {
     /// Screen sprites pushed by `v1:ui:screen_sprite` this frame; drained by
     /// [`ClientEngine::flush_screen_sprites`].
     ui_screen_sprites: Vec<ScreenSprite>,
+    /// SDL audio output shared by whoever renders the mix (kira source,
+    /// gamelib provider mixer). Declared before [`Self::audio`]: the backend
+    /// drops first and detaches from a live output.
+    audio_output: Option<AudioOutput>,
     /// Plugged audio backend (`None` → disabled).
     audio: Option<Box<dyn AudioBackend>>,
     /// [`Host::resources`], set in [`set_audio_backend`]. Client tick thread only.
     audio_assets: *const ResourceManager,
     /// Client entity ids with a started attached (looping) event.
     audio_started: HashSet<u64>,
-    /// Server `sound_id` → loop instance (FMOD key = sound_id).
+    /// Server `sound_id` → loop instance (provider key = sound_id).
     server_sound_loops: HashMap<u32, ServerLoopSound>,
     audio_query: Option<QueryId>,
     /// Prepared `NetworkEntity + TransformComponent` query for the
@@ -244,6 +249,7 @@ impl ClientEngine {
             ui_latch: UiLatch::default(),
             ui_surfaces: Vec::new(),
             ui_screen_sprites: Vec::new(),
+            audio_output: None,
             audio: None,
             audio_assets: std::ptr::null(),
             audio_started: HashSet::new(),
@@ -852,14 +858,44 @@ impl ClientEngine {
         gamedir: &std::path::Path,
         assets: &ResourceManager,
     ) {
+        // Swap one at a time: the old backend detaches its renderer/mixer
+        // before the new one inits against the output.
+        if let Some(mut old) = self.audio.take() {
+            old.shutdown();
+        }
+        if self.audio_output.is_none() {
+            match AudioOutput::open() {
+                Ok(output) => self.audio_output = Some(output),
+                Err(e) => {
+                    log::warn!("[client] audio output open failed: {e} — audio disabled");
+                    return;
+                }
+            }
+        }
         self.audio_assets = assets;
-        let ctx = crate::audio::AudioInitContext { gamedir };
+        let ctx = crate::audio::AudioInitContext {
+            gamedir,
+            output: self.audio_output.as_ref().unwrap().handle(),
+        };
         let ok = backend.init(&ctx);
         log::info!(
             "[client] audio backend init: {}",
             if ok { "ok" } else { "FAILED (disabled)" }
         );
         self.audio = if ok { Some(backend) } else { None };
+    }
+
+    /// Whether a backend is installed and running (`s_play` etc. reach it).
+    pub fn audio_backend_ready(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    /// Shut down and drop the backend, keeping the SDL output for the next one.
+    pub fn clear_audio_backend(&mut self) {
+        if let Some(mut backend) = self.audio.take() {
+            backend.shutdown();
+        }
+        self.audio_assets = std::ptr::null();
     }
 
     /// Master volume for the next audio update (`s_volume`).
@@ -969,7 +1005,7 @@ impl ClientEngine {
         }
     }
 
-    /// Enumerate Studio events from loaded FMOD banks.
+    /// Enumerate events the backend knows about (inspector / tools).
     pub fn audio_merge_sound_events(
         &mut self,
         registry: &deerpunk_engine_common::sound_event::SoundEventRegistry,
@@ -979,7 +1015,7 @@ impl ClientEngine {
         }
     }
 
-    pub fn audio_list_events(&self) -> Vec<FmodEventInfo> {
+    pub fn audio_list_events(&self) -> Vec<AudioEventInfo> {
         self.audio
             .as_ref()
             .map(|a| a.list_events())

@@ -220,6 +220,7 @@ enum AbiType {
     ConstColliderPartPtr,
     ConstDataModelOpPtr,
     ConstSceneSubmitPtr,
+    ConstAudioProviderPtr,
     MutCapsuleCastHitOut,
     ConstResourceLoaderDescPtr,
     ConstComponentRegisterDescPtr,
@@ -338,6 +339,15 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                         .unwrap_or(false) =>
             {
                 Ok(AbiType::ConstSceneSubmitPtr)
+            }
+            Type::Path(syn::TypePath { qself: None, path, .. })
+                if ptr.mutability.is_none()
+                    && path_last_ident(path)
+                        .map(|i| i == "AudioProvider")
+                        .unwrap_or(false) =>
+            {
+                // Forwarded untouched: a null pointer means "unregister".
+                Ok(AbiType::ConstAudioProviderPtr)
             }
             Type::Path(syn::TypePath { qself: None, path, .. }) if path.is_ident("u64") => {
                 if ptr.mutability.is_some() {
@@ -811,6 +821,14 @@ fn generate_tramp(
                 let n = format_ident!("__arg{}", arg_idx);
                 ffi_params.push(quote! {
                     #n: *const deerpunk_engine_common::physics::ColliderPart
+                });
+                rust_args.push(quote! { #n });
+                arg_idx += 1;
+            }
+            AbiType::ConstAudioProviderPtr => {
+                let n = format_ident!("__arg{}", arg_idx);
+                ffi_params.push(quote! {
+                    #n: *const deerpunk_engine_ffi::audio_provider::AudioProvider
                 });
                 rust_args.push(quote! { #n });
                 arg_idx += 1;

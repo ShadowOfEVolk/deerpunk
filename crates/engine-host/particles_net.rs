@@ -227,7 +227,7 @@ static PENDING_SV_EMIT: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
 /// Register the particle debug console commands (client + server test bursts).
 pub fn register_commands(cmd: &mut CmdSystem) {
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     cmd.register(CommandRegistration::new("particles_test").execute(|ctx| {
         let Some(effect) = ctx.args.first().copied() else {
             log::info!("Usage: particles_test <effect> [count]");

@@ -219,6 +219,56 @@ pub fn gamelib_abi_fingerprint() -> u64 {
     );
     abi_type!(&mut hash, "GamelibInitData", GamelibInitData);
 
+    // Audio provider (`v1:audio:set_provider`) — the game hands the host a
+    // vtable by raw pointer; the host reads it with its own compiled layout.
+    use deerpunk_engine_ffi::audio_provider::{
+        AudioProvider, AudioProviderAttached, AudioProviderInit, AudioProviderListener,
+        AudioProviderParam,
+    };
+    abi_type!(
+        &mut hash,
+        "AudioProviderListener",
+        AudioProviderListener,
+        [position, forward, up]
+    );
+    abi_type!(
+        &mut hash,
+        "AudioProviderAttached",
+        AudioProviderAttached,
+        [key, origin]
+    );
+    abi_type!(
+        &mut hash,
+        "AudioProviderParam",
+        AudioProviderParam,
+        [name, name_len, value]
+    );
+    abi_type!(
+        &mut hash,
+        "AudioProviderInit",
+        AudioProviderInit,
+        [gamedir, gamedir_len, sample_rate, channels]
+    );
+    abi_type!(
+        &mut hash,
+        "AudioProvider",
+        AudioProvider,
+        [
+            ctx,
+            init,
+            update,
+            play_2d,
+            play_3d,
+            start_attached,
+            stop_attached,
+            stop_instance,
+            set_world_scene,
+            mix,
+            list_events,
+            shutdown
+        ]
+    );
+
     hash
 }
 

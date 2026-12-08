@@ -47,8 +47,7 @@ authoritative server simulation and a client. Game code talks to the engine only
 
    The showcase menu opens; `occlusion` needs no download. For the Bistro street
    scene, run `python3 prepare_bistro.py` inside `examples/showcase` first. The
-   default build uses the Kira audio backend; the FMOD variant needs the
-   [FMOD SDK](https://shadowofevolk.github.io/deerpunk/guide/intro/getting-started/).
+   default build uses the Kira audio backend through the engine's own SDL output.
 
 Details and troubleshooting: [Getting started][getting-started] in the manual.
 
@@ -87,8 +86,8 @@ crates/
   engine-ui            RmlUi runtime
   engine-network       packets, user commands, replication messages
   engine-api, sdk-*    the safe API game libraries build against
-  engine-client-kira   Kira audio backend (default)
-  engine-client-fmod   FMOD Studio backend (opt-in)
+  engine-client-kira   Kira audio backend (default); a gamelib can replace it
+                       at runtime via `v1:audio:set_provider`
 ```
 
 The [crate map][architecture] adds the boundary rules: what each layer owns and what may

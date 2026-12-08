@@ -27,7 +27,7 @@
 //! Mirrors the server setup in `ServerEngine::initialize`.
 
 use deerpunk_engine_common::physics::PhysicsBackend;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 use deerpunk_engine_common::physics::RapierPhysicsBackend;
 
 use crate::physics_trace::PhysicsTraceResult;
@@ -39,7 +39,7 @@ pub(crate) fn attach_client_physics(host: &mut Host) {
     if host.client_physics_attached {
         return;
     }
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     {
         let mut backend = Box::new(RapierPhysicsBackend::new());
         if !backend.init() {
@@ -52,7 +52,7 @@ pub(crate) fn attach_client_physics(host: &mut Host) {
         host.client_physics = backend;
         log::info!("[host] client physics backend attached (query-only, no stepping)");
     }
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     {
         let _ = host;
     }

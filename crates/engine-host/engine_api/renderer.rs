@@ -5,10 +5,10 @@
 
 use deerpunk_engine_macro as methoddb;
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 use deerpunk_engine_renderer::COLOR_TEX_FORMAT;
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     /// Upload a raw RGBA texture (atlas built in memory by gamelib), stored
@@ -232,7 +232,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "upload_texture_raw")]

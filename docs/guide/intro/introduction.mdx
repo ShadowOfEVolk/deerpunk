@@ -165,7 +165,7 @@ content plumbing in `engine-resource` and `engine-gltf`, plus the SDK crates you
 Working today: the host console with cvars, binds and rc scripts; authoritative replication
 with area-of-interest filtering over UDP; the wgpu renderer with HDR lighting, HiZ occlusion
 and post processing; a staged glTF loader; JSON particle effects; Rapier-backed physics; a
-RmlUi UI with Lua data models; Kira audio by default with FMOD as an option; and the
+RmlUi UI with Lua data models; Kira audio through the engine's own SDL output (a gamelib can swap in its own audio middleware at runtime); and the
 inspector/Studio toolchain.
 
 The rough edges, stated plainly:

@@ -1,14 +1,17 @@
 //! Kira audio backend — datapack `sound_events` / `sound_banks` + clips via [`ResourceManager`].
 
-use deerpunk_engine_client::audio::{AudioBackend, AudioInitContext, AudioListener, FmodEventInfo};
+use deerpunk_engine_client::audio::{AudioBackend, AudioInitContext, AudioListener, AudioEventInfo};
+use deerpunk_engine_client::audio_output::{AudioOutputHandle, SampleSource};
 use deerpunk_engine_common::resource::{path_to_file_uri, AudioClip, ResourceManager};
 use deerpunk_engine_common::sound_event::{
     normalize_event_id, ParamLerp, SoundEventBank, SoundEventDef, SoundEventRegistry,
 };
-use kira::manager::{backend::DefaultBackend, AudioManager, AudioManagerSettings};
+use kira::manager::backend::{Backend, Renderer};
+use kira::manager::{AudioManager, AudioManagerSettings, Capacities};
 use kira::sound::static_sound::{StaticSoundData, StaticSoundSettings};
 use kira::sound::streaming::{StreamingSoundData, StreamingSoundHandle};
 use kira::sound::FromFileError;
+use kira::track::TrackBuilder;
 use kira::tween::Tween;
 use rand::Rng;
 use std::collections::{HashMap, HashSet};
@@ -17,6 +20,50 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use walkdir::WalkDir;
+
+/// Adapts kira's per-frame renderer to the engine's [`SampleSource`] so the
+/// mix lands in the shared SDL callback.
+struct SdlSampleSource(Renderer);
+
+impl SampleSource for SdlSampleSource {
+    fn on_start_processing(&mut self) {
+        self.0.on_start_processing();
+    }
+
+    fn process(&mut self) -> [f32; 2] {
+        let frame = self.0.process();
+        [frame.left, frame.right]
+    }
+}
+
+/// [`kira::manager::backend::Backend`] that renders into the engine's SDL
+/// audio output instead of owning a device: `setup` reads the sample rate
+/// from the handle, `start` installs the renderer as the output's source.
+pub struct SdlBackend {
+    output: AudioOutputHandle,
+}
+
+impl Backend for SdlBackend {
+    type Settings = AudioOutputHandle;
+    type Error = String;
+
+    fn setup(settings: Self::Settings) -> Result<(Self, u32), Self::Error> {
+        let sample_rate = settings.sample_rate();
+        Ok((Self { output: settings }, sample_rate))
+    }
+
+    fn start(&mut self, renderer: Renderer) -> Result<(), Self::Error> {
+        self.output
+            .set_source(Some(Box::new(SdlSampleSource(renderer))));
+        Ok(())
+    }
+}
+
+impl Drop for SdlBackend {
+    fn drop(&mut self) {
+        self.output.set_source(None);
+    }
+}
 
 /// Decode `.ogg`/`.wav` off the main thread; results merged in [`KiraBackend::drain_warm_results`].
 struct SfxWarmWorker {
@@ -56,7 +103,7 @@ impl SfxWarmWorker {
 }
 
 pub struct KiraBackend {
-    manager: Option<AudioManager<DefaultBackend>>,
+    manager: Option<AudioManager<SdlBackend>>,
     events: SoundEventRegistry,
     gamedir: PathBuf,
     clip_cache: HashMap<String, StaticSoundData>,
@@ -479,7 +526,14 @@ fn discover_datapack_events(gamedir: &Path) -> SoundEventRegistry {
 impl AudioBackend for KiraBackend {
     fn init(&mut self, ctx: &AudioInitContext) -> bool {
         self.gamedir = ctx.gamedir.to_path_buf();
-        let manager = match AudioManager::<DefaultBackend>::new(AudioManagerSettings::default()) {
+        // `AudioManager` pulls the renderer through [`SdlBackend`] into the
+        // engine's shared SDL output; the handle carries the device format.
+        let settings = AudioManagerSettings {
+            capacities: Capacities::default(),
+            main_track_builder: TrackBuilder::default(),
+            backend_settings: ctx.output.clone(),
+        };
+        let manager = match AudioManager::<SdlBackend>::new(settings) {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("[kira] AudioManager::new failed: {e}");
@@ -631,11 +685,11 @@ impl AudioBackend for KiraBackend {
         self.manager = None;
     }
 
-    fn list_events(&self) -> Vec<FmodEventInfo> {
+    fn list_events(&self) -> Vec<AudioEventInfo> {
         self.events
             .events
             .keys()
-            .map(|id| FmodEventInfo {
+            .map(|id| AudioEventInfo {
                 path: id.clone(),
                 bank: "kira".into(),
                 is_3d: true,

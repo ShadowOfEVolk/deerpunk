@@ -57,7 +57,7 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "s_volume",
     "1",
-    "Master audio volume (FMOD bus:/ volume, 0..1).",
+    "Master audio volume (0..1).",
     ARCHIVE
 );
 deerpunk_engine_common::cvar_def!("s_debug", "0", "Audio debug output (1=on).");

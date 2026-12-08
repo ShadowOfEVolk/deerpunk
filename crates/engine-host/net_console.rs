@@ -83,7 +83,7 @@ impl Host {
                         Ok(addr) => {
                             let port =
                                 self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
-                            #[cfg(any(feature = "client", feature = "full"))]
+                            #[cfg(feature = "client")]
                             if self.client_engine.is_some()
                                 && self.listen_server_enabled()
                                 && net::is_connect_to_local_listen(addr, port)
@@ -95,7 +95,7 @@ impl Host {
                             if self.listen_server_enabled() {
                                 self.set_server_enabled(false);
                             }
-                            #[cfg(any(feature = "client", feature = "full"))]
+                            #[cfg(feature = "client")]
                             {
                                 self.flush_client_scene();
                                 self.client_engine.as_mut().unwrap().join_phase =
@@ -117,7 +117,7 @@ impl Host {
                 }
                 PendingNetCmd::LanRefresh =>
                 {
-                    #[cfg(any(feature = "client", feature = "full"))]
+                    #[cfg(feature = "client")]
                     if let Some(client) = self.client_engine.as_mut() {
                         let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
                         match client.lan_browser.ensure_listening(port) {
@@ -131,7 +131,7 @@ impl Host {
                 }
                 PendingNetCmd::LanStop =>
                 {
-                    #[cfg(any(feature = "client", feature = "full"))]
+                    #[cfg(feature = "client")]
                     if let Some(client) = self.client_engine.as_mut() {
                         client.lan_browser.stop();
                         lan::set_servers_json(&[]);

@@ -58,7 +58,7 @@ impl deerpunk_engine_particles::WorldCollider for FfiCollider {
     }
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 impl crate::Host {
     /// Spawn a burst of `effect` (client catalog name) at `pos` with `base_vel`.
     /// `payload_json` = serialized `SpawnPayload`; `{}` uses template defaults.
@@ -108,7 +108,7 @@ impl crate::Host {
     }
 }
 
-#[cfg(not(any(feature = "client", feature = "full")))]
+#[cfg(not(feature = "client"))]
 impl crate::Host {
     pub fn spawn_particles_burst(
         &mut self,

@@ -34,14 +34,14 @@ deerpunk_engine_common::cvar_def!(
 
 impl Host {
     /// Client render thread: remote UDP client only.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn tick_net_client(&mut self, dt: f32) {
         // Net console queue: only the main client host may touch UDP client / forward to server thread.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if self.client_engine.is_some() {
             self.drain_pending_net_cmds();
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         self.drain_pending_net_cmds();
         let duration = std::time::Duration::from_secs_f32(dt.max(0.0));
         let s2c = self
@@ -70,7 +70,7 @@ impl Host {
         self.apply_remote_udp_s2c(&s2c);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn apply_remote_udp_s2c(&mut self, s2c: &[Vec<u8>]) {
         if s2c.is_empty() {
             return;

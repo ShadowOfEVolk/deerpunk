@@ -20,7 +20,6 @@ libraries, so a few prerequisites and flags matter. Once it runs, read
 | CMake on `PATH` | `engine-ui` builds RmlUi from `3rdparty/RmlUi` as part of the build. |
 | C/C++ compiler | SDL2 and the third-party libraries compile from source. |
 | Python 3 + Pillow | Only to fetch the showcase's Bistro scene (`prepare_bistro.py`). |
-| FMOD Engine SDK 2.03.x | Only for the `full` audio feature; Kira audio needs nothing. |
 
 Three git submodules carry the third-party sources: `3rdparty/RmlUi`,
 `3rdparty/freetype` and `3rdparty/lua-src` (Lua 5.4). They are not optional —
@@ -76,23 +75,17 @@ the fly instead of pre-packed.
 
 | Feature | Audio backend | Needs |
 | --- | --- | --- |
-| `full-kira` (default) | Kira, pure Rust | nothing extra |
-| `full` | FMOD Studio API | the FMOD Engine SDK on disk |
+| `full-kira` (default) | Kira through the engine's SDL output | nothing extra |
+| *(gamelib middleware)* | whatever the game registers via `v1:audio:set_provider` | the game's own runtime |
 
-`full` links the engine against FMOD through the `libfmod` crate, whose build script reads
-the `FMOD_SDK_DIR` environment variable. The repo's
-[`.cargo/config.toml`](../../../.cargo/config.toml) presets it to a Windows SDK path with
-`force = false`, so on any other platform you export your own before building:
-
-```sh
-FMOD_SDK_DIR=/path/to/FMOD\ Studio\ API\ Linux \
-  cargo build --no-default-features --features full
-```
+There is no second compile-time audio backend: the engine ships kira only, and a gamelib can
+replace it at runtime by registering its own audio middleware through
+`v1:audio:set_provider` (see [Audio](/guide/audio/audio/) for the ABI).
 
 <Aside>
 `--no-default-features` alone does not produce a usable binary: the executable's run loop is
-compiled only under the `client` and `full` feature sets. Build `full-kira` or `full`. There is
-no dedicated-server executable today either — the `dedicated-server` feature exists on
+compiled under the `client` feature, which `full-kira` enables. There is no dedicated-server
+executable today either — the `dedicated-server` feature exists on
 `engine-host`, but nothing wires it into the binary.
 </Aside>
 

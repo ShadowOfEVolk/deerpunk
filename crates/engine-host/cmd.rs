@@ -167,9 +167,9 @@ pub struct CmdSystem {
     /// hands it to the process after the loop ends.
     quit_exit_code: AtomicU8,
     /// In-process client (console `s_play` and similar); same thread as host.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     client_engine: *mut deerpunk_engine_client::client_engine::ClientEngine,
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     resources: *const deerpunk_engine_common::resource::ResourceManager,
 }
 
@@ -198,14 +198,14 @@ impl CmdSystem {
             stuffcmds_done: Cell::new(false),
             quit_requested: AtomicBool::new(false),
             quit_exit_code: AtomicU8::new(0),
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             client_engine: std::ptr::null_mut(),
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             resources: std::ptr::null(),
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn set_client_ref(
         &mut self,
         client: Option<&mut deerpunk_engine_client::client_engine::ClientEngine>,
@@ -213,7 +213,7 @@ impl CmdSystem {
         self.client_engine = client.map_or(std::ptr::null_mut(), |c| c as *mut _);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn set_resources_ref(
         &mut self,
         resources: Option<&deerpunk_engine_common::resource::ResourceManager>,
@@ -221,7 +221,7 @@ impl CmdSystem {
         self.resources = resources.map_or(std::ptr::null(), |r| r as *const _);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn client_engine_mut(
         &self,
     ) -> Option<&mut deerpunk_engine_client::client_engine::ClientEngine> {
@@ -232,7 +232,7 @@ impl CmdSystem {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn resources(&self) -> Option<&deerpunk_engine_common::resource::ResourceManager> {
         if self.resources.is_null() {
             None
@@ -319,13 +319,13 @@ impl CmdSystem {
         self.register_stuffcmds_command();
         self.register_alias_commands();
         self.register_quit_command();
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         self.register_s_play_command();
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         self.register_reload_shaders_command();
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn register_reload_shaders_command(&mut self) {
         self.register(CommandRegistration::new("reload_shaders").execute(|ctx| {
             let Some(client) = ctx.cmd.client_engine_mut() else {
@@ -349,7 +349,7 @@ impl CmdSystem {
         }));
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn register_s_play_command(&mut self) {
         self.register(CommandRegistration::new("s_play").execute(|ctx| {
             let event = ctx.args.join(" ");

@@ -7,6 +7,12 @@ mod gamelib_ui;
 mod init;
 mod nuklear_host;
 
+pub mod audio_provider;
+
+pub use audio_provider::{
+    AudioProvider, AudioProviderAttached, AudioProviderInit, AudioProviderListener,
+    AudioProviderParam,
+};
 pub use component::{
     no_inspect_dump, no_prefab_apply, ComponentInspectDumpFn, ComponentRegisterDesc,
     PrefabComponentApplyFn,

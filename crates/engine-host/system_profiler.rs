@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 use deerpunk_engine_renderer::RenderFrameProfile;
 
 struct PhaseWindow {
@@ -27,7 +27,7 @@ struct ProfilerState {
     period_start: Instant,
     /// Last published window (what `systems.list` returns).
     published: Value,
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     last_render: Option<RenderFrameProfile>,
 }
 
@@ -41,7 +41,7 @@ impl ProfilerState {
             frame_wall_last_us: 0,
             period_start: Instant::now(),
             published: empty_snapshot(),
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             last_render: None,
         }
     }
@@ -110,7 +110,7 @@ pub fn record_ms(name: &'static str, ms: f32) {
 }
 
 /// Attach GPU/encode breakdown from the client renderer (last completed frame).
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub fn ingest_render_profile(profile: &RenderFrameProfile) {
     with_profiler(|state| {
         state.last_render = Some(profile.clone());
@@ -237,7 +237,7 @@ fn build_snapshot(state: &ProfilerState) -> Value {
         })
         .collect();
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     let render = state.last_render.as_ref().map(|p| {
         let r_speeds_ms = p.extract_ms + p.total_encode_ms;
         json!({
@@ -266,7 +266,7 @@ fn build_snapshot(state: &ProfilerState) -> Value {
         })
     });
 
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     let render: Option<Value> = None;
 
     json!({
@@ -300,7 +300,7 @@ pub fn end_frame() {
         if crate::profile::capture_active() {
             // The capture takes this frame's numbers (they are not kept
             // anywhere else); graph node ms are the GPU pass table.
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             let gpu_passes = state
                 .last_render
                 .as_ref()
@@ -313,7 +313,7 @@ pub fn end_frame() {
                         .collect()
                 })
                 .unwrap_or_default();
-            #[cfg(not(any(feature = "client", feature = "full")))]
+            #[cfg(not(feature = "client"))]
             let gpu_passes = Vec::new();
             let phases = state.frame_phases.drain().collect();
             crate::profile::on_host_frame(crate::profile::HostFrameSample {

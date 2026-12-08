@@ -1,4 +1,4 @@
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 use deerpunk_engine_client::client_engine::ClientEngine;
 use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend};
 pub type Entity = u64;
@@ -15,16 +15,16 @@ pub mod cmd_completion;
 pub mod config_io;
 pub mod console;
 pub mod cvar;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod demo_console;
 mod engine_methoddb;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod fastpanel;
 pub mod fs;
 pub mod gameinfo;
 mod hooks;
 pub mod inspector;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod mem_report;
 mod mesh_components;
 mod mesh_upload;
@@ -36,11 +36,11 @@ mod particles_spawn;
 mod physics_trace;
 mod profile;
 pub mod schedule;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod screenshot;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod server_ctx;
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 mod signal_bus;
 mod server_thread;
 pub mod stdin_cmd;
@@ -48,7 +48,10 @@ pub mod system_profiler;
 mod world_host_api;
 pub use schedule::Schedule;
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
+use deerpunk_engine_ffi::audio_provider::AudioProvider;
+
+#[cfg(feature = "client")]
 pub use deerpunk_engine_client::{ClientDll, ClientInitData};
 pub use deerpunk_engine_common::network::{ClientSessionPhase, SlotPlayGate};
 pub use deerpunk_engine_server::lan_advertiser::LanAdvertiser;
@@ -79,7 +82,7 @@ pub mod connect_auth {
     pub use deerpunk_engine_server::connect_auth::*;
 }
 pub mod lan {
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub use deerpunk_engine_client::lan_browser::*;
     pub use deerpunk_engine_common::network::lan::*;
     pub use deerpunk_engine_server::lan_advertiser::LanAdvertiser;
@@ -91,15 +94,15 @@ pub use deerpunk_engine_ffi::ResolverFn;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod entity_debug {
     pub use deerpunk_engine_client::entity_debug::*;
 }
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod phys_debug {
     pub use deerpunk_engine_client::phys_debug::*;
 }
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod demo {
     pub use deerpunk_engine_client::demo::*;
 }
@@ -112,7 +115,7 @@ pub mod server_engine {
 pub mod server_dll {
     pub use deerpunk_engine_server::server_dll::*;
 }
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 pub mod client_dll {
     pub use deerpunk_engine_client::client_dll::*;
 }
@@ -134,7 +137,7 @@ pub mod client {
     pub use deerpunk_engine_client::*;
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+#[cfg(feature = "client")]
 extern "C" fn host_frame_ui_trampoline(ctx: *mut std::ffi::c_void) {
     let host = unsafe { &mut *(ctx as *mut Host) };
     host.frame_ui();
@@ -158,7 +161,7 @@ pub struct Host {
     /// The ONE Host lives on the main thread; the server simulation
     /// ([`ServerEngine`]) runs on the sim thread through the
     /// [`server_ctx::ServerThreadCtx`] facade. No second Host exists.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub client_engine: Option<ClientEngine>,
     /// Client-side physics backend (query-only: static map colliders +
     /// capsule/ray casts for client prediction). Null until
@@ -198,7 +201,7 @@ pub struct Host {
     /// Server-world inspector snapshots (published by the sim thread).
     server_inspector_share: Arc<inspector::ServerInspectShare>,
     /// `phys_speeds` infobox feed, published by the sim thread each tick.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     server_phys_stats: Arc<server_ctx::PhysStatsShare>,
     /// `--headless` (`DEERPUNK_HEADLESS=1`): hidden window; frames render only
     /// through the inspector's `frame.step`, and paused state survives a
@@ -222,7 +225,21 @@ pub struct Host {
     game_configs_executed: bool,
 }
 
-#[cfg(any(feature = "client", feature = "full"))]
+/// The engine's built-in backend: kira under `audio-kira`, `NullAudio`
+/// otherwise. A gamelib replaces it at runtime through `v1:audio:set_provider`.
+#[cfg(feature = "client")]
+fn default_audio_backend() -> Box<dyn deerpunk_engine_client::AudioBackend> {
+    #[cfg(feature = "audio-kira")]
+    {
+        Box::new(deerpunk_engine_client_kira::KiraBackend::default())
+    }
+    #[cfg(not(feature = "audio-kira"))]
+    {
+        Box::new(deerpunk_engine_client::NullAudio)
+    }
+}
+
+#[cfg(feature = "client")]
 impl Host {
     pub fn client_engine(&mut self) -> Option<&mut ClientEngine> {
         self.client_engine.as_mut()
@@ -272,14 +289,14 @@ impl Host {
     }
 
     fn client_net_active(&self) -> bool {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             return self
                 .client_engine
                 .as_ref()
                 .is_some_and(|c| c.network.is_active());
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             false
         }
@@ -289,7 +306,7 @@ impl Host {
         if let Some(st) = &self.server_thread {
             st.send(server_thread::ServerThreadCmd::SetEnabled(false));
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             client.network.disconnect();
         }
@@ -313,14 +330,14 @@ impl Host {
         // Unconditional: release builds without `--features puffin` log
         // their absent recorder here; the gate lives in the renderer.
         deerpunk_engine_renderer::profile_ensure_started();
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         let client_engine = Some(ClientEngine::new(&resources));
         // Set by the `--headless` CLI flag (see `main.rs`): hidden window,
         // frames only via the inspector's `frame.step`.
         let headless = std::env::var_os("DEERPUNK_HEADLESS").is_some();
         let loopback = Arc::new(NetLoopback::new());
         Self {
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             client_engine,
             client_physics: Box::new(NullPhysics),
             client_physics_attached: false,
@@ -340,7 +357,7 @@ impl Host {
             next_client_sound_id: 1,
             server_enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             server_phys_stats: Arc::new(server_ctx::PhysStatsShare::new()),
             headless,
             frames_paused: headless,
@@ -362,7 +379,7 @@ impl Host {
     /// against the facade ctx). Configs + inspector start on this thread once
     /// [`ServerToMain::ServerDllStarted`] arrives.
     pub fn load_server_dll(&mut self, path: &str) {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(st) = &self.server_thread {
             st.load_dll(path.to_string());
             return;
@@ -417,7 +434,7 @@ impl Host {
             resources,
             time_secs,
             cvar: self.cvar.as_ref(),
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             client_engine: self.client_engine.as_ref(),
             server: &self.server_inspector_share,
         };
@@ -430,9 +447,9 @@ impl Host {
         let cvar = self.cvar.as_ref();
         let fs = &self.fs;
         cmd.set_refs(cvar, fs);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         cmd.set_client_ref(self.client_engine.as_mut());
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         cmd.set_resources_ref(Some(&self.resources));
     }
 
@@ -440,7 +457,7 @@ impl Host {
         self.rebind_cmd_refs();
         self.fs.initialize();
         self.fs.set_gamedir(&gamedir);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         deerpunk_ui::set_content_root(gamedir.as_ref());
         deerpunk_engine_common::resource::register_default_loaders(
             &self.resources,
@@ -454,13 +471,13 @@ impl Host {
         net_console::register_commands(&mut self.cmd);
         crate::particles_net::register_commands(&mut self.cmd);
         profile::register_commands(&mut self.cmd);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         demo_console::register_commands(&mut self.cmd);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         mem_report::register_commands(&mut self.cmd);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         screenshot::register_commands(&mut self.cmd);
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         fastpanel::register_commands(&mut self.cmd);
         self.cmd.set_cmdline(std::env::args().collect());
         self.gameinfo = gameinfo::GameInfo::from_gamedir(gamedir.as_ref());
@@ -468,7 +485,7 @@ impl Host {
             .set_or_create("gamename", &self.gameinfo.gamefolder);
         self.cvar
             .set_or_create("gamedir", &gamedir.as_ref().to_string_lossy());
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             let title = self.gameinfo.window_title().to_string();
             let icon = self.gameinfo.icon_path(gamedir.as_ref());
@@ -478,7 +495,7 @@ impl Host {
         self.register_internal_components();
 
         // UI runtime before gamelib so `v1:ui:*` works from server_init.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let gamedir_ui = self.fs.resolve_ui_dir();
             if let Some(client) = self.client_engine.as_mut() {
@@ -486,16 +503,7 @@ impl Host {
             }
             let gamedir = gamedir.as_ref().to_path_buf();
             if let Some(client) = self.client_engine.as_mut() {
-                #[cfg(feature = "audio-kira")]
-                let backend: Box<dyn deerpunk_engine_client::AudioBackend> =
-                    Box::new(deerpunk_engine_client_kira::KiraBackend::default());
-                #[cfg(all(feature = "audio-fmod", not(feature = "audio-kira")))]
-                let backend: Box<dyn deerpunk_engine_client::AudioBackend> =
-                    Box::new(deerpunk_engine_client_fmod::FmodBackend::default());
-                #[cfg(not(any(feature = "audio-fmod", feature = "audio-kira")))]
-                let backend: Box<dyn deerpunk_engine_client::AudioBackend> =
-                    Box::new(deerpunk_engine_client::NullAudio);
-                client.set_audio_backend(backend, &gamedir, &self.resources);
+                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
                 // Engine particle effects: `<gamedir>/particles/*.json`.
                 client.init_particles_catalog(&gamedir);
             }
@@ -505,12 +513,12 @@ impl Host {
         // Client physics backend before any gamelib DLL loads: the DLL's
         // first `v1:physics:*` calls and its `PhysCollider` component
         // registration need the observers attached to the client world.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         client_physics::attach_client_physics(self);
 
         // Sim thread owns the server engine behind the facade; this Host
         // shares loopback/cvar and mirrors enabled state + inspector data.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let server_thread = server_thread::ServerThread::spawn(
                 self.loopback.clone(),
@@ -562,11 +570,11 @@ impl Host {
                 id_field: "name".into(),
                 nested_in: None,
             });
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         self.inspector
             .register_collection(deerpunk_inspector_protocol::CollectionDescriptor {
-                id: "fmod_events".into(),
-                label: "FMOD Events".into(),
+                id: "audio_events".into(),
+                label: "Audio Events".into(),
                 group: deerpunk_inspector_protocol::CollectionGroup::Runtime,
                 modes: vec![
                     deerpunk_inspector_protocol::CollectionMode::List,
@@ -631,11 +639,11 @@ impl Host {
         };
         // Server-world registration happens on the sim thread
         // (`ServerThreadCtx::setup`); this registers the client world.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             register(&client.world);
         }
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             let _ = &register;
         }
@@ -669,7 +677,7 @@ impl Host {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn load_client_dll(&mut self, path: &str) {
         let ctx_ptr = self as *mut Host as *mut u8;
         let db = self.method_db();
@@ -689,8 +697,43 @@ impl Host {
         }
     }
 
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     pub fn load_client_dll(&mut self, _path: &str) {}
+
+    /// Gamelib `v1:audio:set_provider` — swap the client audio backend for
+    /// the DLL's provider. A null pointer restores the engine default.
+    /// Returns whether a working backend ended up installed.
+    #[cfg(feature = "client")]
+    pub fn install_audio_provider(&mut self, provider: *const AudioProvider) -> bool {
+        if self.client_engine.is_none() {
+            return false;
+        }
+        let gamedir = self.fs.gamedir().to_path_buf();
+        if provider.is_null() {
+            if let Some(client) = self.client_engine.as_mut() {
+                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+            }
+            return true;
+        }
+        // One deref here; the adapter copies the vtable and never touches the
+        // caller's memory again.
+        let provider_backend =
+            Box::new(deerpunk_engine_client::GamelibAudio::new(unsafe { *provider }));
+        if let Some(client) = self.client_engine.as_mut() {
+            client.set_audio_backend(provider_backend, &gamedir, &self.resources);
+        }
+        let ready = self
+            .client_engine
+            .as_ref()
+            .is_some_and(|client| client.audio_backend_ready());
+        if !ready {
+            log::warn!("[host] audio provider init failed — restoring the default backend");
+            if let Some(client) = self.client_engine.as_mut() {
+                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+            }
+        }
+        ready
+    }
 
     /// Client finished **init** (`SVC::InitDone`) — listen (channel) or UDP.
     pub(crate) fn client_in_play(&self) -> bool {
@@ -701,7 +744,7 @@ impl Host {
     }
 
     /// Full client ECS + stream + render resource flush (disconnect / closehost / reconnect).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn flush_client_scene(&mut self) {
         if let Some(client) = self.client_engine.as_mut() {
             client.flush_client_scene(&mut self.mesh_registry);
@@ -723,12 +766,12 @@ impl Host {
     /// Сервер готов — host подключает клиента как `connect localhost`, но через Channel.
     pub fn on_server_activated(&mut self) {
         log::info!("[host] server activated");
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         self.connect_to_server_inprocess();
     }
 
     /// То же, что консольный `connect localhost`, без UDP (S2C/C2S = [`Channel`]).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn connect_to_server_inprocess(&mut self) {
         if self.client_engine.is_none() {
             log::warn!("[net] connect inprocess: no client host");
@@ -754,7 +797,7 @@ impl Host {
     }
 
     pub fn set_server_enabled(&mut self, on: bool) {
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if self.client_engine.is_some() {
             if !on {
                 if let Some(client) = self.client_engine.as_mut() {
@@ -778,11 +821,11 @@ impl Host {
     /// Local listen client joins the running server (channel hop to the sim
     /// thread, which also runs join init + catchup).
     pub fn connect_local_client(&mut self) {
-        #[cfg(not(any(feature = "client", feature = "full")))]
+        #[cfg(not(feature = "client"))]
         {
             log::info!("[players] connect_local skipped (no client feature)");
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let name = self.gameinfo.window_title().to_string();
             if let Some(st) = &self.server_thread {
@@ -795,7 +838,7 @@ impl Host {
         if let Some(c) = self.client_engine.as_mut() {
             c.join_phase = ClientSessionPhase::Idle;
         }
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         deerpunk_ui::set_client_in_game(false);
     }
 
@@ -803,7 +846,7 @@ impl Host {
     /// uploaded by the gamelib via `renderer.upload_texture_raw`; this just
     /// flushes lightmaps on the server world (dedicated tools) and returns
     /// the last gamelib-uploaded slot (always 0 in the new path).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn flush_pending_albedos(&mut self) -> u32 {
         let world_ptr: *const deerpunk_engine_common::world::World =
             if let Some(client) = self.client_engine.as_ref() {
@@ -819,7 +862,7 @@ impl Host {
     }
 
     /// Legacy hook (no-op). Albedo/lightmap upload is via material URIs in gamelib.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn flush_pending_albedos_world(
         &mut self,
         _world: &deerpunk_engine_common::world::World,
@@ -829,12 +872,12 @@ impl Host {
         0
     }
 
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     fn flush_pending_albedos(&mut self) -> u32 {
         0
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn drain_ui_commands(&mut self) {
         for line in deerpunk_ui::drain_commands() {
             log::info!("[ui] cmd: {line}");
@@ -843,7 +886,7 @@ impl Host {
         self.cmd.tick();
     }
 
-    #[cfg(not(any(feature = "client", feature = "full")))]
+    #[cfg(not(feature = "client"))]
     fn drain_ui_commands(&mut self) {}
 
     /// Consume sim-thread → main messages: gamelib command names get a
@@ -899,13 +942,13 @@ impl Host {
             self.rebind_cmd_refs();
             self.drain_server_to_host();
             self.time_secs += delta_time.max(0.0);
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             self.drain_pending_demo_cmds();
         }
 
         // Console input before gamelib so open console eats keys for freecam/etc.
         // Nuklear draw runs later in [`Self::frame_ui`].
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("host.console");
             if let Some(client) = self.client_engine.as_mut() {
@@ -918,7 +961,7 @@ impl Host {
             }
         }
 
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("host.net");
             self.tick_net_client(delta_time);
@@ -926,27 +969,27 @@ impl Host {
 
         {
             let _g = system_profiler::scope("host.replicate");
-            #[cfg(any(feature = "client", feature = "full"))]
+            #[cfg(feature = "client")]
             if self.client_engine.as_mut().unwrap().demo_player.is_some() {
                 self.tick_demo_playback(delta_time);
             } else {
                 self.sync_client_world();
                 self.demo_record_view_frame();
             }
-            #[cfg(not(any(feature = "client", feature = "full")))]
+            #[cfg(not(feature = "client"))]
             self.sync_client_world();
         }
 
         // Client physics: flush colliders applied by this frame's replication
         // into the query structure before the gamelib frame casts (zero-dt
         // step, no integration — the client has no dynamic bodies).
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.physics_flush_replicate");
             client_physics::flush_client_physics(self);
         }
 
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.dll");
             if let Some(client) = self.client_engine.as_mut() {
@@ -959,7 +1002,7 @@ impl Host {
             }
         }
 
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.ecs");
             if let Some(client) = self.client_engine.as_mut() {
@@ -970,7 +1013,7 @@ impl Host {
         // Client physics: flush colliders created during the gamelib frame
         // (and observer events flushed by the simulate above) so the next
         // frame's casts see them.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.physics_flush_ecs");
             client_physics::flush_client_physics(self);
@@ -983,7 +1026,7 @@ impl Host {
             self.poll_server_inspector();
         }
 
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.post_frame");
             if let Some(client) = self.client_engine.as_mut() {
@@ -999,7 +1042,7 @@ impl Host {
     /// Drain screen sprites accumulated from `v1:ui:screen_sprite` binds into
     /// the renderer. The game-frame trampoline calls this right after the
     /// gamelib UI build, before the frame's encode, so same-frame pushes draw.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn flush_screen_sprites(&mut self) {
         if let Some(client) = self.client_engine.as_mut() {
             client.flush_screen_sprites();
@@ -1007,7 +1050,7 @@ impl Host {
     }
 
     /// Nuklear overlays — call from the renderer during `host_ui_begin_frame` … `host_ui_end_frame`.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn frame_ui(&mut self) {
         if let Some(client) = self.client_engine.as_ref() {
             client.gamelib_ui_build_frame(0.0);
@@ -1079,13 +1122,13 @@ impl Host {
     }
 
     /// Mirrored client-world entity for the local player (if any).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn local_client_entity(&self) -> Option<u64> {
         let client = self.client_engine.as_ref()?;
         client.rep.view_entity()
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub fn client_set_view_net_id(&mut self, net_id: u16) {
         self.client_engine
             .as_mut()
@@ -1160,7 +1203,7 @@ impl Host {
 
     /// `phys_speeds` infobox block from the sim-thread snapshot (empty until
     /// the sim thread published one — e.g. server disabled or not started).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn phys_hud_lines(&self) -> Vec<String> {
         let stats = self.server_phys_stats.snapshot();
         // Never-published default (no server / disabled): hide the block
@@ -1187,7 +1230,7 @@ impl Host {
         lines
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn net_hud_info(&self, level: i32) -> deerpunk_engine_client::infobox::NetHudInfo {
         let st = if self.client_net_active() {
             self.client_engine.as_ref().unwrap().network.hud_stats()
@@ -1214,7 +1257,7 @@ impl Host {
         deerpunk_engine_client::infobox::NetHudInfo { lines }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn render_hud_info(&self, level: i32) -> Vec<String> {
         let Some(client) = self.client_engine.as_ref() else {
             return Vec::new();
@@ -1396,7 +1439,7 @@ impl Host {
     }
 
     /// Client → server CLC (UserCmd, ClientCommand, …).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     pub(crate) fn send_clc_packet(&mut self, packet: Vec<u8>) {
         let via = if self.client_net_active() {
             "c2s udp"
@@ -1434,7 +1477,7 @@ impl Host {
         self.loopback.send_server_packet(packet);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn sync_server_sound_origins(&mut self) {
         let Some(client) = self.client_engine.as_mut() else {
             return;
@@ -1460,7 +1503,7 @@ impl Host {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn apply_sound_play_packet(&mut self, packet: &[u8]) {
         let Some((_cmd, payload)) = packet.split_first() else {
             return;
@@ -1475,7 +1518,7 @@ impl Host {
         client.audio_apply_play(&rpc);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn apply_sound_stop_packet(&mut self, packet: &[u8]) {
         let Some((_cmd, payload)) = packet.split_first() else {
             return;
@@ -1491,7 +1534,7 @@ impl Host {
     }
 
     /// GS-style: one match for every SVC the local client can see.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn parse_server_message(&mut self, packet: &[u8]) {
         net_packet_log::log_s2c_in(&self.cvar, "client", packet);
         let Some(&cmd) = packet.first() else {
@@ -1545,7 +1588,7 @@ impl Host {
     }
 
     /// Client post-net-apply dispatch: spawn the burst in the local sim.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn apply_particles_emit_packet(&mut self, packet: &[u8]) {
         let Some((_cmd, payload)) = packet.split_first() else {
             return;
@@ -1561,7 +1604,7 @@ impl Host {
     }
 
     /// Record (if active) then [`Self::parse_server_message`].
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn apply_local_s2c(&mut self, packet: &[u8]) {
         if packet.is_empty() {
             return;
@@ -1578,7 +1621,7 @@ impl Host {
         self.parse_server_message(packet);
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn demo_record_view_frame(&mut self) {
         let Some(pawn) = self.local_client_entity() else {
             return;
@@ -1605,7 +1648,7 @@ impl Host {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn tick_demo_playback(&mut self, dt: f32) {
         let packets = {
             let Some(player) = self.client_engine.as_mut().unwrap().demo_player.as_mut() else {
@@ -1654,10 +1697,10 @@ impl Host {
         }
     }
 
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     /// Apply client view stamp to the local mirrored pawn (angles + eye + fov).
-    #[cfg(any(feature = "client", feature = "full"))]
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
+    #[cfg(feature = "client")]
     pub fn run(&mut self) {
         if self.client_engine.is_none() {
             return;
@@ -1690,10 +1733,10 @@ impl Host {
                 // window) keeps the command stream frozen
                 // (`CmdSystem::hold_for_capture`) until the frame loop has
                 // written the file or dropped the capture.
-                #[cfg(any(feature = "client", feature = "full"))]
+                #[cfg(feature = "client")]
                 let pending_capture =
                     crate::screenshot::has_pending_capture() || profile::has_pending();
-                #[cfg(not(any(feature = "client", feature = "full")))]
+                #[cfg(not(feature = "client"))]
                 let pending_capture = profile::has_pending();
                 self.cmd.set_capture_hold(pending_capture);
                 self.drain_ui_commands();
@@ -1819,7 +1862,7 @@ impl Host {
     /// (`shot <file>; quit` must still write the file — the capture rides
     /// the next rendered frame). Frames run at the fixed stepped dt, offscreen
     /// in `--headless`. `false` = no pending capture (nothing rendered).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn flush_pending_capture(&mut self) -> bool {
         let mut flushed = false;
         while crate::screenshot::has_pending_capture() {
@@ -1851,7 +1894,7 @@ impl Host {
     /// Manual stepping ([`Self::run_step_job`]) calls this directly: with
     /// `set_manual_stepping` the renderer never acquires or presents the
     /// swapchain, so the same path renders offscreen.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn render_frame(&mut self, dt: f32, render_pipeline: usize) -> bool {
         // Wait for the pipelined submit only after the game frame: while
         // console/net/sim run, the submit thread performs queue.submit
@@ -1993,7 +2036,7 @@ impl Host {
             }
         }
         // One-shot `screenshot` capture: take + write when the readback lands.
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_mut() {
             crate::screenshot::frame_tick(client.renderer_mut(), &self.fs);
         }
@@ -2012,7 +2055,7 @@ impl Host {
 
     /// Drain queued inspector control jobs to the end (a job may queue more:
     /// a step's `frame()` polls the inspector).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn run_inspector_jobs(&mut self) {
         while let Some(job) = self.inspector.take_job() {
             match &job.kind {
@@ -2029,7 +2072,7 @@ impl Host {
 
     /// `cmd.execute { line }`: run one console command line; the reply's
     /// `output` holds every log line it appended (newest 256 when more).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn run_cmd_job(&mut self, job: &inspector::InspectorJob, line: String) {
         // Commands reach the host through raw pointers into `Host` fields
         // (same rebind as the top of `frame`).
@@ -2058,7 +2101,7 @@ impl Host {
     /// the window would skip GPU — that is the point), optionally capture the
     /// last one as `screenshots/<name>.png`. The loop stays paused until
     /// `frame.resume` (or auto-resume once the tool disconnects).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn run_step_job(
         &mut self,
         job: &inspector::InspectorJob,
@@ -2166,7 +2209,7 @@ impl Host {
     }
 
     /// Queue the `frame.step` capture (`ui` → post-UI copy, menu + HUD in).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn queue_step_capture(&mut self, cap: &inspector::CaptureParams) -> bool {
         let Some(client) = self.client_engine.as_mut() else {
             return false;
@@ -2176,7 +2219,7 @@ impl Host {
 
     /// Settle + consume a stale in-flight capture so a fresh request can be
     /// queued.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn drain_step_capture(&mut self) {
         let Some(client) = self.client_engine.as_mut() else {
             return;
@@ -2186,14 +2229,14 @@ impl Host {
 
     /// Settle the readback and hand out the captured frame (tightly packed
     /// RGBA8 + dims); `None` when the readback did not land.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn settle_step_capture(&mut self) -> Option<(Vec<u8>, u32, u32)> {
         let client = self.client_engine.as_mut()?;
         crate::screenshot::settle_frame_capture(client.renderer_mut())
     }
 
     /// `frame.resume { }`: back to the normal frame loop.
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn run_resume_job(&mut self, job: &inspector::InspectorJob) {
         if self.client_engine.is_none() {
             self.inspector.reply_err(
@@ -2210,7 +2253,7 @@ impl Host {
 
     /// Clear the paused state (`frame.resume` job, or auto-resume after the
     /// stepping tool vanished).
-    #[cfg(any(feature = "client", feature = "full"))]
+    #[cfg(feature = "client")]
     fn resume_frames(&mut self) {
         self.frames_paused = false;
         self.frames_stepped_by_tool = false;
@@ -2223,18 +2266,21 @@ impl Host {
     pub fn shutdown(&mut self) {
         config_io::write_all(&self.cvar, &self.fs);
 
-        #[cfg(any(feature = "client", feature = "full"))]
+        #[cfg(feature = "client")]
         {
             if let Some(mut st) = self.server_thread.take() {
                 log::info!("[host] stopping server thread…");
                 st.shutdown();
                 log::info!("[host] server thread stopped");
             }
-            if let Some(ref dll) = self.client_engine.as_mut().unwrap().dll {
+            if let Some(dll) = self.client_engine.as_mut().unwrap().dll.as_ref() {
                 unsafe {
                     dll.shutdown();
                 }
             }
+            // The audio backend may be the DLL's provider: detach it while the
+            // library is still loaded — no callback may run after `dll = None`.
+            self.client_engine.as_mut().unwrap().clear_audio_backend();
             self.client_engine.as_mut().unwrap().dll = None;
             // Documents → context → Rml::Shutdown before window/renderer die.
             if let Some(client) = self.client_engine.as_mut() {

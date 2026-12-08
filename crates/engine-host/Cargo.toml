@@ -14,7 +14,6 @@ deerpunk-engine-ffi = { path = "../engine-ffi" }
 deerpunk-engine-server = { path = "../engine-server" }
 deerpunk-engine-client = { path = "../engine-client", optional = true }
 deerpunk-engine-renderer = { path = "../engine-renderer" }
-deerpunk-engine-client-fmod = { path = "../engine-client-fmod", optional = true }
 deerpunk-engine-client-kira = { path = "../engine-client-kira", optional = true }
 deerpunk-ui = { path = "../engine-ui", optional = true }
 
@@ -34,16 +33,15 @@ crossbeam-channel = "0.5"
 parking_lot = "0.12"
 
 [features]
+# Default client build = window + kira audio; other middleware is plugged
+# by the gamelib through `v1:audio:set_provider`.
 default = ["full-kira"]
 dedicated-server = []
-audio-fmod = ["deerpunk-engine-client-fmod"]
 audio-kira = ["deerpunk-engine-client-kira"]
 client = [
     "deerpunk-engine-client",
     "deerpunk-ui",
 ]
-# FMOD backend (opt-in, requires the FMOD SDK); kira is the default.
-full = ["client", "audio-fmod"]
 full-kira = ["client", "audio-kira"]
 tracy = ["deerpunk-engine-renderer/tracy"]
 puffin = ["deerpunk-engine-renderer/puffin"]
