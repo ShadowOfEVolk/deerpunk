@@ -302,6 +302,30 @@ pub(in crate::renderer) fn gbuffer_write_mask(colour_outputs: u32) -> wgpu::Colo
     }
 }
 
+/// Creates a render pipeline under a validation error scope. A failed build
+/// returns `None` and logs once: wgpu still hands back a pipeline object on
+/// a validation failure, but that object is invalid — storing it in a cache
+/// makes `set_pipeline` error every frame instead of surfacing the cause.
+fn create_pipeline_validated(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+) -> Option<wgpu::RenderPipeline> {
+    let label = desc.label.unwrap_or_default();
+    let guard = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = device.create_render_pipeline(desc);
+    // Creation-time validation errors are captured synchronously; the future
+    // wgpu hands back is ready immediately.
+    match pollster::block_on(guard.pop()) {
+        Some(e) => {
+            log::error!(
+                "[renderer] pipeline '{label}' failed to build — draws needing it are skipped. {e}"
+            );
+            None
+        }
+        None => Some(pipeline),
+    }
+}
+
 /// The geometry-prepass mesh pipeline: the same vertex stage, vertex buffer
 /// layout and pipeline layout as the depth-only pipeline, the same occluder
 /// bias — plus the two `GBUFFER_FORMAT` colour targets every pipeline of the
@@ -312,6 +336,9 @@ pub(in crate::renderer) fn gbuffer_write_mask(colour_outputs: u32) -> wgpu::Colo
 /// free function so the device tests can build it without a full
 /// [`crate::renderer::Renderer`]: the callers pass the renderer's pipeline
 /// layout and wireframe flag.
+///
+/// Returns `None` when wgpu rejects the pipeline (see
+/// [`create_pipeline_validated`]).
 #[allow(clippy::too_many_arguments)]
 pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
     device: &wgpu::Device,
@@ -322,7 +349,7 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
     fragment_wgsl: Option<&str>,
     colour_outputs: u32,
     cull_mode: Option<wgpu::Face>,
-) -> wgpu::RenderPipeline {
+) -> Option<wgpu::RenderPipeline> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("registry gbuffer mesh shader"),
         source: wgpu::ShaderSource::Wgsl(wgsl.into()),
@@ -353,46 +380,49 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
         targets: &targets,
         compilation_options: wgpu::PipelineCompilationOptions::default(),
     };
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("shader gbuffer mesh pipeline"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            buffers: &[Some(vertex_buf_layout)],
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-        },
-        fragment: Some(fragment),
-        primitive: wgpu::PrimitiveState {
-            topology: wgpu::PrimitiveTopology::TriangleList,
-            strip_index_format: None,
-            front_face: wgpu::FrontFace::Ccw,
-            cull_mode,
-            polygon_mode: if wireframe {
-                wgpu::PolygonMode::Line
-            } else {
-                wgpu::PolygonMode::Fill
+    create_pipeline_validated(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("shader gbuffer mesh pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[Some(vertex_buf_layout)],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
-            unclipped_depth: false,
-            conservative: false,
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: crate::renderer::DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::LessEqual),
-            stencil: wgpu::StencilState::default(),
-            // Same occluder bias as the depth-only pipelines: this pass IS
-            // the occluder prepass, the mesh pass draws over it.
-            bias: wgpu::DepthBiasState {
-                constant: 8,
-                slope_scale: 8.0,
-                clamp: 0.0,
+            fragment: Some(fragment),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode,
+                polygon_mode: if wireframe {
+                    wgpu::PolygonMode::Line
+                } else {
+                    wgpu::PolygonMode::Fill
+                },
+                unclipped_depth: false,
+                conservative: false,
             },
-        }),
-        multisample: wgpu::MultisampleState::default(),
-        multiview_mask: None,
-        cache: None,
-    })
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::renderer::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                // Same occluder bias as the depth-only pipelines: this pass IS
+                // the occluder prepass, the mesh pass draws over it.
+                bias: wgpu::DepthBiasState {
+                    constant: 8,
+                    slope_scale: 8.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        },
+    )
 }
 
 /// Empty fragment stage for a geometry-prepass pipeline whose shader has no
@@ -1073,7 +1103,12 @@ impl Renderer {
             self.sky.scene_sky_zenith[0],
             self.sky.scene_sky_zenith[1],
             self.sky.scene_sky_zenith[2],
-            0.0,
+            // Frame exposure (auto-exposure adaptation, applied by the
+            // tonemap). Shaders that sample the scene-color snapshot — a
+            // pre-exposure linear copy — multiply by this to match what the
+            // tonemapped frame shows. `.w` of the zenith vec4 is otherwise
+            // unread by any shader.
+            self.hdr.exposure,
         ];
         lights.sun_dir = self.scene_sun_dir;
         lights.ambient = self.scene_ambient;
@@ -1212,7 +1247,7 @@ impl Renderer {
                 let shader = ctx.shaders.variant_for(group.shader);
                 let pipe_key = family.pipeline_key(ctx.shaders, shader);
                 if last_pipeline != Some(pipe_key) {
-                    let pipeline = match family {
+                    let Some(pipeline) = (match family {
                         FamilyBind::Static => match flavour {
                             MeshPassFlavour::Color => self.ensure_shader_mesh_pipeline(
                                 ctx.shaders,
@@ -1247,7 +1282,7 @@ impl Renderer {
                                 self.ensure_shadow_mesh_pipeline(ctx.shaders, shader, true)
                             }
                         },
-                        FamilyBind::Terrain(_) => match flavour {
+                        FamilyBind::Terrain(_) => Some(match flavour {
                             MeshPassFlavour::Color => {
                                 self.ensure_terrain_splat_pipeline(ctx.hdr_format)
                             }
@@ -1261,7 +1296,12 @@ impl Renderer {
                             MeshPassFlavour::GeometryPrepass => {
                                 self.ensure_terrain_splat_gbuffer_pipeline()
                             }
-                        },
+                        }),
+                    }) else {
+                        // The failed build was cached as failed and logged once
+                        // at build time; skip the group — set_pipeline with the
+                        // invalid object would error every frame.
+                        continue;
                     };
                     if !depth_only {
                         ctx.draw_acc.note_pipeline();
@@ -1511,7 +1551,7 @@ impl Renderer {
         additive: bool,
         depth_test: bool,
         cull_mode: Option<wgpu::Face>,
-    ) -> wgpu::RenderPipeline {
+    ) -> Option<wgpu::RenderPipeline> {
         let shader = self
             .gpu
             .device
@@ -1529,9 +1569,9 @@ impl Renderer {
         } else {
             &self.mesh_pipeline_layout
         };
-        self.gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        create_pipeline_validated(
+            &self.gpu.device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("shader mesh pipeline"),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
@@ -1605,7 +1645,8 @@ impl Renderer {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            })
+            },
+        )
     }
 
     /// Depth-only variant of the material pipeline (occlusion prepass and
@@ -1628,7 +1669,7 @@ impl Renderer {
         depth_test: bool,
         cull_mode: Option<wgpu::Face>,
         bias: wgpu::DepthBiasState,
-    ) -> wgpu::RenderPipeline {
+    ) -> Option<wgpu::RenderPipeline> {
         let shader = self
             .gpu
             .device
@@ -1646,9 +1687,9 @@ impl Renderer {
         } else {
             &self.mesh_pipeline_layout
         };
-        self.gpu
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        create_pipeline_validated(
+            &self.gpu.device,
+            &wgpu::RenderPipelineDescriptor {
                 label: Some("shader depth mesh pipeline"),
                 layout: Some(layout),
                 vertex: wgpu::VertexState {
@@ -1699,16 +1740,21 @@ impl Renderer {
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,
                 cache: None,
-            })
+            },
+        )
     }
 
+    /// Ensures the material pipeline of a scene slot exists for this
+    /// `(shader, format, skinned, transparent, cull)` key. Returns `None`
+    /// when wgpu rejected the pipeline build (logged once at build time);
+    /// the failure itself is cached so the error is not re-raised per frame.
     pub(in crate::renderer) fn ensure_shader_mesh_pipeline(
         &mut self,
         shaders: &ShaderRegistry,
         shader_id: ShaderId,
         format: wgpu::TextureFormat,
         skinned_layout: bool,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
@@ -1730,19 +1776,20 @@ impl Renderer {
             );
             self.shader_mesh_pipelines.insert(key, p);
         }
-        self.shader_mesh_pipelines.get(&key).unwrap()
+        self.shader_mesh_pipelines.get(&key).unwrap().as_ref()
     }
 
     /// Depth-only pipeline of a scene shader for the occlusion prepass,
     /// cached by `(shader, skinned vertex, cull)` — the same vertex stage as
     /// the material pipeline (`skinned_layout` collapses the same way), no
-    /// color targets.
+    /// color targets. Returns `None` when the build failed (cached, logged
+    /// once — see [`Self::ensure_shader_mesh_pipeline`]).
     pub(in crate::renderer) fn ensure_depth_mesh_pipeline(
         &mut self,
         shaders: &ShaderRegistry,
         shader_id: ShaderId,
         skinned_layout: bool,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
@@ -1766,7 +1813,7 @@ impl Renderer {
             );
             self.depth_mesh_pipelines.insert(key, p);
         }
-        self.depth_mesh_pipelines.get(&key).unwrap()
+        self.depth_mesh_pipelines.get(&key).unwrap().as_ref()
     }
 
     /// Shadow-caster pipeline of a scene shader, cached by
@@ -1780,13 +1827,14 @@ impl Renderer {
     /// Falls back to the depth-prepass pipeline when the variant was never
     /// compiled (it is ensured per frame while `r_shadows` is on, so this is
     /// a harness-path safety net): the map stays valid, it just loses that
-    /// shader's cutout accuracy.
+    /// shader's cutout accuracy. Returns `None` when the build failed
+    /// (cached, logged once — see [`Self::ensure_shader_mesh_pipeline`]).
     pub(in crate::renderer) fn ensure_shadow_mesh_pipeline(
         &mut self,
         shaders: &ShaderRegistry,
         shader_id: ShaderId,
         skinned_layout: bool,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         let Some(def) = shaders
             .shadow_variant(shader_id)
             .and_then(|id| shaders.get(id))
@@ -1808,7 +1856,7 @@ impl Renderer {
             );
             self.shadow_mesh_pipelines.insert(key, p);
         }
-        self.shadow_mesh_pipelines.get(&key).unwrap()
+        self.shadow_mesh_pipelines.get(&key).unwrap().as_ref()
     }
 
     /// Geometry-prepass pipeline of a scene shader, cached by
@@ -1819,13 +1867,15 @@ impl Renderer {
     /// targets write-masked off — wgpu requires every pipeline of a pass to
     /// declare the pass's colour attachments, and a write-masked-off target
     /// is the depth-only behaviour. The fragment stage survives only where
-    /// the shader `discard`s, exactly like the depth-only pipeline.
+    /// the shader `discard`s, exactly like the depth-only pipeline. Returns
+    /// `None` when the build failed (cached, logged once — see
+    /// [`Self::ensure_shader_mesh_pipeline`]).
     pub(in crate::renderer) fn ensure_gbuffer_mesh_pipeline(
         &mut self,
         shaders: &ShaderRegistry,
         shader_id: ShaderId,
         skinned_layout: bool,
-    ) -> &wgpu::RenderPipeline {
+    ) -> Option<&wgpu::RenderPipeline> {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
@@ -1866,7 +1916,7 @@ impl Renderer {
             );
             self.gbuffer_mesh_pipelines.insert(key, p);
         }
-        self.gbuffer_mesh_pipelines.get(&key).unwrap()
+        self.gbuffer_mesh_pipelines.get(&key).unwrap().as_ref()
     }
 
     pub fn mesh_retain(&mut self, content_id: u64, allocator_id: u32) {
@@ -2727,6 +2777,128 @@ mod gbuffer_pipeline_tests {
         assert_eq!(gbuffer_write_mask(1), wgpu::ColorWrites::empty());
     }
 
+    /// Regression (skinned shader built against the static layout): a shader
+    /// needing group 0 binding 1 — the bone palette the static mesh layout
+    /// does not carry — must come back as `None` with the validation error
+    /// captured, never as a stored invalid pipeline (`set_pipeline` would
+    /// error every frame). The matching layout builds. Skipped without a
+    /// GPU adapter.
+    #[test]
+    fn failed_pipeline_build_returns_none_and_captures_the_error() {
+        let Some((device, _queue)) = headless_device() else {
+            eprintln!(
+                "failed_pipeline_build_returns_none_and_captures_the_error: no GPU adapter, skipped"
+            );
+            return;
+        };
+        const WGSL: &str = "
+            @group(0) @binding(1) var<uniform> bones: array<mat4x4<f32>, 128>;
+            @vertex
+            fn vs_main(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+                let b = bones[vi & 127u];
+                return vec4<f32>(b[0].xz * 0.001, 0.0, 1.0);
+            }
+            @fragment
+            fn fs_main() -> @location(0) vec4<f32> {
+                return vec4<f32>(1.0);
+            }
+        ";
+        let make_layout = |with_bones: bool| {
+            let mut entries = vec![wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }];
+            if with_bones {
+                entries.push(wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                });
+            }
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("test"),
+                entries: &entries,
+            });
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("test"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            })
+        };
+        fn make_desc<'a>(
+            shader: &'a wgpu::ShaderModule,
+            layout: &'a wgpu::PipelineLayout,
+        ) -> wgpu::RenderPipelineDescriptor<'a> {
+            wgpu::RenderPipelineDescriptor {
+                label: Some("test mesh pipeline"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: crate::renderer::GBUFFER_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }
+        }
+
+        // Nothing escapes to the uncaptured handler: the scope owns the error.
+        let uncaptured: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        {
+            let uncaptured = uncaptured.clone();
+            device.on_uncaptured_error(std::sync::Arc::new(move |e| {
+                uncaptured.lock().unwrap().push(e.to_string());
+            }));
+        }
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test"),
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+        });
+
+        let missing = create_pipeline_validated(&device, &make_desc(&shader, &make_layout(false)));
+        assert!(
+            missing.is_none(),
+            "a shader binding the layout lacks must not build a pipeline"
+        );
+        assert!(
+            uncaptured.lock().unwrap().is_empty(),
+            "the failure must be captured by the scope, not leak uncaptured: {:?}",
+            uncaptured.lock().unwrap()
+        );
+
+        let provided = create_pipeline_validated(&device, &make_desc(&shader, &make_layout(true)));
+        assert!(
+            provided.is_some(),
+            "the matching layout must build a pipeline"
+        );
+    }
+
     /// A headless adapter for GPU tests; `None` on machines without one.
     fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
@@ -2830,7 +3002,8 @@ struct GbufferOut {
             Some(mrt_wgsl),
             2,
             Some(wgpu::Face::Back),
-        );
+        )
+        .expect("the valid G-buffer pipeline must build");
         // `fragment_discards` true: a cutout's fragment survives, writes
         // nothing (mask off), and keeps its holes.
         let masked = build_gbuffer_mesh_pipeline(
@@ -2842,7 +3015,8 @@ struct GbufferOut {
             Some(depth_only_wgsl),
             0,
             Some(wgpu::Face::Back),
-        );
+        )
+        .expect("the masked cutout pipeline must build");
         // A shader that neither discards nor writes outputs rides along on
         // the empty stub fragment: the pass's attachments are declared, and
         // nothing is written (a fragment-less pipeline could not join the
@@ -2856,7 +3030,8 @@ struct GbufferOut {
             None,
             0,
             Some(wgpu::Face::Back),
-        );
+        )
+        .expect("the stub-fragment pipeline must build");
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("test gbuffer pass"),

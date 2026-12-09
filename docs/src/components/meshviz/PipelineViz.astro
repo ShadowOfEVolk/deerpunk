@@ -1,0 +1,265 @@
+---
+/**
+ * The "model id → render" path, animated: loader → MeshRegistry → Mesh3D set →
+ * MeshGpuLifecycle (attach + retain) → SceneSync → GpuScene slot → mesh_for_draw
+ * upload → cull + draw. One token walks the eight real stages; a state strip keeps
+ * the live values (handle, content_id, refs, slot id) and the readout explains the
+ * active stage. Same shared clock as the allocator figure.
+ */
+import Controls from './Controls.astro';
+---
+
+<figure class="dp-fig" data-viz="pipeline">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">MODEL ID → RENDER — THE WHOLE PATH</span>
+    <Controls label="model-to-render path" max={17.6} />
+  </div>
+  <div class="dp-fig__canvas">
+    <svg
+      class="dp-svg mv-svg"
+      viewBox="0 0 720 300"
+      role="img"
+      aria-label="From a model on disk to a drawn triangle: the loader inserts into MeshRegistry, the game sets Mesh3D and DrawMaterial, MeshGpuLifecycle attaches and retains, SceneSync inserts a persistent GpuScene slot, mesh_for_draw packs and uploads by revision, and the GPU cull turns visible geos into indirect draws."
+    >
+      <g id="pv-boxes"></g>
+      <g id="pv-wires"></g>
+      <g id="pv-token"></g>
+      <g id="pv-chips"></g>
+      <g id="pv-readout"></g>
+    </svg>
+    <p class="mv-hint" data-viz-hint></p>
+  </div>
+  <figcaption class="dp-fig__caption">
+    Every named stage is a real engine function or component; the state strip shows the values
+    that stage produces. Hover a stage for the detail.
+  </figcaption>
+</figure>
+
+<style>
+  .mv-svg {
+    min-width: 660px;
+  }
+  .mv-hint {
+    margin-top: 6px;
+    font: 400 13px/1.5 var(--dp-font-body);
+    color: var(--dp-text-muted);
+    min-height: 3em;
+  }
+</style>
+
+<script>
+  import { runViz, attrs, easeInOut, clamp01 } from './runtime.js';
+
+  // Box layout: two rows of four.
+  const BOX_W = 156;
+  const BOX_H = 52;
+  const COL_X = [24, 196, 368, 540];
+  const ROW_Y = [30, 132];
+
+  const STAGES = [
+    {
+      id: 'load', title: 'loaders', zone: 'client',
+      big: 'engine-gltf · loaders/obj · game loaders',
+      sub: 'primitives packed to the shader’s #@vertex stride',
+      hint: 'Formats load through the ResourceManager: engine-gltf stages .glb/.gltf scenes, loaders/obj.rs reads OBJ, a game can register its own loader URI (darkdemo’s studio MDL path). Mesh values are packed vertex blobs + u32 indices + an object-space AABB.',
+    },
+    {
+      id: 'insert', title: 'MeshRegistry', zone: 'shared',
+      big: 'insert(Mesh) → MeshHandle { idx, gen }',
+      sub: 'slot 0 reserved · content_id · AABB required',
+      hint: 'MeshRegistry (crates/engine-resource/src/mesh_registry.rs) is a slot array with generation-checked handles: reuse bumps gen so a stale handle resolves to None. Insert asserts has_local_bounds() and adopts CPU buffers into a power-of-two block arena (64 B … 1 MiB).',
+    },
+    {
+      id: 'set', title: 'Mesh3D set', zone: 'client',
+      big: 'client_world.set(entity, comp_id, Mesh3D)',
+      sub: 'DrawMaterial next to it · uri authoritative on the wire',
+      hint: 'A game registers the component type by name (idempotent), then sets Mesh3D { uri, layer_mask, mesh } plus a DrawMaterial. The URI is authoritative on server / after net apply; the client resolves it via client_apply_mesh_uri — cube, file://… or a gamelib loader URI.',
+    },
+    {
+      id: 'adopt', title: 'lifecycle', zone: 'client',
+      big: 'attach(handle) · mesh_retain(content_id)',
+      sub: 'MeshGpuLifecycle reacts to client_world:set / destroy',
+      hint: 'MeshGpuLifecycle (crates/engine-client/mesh_lifecycle.rs) watches Mesh3D / SkinnedMesh3D / MultiMesh3D sets: attach bumps the registry refcount, renderer.mesh_retain bumps the GPU pool refs for the mesh’s content_id. Removing the component reverses both — no release call exists.',
+    },
+    {
+      id: 'sync', title: 'SceneSync', zone: 'client',
+      big: 'SceneRecord { mesh, shader_id, material_row, bounds }',
+      sub: 'diff-only · one persistent slot per entity',
+      hint: 'SceneSync (crates/engine-client/scene_sync.rs) walks query batches each frame and diffs: insert / update_transform / update_mask / remove. World AABBs are baked per transform; MeshUniformAux overrides material_data.y; MeshDrawHidden hides without despawning.',
+    },
+    {
+      id: 'slot', title: 'GpuScene', zone: 'gpu',
+      big: 'slot 42 · scene_meta 128 B · scene_geo rows',
+      sub: 'multimesh: 1 identity row + 1 carrier row per group',
+      hint: 'GpuScene keeps scene_meta (MeshObjectUniform rows) and scene_geo (index ranges ready for indirect commands). Only dirty ranges upload. A MultiMesh3D entity is one slot backed by 1 + N carrier rows and a pre-reserved draw list the mask rewrites in place.',
+    },
+    {
+      id: 'upload', title: 'mesh_for_draw', zone: 'gpu',
+      big: 'pack → allocate → write_buffer · revision check',
+      sub: 'keyed (content_id, layout_key) · gpu_revision bump = re-upload',
+      hint: 'First draw of a mesh: mesh_for_draw packs the CPU blob to the vertex layout, the slab allocator carves GPU space, one write_buffer per side uploads it. Registry replace / mark_dirty bump gpu_revision; the renderer re-uploads on the next frame. r_showalloc dumps the pool state.',
+    },
+    {
+      id: 'draw', title: 'cull + draw', zone: 'gpu',
+      big: 'cull_compute → indirect commands → mesh pass',
+      sub: 'bounds · layer_mask · hidden flag · multimesh mask bits',
+      hint: 'The GPU cull tests each geo row against frustum, layer mask and hidden flag (multimesh carriers against their group’s own bbox); visible rows become multi_draw_indexed_indirect commands. Transparent slots go to the mesh_transparent pass, which culls nothing.',
+    },
+  ];
+
+  const SCENES = STAGES.map((s) => ({ id: s.id, label: s.title, dur: 2.2, hint: s.hint }));
+  const TOTAL = SCENES.reduce((a, s) => a + s.dur, 0);
+
+  // State strip values appear as their stage is reached.
+  const CHIPS = [
+    { label: 'MeshHandle', value: () => 'idx 17 · gen 3', at: 1 },
+    { label: 'content_id', value: () => '0x9e37c597', at: 1 },
+    { label: 'registry refs', value: () => '1', at: 3 },
+    { label: 'gpu refs', value: () => '1', at: 3 },
+    { label: 'slot', value: () => '42', at: 5 },
+    { label: 'gpu_revision', value: () => '1', at: 6 },
+  ];
+
+  function buildViz(fig, { wireHover: wire }) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const q = (sel) => fig.querySelector(sel);
+    const el = (name, parent, at = {}) => {
+      const node = document.createElementNS(svgNS, name);
+      attrs(node, at);
+      parent.appendChild(node);
+      return node;
+    };
+    const txt = (parent, x, y, str, at = {}) => {
+      const node = el('text', parent, { x, y, ...at });
+      node.textContent = str;
+      return node;
+    };
+    const MONO = 'font-family: var(--dp-font-label); font-size: 16px; letter-spacing: 0.04em;';
+    const DIM = 'font-size: 12px; fill: var(--dp-text-muted);';
+
+    const boxesG = q('#pv-boxes');
+    const wiresG = q('#pv-wires');
+    const tokenG = q('#pv-token');
+    const chipsG = q('#pv-chips');
+    const readG = q('#pv-readout');
+
+    const boxes = STAGES.map((stage, index) => {
+      const row = index < 4 ? 0 : 1;
+      const col = index % 4;
+      const x = COL_X[col];
+      const y = ROW_Y[row];
+      const g = el('g', boxesG, { opacity: 0 });
+      const rect = el('rect', g, { x, y, width: BOX_W, height: BOX_H, class: 'dp-box dp-box--zone', rx: 0 });
+      const title = txt(g, x + BOX_W / 2, y + 21, stage.title, { style: MONO, 'text-anchor': 'middle' });
+      const sub = txt(g, x + BOX_W / 2, y + 38, `${index + 1}`, { style: DIM, 'text-anchor': 'middle' });
+      wire(g, `stage:${stage.id}`, stage.hint);
+      return { g, rect, title, sub, x, y, row, col };
+    });
+
+    // Wires: 1→2→3→4, drop to row 2, 5→6→7→8.
+    const wirePath = (from, to) => {
+      const a = boxes[from];
+      const b = boxes[to];
+      if (a.row === b.row) {
+        el('line', wiresG, {
+          x1: a.x + BOX_W, y1: a.y + BOX_H / 2, x2: b.x - 2, y2: b.y + BOX_H / 2,
+          stroke: 'var(--dp-border-strong)', 'stroke-width': 2,
+        });
+        el('path', wiresG, {
+          d: `M ${b.x - 8} ${b.y + BOX_H / 2 - 4} L ${b.x - 1} ${b.y + BOX_H / 2} L ${b.x - 8} ${b.y + BOX_H / 2 + 4}`,
+          stroke: 'var(--dp-border-strong)', 'stroke-width': 2, fill: 'none',
+        });
+      } else {
+        el('path', wiresG, {
+          d: `M ${a.x + BOX_W / 2} ${a.y + BOX_H} V ${b.y - 12} H ${b.x + BOX_W / 2} V ${b.y - 4}`,
+          stroke: 'var(--dp-border-strong)', 'stroke-width': 2, fill: 'none',
+        });
+        el('path', wiresG, {
+          d: `M ${b.x + BOX_W / 2 - 4} ${b.y - 11} L ${b.x + BOX_W / 2} ${b.y - 3} L ${b.x + BOX_W / 2 + 4} ${b.y - 11}`,
+          stroke: 'var(--dp-border-strong)', 'stroke-width': 2, fill: 'none',
+        });
+      }
+    };
+    wirePath(0, 1); wirePath(1, 2); wirePath(2, 3);
+    wirePath(3, 4);
+    wirePath(4, 5); wirePath(5, 6); wirePath(6, 7);
+
+    // Token.
+    const token = el('rect', tokenG, { x: 0, y: 0, width: 12, height: 12, fill: 'var(--dp-rust)', stroke: 'var(--dp-rust-bright)' });
+
+    // State strip: six live chips.
+    const chipEls = CHIPS.map((chip) => {
+      const g = el('g', chipsG, { opacity: 0.35 });
+      const frame = el('rect', g, { height: 24, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border)', width: 100 });
+      const name = txt(g, 6, 10, chip.label, { style: DIM });
+      const value = txt(g, 6, 21, '—', { style: 'font-family: var(--dp-font-mono); font-size: 12px;' });
+      return { g, frame, name, value, chip };
+    });
+
+    // Readout.
+    const readBig = txt(readG, 24, 262, '', { style: 'font-size: 13px; fill: var(--dp-text); font-weight: 600;' });
+    const readSub = txt(readG, 24, 282, '', { style: DIM });
+    const stageNo = txt(readG, 696, 262, '', { style: MONO, 'text-anchor': 'end' });
+
+    fig._pipeline = { boxes, token, chipEls, readBig, readSub, stageNo };
+  }
+
+  function renderViz(fig, v, hover) {
+    const { boxes, token, chipEls, readBig, readSub, stageNo } = fig._pipeline;
+    const index = v.index;
+    const stage = STAGES[index];
+    const e = easeInOut(clamp01(v.p / 0.45));
+
+    // Boxes: active glows, past stay lit.
+    boxes.forEach((box, i) => {
+      const active = i === index;
+      const done = i < index;
+      attrs(box.g, { opacity: 1 });
+      attrs(box.rect, {
+        'stroke-width': active ? 2 : 1,
+        fill: active ? 'var(--dp-rust-dim)' : done ? 'var(--dp-ice-dim)' : 'var(--dp-surface-2)',
+        stroke: active ? 'var(--dp-rust)' : done ? 'var(--dp-ice)' : 'var(--dp-border-strong)',
+      });
+    });
+
+    // Token: hops to the active box during the first 45% of the stage, then rests.
+    const from = boxes[Math.max(index - 1, 0)];
+    const to = boxes[index];
+    const fx = from.x + BOX_W / 2 - 6;
+    const fy = from.y + BOX_H / 2 - 6;
+    const tx = to.x + BOX_W / 2 - 6;
+    const ty = to.y + BOX_H / 2 - 6;
+    const px = index === 0 ? tx : fx + (tx - fx) * e;
+    const py = index === 0 ? ty : fy + (ty - fy) * e;
+    attrs(token, { x: px, y: py });
+
+    // State chips light up as their stage completes.
+    chipEls.forEach(({ g, frame, name, value, chip }) => {
+      const known = index >= chip.at;
+      attrs(g, { opacity: known ? 1 : 0.35 });
+      attrs(frame, {
+        width: 100,
+        stroke: known ? 'var(--dp-ice)' : 'var(--dp-border)',
+        fill: known ? 'var(--dp-ice-dim)' : 'var(--dp-surface-2)',
+      });
+      value.textContent = known ? chip.value() : '—';
+    });
+    // Lay chips out in a row (fixed width 100 + 8 gap; six fit 720 minus label? 6*108=648 + start 24).
+    chipEls.forEach(({ g }, i) => attrs(g, { transform: `translate(${24 + i * 110}, 218)` }));
+
+    // Readout crossfade within the stage.
+    const fadeOut = v.p > 0.85 ? (1 - v.p) / 0.15 : 1;
+    const fadeIn = v.p < 0.2 ? v.p / 0.2 : 1;
+    const alpha = Math.min(fadeIn, fadeOut);
+    attrs(readBig, { opacity: alpha });
+    attrs(readSub, { opacity: alpha * 0.9 });
+    readBig.textContent = `${index + 1}. ${stage.big}`;
+    readSub.textContent = stage.sub;
+    stageNo.textContent = `${index + 1}/8`;
+    attrs(stageNo, { opacity: alpha });
+  }
+
+  for (const fig of document.querySelectorAll('[data-viz="pipeline"]')) {
+    runViz(fig, { scenes: SCENES, build: buildViz, render: renderViz });
+  }
+</script>

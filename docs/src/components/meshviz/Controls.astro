@@ -1,0 +1,89 @@
+---
+/**
+ * Playback controls for the interactive mesh infographics (meshviz). Same house pattern as
+ * the figure kit's Controls.astro (dp-fig__btn buttons revealed once scripts run), plus a
+ * scrub slider and one chip per scene; the viz runtime fills the chips and flips the toggle.
+ */
+interface Props {
+  label: string;
+  /** Slider maximum (figure duration in seconds); the runtime keeps it in sync. */
+  max: number;
+}
+
+const { label, max } = Astro.props;
+const scrubId = `mv-scrub-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+---
+
+<div class="mv-controls">
+  <div class="dp-fig__controls" role="group" aria-label={`Animation controls for the ${label} figure`}>
+    <button type="button" class="dp-fig__btn" data-dp-action="toggle" aria-label="Play animation">Play</button>
+    <button type="button" class="dp-fig__btn" data-dp-action="restart" aria-label="Restart animation">Restart</button>
+  </div>
+  <label class="mv-scrub" for={scrubId}>
+    <span class="sr-only">Scrub the {label} figure</span>
+    <input
+      id={scrubId}
+      data-viz-scrub
+      type="range"
+      min="0"
+      max={String(max)}
+      step="0.01"
+      value="0"
+    />
+  </label>
+</div>
+<div class="mv-chips" data-viz-chips role="group" aria-label={`${label} scenes`}></div>
+<style>
+  .mv-controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-left: auto;
+  }
+  .mv-scrub {
+    display: flex;
+    align-items: center;
+  }
+  .mv-scrub input {
+    width: 120px;
+    accent-color: var(--dp-rust);
+    cursor: pointer;
+  }
+  .mv-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  :global(html:not([data-dp-live])) .mv-controls,
+  :global(html:not([data-dp-live])) .mv-chips {
+    visibility: hidden;
+  }
+  /* Chips are created by the viz runtime in JS, so they never carry the Astro
+     scope attribute — style them globally. */
+  :global(.mv-chip) {
+    padding: 3px 8px 2px;
+    font-family: var(--dp-font-label);
+    font-size: var(--dp-size-label);
+    line-height: 1;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--dp-text-muted);
+    background: var(--dp-surface);
+    border: 1px solid var(--dp-border);
+    clip-path: var(--dp-clip-notch);
+    cursor: pointer;
+    transition:
+      color 140ms steps(2, end),
+      border-color 140ms steps(2, end);
+  }
+  :global(.mv-chip:hover) {
+    color: var(--dp-rust);
+    border-color: var(--dp-rust);
+  }
+  :global(.mv-chip.is-active) {
+    color: var(--dp-rust-bright);
+    border-color: var(--dp-rust);
+    background: var(--dp-rust-dim);
+  }
+</style>

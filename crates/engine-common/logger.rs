@@ -170,7 +170,7 @@ impl Log for Logger {
         let secs = now.as_secs();
         let millis = now.subsec_millis();
 
-        let t = time_from_epoch(secs);
+        let t = local_time(secs as i64);
         let timestamp = format!("{:02}:{:02}:{:02}.{:03}", t.hour, t.min, t.sec, millis);
         let level = record.level();
         let scope = scope_from_target(record.metadata().target());
@@ -328,19 +328,85 @@ fn console_color_enabled() -> bool {
         _ => stderr().is_terminal() || stdout().is_terminal(),
     }
 }
+#[cfg(unix)]
+extern "C" {
+    fn localtime_r(t: *const i64, tm: *mut Tm) -> *mut Tm;
+}
 
-struct TimeParts {
+#[cfg(windows)]
+extern "C" {
+    fn _localtime64_s(tm: *mut Tm, t: *const i64) -> i32;
+}
+
+/// Broken-down wall-clock time in the system's local zone.
+struct LocalTime {
+    year: i32,
+    month: u32,
+    day: u32,
     hour: u32,
     min: u32,
     sec: u32,
 }
 
-fn time_from_epoch(secs: u64) -> TimeParts {
-    let t = (secs % 86400) as u32;
-    TimeParts {
-        hour: t / 3600,
-        min: (t % 3600) / 60,
-        sec: t % 60,
+/// `struct tm` as the C library fills it: the nine leading `c_int`s, then
+/// the glibc/Darwin extensions (`tm_gmtoff: long`, `tm_zone: char *`) that
+/// `localtime_r` WRITES on macOS — without them the call scribbles 20 bytes
+/// past a 36-byte struct and corrupts the stack. The extensions are never
+/// read here.
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: i64,
+    zone: usize,
+}
+
+/// Local calendar time for a Unix timestamp. Falls back to UTC when the C
+/// library cannot convert, so a stamp is always valid.
+fn local_time(secs: i64) -> LocalTime {
+    let mut tm = Tm {
+        sec: 0,
+        min: 0,
+        hour: 0,
+        mday: 0,
+        mon: 0,
+        year: 0,
+        wday: 0,
+        yday: 0,
+        isdst: 0,
+        gmtoff: 0,
+        zone: 0,
+    };
+    #[cfg(unix)]
+    let filled = unsafe { !localtime_r(&secs, &mut tm).is_null() };
+    #[cfg(windows)]
+    let filled = unsafe { _localtime64_s(&mut tm, &secs) == 0 };
+    if filled {
+        return LocalTime {
+            year: tm.year + 1900,
+            month: (tm.mon + 1) as u32,
+            day: tm.mday as u32,
+            hour: tm.hour as u32,
+            min: tm.min as u32,
+            sec: tm.sec as u32,
+        };
+    }
+    let tod = secs.rem_euclid(86400) as u32;
+    let (year, month, day) = civil_from_days(secs.div_euclid(86400));
+    LocalTime {
+        year,
+        month,
+        day,
+        hour: tod / 3600,
+        min: (tod % 3600) / 60,
+        sec: tod % 60,
     }
 }
 
@@ -392,7 +458,7 @@ fn rotate_latest_log(latest: &Path) {
     }
 }
 
-/// UTC `YYYY-MM-DD_HH-MM-SS` from file creation time (mtime fallback).
+/// Local-time `YYYY-MM-DD_HH-MM-SS` from file creation time (mtime fallback).
 fn file_createdate(path: &Path) -> String {
     let meta = fs::metadata(path).ok();
     let created = meta
@@ -400,21 +466,15 @@ fn file_createdate(path: &Path) -> String {
         .and_then(|m| m.created().ok())
         .or_else(|| meta.as_ref().and_then(|m| m.modified().ok()))
         .unwrap_or_else(SystemTime::now);
-    format_utc_stamp(created)
-}
-
-fn format_utc_stamp(t: SystemTime) -> String {
-    let Ok(duration) = t.duration_since(UNIX_EPOCH) else {
-        return "1970-01-01_00-00-00".into();
-    };
-    let secs = duration.as_secs() as i64;
-    let days = secs.div_euclid(86400);
-    let tod = secs.rem_euclid(86400) as u32;
-    let (y, m, d) = civil_from_days(days);
-    let hour = tod / 3600;
-    let min = (tod % 3600) / 60;
-    let sec = tod % 60;
-    format!("{y:04}-{m:02}-{d:02}_{hour:02}-{min:02}-{sec:02}")
+    let t = local_time(
+        created
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64),
+    );
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        t.year, t.month, t.day, t.hour, t.min, t.sec
+    )
 }
 
 /// Howard Hinnant civil_from_days (UTC day number → Y-M-D).
@@ -454,5 +514,26 @@ mod tests {
         assert_eq!(seen, ["first", "second"]);
         assert_eq!(end, mark + 2);
         assert_eq!(lines_since(end, |_| panic!("nothing new")), end);
+    }
+
+    /// Stamps are in the system's local zone: cross-checked against the
+    /// platform `date`, the only independent local clock at hand. Unix only
+    /// (Windows has no `date`); minute granularity, so it cannot flake on a
+    /// boundary unless the two reads straddle it.
+    #[cfg(unix)]
+    #[test]
+    fn local_time_matches_platform_clock() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let t = local_time(now);
+        let ours = format!("{:02}:{:02}", t.hour, t.min);
+        let out = std::process::Command::new("date")
+            .arg("+%H:%M")
+            .output()
+            .expect("spawn date");
+        let theirs = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        assert_eq!(ours, theirs);
     }
 }

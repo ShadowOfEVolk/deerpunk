@@ -1,0 +1,5 @@
+[20:21:15.840 WARN] deerpunk: unknown flag: --help
+[20:21:15.840 INFO] deerpunk: main() starting, cwd=/Users/theevolk/dev/gamedev/deerpunk, engine_root=/Users/theevolk/dev/gamedev/deerpunk, gamedir=/Users/theevolk/dev/gamedev/deerpunk, log=/Users/theevolk/dev/gamedev/deerpunk/logs/latest.log
+[20:21:15.840 WARN] deerpunk: no shaders dir at /Users/theevolk/dev/gamedev/deerpunk/shaders
+[20:21:15.841 INFO] renderer::puffin_lifecycle::imp: Puffin: serving on 0.0.0.0:8585 — run: puffin_viewer --url 127.0.0.1:8585
+[20:21:15.841 INFO] renderer::puffin_lifecycle::imp: [profile] recorder: puffin (debug default)

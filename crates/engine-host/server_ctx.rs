@@ -267,32 +267,65 @@ impl ServerThreadCtx {
     /// borrows, so the DLL re-entering through its stored facade pointer
     /// cannot alias a live Rust `&mut` reference.
     ///
-    /// Deliberately NO profiler scopes around the long phases:
-    /// system_profiler/puffin zones hold a global lock, and wrapping
-    /// `dll.frame` / `engine.frame` stalled every main-thread zone behind it
-    /// (client.ecs / client.inspector ~1.4ms). The old server thread scoped
-    /// only the schedule — same here, same name.
+    /// Stages are puffin zones nested under the per-tick `server.tick` root
+    /// opened by the frame loop ([`crate::server_frame`]): nested closes stay
+    /// in the thread-local profiler stream, so the long phases here do not
+    /// take the global profiler lock — only the per-tick root merges. The
+    /// schedule keeps its `system_profiler::scope("gamelib.schedule")` (same
+    /// name as ever): it feeds the host-collector systems rows the inspector
+    /// serves, on top of being a puffin zone.
     pub fn tick_sim(&mut self, dt: f32) -> bool {
-        self.drain_loopback_client_packets();
-        self.tick_net_server(dt);
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.net");
+            self.drain_loopback_client_packets();
+            self.tick_net_server(dt);
+        }
         // Publish server-world inspector snapshots when the main-thread poll
         // asked for them (same per-tick cadence the old poll had).
-        self.pump_server_inspector();
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.inspector");
+            self.pump_server_inspector();
+        }
         self.enabled_flag
             .store(self.engine.enabled, Ordering::Relaxed);
         if !self.engine.enabled {
             return false;
         }
         self.engine.sim_time_secs += dt as f64;
+        self.sync_physics_units();
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.gamelib");
+            if let Some(dll) = self.engine.dll.as_ref() {
+                unsafe {
+                    dll.frame(dt);
+                }
+            }
+        }
+        let _g = system_profiler::scope("gamelib.schedule");
+        self.gamelib_schedule.run(dt);
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.engine");
+            let _ = self.engine.frame(dt);
+        }
+        // `phys_speeds` feed: publish only while the cvar is on — the body
+        // walk + top-N sort is cheap, but nobody reads it otherwise.
+        if self.cvar.get_f32_or("phys_speeds", 0.0) != 0.0 {
+            self.phys_stats
+                .publish(self.engine.physics.stats_snapshot());
+        }
+        true
+    }
+
+    /// Per-tick physics tuning from cvars, read every tick so console
+    /// changes apply live (the backend writes only what changed). Floors
+    /// guard the values Rapier cannot survive: length_unit 0 zeroes the
+    /// solver epsilons, zero solver iterations would skip the solver
+    /// entirely. Contact/penetration tuning (jelly-sink report): the three
+    /// length-scaled tolerances use the 0 sentinel = Rapier's normalized
+    /// default; springs guard the zeros Rapier's softness math divides by.
+    fn sync_physics_units(&mut self) {
         let skin = self.cvar.get_f32_or("ph_capsule_skin", 0.5);
         self.engine.physics.set_capsule_skin(skin);
-        // World-unit tuning, read every tick so console changes apply live
-        // (the backend writes only what changed). Floors guard the values
-        // Rapier cannot survive: length_unit 0 zeroes the solver epsilons,
-        // zero solver iterations would skip the solver entirely.
-        // Contact/penetration tuning (jelly-sink report): the three
-        // length-scaled tolerances use the 0 sentinel = Rapier's normalized
-        // default; springs guard the zeros Rapier's softness math divides by.
         self.engine.physics.set_units(PhysicsUnits {
             gravity: self.cvar.get_f32_or("ph_gravity", 9.0),
             length_unit: self.cvar.get_f32_or("ph_length_unit", 1.0).max(0.001),
@@ -325,23 +358,6 @@ impl ServerThreadCtx {
                 .max(0.0),
             prediction_distance: self.cvar.get_f32_or("ph_prediction_distance", 0.0).max(0.0),
         });
-        if let Some(ref dll) = self.engine.dll {
-            unsafe {
-                dll.frame(dt);
-            }
-        }
-        {
-            let _g = system_profiler::scope("gamelib.schedule");
-            self.gamelib_schedule.run(dt);
-        }
-        let _ = self.engine.frame(dt);
-        // `phys_speeds` feed: publish only while the cvar is on — the body
-        // walk + top-N sort is cheap, but nobody reads it otherwise.
-        if self.cvar.get_f32_or("phys_speeds", 0.0) != 0.0 {
-            self.phys_stats
-                .publish(self.engine.physics.stats_snapshot());
-        }
-        true
     }
 
     /// Opens the signal drain phase (after the sim, before replication) and

@@ -1,0 +1,252 @@
+---
+/**
+ * MultiMesh3D: one mesh, one caller-owned group array, one visibility mask — and what the
+ * GPU scene does with them. Five scenes: insert_multimesh (slot + carrier rows + pre-reserved
+ * draw list), a PVS write zeroing rows in place, the inline-4×u64 vs pointer-form mask,
+ * the identical-write no-op, and a transform move that re-derives every carrier bbox without
+ * touching the draw list. All names from crates/engine-common/components/multi_mesh_3d.rs
+ * and crates/engine-renderer/src/gpu_scene.rs.
+ */
+import Controls from './Controls.astro';
+---
+
+<figure class="dp-fig" data-viz="multimesh">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">MULTIMESH3D — ONE SLOT, ONE MASK, IN-PLACE DRAW LIST</span>
+    <Controls label="multimesh mask" max={15.5} />
+  </div>
+  <div class="dp-fig__canvas">
+    <svg
+      class="dp-svg mv-svg"
+      viewBox="0 0 720 318"
+      role="img"
+      aria-label="MultiMesh3D: six MeshGroup rows with index ranges and materials, a visibility mask whose bits gate each group, and the GPU draw list whose rows are zeroed or refilled in place as the mask changes — no allocation, no meta-row churn."
+    >
+      <g id="mm-static"></g>
+      <g id="mm-groups"></g>
+      <g id="mm-mask"></g>
+      <g id="mm-list"></g>
+    </svg>
+    <p class="mv-hint" data-viz-hint></p>
+  </div>
+  <figcaption class="dp-fig__caption">
+    Left: the caller-owned <code>MeshGroup</code> array (identity-keyed). Right top: the mask
+    words; right bottom: the slot's pre-reserved draw list. A visibility write only rewrites
+    list rows — the engine never copies the group array.
+  </figcaption>
+</figure>
+
+<style>
+  .mv-svg {
+    min-width: 660px;
+  }
+  .mv-hint {
+    margin-top: 6px;
+    font: 400 13px/1.5 var(--dp-font-body);
+    color: var(--dp-text-muted);
+    min-height: 3em;
+  }
+</style>
+
+<script>
+  import { runViz, attrs, easeOut, fmt, clamp01 } from './runtime.js';
+
+  // Six groups of a BSP-leaf-style world mesh (real MeshGroup fields).
+  const GROUPS = [
+    { tag: 'g0', first: 0, count: 120, mat: 'brick', matRow: 12, bbox: '128×64×128' },
+    { tag: 'g1', first: 120, count: 96, mat: 'plaster', matRow: 13, bbox: '128×32×128' },
+    { tag: 'g2', first: 216, count: 210, mat: 'wood', matRow: 14, bbox: '128×48×64' },
+    { tag: 'g3', first: 426, count: 66, mat: 'metal', matRow: 15, bbox: '64×48×64' },
+    { tag: 'g4', first: 492, count: 180, mat: 'glass', matRow: 16, bbox: '128×64×8' },
+    { tag: 'g5', first: 672, count: 42, mat: 'trim', matRow: 17, bbox: '128×8×128' },
+  ];
+
+  const SCENES = [
+    {
+      id: 'insert', label: 'Insert', dur: 3.2,
+      hint: 'SceneSync resolves each group’s material once, then GpuScene::insert_multimesh: ONE slot id backed by 1 + N meta rows (identity + one material-carrier per group) and N pre-reserved geo rows — the draw list.',
+    },
+    {
+      id: 'pvs', label: 'PVS write', dur: 3.5,
+      hint: 'The game clears bits g2, g3 (a PVS leaf boundary crossed). update_mask rewrites the list IN PLACE: row g = group g when the bit is set, zeroed when not. No rows created or removed, nothing allocated; the cull never sees a cleared group.',
+    },
+    {
+      id: 'pointer', label: 'Pointer form', dur: 3.0,
+      hint: 'mask holds 4 inline u64 words (256 group bits). Larger worlds re-point mask[0] at a caller-owned word row — *const u64, same lifetime contract as the groups array; the set path copies the words into the slot’s own GPU mask buffer in place.',
+    },
+    {
+      id: 'noop', label: 'Identical write', dur: 2.8,
+      hint: 'The steady state: re-setting the same words costs one slice compare and returns true — no rows touched, epoch unchanged. Leaf-vis writes every frame stay free.',
+    },
+    {
+      id: 'move', label: 'Move entity', dur: 3.0,
+      hint: 'update_transform propagates the new matrix to every carrier row and re-derives each group’s world bbox from its model-space box — a moving multimesh entity keeps fresh cull bounds with no group-array rebuild.',
+    },
+  ];
+
+  // Mask words per scene: word0 low 6 bits, word1 always 0.
+  const MASKS = [
+    [0b111111, 0],
+    [0b110011, 0],
+    [0b110011, 0],
+    [0b110011, 0],
+    [0b110011, 0],
+  ];
+  const VISIBLE = [
+    [1, 1, 1, 1, 1, 1],
+    [1, 1, 0, 0, 1, 1],
+    [1, 1, 0, 0, 1, 1],
+    [1, 1, 0, 0, 1, 1],
+    [1, 1, 0, 0, 1, 1],
+  ];
+  const EPOCH = [1, 2, 2, 2, 2];
+
+  function buildViz(fig, { wireHover: wire }) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const q = (sel) => fig.querySelector(sel);
+    const el = (name, parent, at = {}) => {
+      const node = document.createElementNS(svgNS, name);
+      attrs(node, at);
+      parent.appendChild(node);
+      return node;
+    };
+    const txt = (parent, x, y, str, at = {}) => {
+      const node = el('text', parent, { x, y, ...at });
+      node.textContent = str;
+      return node;
+    };
+    const MONO = 'font-family: var(--dp-font-mono); font-size: 12px;';
+    const DIM = 'font-size: 12px; fill: var(--dp-text-muted);';
+    const LABEL = 'font-size: 13px; fill: var(--dp-text);';
+    const pool = { groups: [], bits: [], words: [], rows: [], badges: {} };
+
+    // ── Left: group table ──────────────────────────────────────────────
+    txt(q('#mm-static'), 24, 20, 'MultiMesh3D — caller-owned MeshGroup[6]', { style: LABEL });
+    txt(q('#mm-static'), 24, 36, 'first_index · index_count · material · model bbox', { style: DIM });
+    GROUPS.forEach((g, i) => {
+      const y = 56 + i * 17;
+      const rowG = el('g', q('#mm-groups'), { opacity: 0 });
+      const frame = el('rect', rowG, { x: 24, y: y - 12, width: 292, height: 15, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border)' });
+      const name = txt(rowG, 32, y, g.tag, { style: `${LABEL} font-weight: 600;` });
+      const range = txt(rowG, 62, y, `idx ${fmt(g.first)}..${fmt(g.first + g.count)}`, { style: MONO });
+      const mat = txt(rowG, 178, y, `${g.mat} → row ${g.matRow}`, { style: MONO, fill: 'var(--dp-ice)' });
+      const bbox = txt(rowG, 24, 0, '', { style: DIM });
+      bbox.textContent = g.bbox;
+      attrs(bbox, { x: 324 - 8, y, 'text-anchor': 'end' });
+      wire(rowG, `group:${i}`, `MeshGroup { first_index: ${g.first}, index_count: ${g.count}, material: MaterialHandle(${g.matRow}), bounds: model-space ${g.bbox} } — the engine never copies this array; identity (groups, group_count) keys it`);
+      pool.groups.push({ rowG, frame, name, range, mat, bbox });
+    });
+    txt(q('#mm-static'), 24, 178, 'identity-keyed: same (groups, group_count) across sets', { style: DIM });
+    txt(q('#mm-static'), 24, 192, '= mask write only; new identity = slot rebuild', { style: DIM });
+
+    // ── Right top: mask words ─────────────────────────────────────────
+    txt(q('#mm-static'), 356, 20, 'visibility mask — one bit per group', { style: LABEL });
+    txt(q('#mm-static'), 356, 36, 'mask: [u64; 4] inline · or *const u64 row', { style: DIM });
+    GROUPS.forEach((g, i) => {
+      const x = 356 + i * 34;
+      const cellG = el('g', q('#mm-mask'), {});
+      const cell = el('rect', cellG, { x, y: 48, width: 28, height: 26, fill: 'var(--dp-ice)', 'fill-opacity': 0.75, stroke: 'var(--dp-ice)' });
+      const label = txt(cellG, x + 14, 64, g.tag, { style: MONO, 'text-anchor': 'middle', fill: 'var(--dp-ice-deep)', 'pointer-events': 'none' });
+      wire(cellG, `bit:${i}`, `Bit ${i} = group ${g.tag}. A cleared bit skips the group before any cull test — it never enters the render list and casts no shadow (mask_bit_set).`);
+      pool.bits.push({ cellG, cell, label, i });
+    });
+    // Word values + inline/pointer badge.
+    const word0 = txt(q('#mm-mask'), 356, 96, 'word 0 = 0b111111', { style: MONO });
+    const word1 = txt(q('#mm-mask'), 356, 110, 'word 1 = 0b0', { style: MONO });
+    const badgeFrame = el('rect', q('#mm-mask'), { x: 520, y: 84, width: 168, height: 30, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-steel)' });
+    const badge = txt(q('#mm-mask'), 528, 96, 'inline [u64; 4]', { style: `${LABEL} font-weight: 600;` });
+    const badgeSub = txt(q('#mm-mask'), 528, 109, 'mask_words 2 ≤ 4', { style: DIM });
+    wire(badgeFrame, 'badge', 'mask: [u64; 4] inline covers 256 group bits; mask_words > 4 reinterprets mask[0] as *const u64 into caller-owned words — the leaf-per-group path. validate() rejects garbage counts up front.');
+    pool.words = { word0, word1, badge, badgeSub };
+
+    // ── Right bottom: draw list ───────────────────────────────────────
+    txt(q('#mm-static'), 356, 136, 'GpuScene draw list — pre-reserved geo rows', { style: LABEL });
+    txt(q('#mm-static'), 560, 136, '', { style: DIM });
+    GROUPS.forEach((g, i) => {
+      const y = 154 + i * 18;
+      const rowG = el('g', q('#mm-list'), { opacity: 0 });
+      const frame = el('rect', rowG, { x: 356, y: y - 12, width: 340, height: 15, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border)' });
+      const filled = txt(rowG, 364, y, `geo[${i}] → carrier: idx ${fmt(g.first)}..${fmt(g.first + g.count)} · mat row ${g.matRow}`, { style: MONO });
+      const zeroed = txt(rowG, 364, y, `geo[${i}] → 0 (empty_geo)`, { style: MONO, fill: 'var(--dp-danger)' });
+      wire(rowG, `list:${i}`, `Draw list row ${i}: row g holds group g's index range when its mask bit is set, a zeroed row when it is not. update_mask rewrites rows in place and marks exactly that slot's range dirty.`);
+      pool.rows.push({ rowG, frame, filled, zeroed, i });
+    });
+
+    // Epoch + set-path chips.
+    const epochFrame = el('rect', q('#mm-static'), { x: 24, y: 262, width: 160, height: 26, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border-strong)' });
+    const epoch = txt(q('#mm-static'), 34, 279, 'epoch 1', { style: MONO });
+    wire(epochFrame, 'epoch', 'update_mask moves the epoch (the cull plan’s group membership changed) — an identical write is a no-op and does not.');
+    const setPath = txt(q('#mm-static'), 356, 279, 'set path: copy words into the slot’s GPU mask buffer in place', { style: DIM });
+    pool.badges = { epoch, setPath, epochFrame };
+
+    fig._mm = pool;
+  }
+
+  function renderViz(fig, v, hover) {
+    const pool = fig._mm;
+    const s = v.index;
+    const p = v.p;
+    const flash = (phase) => (phase > 0.25 && phase < 0.9 ? Math.sin(((phase - 0.25) / 0.65) * Math.PI) : 0);
+    const entering = easeOut(clamp01(p / 0.3));
+
+    // Group table: rows appear at insert, stay; bbox suffix moves in scene 5.
+    pool.groups.forEach((row, i) => {
+      attrs(row.rowG, { opacity: s === 0 ? entering : 1 });
+      const moved = s === 4;
+      row.bbox.textContent = moved ? `${GROUPS[i].bbox} → re-derived` : GROUPS[i].bbox;
+      attrs(row.frame, { stroke: hover === `group:${i}` ? 'var(--dp-ice)' : 'var(--dp-border)' });
+    });
+
+    // Mask bits.
+    pool.bits.forEach(({ cellG, cell, label, i }) => {
+      const vis = VISIBLE[s][i];
+      const was = VISIBLE[Math.max(s - 1, 0)][i];
+      const flipping = s === 1 && vis !== was;
+      const f = flipping ? flash(p) : 0;
+      attrs(cell, {
+        fill: vis ? 'var(--dp-ice)' : 'var(--dp-surface-2)',
+        'fill-opacity': vis ? (flipping ? 0.75 - f * 0.5 : 0.75) : 0.25 + f * 0.3,
+        stroke: vis ? 'var(--dp-ice)' : 'var(--dp-danger)',
+        'stroke-opacity': vis ? 1 : 0.6 + f * 0.4,
+      });
+      attrs(label, { fill: vis ? 'var(--dp-ice-deep)' : 'var(--dp-danger)' });
+    });
+
+    // Word value + badge (scene 3 flips the badge).
+    const bits0 = MASKS[s][0];
+    pool.words.word0.textContent = `word 0 = 0b${bits0.toString(2).padStart(6, '0')}`;
+    pool.words.word1.textContent = `word 1 = 0b${MASKS[s][1].toString(2)}`;
+    const pointer = s >= 2;
+    pool.words.badge.textContent = pointer ? 'mask[0] = *const u64 row' : 'inline [u64; 4]';
+    pool.words.badgeSub.textContent = pointer ? 'mask_words 6 > 4 — caller-owned row' : 'mask_words 2 ≤ 4';
+    attrs(pool.words.badgeSub, { opacity: s === 2 ? entering : 1 });
+
+    // Draw list rows.
+    pool.rows.forEach((row, i) => {
+      const vis = VISIBLE[s][i];
+      const was = VISIBLE[Math.max(s - 1, 0)][i];
+      const changing = s === 1 && vis !== was;
+      const f = changing ? flash(p) : 0;
+      attrs(row.rowG, { opacity: s === 0 ? entering : 1 });
+      attrs(row.frame, {
+        stroke: changing ? 'var(--dp-rust)' : hover === `list:${i}` ? 'var(--dp-ice)' : 'var(--dp-border)',
+        fill: changing ? 'var(--dp-rust-dim)' : 'var(--dp-surface-2)',
+      });
+      attrs(row.filled, { opacity: vis ? 1 : 0 });
+      attrs(row.zeroed, { opacity: vis ? 0 : 1 });
+    });
+
+    // Epoch chip.
+    pool.badges.epoch.textContent = `epoch ${EPOCH[s]}`;
+    const epFlash = s === 1 ? flash(p) : 0;
+    attrs(pool.badges.epochFrame, { stroke: epFlash > 0 ? 'var(--dp-rust)' : 'var(--dp-border-strong)' });
+    pool.badges.setPath.textContent =
+      s === 3
+        ? 'identical write: slice compare → true · no rows touched'
+        : 'set path: copy words into the slot’s GPU mask buffer in place';
+  }
+
+  for (const fig of document.querySelectorAll('[data-viz="multimesh"]')) {
+    runViz(fig, { scenes: SCENES, build: buildViz, render: renderViz });
+  }
+</script>

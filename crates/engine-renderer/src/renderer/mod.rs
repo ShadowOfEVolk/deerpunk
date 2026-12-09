@@ -585,7 +585,9 @@ pub struct Renderer {
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
     /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
     /// static draws use `skinned = false`, skinned draws `true`; `cull` is the
-    /// resolved face-culling (`#@shader cull=` or the pass default).
+    /// resolved face-culling (`#@shader cull=` or the pass default). A `None`
+    /// value caches a build that wgpu rejected (logged once), so the draw
+    /// skips instead of using an invalid pipeline.
     shader_mesh_pipelines: HashMap<
         (
             ShaderId,
@@ -594,7 +596,7 @@ pub struct Renderer {
             bool,
             Option<wgpu::Face>,
         ),
-        wgpu::RenderPipeline,
+        Option<wgpu::RenderPipeline>,
     >,
     repeat_sampler: wgpu::Sampler,
     /// Trilinear with anisotropy: the materials of shaders declaring
@@ -806,17 +808,22 @@ pub struct Renderer {
     mesh_feature: crate::renderer::features::mesh::MeshFeature,
     /// Depth-only mesh pipelines of the occlusion prepass, keyed by
     /// `(shader, skinned vertex, cull)`; fragment stages survive only where
-    /// they `discard` (see `Renderer::build_depth_mesh_pipeline`).
-    depth_mesh_pipelines: HashMap<(ShaderId, bool, Option<wgpu::Face>), wgpu::RenderPipeline>,
+    /// they `discard` (see `Renderer::build_depth_mesh_pipeline`). A `None`
+    /// value caches a build that wgpu rejected (logged once), so the draw
+    /// skips instead of using an invalid pipeline.
+    depth_mesh_pipelines:
+        HashMap<(ShaderId, bool, Option<wgpu::Face>), Option<wgpu::RenderPipeline>>,
     /// Shadow-caster mesh pipelines (`DEERPUNK_SHADOW_CASTER` variants), same
     /// keying; built while `r_shadows` is on, one per (shader, skinned).
-    shadow_mesh_pipelines: HashMap<(ShaderId, bool), wgpu::RenderPipeline>,
+    /// `None` caches a rejected build like `depth_mesh_pipelines`.
+    shadow_mesh_pipelines: HashMap<(ShaderId, bool), Option<wgpu::RenderPipeline>>,
     /// Geometry-prepass mesh pipelines (`r_gbuffer 1`, primary camera): a
     /// shader's `DEERPUNK_GBUFFER` variant with the two colour targets when
     /// the variant writes them, else the base WGSL with the same targets
     /// write-masked off (depth-only behaviour). Keyed like the depth-only
-    /// pipelines.
-    gbuffer_mesh_pipelines: HashMap<(ShaderId, bool, Option<wgpu::Face>), wgpu::RenderPipeline>,
+    /// pipelines. `None` caches a rejected build like `depth_mesh_pipelines`.
+    gbuffer_mesh_pipelines:
+        HashMap<(ShaderId, bool, Option<wgpu::Face>), Option<wgpu::RenderPipeline>>,
     /// Depth-only terrain splat pipeline (no color target ⇒ no format key).
     terrain_splat_depth_pipeline: Option<wgpu::RenderPipeline>,
     /// Same for the geometry prepass: the splat WGSL never writes the G-buffer

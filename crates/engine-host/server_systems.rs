@@ -607,7 +607,11 @@ mod tests {
             spike_tick += RING / 2;
             for (i, name) in names.iter().enumerate() {
                 open(&mut a, name);
-                a.close_zone(if spike { 100_000 + i as u64 } else { 100 + i as u64 });
+                a.close_zone(if spike {
+                    100_000 + i as u64
+                } else {
+                    100 + i as u64
+                });
             }
             complete_with_wall(&mut a, true, 100);
         }
@@ -642,9 +646,11 @@ mod tests {
         zone_begin("dd.pawn_tick");
         zone_end();
         tick_complete(true);
-        let g = locked();
-        assert_eq!(g.ring.len(), 1);
-        assert_eq!(g.ring.front().unwrap().rows.len(), 1);
+        {
+            let g = locked();
+            assert_eq!(g.ring.len(), 1);
+            assert_eq!(g.ring.front().unwrap().rows.len(), 1);
+        }
         // Leave the global state clean for other tests.
         tick_begin(false);
     }

@@ -732,6 +732,14 @@ impl World {
 
     pub fn get_raw(&self, entity: EntityId, comp: ComponentId) -> *const std::ffi::c_void {
         crate::ecs_validate::assert_component_id(comp, "get_raw");
+        // A destroyed (or stale-generation) id has no components: flecs'
+        // `ecs_get_id` asserts on such ids, while the `World::get` contract
+        // is `None` — callers prune per-entity registries exactly through
+        // that path (e.g. a prop despawned while a sound registry still
+        // holds its id). Return null instead of tripping the flecs assert.
+        if !self.is_alive(entity) {
+            return std::ptr::null();
+        }
         unsafe { sys::ecs_get_id(self.inner, entity, comp) }
     }
 
@@ -2019,5 +2027,30 @@ mod read_only_tests {
         }
         assert!(!flagged, "read_only iteration must not mark the table");
         let _ = ent;
+    }
+
+    /// `get_raw` on a destroyed (or stale-generation) id returns null —
+    /// `World::get` maps that to `None`, the contract per-entity registries
+    /// rely on when pruning entries whose entity despawned. Flecs itself
+    /// asserts in `ecs_get_id` for such ids; the engine guard keeps the
+    /// documented `Option` contract.
+    #[test]
+    fn get_raw_is_none_for_destroyed_entity() {
+        #[derive(Clone, Copy)]
+        struct Probe {
+            value: u32,
+        }
+        let mut world = World::new();
+        let tid = world.component_init::<Probe>();
+
+        let ent = world.spawn();
+        world.set(ent, tid, Probe { value: 1 });
+        assert!(!world.get_raw(ent, tid).is_null());
+
+        world.destroy(ent);
+        assert!(world.get_raw(ent, tid).is_null());
+
+        // A never-existed id is equally absent (no abort, no components).
+        assert!(world.get_raw(0xdead_beef, tid).is_null());
     }
 }

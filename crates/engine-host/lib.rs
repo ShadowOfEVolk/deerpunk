@@ -40,6 +40,7 @@ pub mod schedule;
 mod screenshot;
 #[cfg(feature = "client")]
 mod server_ctx;
+mod server_frame;
 mod server_systems;
 mod server_thread;
 #[cfg(feature = "client")]

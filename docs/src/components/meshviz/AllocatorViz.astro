@@ -1,0 +1,488 @@
+---
+/**
+ * The mesh slab allocator, animated. Five scenes on one shared clock (runtime.js):
+ * allocate three meshes into one slab, free two (coalescing), best-fit reuse of the
+ * hole, a create_packed_batch slab upload, and the two refcounts (MeshRegistry slots,
+ * MeshGpuPool refs) plus the v1:mesh:pin residency. Every number on screen is a real
+ * engine value: stride 80 B (MESH_VERTEX_SIZE), min slab caps 4096 / 8192, best-fit
+ * free lists, generation bumps on slot reuse.
+ */
+import Controls from './Controls.astro';
+---
+
+<figure class="dp-fig" data-viz="allocator">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">MESH SLAB ALLOCATOR — ALLOCATE · FREE · REUSE · PIN</span>
+    <Controls label="mesh slab allocator" max={21.6} />
+  </div>
+  <div class="dp-fig__canvas">
+    <svg
+      class="dp-svg mv-svg"
+      viewBox="0 0 720 446"
+      role="img"
+      aria-label="GPU slab allocator: a 4096-vertex buffer fills with meshes A, B and C, B and A are freed and their holes coalesce, mesh D best-fit reuses the hole, a batch of three sub-meshes lands as one contiguous block, and the handle table tracks attach, detach, pin and a stale handle."
+    >
+      <defs>
+        <pattern id="mv-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="6" stroke="var(--dp-steel)" stroke-width="1.5" opacity="0.4"></line>
+        </pattern>
+      </defs>
+      <g id="mv-static"></g>
+      <g id="mv-vblocks"></g>
+      <g id="mv-iblocks"></g>
+      <g id="mv-vholes"></g>
+      <g id="mv-iholes"></g>
+      <g id="mv-vchips"></g>
+      <g id="mv-ichips"></g>
+      <g id="mv-table"></g>
+      <g id="mv-log"></g>
+    </svg>
+    <div class="mv-legend" aria-hidden="true">
+      <span><i style="background: var(--dp-ice)"></i>A — 512 v</span>
+      <span><i style="background: var(--dp-rust)"></i>B — 640 v</span>
+      <span><i style="background: var(--dp-bone)"></i>C — 384 v</span>
+      <span><i style="background: var(--dp-amber)"></i>D — 600 v</span>
+      <span><i style="background: var(--dp-ok)"></i>E₀₁₂ — batch</span>
+      <span><i class="mv-legend-hole"></i>freed hole</span>
+    </div>
+    <p class="mv-hint" data-viz-hint></p>
+  </div>
+  <figcaption class="dp-fig__caption">
+    The default <code>SlabMeshAllocator</code> packing meshes into one GPU buffer pair. The
+    scene state — blocks, free lists, handle rows, log — is a pure function of the timeline,
+    so the scrub slider and scene buttons stay in sync with every layer. Hover a block, chip
+    or handle row for its real <code>MeshHandle</code>.
+  </figcaption>
+</figure>
+
+<style>
+  .mv-svg {
+    min-width: 660px;
+  }
+  .mv-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    margin-top: 4px;
+    font: 400 12px/1.6 var(--dp-font-body);
+    color: var(--dp-text-muted);
+  }
+  .mv-legend span {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .mv-legend i {
+    width: 10px;
+    height: 10px;
+    border: 1px solid var(--dp-border-strong);
+    display: inline-block;
+  }
+  .mv-legend .mv-legend-hole {
+    background: repeating-linear-gradient(45deg, transparent 0 3px, var(--dp-steel) 3px 4px);
+    opacity: 0.6;
+  }
+  .mv-hint {
+    margin-top: 6px;
+    font: 400 13px/1.5 var(--dp-font-body);
+    color: var(--dp-text-muted);
+    min-height: 3em;
+  }
+  .mv-hint strong {
+    color: var(--dp-text);
+    font-weight: 600;
+  }
+</style>
+
+<script>
+  import { runViz, attrs, easeInOut, easeOut, fmt, clamp01 } from './runtime.js';
+
+  // Real engine constants (crates/engine-renderer/src/mesh_allocator.rs).
+  const STRIDE = 80;
+  const SLAB_V = 4096;
+  const SLAB_I = 8192;
+  const X0 = 28;
+  const XW = 664;
+  const v2x = (v) => X0 + (v / SLAB_V) * XW;
+  const v2w = (v) => (v / SLAB_V) * XW;
+  const i2x = (v) => X0 + (v / SLAB_I) * XW;
+  const i2w = (v) => (v / SLAB_I) * XW;
+
+  const MESH = {
+    A: { tag: 'A', v: 512, i: 1024, color: 'var(--dp-ice)' },
+    B: { tag: 'B', v: 640, i: 1280, color: 'var(--dp-rust)' },
+    C: { tag: 'C', v: 384, i: 768, color: 'var(--dp-bone)' },
+    D: { tag: 'D', v: 600, i: 1200, color: 'var(--dp-amber)' },
+    E0: { tag: 'E₀', v: 256, i: 512, color: 'var(--dp-ok)' },
+    E1: { tag: 'E₁', v: 256, i: 512, color: 'var(--dp-ok)' },
+    E2: { tag: 'E₂', v: 256, i: 512, color: 'var(--dp-ok)' },
+  };
+  // Where each mesh lives once allocated (v offset, i offset) — constant per mesh.
+  const PLACE = {
+    A: [0, 0], B: [512, 1024], C: [1152, 2304], D: [0, 0],
+    E0: [1536, 3072], E1: [1792, 3584], E2: [2048, 4096],
+  };
+
+  const row = (refs, gen, note = '', stale = false) => ({ refs, gen, note, stale });
+
+  // One snapshot per beat; render interpolates between consecutive snapshots.
+  const STEPS = [
+    {
+      blocks: {}, holesVB: [], holesIB: [],
+      freeVB: [[0, SLAB_V]], freeIB: [[0, SLAB_I]], rows: {},
+      log: 'add_buffer(1, 4096, 8192, stride 80) — first slab pair (MIN caps)',
+    },
+    {
+      blocks: { A: PLACE.A }, holesVB: [], holesIB: [],
+      freeVB: [[512, 3584]], freeIB: [[1024, 7168]],
+      rows: { A: row(1, 0, 'Mesh3D attached') },
+      log: 'allocate(512,1024,80) → {buf 1, v 0..512, i 0..1024} · write_buffer(vb, 0, 40,960 B)',
+    },
+    {
+      blocks: { A: PLACE.A, B: PLACE.B }, holesVB: [], holesIB: [],
+      freeVB: [[1152, 2944]], freeIB: [[2304, 5888]],
+      rows: { A: row(1, 0), B: row(1, 0) },
+      log: 'allocate(640,1280,80) → {buf 1, v 512..1152, i 1024..2304}',
+    },
+    {
+      blocks: { A: PLACE.A, B: PLACE.B, C: PLACE.C }, holesVB: [], holesIB: [],
+      freeVB: [[1536, 2560]], freeIB: [[3072, 5120]],
+      rows: { A: row(1, 0), B: row(1, 0), C: row(1, 0) },
+      log: 'allocate(384,768,80) → {buf 1, v 1152..1536, i 2304..3072}',
+    },
+    {
+      blocks: { A: PLACE.A, C: PLACE.C }, holesVB: [[512, 640]], holesIB: [[1024, 1280]],
+      freeVB: [[512, 640], [1536, 2560]], freeIB: [[1024, 1280], [3072, 5120]],
+      rows: { A: row(1, 0), B: row(0, 1, 'stale: get() = None', true), C: row(1, 0) },
+      log: 'detach(B) → refs 0 → drop_slot (gen 0→1) · free v 512..1152, i 1024..2304',
+    },
+    {
+      blocks: { C: PLACE.C }, holesVB: [[0, 1152]], holesIB: [[0, 2304]],
+      freeVB: [[0, 1152], [1536, 2560]], freeIB: [[0, 2304], [3072, 5120]],
+      rows: { B: row(0, 1, 'stale: get() = None', true), C: row(1, 0) },
+      log: 'free(A): coalesce (0,512)+(512,640) → (0,1152) — SlabInfo::free_side',
+    },
+    {
+      blocks: { D: PLACE.D, C: PLACE.C }, holesVB: [[600, 552]], holesIB: [[1200, 1104]],
+      freeVB: [[600, 552], [1536, 2560]], freeIB: [[1200, 1104], [3072, 5120]],
+      rows: { B: row(0, 1, 'stale', true), C: row(1, 0), D: row(1, 0, 'best-fit reuse') },
+      log: 'allocate(600,1200,80): best-fit → hole (0,1152) over tail (1536,2560) · D at v 0..600',
+    },
+    {
+      blocks: { D: PLACE.D, C: PLACE.C, E0: PLACE.E0, E1: PLACE.E1, E2: PLACE.E2 },
+      holesVB: [[600, 552]], holesIB: [[1200, 1104]],
+      freeVB: [[600, 552], [2304, 1792]], freeIB: [[1200, 1104], [4608, 3584]],
+      rows: {
+        B: row(0, 1, 'stale', true), C: row(1, 0), D: row(1, 0),
+        E0: row(0, 0, 'batch — slot ensured'), E1: row(0, 0), E2: row(0, 0),
+      },
+      log: 'batch ×3 → allocate_slab: one block v 1536..2304 → E₀ E₁ E₂ · 1 write_buffer/side',
+    },
+    {
+      blocks: { D: PLACE.D, C: PLACE.C, E0: PLACE.E0, E1: PLACE.E1, E2: PLACE.E2 },
+      holesVB: [[600, 552]], holesIB: [[1200, 1104]],
+      freeVB: [[600, 552], [2304, 1792]], freeIB: [[1200, 1104], [4608, 3584]],
+      rows: {
+        B: row(0, 1, 'stale', true), C: row(2, 0, 'second entity'), D: row(1, 0),
+        E0: row(1, 0, 'entity adopts'), E1: row(1, 0), E2: row(1, 0),
+        P: row(1, 0, 'v1:mesh:pin — no component'),
+      },
+      log: 'attach/detach → registry slots · retain/release → pool refs · v1:mesh:pin → chunk mesh',
+    },
+  ];
+
+  // Beat timeline: snapshots hold [start, next start).
+  const BEAT = [0, 1.6, 3.2, 4.8, 6.4, 8.2, 10.0, 13.4, 16.8, 21.6];
+  const beatAt = (t) => {
+    for (let b = BEAT.length - 2; b >= 0; b--) if (t >= BEAT[b]) return b;
+    return 0;
+  };
+
+  const SCENES = [
+    { id: 'alloc', label: 'Allocate ×3', dur: 6.4, hint: 'allocate(vert_count, idx_count, stride) plans both sides of the best-fit free range, then commits — three meshes share one buffer pair, one write_buffer each.' },
+    { id: 'free', label: 'Free + coalesce', dur: 3.6, hint: 'detach drops the registry ref; at refs 0 the slot is dropped (the generation bumps) and free returns the region to the slab’s free lists — adjacent holes coalesce into one bigger range.' },
+    { id: 'reuse', label: 'Best-fit reuse', dur: 3.4, hint: 'Best-fit: the smallest free range that fits wins. The reclaimed hole serves the new mesh, so GPU memory stays bounded instead of growing.' },
+    { id: 'batch', label: 'Slab batch', dur: 3.4, hint: 'v1:mesh:create_packed_batch → allocate_slab commits ONE contiguous block for the whole layout and carves per-sub-mesh handles — one write_buffer per side.' },
+    { id: 'refs', label: 'Refcounts & pin', dur: 4.8, hint: 'Two refcounts: MeshRegistry slots (attach/detach) and MeshGpuPool GPU refs (mesh_retain/release). v1:mesh:pin keeps a component-less mesh alive; stale handles resolve to None.' },
+  ];
+
+  const DETAIL = {
+    A: 'A — MeshHandle { buffer_id: 1, vert_offset: 0, vert_count: 512, idx_offset: 0, idx_count: 1024, stride: 80 } · 40,960 B VB / 4,096 B IB',
+    B: 'B — MeshHandle { buf 1, v 512..1152, i 1024..2304, stride 80 } · 51,200 B VB / 5,120 B IB — freed in scene 2; the slot’s generation bumps so this handle resolves to None',
+    C: 'C — MeshHandle { buf 1, v 1152..1536, i 2304..3072, stride 80 } · 30,720 B VB / 3,072 B IB',
+    D: 'D — MeshHandle { buf 1, v 0..600, i 0..1200, stride 80 } · 48,000 B VB / 4,800 B IB — reuses A+B’s coalesced hole',
+    E0: 'E₀ — batch sub-mesh 0: MeshHandle { buf 1, v 1536..1792, i 3072..3584 } — one slab upload, three handles',
+    E1: 'E₁ — batch sub-mesh 1: MeshHandle { buf 1, v 1792..2048, i 3584..4096 }',
+    E2: 'E₂ — batch sub-mesh 2: MeshHandle { buf 1, v 2048..2304, i 4096..4608 }',
+    P: 'Pinned chunk-layer mesh: v1:mesh:pin / v1:mesh:unpin holds MeshGpuPool refs > 0 while no component references it — released by the next drain (disconnect / map teardown)',
+    chip: 'SlabInfo vert_free / idx_free — sorted, non-overlapping (offset, count) ranges; best-fit = smallest range with count ≥ need',
+    hole: 'Freed region — back on the slab free lists; the next allocate() best-fits into it',
+  };
+
+  // ---------------------------------------------------------------- build
+  const svgNS = 'http://www.w3.org/2000/svg';
+  const el = (name, parent, at = {}) => {
+    const node = document.createElementNS(svgNS, name);
+    attrs(node, at);
+    parent.appendChild(node);
+    return node;
+  };
+  const txt = (parent, x, y, str, at = {}) => {
+    const node = el('text', parent, { x, y, ...at });
+    node.textContent = str;
+    return node;
+  };
+  const MONO = 'font-family: var(--dp-font-mono); font-size: 12px;';
+  const DIM = 'font-size: 12px; fill: var(--dp-text-muted);';
+  const LABEL = 'font-size: 13px; fill: var(--dp-text);';
+
+  function buildViz(fig, { wireHover: wire }) {
+    const q = (sel) => fig.querySelector(sel);
+    const staticG = q('#mv-static');
+
+    // Ruler frames + ticks.
+    txt(staticG, X0, 16, 'vertex buffer · stride 80 B (MESH_VERTEX_SIZE)', { style: LABEL });
+    txt(staticG, X0 + XW, 16, '1 vert = 80 B', { style: DIM, 'text-anchor': 'end' });
+    el('rect', staticG, { x: X0, y: 22, width: XW, height: 40, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border-strong)' });
+    for (const v of [0, 1024, 2048, 3072, 4096]) {
+      const x = v2x(v);
+      el('line', staticG, { x1: x, y1: 22, x2: x, y2: v % 4096 === 0 ? 62 : 58, stroke: 'var(--dp-border-strong)' });
+      txt(staticG, x, 74, fmt(v), { style: MONO, fill: 'var(--dp-text-muted)', 'text-anchor': v === 0 ? 'start' : v === 4096 ? 'end' : 'middle' });
+    }
+    txt(staticG, X0, 90, 'index buffer · stride 4 B (u32 indices)', { style: LABEL });
+    el('rect', staticG, { x: X0, y: 94, width: XW, height: 22, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border-strong)' });
+    for (const v of [0, 2048, 4096, 6144, 8192]) {
+      const x = i2x(v);
+      el('line', staticG, { x1: x, y1: 94, x2: x, y2: v % 8192 === 0 ? 116 : 112, stroke: 'var(--dp-border-strong)' });
+      txt(staticG, x, 130, fmt(v), { style: MONO, fill: 'var(--dp-text-muted)', 'text-anchor': v === 0 ? 'start' : v === 8192 ? 'end' : 'middle' });
+    }
+
+    // Free lists + handle table headers.
+    txt(staticG, X0, 150, 'SlabInfo free lists (offset, count)', { style: LABEL });
+    txt(staticG, X0 + XW, 156, 'vert_free', { style: DIM, 'text-anchor': 'end' });
+    txt(staticG, X0 + XW, 176, 'index_free', { style: DIM, 'text-anchor': 'end' });
+    for (const [name, x] of [['mesh', 28], ['MeshHandle — buffer_id · vert · idx · stride', 64], ['refs', 430], ['gen', 478], ['note', 516]]) {
+      txt(staticG, x, 198, name, { style: DIM });
+    }
+    el('line', staticG, { x1: X0, y1: 204, x2: X0 + XW, y2: 204, stroke: 'var(--dp-border)' });
+    txt(staticG, X0, 348, 'allocator + upload log (render thread)', { style: LABEL });
+
+    // Dynamic element pools.
+    const pool = { vb: [], ib: [], holesVB: [], holesIB: [], chipsVB: [], chipsIB: [], rows: {}, log: [] };
+
+    // Mesh blocks, one group per mesh per ruler.
+    for (const key of Object.keys(MESH)) {
+      for (const which of ['vb', 'ib']) {
+        const m = MESH[key];
+        const g = el('g', q(which === 'vb' ? '#mv-vblocks' : '#mv-iblocks'), { opacity: 0 });
+        const rect = el('rect', g, {});
+        const name = txt(g, 0, 0, m.tag, { style: `${LABEL} font-weight: 600;`, 'pointer-events': 'none' });
+        const sub = txt(g, 0, 0, '', { style: DIM, 'pointer-events': 'none' });
+        pool[which].push({ g, rect, name, sub, key });
+        wire(g, `block:${key}`, DETAIL[key]);
+      }
+    }
+    // Holes (freed ranges), up to 2 per ruler.
+    for (const which of ['vb', 'ib']) {
+      const parent = q(which === 'vb' ? '#mv-vholes' : '#mv-iholes');
+      for (let n = 0; n < 2; n++) {
+        const g = el('g', parent, { opacity: 0 });
+        const rect = el('rect', g, { fill: 'url(#mv-hatch)', stroke: 'var(--dp-steel)', 'stroke-dasharray': '4 3' });
+        const label = txt(g, 0, 0, '', { style: DIM, 'text-anchor': 'middle', 'pointer-events': 'none' });
+        pool[`holes${which.toUpperCase()}`].push({ g, rect, label });
+        wire(g, 'hole', DETAIL.hole);
+      }
+    }
+    // Free chips, up to 3 per side.
+    for (const side of ['VB', 'IB']) {
+      const parent = q(side === 'VB' ? '#mv-vchips' : '#mv-ichips');
+      const y = side === 'VB' ? 156 : 176;
+      for (let n = 0; n < 3; n++) {
+        const g = el('g', parent, { opacity: 0 });
+        const rect = el('rect', g, { y, height: 14, fill: 'var(--dp-surface)', stroke: 'var(--dp-steel)', 'stroke-dasharray': '3 2' });
+        const label = txt(g, 0, 0, '', { style: MONO, fill: 'var(--dp-text-muted)', 'text-anchor': 'middle', 'pointer-events': 'none' });
+        pool[`chips${side}`].push({ g, rect, label, y });
+        wire(g, 'chip', DETAIL.chip);
+      }
+    }
+    // Handle rows, fixed order.
+    const ROWS = ['A', 'B', 'C', 'D', 'E0', 'E1', 'E2', 'P'];
+    ROWS.forEach((key, index) => {
+      const y = 216 + index * 15;
+      const g = el('g', q('#mv-table'), { opacity: 0 });
+      const strike = el('line', g, { x1: 62, y1: y - 4, x2: 428, y2: y - 4, stroke: 'var(--dp-danger)', 'stroke-width': 1, opacity: 0 });
+      const name = txt(g, 28, y, MESH[key]?.tag ?? 'P', { style: LABEL });
+      const handle = txt(g, 64, y, '', { style: MONO });
+      const refs = txt(g, 430, y, '', { style: MONO, 'text-anchor': 'middle' });
+      const gen = txt(g, 478, y, '', { style: MONO, 'text-anchor': 'middle' });
+      const note = txt(g, 516, y, '', { style: DIM });
+      pool.rows[key] = { g, name, handle, refs, gen, note, strike };
+      wire(g, `row:${key}`, DETAIL[key]);
+    });
+    // Log lines: one group per beat; the last five are visible.
+    for (let k = 0; k < STEPS.length; k++) {
+      const g = el('g', q('#mv-log'), { opacity: 0 });
+      const y = 360 + (k % 5) * 14;
+      const line = txt(g, 28, y, '', { style: MONO, fill: 'var(--dp-text-muted)' });
+      pool.log.push({ g, line });
+    }
+
+    fig._alloc = pool;
+  }
+
+  // ---------------------------------------------------------------- render
+  function renderViz(fig, v, hover) {
+    const pool = fig._alloc;
+    const b = beatAt(v.t);
+    const prev = STEPS[Math.max(b - 1, 0)];
+    const cur = STEPS[b];
+    const beatLen = BEAT[b + 1] - BEAT[b];
+    const q = (v.t - BEAT[b]) / beatLen;
+    const e = b === 0 ? 1 : easeInOut(clamp01(q / 0.35));
+    const inRefs = b === 8;
+    const refsOf = (key, r) => {
+      if (!inRefs) return r.refs;
+      if (key === 'C') return q < 0.45 ? 2 : 1;
+      if (key.startsWith('E')) return q > 0.45 ? 1 : 0;
+      return r.refs;
+    };
+
+    // Rulers: solid blocks + hatched holes.
+    const drawRuler = (which, top, height, isIndex) => {
+      const scale = isIndex ? i2x : v2x;
+      const width = isIndex ? i2w : v2w;
+      for (const item of pool[which]) {
+        const m = MESH[item.key];
+        const now = cur.blocks[item.key];
+        const was = prev.blocks[item.key];
+        if (now) {
+          const [vOff, iOff] = now;
+          const x = scale(isIndex ? iOff : vOff);
+          const w = width(isIndex ? m.i : m.v);
+          const grow = was ? 1 : e;
+          attrs(item.g, { opacity: 1 });
+          attrs(item.rect, {
+            x, y: top, width: Math.max(w * grow, 0.5), height,
+            fill: m.color, 'fill-opacity': 0.72, stroke: m.color, 'stroke-dasharray': null, 'stroke-opacity': 1,
+          });
+          const inside = w >= 56;
+          attrs(item.name, {
+            x: inside ? x + 4 : x + w / 2,
+            y: inside ? top + 15 : top - 4,
+            'text-anchor': inside ? 'start' : 'middle', opacity: 1,
+          });
+          item.sub.textContent = inside && height > 30 ? `${fmt(m.v)} v · ${fmt(m.v * 80)} B` : '';
+          attrs(item.sub, { x: x + 4, y: top + 30, opacity: inside && height > 30 ? 1 : 0 });
+        } else if (was && b > 0) {
+          // Just freed: the solid block fades out where the hole appears.
+          const [vOff, iOff] = was;
+          attrs(item.g, { opacity: (1 - e) * 0.9 });
+          attrs(item.rect, {
+            x: scale(isIndex ? iOff : vOff), y: top, width: width(isIndex ? m.i : m.v), height,
+            fill: 'url(#mv-hatch)', 'fill-opacity': 1, stroke: m.color, 'stroke-dasharray': '4 3', 'stroke-opacity': 0.8,
+          });
+          attrs(item.name, { opacity: 0 });
+          attrs(item.sub, { opacity: 0 });
+        } else {
+          attrs(item.g, { opacity: 0 });
+        }
+      }
+      // Holes: union of prev/cur hole ranges.
+      const prevHoles = isIndex ? prev.holesIB : prev.holesVB;
+      const curHoles = isIndex ? cur.holesIB : cur.holesVB;
+      const slots = isIndex ? pool.holesIB : pool.holesVB;
+      const union = [...new Map([...prevHoles, ...curHoles].map((r) => [r.join(','), r])).values()];
+      union.slice(0, slots.length).forEach((range, index) => {
+        const slot = slots[index];
+        const inPrev = prevHoles.some((r) => r[0] === range[0] && r[1] === range[1]);
+        const inCur = curHoles.some((r) => r[0] === range[0] && r[1] === range[1]);
+        const alpha = inCur && inPrev ? 1 : inCur ? e : 1 - e;
+        if (alpha <= 0.01) {
+          attrs(slot.g, { opacity: 0 });
+          return;
+        }
+        const [off, count] = range;
+        const x = scale(off);
+        const w = scale(off + count) - x;
+        attrs(slot.g, { opacity: alpha * 0.85 });
+        attrs(slot.rect, { x, y: top, width: w, height });
+        attrs(slot.label, { x: x + w / 2, y: top + 15, opacity: w >= 74 ? 1 : 0 });
+        slot.label.textContent = w >= 74 ? `hole (${fmt(off)}, ${fmt(count)})` : '';
+      });
+      for (let n = union.length; n < slots.length; n++) attrs(slots[n].g, { opacity: 0 });
+    };
+    drawRuler('vb', 24, 40, false);
+    drawRuler('ib', 95, 20, true);
+
+    // Free chips.
+    const drawChips = (side, scale, rangesOf, y) => {
+      const slots = pool[`chips${side}`];
+      const prevRanges = rangesOf(prev);
+      const curRanges = rangesOf(cur);
+      const union = [...new Map([...prevRanges, ...curRanges].map((r) => [r.join(','), r])).values()];
+      union.slice(0, slots.length).forEach((range, index) => {
+        const slot = slots[index];
+        const inPrev = prevRanges.some((r) => r[0] === range[0] && r[1] === range[1]);
+        const inCur = curRanges.some((r) => r[0] === range[0] && r[1] === range[1]);
+        const alpha = inCur && inPrev ? 1 : inCur ? e : 1 - e;
+        if (alpha <= 0.01) {
+          attrs(slot.g, { opacity: 0 });
+          return;
+        }
+        const [off, count] = range;
+        const x = scale(off);
+        const w = scale(off + count) - x;
+        attrs(slot.g, { opacity: alpha });
+        attrs(slot.rect, { x, width: Math.max(w, 2) });
+        slot.label.textContent = w >= 78 ? `(${fmt(off)}, ${fmt(count)})` : '';
+        attrs(slot.label, { x: x + w / 2, y: y + 11 });
+      });
+      for (let n = union.length; n < slots.length; n++) attrs(slots[n].g, { opacity: 0 });
+    };
+    drawChips('VB', v2x, (s) => s.freeVB, 156);
+    drawChips('IB', i2x, (s) => s.freeIB, 176);
+
+    // Handle rows.
+    for (const key of Object.keys(pool.rows)) {
+      const els = pool.rows[key];
+      const nowRow = cur.rows[key];
+      const prevRow = prev.rows[key];
+      let alpha = nowRow ? (prevRow ? 1 : e) : prevRow ? 1 - e : 0;
+      if (key === 'P' && inRefs) alpha = q > 0.7 ? easeOut(clamp01((q - 0.7) / 0.3)) : 0;
+      if (alpha <= 0.01) {
+        attrs(els.g, { opacity: 0 });
+        continue;
+      }
+      const r = nowRow ?? prevRow;
+      const place = PLACE[key];
+      attrs(els.g, { opacity: alpha });
+      els.handle.textContent = place
+        ? `{ buf 1, v ${fmt(place[0])}..${fmt(place[0] + MESH[key].v)}, i ${fmt(place[1])}..${fmt(place[1] + MESH[key].i)}, s 80 }`
+        : '{ chunk layer — pinned, no entity }';
+      els.refs.textContent = String(refsOf(key, r));
+      els.gen.textContent = String(r.gen);
+      els.note.textContent = r.note;
+      const hot = hover === `row:${key}` || hover === `block:${key}`;
+      attrs(els.strike, { opacity: r.stale ? 0.9 : 0 });
+      attrs(els.name, { opacity: r.stale ? 0.45 : 1, fill: hot ? 'var(--dp-ice-bright)' : null });
+      attrs(els.handle, { opacity: r.stale ? 0.45 : 1, fill: hot ? 'var(--dp-ice-bright)' : null });
+    }
+
+    // Log: the last five beats, the newest brightest.
+    for (let k = 0; k < STEPS.length; k++) {
+      const item = pool.log[k];
+      const shown = k <= b && b - k < 5;
+      if (!shown) {
+        attrs(item.g, { opacity: 0 });
+        continue;
+      }
+      attrs(item.g, { opacity: k === b ? (b > 0 ? easeOut(e) : 1) : 0.5 });
+      item.line.textContent = STEPS[k].log;
+    }
+  }
+
+  // ---------------------------------------------------------------- mount
+  for (const fig of document.querySelectorAll('[data-viz="allocator"]')) {
+    runViz(fig, { scenes: SCENES, build: buildViz, render: renderViz });
+  }
+</script>
