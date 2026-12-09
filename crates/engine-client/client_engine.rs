@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deerpunk_engine_common::components::{MultiMeshRenderer, NetworkEntity, SoundEmitter, TransformComponent};
+use deerpunk_engine_common::components::{MultiMesh3D, NetworkEntity, SoundEmitter, TransformComponent};
 use deerpunk_engine_common::input::{
     Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
     KEY_RIGHT, KEY_RSHIFT,
@@ -1448,7 +1448,7 @@ impl ClientEngine {
         self.renderer.scene.clear_epoch()
     }
 
-    /// The `client_world::set` path for a `MultiMeshRenderer` component
+    /// The `client_world::set` path for a `MultiMesh3D` component
     /// (host-side size match). Lands the component bytes verbatim, then —
     /// when the entity already has a live multimesh slot built from the SAME
     /// group-array identity — applies the mask words straight into the slot's
@@ -1464,7 +1464,7 @@ impl ClientEngine {
         data: *const std::ffi::c_void,
         size: usize,
     ) {
-        let renderer = unsafe { &*(data as *const MultiMeshRenderer) };
+        let renderer = unsafe { &*(data as *const MultiMesh3D) };
         if let Err(reason) = renderer.validate() {
             log::error!("[scene] multimesh set for entity {entity:#x} rejected: {reason}");
             return;

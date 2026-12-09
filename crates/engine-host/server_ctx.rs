@@ -1059,17 +1059,6 @@ impl ServerThreadCtx {
             );
             return;
         }
-        if size == std::mem::size_of::<deerpunk_engine_common::components::SkinnedMesh3D>() {
-            crate::mesh_components::set_skinned_raw(
-                &mut self.engine.world,
-                &mut self.mesh_registry,
-                entity,
-                comp,
-                data,
-                size,
-            );
-            return;
-        }
         let world = &mut self.engine.world;
         crate::world_host_api::set_component_raw_fallback(world, entity, comp, data, size);
     }

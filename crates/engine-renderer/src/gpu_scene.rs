@@ -68,6 +68,27 @@ fn is_skinned(family: u32) -> bool {
     family_kind(family) == family_kind(FAMILY_SKINNED)
 }
 
+/// `SCENE_FLAG_SKINNED` when the family is skinned, else 0 (meta flags).
+#[inline]
+fn skinned_flag(family: u32) -> u32 {
+    if is_skinned(family) {
+        SCENE_FLAG_SKINNED
+    } else {
+        0
+    }
+}
+
+/// The palette key a skinned family stores in `meta.aux` (`update_family`
+/// semantics: the row's aux payload follows the family key); statics carry 0.
+#[inline]
+fn family_key_if_skinned(family: u32) -> u32 {
+    if is_skinned(family) {
+        family_key(family)
+    } else {
+        0
+    }
+}
+
 /// Initial `scene_meta` capacity in slots; doubles when full.
 const META_INITIAL: u32 = 1024;
 /// Initial `scene_geo` capacity in records; doubles when full.
@@ -257,19 +278,34 @@ pub struct MultimeshGroup {
 #[derive(Clone, Copy)]
 pub struct MultimeshRecord<'a> {
     pub mesh: MeshHandle,
-    /// Column-major world matrix (the entity's transform).
+    /// Column-major world matrix (the entity's transform). Also bakes the
+    /// groups' model-space bounds into world space (carrier rows and the
+    /// slot's union) and is re-applied on every [`Self::update_transform`].
     pub model: [[f32; 4]; 4],
-    /// Union of the submeshes' bounds: the slot's ONE bbox (broad phase for
-    /// consumers reading a slot's bounds). The cull does not use it — each
-    /// geo row tests its carrier's per-group bbox.
-    pub bounds: Aabb,
+    /// Packed per-slot bind family: `FAMILY_STATIC`, or
+    /// `FAMILY_SKINNED | palette` when the entity skins its vertices (a
+    /// `SkinnedMesh3D` on the same entity carries the bone palette). The
+    /// cull plan keys each draw on its carrier's family — the mesh pass
+    /// picks the skinned vertex pipeline and binds the palette from it.
+    pub family: u32,
+    /// Uniform aux (`material_data.y`) on the parent and every carrier row
+    /// (the game's baked-light probe value; 0 when the shader ignores it).
+    pub aux: u32,
     pub layer_mask: u32,
     /// Opaque id for consumers that keep state per object (game systems, logs).
     pub entity_id: u64,
+    /// Submeshes with MODEL-space bounds (transformed to world by `model`).
     pub groups: &'a [MultimeshGroup],
     /// One bit per submesh, little-endian words (`bit g` = word `g / 64`, bit
     /// `g % 64`). Words past the end of a submesh's bit read as not visible.
     pub mask_words: &'a [u64],
+}
+
+/// Conservative world-space AABB of a model-space box under `model`
+/// (transform the 8 corners, take the min/max — a rotated box is not a box,
+/// but this only has to not clip).
+fn transform_aabb(min: [f32; 3], max: [f32; 3], model: &glam::Mat4) -> Aabb {
+    Aabb::from_min_max(glam::Vec3::from_array(min), glam::Vec3::from_array(max)).transform(*model)
 }
 
 /// Stable ids with a free list: a freed id is handed out again, other ids never move.
@@ -571,9 +607,12 @@ impl GpuScene {
     /// One engine-managed material-carrier row of a multimesh slot: the
     /// group's material row in its own meta row (the mesh shaders read the
     /// row each command's `first_instance` addresses), mirroring the slot's
-    /// transform — with the GROUP's bbox, which the cull tests each of the
-    /// slot's geo rows against. Carriers own no geos — the slot's draw list
-    /// lives in the slot's own geo range.
+    /// transform — with the GROUP's WORLD bbox (model-space box baked by the
+    /// slot's matrix; the cull target). Carriers own no geos — the slot's
+    /// draw list lives in the slot's own geo range. The carrier carries the
+    /// slot's bind family (the cull plan keys each draw on its carrier's
+    /// family — a skinned slot's carriers pick the skinned vertex pipeline
+    /// and the palette).
     fn build_carrier_entry(
         &self,
         rec: &MultimeshRecord<'_>,
@@ -586,19 +625,19 @@ impl GpuScene {
         SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [material_row, 0, self.fullbright, 0],
+                material_data: [material_row, rec.aux, self.fullbright, 0],
                 bounds_min,
-                aux: 0,
+                aux: family_key_if_skinned(rec.family),
                 bounds_max,
                 face_geo_start: 0,
                 face_geo_count: 0,
                 layer_mask: rec.layer_mask,
-                flags: 0,
+                flags: skinned_flag(rec.family),
                 _pad: 0,
             },
             mesh: rec.mesh,
             shader_id,
-            family: FAMILY_STATIC,
+            family: rec.family,
             // Carriers are swept with their owner; the sweep's alive check
             // must not fire on them.
             entity_id: 0,
@@ -715,17 +754,27 @@ impl GpuScene {
         if self.slots.len() <= slot as usize {
             self.slots.resize_with(slot as usize + 1, || None);
         }
+        // The groups' model-space boxes baked to world space by the slot's
+        // matrix; the union is the slot's ONE broad-phase bbox.
+        let model = glam::Mat4::from_cols_array_2d(&rec.model);
+        let mut union = Aabb::EMPTY;
+        let mut world_bounds = Vec::with_capacity(rec.groups.len());
+        for group in rec.groups {
+            let bounds = transform_aabb(group.bounds_min, group.bounds_max, &model);
+            union = union.merge(bounds);
+            world_bounds.push(bounds);
+        }
         let parent = SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [0, 0, self.fullbright, 0],
-                bounds_min: rec.bounds.min.to_array(),
-                aux: 0,
-                bounds_max: rec.bounds.max.to_array(),
+                material_data: [0, rec.aux, self.fullbright, 0],
+                bounds_min: union.min.to_array(),
+                aux: family_key_if_skinned(rec.family),
+                bounds_max: union.max.to_array(),
                 face_geo_start: list_start,
                 face_geo_count: rec.groups.len() as u32,
                 layer_mask: rec.layer_mask,
-                flags: 0,
+                flags: skinned_flag(rec.family),
                 _pad: 0,
             },
             mesh: rec.mesh,
@@ -733,7 +782,7 @@ impl GpuScene {
             // with; all submeshes share the one mesh, so any group's shader
             // declares the same stride.
             shader_id: rec.groups[0].shader_id,
-            family: FAMILY_STATIC,
+            family: rec.family,
             entity_id: rec.entity_id,
             gpu_handle: None,
             group_of: None,
@@ -744,17 +793,20 @@ impl GpuScene {
             }),
         };
         self.slots[slot as usize] = Some(parent);
+        if is_skinned(rec.family) {
+            self.skinned_live += 1;
+        }
 
         // Material-carrier rows: ONE PER GROUP. The mesh shaders read the
         // carrier row each command's `first_instance` addresses, so a carrier
-        // carries its group's material row — and its group's bbox: the GPU
-        // cull (frustum, HiZ, shadows) tests each geo against
+        // carries its group's material row — and its group's world bbox: the
+        // GPU cull (frustum, HiZ, shadows) tests each geo against
         // `scene_meta[geo.slot]`, i.e. the carrier's bounds. Per-group bounds
         // keep PVS-visible groups that are off-frustum from drawing (a union
         // bbox spans the whole map and never culls anything).
         let parent_slot = slot;
         let mut group_carriers = Vec::with_capacity(rec.groups.len());
-        for group in rec.groups {
+        for (group, bounds) in rec.groups.iter().zip(&world_bounds) {
             let carrier = self.allocator.alloc();
             if self.slots.len() <= carrier as usize {
                 self.slots
@@ -765,9 +817,12 @@ impl GpuScene {
                 group.material_row,
                 group.shader_id,
                 parent_slot,
-                group.bounds_min,
-                group.bounds_max,
+                bounds.min.to_array(),
+                bounds.max.to_array(),
             ));
+            if is_skinned(rec.family) {
+                self.skinned_live += 1;
+            }
             self.dirty_meta.mark(carrier, 1);
             group_carriers.push(carrier);
         }
@@ -925,11 +980,11 @@ impl GpuScene {
     }
 
     /// Move a persistent slot: new world matrix and bounds. Multimesh slots
-    /// propagate the matrix to their material-carrier rows (the mesh shaders
-    /// read the carrier row each command's `first_instance` addresses) but
-    /// NOT the bounds: each carrier keeps its group's baked world-space bbox
-    /// (the cull target; the caller moves world geometry by rebuilding the
-    /// group arrays, not by moving the slot).
+    /// propagate the matrix to their material-carrier rows AND re-derive
+    /// every row's world bbox from the groups' model-space boxes under the
+    /// new matrix (the `bounds` argument is ignored for them — the union
+    /// follows the group boxes, so a moving multimesh entity culls with
+    /// fresh bounds and no per-frame rebuild).
     pub fn update_transform(
         &mut self,
         slot: SceneSlot,
@@ -939,29 +994,53 @@ impl GpuScene {
         if !self.is_live(slot) {
             return false;
         }
-        let carriers = self
-            .entry(slot)
-            .multimesh
-            .as_ref()
-            .map(|state| state.group_carriers.clone());
+        if let Some(state) = self.entry(slot).multimesh.clone() {
+            let m = glam::Mat4::from_cols_array_2d(&model);
+            let mut union = Aabb::EMPTY;
+            for (group, &carrier) in state.groups.iter().zip(&state.group_carriers) {
+                let b = transform_aabb(group.bounds_min, group.bounds_max, &m);
+                union = union.merge(b);
+                self.edit_persistent(carrier, |entry| {
+                    entry.meta.model = model;
+                    entry.meta.bounds_min = b.min.to_array();
+                    entry.meta.bounds_max = b.max.to_array();
+                });
+            }
+            self.edit_persistent(slot, |entry| {
+                entry.meta.model = model;
+                entry.meta.bounds_min = union.min.to_array();
+                entry.meta.bounds_max = union.max.to_array();
+            });
+            self.epoch += 1;
+            return true;
+        }
         self.edit_persistent(slot, |entry| {
             entry.meta.model = model;
             entry.meta.bounds_min = bounds.min.to_array();
             entry.meta.bounds_max = bounds.max.to_array();
         });
-        for carrier in carriers.into_iter().flatten() {
-            self.edit_persistent(carrier, |entry| {
-                entry.meta.model = model;
-            });
-        }
         self.epoch += 1;
         true
     }
 
-    /// New submitter data (`material_data.y`).
+    /// New submitter data (`material_data.y`). Multimesh slots mirror it
+    /// onto their carrier rows (each command reads its carrier's row).
     pub fn update_aux(&mut self, slot: SceneSlot, aux: u32) -> bool {
-        self.edit_persistent(slot, |entry| entry.meta.material_data[1] = aux)
-            .is_some()
+        if !self.is_live(slot) {
+            return false;
+        }
+        let carriers = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .map(|state| state.group_carriers.clone());
+        let changed = self
+            .edit_persistent(slot, |entry| entry.meta.material_data[1] = aux)
+            .is_some();
+        for carrier in carriers.into_iter().flatten() {
+            self.edit_persistent(carrier, |entry| entry.meta.material_data[1] = aux);
+        }
+        changed
     }
 
     /// New material row (`material_data.x`). A different shader re-keys the geos
@@ -999,24 +1078,48 @@ impl GpuScene {
 
     /// New per-slot bind family (skinned palette / splat material). The cull
     /// plan re-keys the slot's geos on the epoch bump; the row's `aux` payload
-    /// follows the family key.
+    /// follows the family key. Multimesh slots mirror the family onto their
+    /// carrier rows (the plan keys each draw on its carrier's family).
     pub fn update_family(&mut self, slot: SceneSlot, family: u32) -> bool {
-        let was_skinned = self.is_live(slot) && is_skinned(self.entry(slot).family);
+        if !self.is_live(slot) {
+            return false;
+        }
+        let carriers: Vec<SceneSlot> = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .map(|state| state.group_carriers.clone())
+            .unwrap_or_default();
+        // skinned_live counts the parent AND every skinned carrier row
+        // (insert/remove bookkeeping counts them the same way).
+        let before = self.skinned_rows(slot, &carriers);
         let changed = self
             .edit_persistent(slot, |entry| {
                 entry.family = family;
                 entry.meta.aux = family_key(family);
             })
-            .map(|_| self.epoch += 1)
             .is_some();
+        for &carrier in &carriers {
+            self.edit_persistent(carrier, |entry| {
+                entry.family = family;
+                entry.meta.aux = family_key(family);
+            });
+        }
         if changed {
-            match (is_skinned(family), was_skinned) {
-                (true, false) => self.skinned_live += 1,
-                (false, true) => self.skinned_live -= 1,
-                _ => {}
-            }
+            let after = self.skinned_rows(slot, &carriers);
+            self.skinned_live = self.skinned_live.saturating_sub(before) + after;
+            self.epoch += 1;
         }
         changed
+    }
+
+    /// How many of the slot's rows (identity + carriers) are skinned.
+    fn skinned_rows(&self, slot: SceneSlot, carriers: &[SceneSlot]) -> u32 {
+        let mut n = u32::from(self.is_live(slot) && is_skinned(self.entry(slot).family));
+        for &carrier in carriers {
+            n += u32::from(self.is_live(carrier) && is_skinned(self.entry(carrier).family));
+        }
+        n
     }
 
     /// Hidden slots are never listed as visible, so this moves the cull epoch.
@@ -1094,7 +1197,10 @@ impl GpuScene {
         if let Some(state) = entry.multimesh {
             for carrier in state.group_carriers {
                 // Carriers own no geos; drop their rows and ids only.
-                if self.slots[carrier as usize].take().is_some() {
+                if let Some(carrier_entry) = self.slots[carrier as usize].take() {
+                    if is_skinned(carrier_entry.family) {
+                        self.skinned_live = self.skinned_live.saturating_sub(1);
+                    }
                     self.dirty_meta.mark(carrier, 1);
                     self.allocator.free(carrier);
                 }
@@ -1954,7 +2060,8 @@ mod tests {
         MultimeshRecord {
             mesh: MeshHandle::from_parts(1, 1),
             model: MODEL,
-            bounds: Aabb::from_min_max(glam::Vec3::splat(-10.0), glam::Vec3::splat(10.0)),
+            family: FAMILY_STATIC,
+            aux: 0,
             layer_mask: 1,
             entity_id: 42,
             groups,
@@ -1981,10 +2088,16 @@ mod tests {
 
         let entry = scene.entry(slot);
         assert_eq!(entry.meta.face_geo_count, 3, "the list is pre-reserved");
-        assert_eq!(entry.meta.bounds_min, [-10.0, -10.0, -10.0]);
+        // Union of the group boxes, baked to world by MODEL (translation).
+        let model = glam::Mat4::from_cols_array_2d(&MODEL);
+        let union = Aabb::EMPTY
+            .merge(transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model))
+            .merge(transform_aabb(groups[2].bounds_min, groups[2].bounds_max, &model));
+        assert_eq!(entry.meta.bounds_min, union.min.to_array());
+        assert_eq!(entry.meta.bounds_max, union.max.to_array());
         let state = entry.multimesh.as_ref().unwrap();
         // One carrier per group, each carrying its group's material AND bbox
-        // (the per-row cull target).
+        // (the per-row cull target, baked to world by MODEL).
         let carriers = &state.group_carriers;
         assert_ne!(carriers[0], carriers[2], "one carrier row per group");
         assert_ne!(carriers[0], carriers[1]);
@@ -1994,11 +2107,13 @@ mod tests {
             "the carrier carries the submesh's material row"
         );
         assert_eq!(scene.entry(carriers[0]).meta.model, MODEL);
-        assert_eq!(scene.entry(carriers[0]).meta.bounds_min, groups[0].bounds_min);
-        assert_eq!(scene.entry(carriers[0]).meta.bounds_max, groups[0].bounds_max);
+        let b0 = transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model);
+        assert_eq!(scene.entry(carriers[0]).meta.bounds_min, b0.min.to_array());
+        assert_eq!(scene.entry(carriers[0]).meta.bounds_max, b0.max.to_array());
         assert_eq!(scene.entry(carriers[1]).meta.material_data[0], 4);
-        assert_eq!(scene.entry(carriers[1]).meta.bounds_min, groups[1].bounds_min);
-        // The list: only group 1's bit is set.
+        let b1 = transform_aabb(groups[1].bounds_min, groups[1].bounds_max, &model);
+        assert_eq!(scene.entry(carriers[1]).meta.bounds_min, b1.min.to_array());
+        assert_eq!(scene.entry(carriers[1]).meta.bounds_max, b1.max.to_array());
         let rows = &scene.persistent_geos()
             [entry.meta.face_geo_start as usize..(entry.meta.face_geo_start + 3) as usize];
         assert_eq!(rows[0].index_count, 0);
@@ -2120,12 +2235,15 @@ mod tests {
         }
         let moved = Aabb::from_min_max(glam::Vec3::ZERO, glam::Vec3::splat(2.0));
         assert!(scene.update_transform(slot, MODEL, moved));
+        let model = glam::Mat4::from_cols_array_2d(&MODEL);
         for (g, &carrier) in carriers.iter().enumerate() {
             assert_eq!(scene.entry(carrier).meta.model, MODEL);
-            // Carriers keep their group's baked world-space bbox (the cull
-            // target); the matrix moves, the bounds do not.
-            assert_eq!(scene.entry(carrier).meta.bounds_min, groups[g].bounds_min);
-            assert_eq!(scene.entry(carrier).meta.bounds_max, groups[g].bounds_max);
+            // The carrier's world bbox is re-derived from its group's
+            // model-space box under the new matrix (a moving multimesh
+            // entity keeps fresh cull bounds; `bounds` arg is ignored).
+            let b = transform_aabb(groups[g].bounds_min, groups[g].bounds_max, &model);
+            assert_eq!(scene.entry(carrier).meta.bounds_min, b.min.to_array());
+            assert_eq!(scene.entry(carrier).meta.bounds_max, b.max.to_array());
         }
 
         assert!(scene.remove(slot));
@@ -2150,5 +2268,96 @@ mod tests {
         let mut rec = multimesh_record(&groups, &[1]);
         rec.mesh = MeshHandle::INVALID;
         assert!(scene.insert_multimesh(rec).is_none());
+    }
+
+    /// Group bounds are MODEL-space: insert bakes them to world with the
+    /// record's matrix, and a transform update re-derives every carrier's
+    /// world bbox (plus the union) from the stored model-space boxes — a
+    /// moving multimesh entity keeps fresh cull bounds with no rebuild.
+    #[test]
+    fn multimesh_bounds_follow_the_transform() {
+        let mut scene = GpuScene::new();
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 4, 7),
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[1]))
+            .unwrap();
+        let carriers: Vec<_> = scene
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .unwrap()
+            .group_carriers
+            .clone();
+        // Insert baked the group boxes with MODEL (translation 5,6,7).
+        let base = glam::Mat4::from_cols_array_2d(&MODEL);
+        let b = transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &base);
+        assert_eq!(scene.entry(slot).meta.bounds_min, b.min.to_array());
+
+        // Move +10 on x, double y: group boxes and the union follow.
+        let moved = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 0.0, 0.0, 1.0],
+        ];
+        let ignored = Aabb::from_min_max(glam::Vec3::splat(7.0), glam::Vec3::splat(8.0));
+        assert!(scene.update_transform(slot, moved, ignored));
+        // Column-major Mat4: translation lives in column 3, rows are rows.
+        let model = glam::Mat4::from_cols_array_2d(&moved);
+        for (g, &carrier) in carriers.iter().enumerate() {
+            let b = transform_aabb(groups[g].bounds_min, groups[g].bounds_max, &model);
+            assert_eq!(scene.entry(carrier).meta.bounds_min, b.min.to_array());
+            assert_eq!(scene.entry(carrier).meta.bounds_max, b.max.to_array());
+        }
+        let mut union = Aabb::EMPTY;
+        for g in &groups {
+            union = union.merge(transform_aabb(g.bounds_min, g.bounds_max, &model));
+        }
+        assert_eq!(scene.entry(slot).meta.bounds_min, union.min.to_array());
+        assert_eq!(scene.entry(slot).meta.bounds_max, union.max.to_array());
+    }
+
+    /// A skinned family flags the parent and every carrier row, feeds
+    /// skinned_live, and update_family re-keys all rows on a palette change
+    /// (bookkeeping stays exact through insert → re-family → remove).
+    #[test]
+    fn multimesh_skinned_family_flags_rows_and_tracks_live_count() {
+        let mut scene = GpuScene::new();
+        let groups = [multimesh_group(0, 10, 3, 7)];
+        let mut rec = multimesh_record(&groups, &[1]);
+        rec.family = FAMILY_SKINNED | 5;
+        rec.aux = 0x1234;
+        let slot = scene.insert_multimesh(rec).unwrap();
+        let carrier = scene
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .unwrap()
+            .group_carriers[0];
+        assert_eq!(scene.skinned_slot_count(), 2, "parent + one carrier");
+        for row in [slot, carrier] {
+            assert_ne!(scene.entry(row).meta.flags & SCENE_FLAG_SKINNED, 0);
+            assert_eq!(scene.entry(row).family, FAMILY_SKINNED | 5);
+            assert_eq!(scene.entry(row).meta.aux, 5, "palette key in meta.aux");
+        }
+        assert_eq!(scene.entry(slot).meta.material_data[1], 0x1234);
+        assert_eq!(scene.entry(carrier).meta.material_data, [3, 0x1234, 0, 0]);
+
+        // Palette change: every row re-keys, the live count stays 2.
+        assert!(scene.update_family(slot, FAMILY_SKINNED | 9));
+        assert_eq!(scene.skinned_slot_count(), 2);
+        for row in [slot, carrier] {
+            assert_eq!(scene.entry(row).family, FAMILY_SKINNED | 9);
+            assert_eq!(scene.entry(row).meta.aux, 9);
+        }
+
+        // Aux change mirrors onto the carrier; removal drops both rows.
+        assert!(scene.update_aux(slot, 77));
+        assert_eq!(scene.entry(carrier).meta.material_data[1], 77);
+        assert!(scene.remove(slot));
+        assert_eq!(scene.skinned_slot_count(), 0);
     }
 }

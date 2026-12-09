@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use crate::component_inspect::NativeInspectDumpFn;
 use crate::components::{
-    CameraComponent, EntityName, LuaScript, Mesh3D, MultiMeshRenderer, NetworkEntity, PointLight,
+    CameraComponent, EntityName, LuaScript, Mesh3D, MultiMesh3D, NetworkEntity, PointLight,
     PrefabId, SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
     MULTIMESH_INLINE_MASK_WORDS,
 };
@@ -143,8 +143,6 @@ fn dump_skinned_mesh3d(
         .get::<SkinnedMesh3D>(entity, comp)
         .ok_or("SkinnedMesh3D missing")?;
     Ok(json!({
-        "mesh_handle": m.mesh.0,
-        "mesh_valid": m.mesh.is_valid(),
         "bone_buffer": m.bone_buffer,
     }))
 }
@@ -239,18 +237,18 @@ fn dump_phys_body_handle(
     }))
 }
 
-fn dump_multi_mesh_renderer(
+fn dump_multi_mesh_3d(
     world: &World,
     entity: EntityId,
     comp: ComponentId,
 ) -> Result<Value, String> {
     let ptr = world.get_raw(entity, comp);
     if ptr.is_null() {
-        return Err("MultiMeshRenderer missing".into());
+        return Err("MultiMesh3D missing".into());
     }
     // SAFETY: registered with this exact layout (size 64, align 8); the
     // entity owns the bytes for the read.
-    let m = unsafe { &*(ptr as *const MultiMeshRenderer) };
+    let m = unsafe { &*(ptr as *const MultiMesh3D) };
     // Pointer-form mask words are caller-owned per the component's lifetime
     // contract — valid exactly while the component is installed, which is
     // the only case this dump runs in (same trust level as the scene-sync
@@ -276,6 +274,7 @@ fn dump_multi_mesh_renderer(
         "mask_words_hex": words.iter().map(|w| format!("0x{w:016X}")).collect::<Vec<_>>(),
         "visible_groups": visible,
         "hidden_groups": groups.saturating_sub(visible),
+        "layer_mask": m.layer_mask,
     }))
 }
 
@@ -524,10 +523,10 @@ pub fn register_engine_component_inspect(world: &World) {
         dump_draw_material,
     );
 
-    let id = world.component_init::<MultiMeshRenderer>();
+    let id = world.component_init::<MultiMesh3D>();
     reg(
         world,
-        "MultiMeshRenderer",
+        "MultiMesh3D",
         id,
         json!({
             "type": "object",
@@ -542,6 +541,6 @@ pub fn register_engine_component_inspect(world: &World) {
                 "hidden_groups": { "type": "integer" },
             }
         }),
-        dump_multi_mesh_renderer,
+        dump_multi_mesh_3d,
     );
 }

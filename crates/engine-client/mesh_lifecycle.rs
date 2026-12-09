@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
-use deerpunk_engine_common::components::multi_mesh_renderer::MultiMeshRenderer;
+use deerpunk_engine_common::components::multi_mesh_3d::MultiMesh3D;
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
@@ -46,7 +46,7 @@ impl MeshGpuLifecycle {
     fn multi_mesh_id(&mut self, world: &World) -> ComponentId {
         *self
             .multi_mesh
-            .get_or_insert_with(|| world.component_init::<MultiMeshRenderer>())
+            .get_or_insert_with(|| world.component_init::<MultiMesh3D>())
     }
 
     fn mesh_handle_on_entity(
@@ -56,11 +56,13 @@ impl MeshGpuLifecycle {
         multi_mesh: ComponentId,
         entity: EntityId,
     ) -> MeshHandle {
-        if world.has(entity, skinned) {
-            return Self::handle_skinned(world, skinned, entity);
-        }
+        // `SkinnedMesh3D` is the palette marker — its GEOMETRY is the
+        // entity's `Mesh3D`. `MultiMesh3D` wins when both are present.
         if world.has(entity, multi_mesh) {
             return Self::handle_multi_mesh(world, multi_mesh, entity);
+        }
+        if world.has(entity, skinned) {
+            return Self::handle_skinned(world, mesh3d, entity);
         }
         Self::handle_on_entity(world, mesh3d, entity)
     }
@@ -79,17 +81,13 @@ impl MeshGpuLifecycle {
         if ptr.is_null() {
             return MeshHandle::INVALID;
         }
-        let m = unsafe { &*(ptr as *const MultiMeshRenderer) };
+        let m = unsafe { &*(ptr as *const MultiMesh3D) };
         m.mesh
     }
 
-    fn handle_skinned(world: &World, comp: ComponentId, entity: EntityId) -> MeshHandle {
-        let ptr = world.get_raw(entity, comp);
-        if ptr.is_null() {
-            return MeshHandle::INVALID;
-        }
-        let m = unsafe { &*(ptr as *const SkinnedMesh3D) };
-        m.mesh
+    fn handle_skinned(world: &World, mesh3d: ComponentId, entity: EntityId) -> MeshHandle {
+        // Marker-only `SkinnedMesh3D`: the mesh lives on `Mesh3D`.
+        Self::handle_on_entity(world, mesh3d, entity)
     }
 
     fn gpu_ids_for_entity(
@@ -100,25 +98,14 @@ impl MeshGpuLifecycle {
         multi_mesh: ComponentId,
         entity: EntityId,
     ) -> (u64, u32) {
-        if world.has(entity, skinned) {
-            let ptr = world.get_raw(entity, skinned);
-            if ptr.is_null() {
-                return (0, 0);
-            }
-            let m = unsafe { &*(ptr as *const SkinnedMesh3D) };
-            let id = meshes.content_id(m.mesh);
-            let alloc = meshes
-                .get(m.mesh)
-                .map(|mesh| mesh.allocator_id)
-                .unwrap_or(0);
-            return (id, alloc);
-        }
+        let _ = skinned; // the marker carries no mesh — geometry decides
+        // `MultiMesh3D` wins when both geometry components are present.
         if world.has(entity, multi_mesh) {
             let ptr = world.get_raw(entity, multi_mesh);
             if ptr.is_null() {
                 return (0, 0);
             }
-            let m = unsafe { &*(ptr as *const MultiMeshRenderer) };
+            let m = unsafe { &*(ptr as *const MultiMesh3D) };
             let id = meshes.content_id(m.mesh);
             let alloc = meshes
                 .get(m.mesh)

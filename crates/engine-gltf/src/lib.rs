@@ -1208,16 +1208,17 @@ impl SceneLoad {
             let m = &engine.meshes[prim_i];
             let prim = &parsed.primitives[prim_i];
             if let (true, Some(skinned_id)) = (prim.skinned, engine.ids.skinned_mesh) {
-                // Skinned draw: the palette is the node's skin's bone buffer
-                // (allocated for every skin a skinned node draws with, so
-                // the handle is valid here). Identity palette = bind pose.
+                // Skinned draw: GEOMETRY is the `Mesh3D` below; the
+                // `SkinnedMesh3D` marker carries the palette — the node
+                // skin's bone buffer (allocated for every skin a skinned
+                // node draws with, so the handle is valid here). Identity
+                // palette = bind pose.
                 let skin_index = node.skin.expect("skinned primitive implies a node skin");
                 let bone_buffer = engine.skin_bone_buffers[skin_index];
                 w.set(
                     target,
                     skinned_id,
-                    SkinnedMesh3D::new(m.handle, bone_buffer)
-                        .set_local_bounds(m.bounds_min, m.bounds_max),
+                    SkinnedMesh3D::new(bone_buffer),
                 );
                 // Animation resources for this skin exist only when
                 // `animations_dir` was set and the archives loaded; the
@@ -1239,13 +1240,14 @@ impl SceneLoad {
                         ),
                     );
                 }
-            } else {
-                w.set(
-                    target,
-                    engine.ids.mesh,
-                    Mesh3D::with_handle(m.handle).set_local_bounds(m.bounds_min, m.bounds_max),
-                );
             }
+            // GEOMETRY for both paths — the skinned marker above only
+            // switches the vertex path on this `Mesh3D`.
+            w.set(
+                target,
+                engine.ids.mesh,
+                Mesh3D::with_handle(m.handle).set_local_bounds(m.bounds_min, m.bounds_max),
+            );
             let mat = if prim.skinned {
                 prim.material
                     .and_then(|mi| engine.skinned_material_handles.get(mi).copied())

@@ -1,14 +1,14 @@
 //! Multi-group mesh renderer: ONE scene slot drawing a whole multi-group
 //! mesh (map world geometry) with per-group frustum/HiZ culling gated by a
 //! visibility bitmask. The scene-sync builds one multimesh slot per entity
-//! carrying [`MultiMeshRenderer`]; the GPU cull skips groups whose mask bit
+//! carrying [`MultiMesh3D`]; the GPU cull skips groups whose mask bit
 //! is `0` before any test (render and shadow passes alike), so visibility is
 //! a plain component write — no slot churn, no per-group `set_hidden`.
 //!
 //! # Pointer lifetime contract (ColliderPart-style)
 //!
-//! [`MultiMeshRenderer::groups`] (and the mask words behind
-//! [`MultiMeshRenderer::mask`] when `mask_words > MULTIMESH_INLINE_MASK_WORDS`)
+//! [`MultiMesh3D::groups`] (and the mask words behind
+//! [`MultiMesh3D::mask`] when `mask_words > MULTIMESH_INLINE_MASK_WORDS`)
 //! are **caller-owned and must stay valid for the component's lifetime**: the
 //! setter (the game) keeps the group array and the mask word rows alive while
 //! the component exists on the entity, like `Collider.parts` arena data. The
@@ -24,11 +24,19 @@
 //! The set path copies those words into the slot's own GPU mask buffer in
 //! place — no allocation when the word count is unchanged, no copy at all
 //! when the words are identical to the slot's current mask.
+//!
+//! # Skinned entities
+//!
+//! A `SkinnedMesh3D` on the same entity turns the slot into a SKINNED
+//! multimesh: its `bone_buffer` packs the bind family (`FAMILY_SKINNED |
+//! palette`) the cull plan and mesh pass key on — the group's material
+//! shader must then be a skinned-vertex-layout shader matching the mesh's
+//! stride, and the component's `mesh` must carry joint/weight vertex data.
 
 use crate::material::MaterialHandle;
 use crate::resource::mesh_handle::MeshHandle;
 
-/// Mask words held inline in [`MultiMeshRenderer::mask`]. More words means
+/// Mask words held inline in [`MultiMesh3D::mask`]. More words means
 /// `mask[0]` is reinterpreted as `*const u64` into caller-owned memory (same
 /// lifetime contract as `groups`).
 pub const MULTIMESH_INLINE_MASK_WORDS: u32 = 4;
@@ -36,25 +44,25 @@ pub const MULTIMESH_INLINE_MASK_WORDS: u32 = 4;
 /// Group bits one inline mask covers (`4 × u64`).
 pub const MULTIMESH_INLINE_GROUP_BITS: u32 = MULTIMESH_INLINE_MASK_WORDS * 64;
 
-/// Upper bound for [`MultiMeshRenderer::group_count`] accepted at set time.
+/// Upper bound for [`MultiMesh3D::group_count`] accepted at set time.
 /// Leaf-per-group worlds reach thousands of groups (leafs × textures); the
 /// cap only turns a garbage pointer into a rejected set instead of a wild
 /// dereference.
 pub const MULTIMESH_MAX_GROUPS: u32 = 65_536;
 
-/// Upper bound for [`MultiMeshRenderer::mask_words`] (u64 words) accepted at
+/// Upper bound for [`MultiMesh3D::mask_words`] (u64 words) accepted at
 /// set time: 4096 words = 262144 group bits.
 pub const MULTIMESH_MAX_MASK_WORDS: u32 = 4096;
 
-/// One draw group of a [`MultiMeshRenderer`] mesh: an index range into the
-/// slot's mesh, its material and its world-space AABB.
+/// One draw group of a [`MultiMesh3D`] mesh: an index range into the
+/// slot's mesh, its material and its model-space AABB.
 ///
 /// `index_count == 0` spans from `first_index` to the end of the mesh (same
 /// convention as [`crate::scene_submit::SceneSubmitBin`]). The bounds are
-/// world-space and taken as-is — they are NOT transformed by the entity
-/// transform (the engine does not transform [`crate::scene_submit::SceneSubmit`]
-/// bounds either); moving a multimesh entity moves its vertices, not the
-/// baked group boxes.
+/// MODEL-space: the engine bakes them to world space with the entity's
+/// transform when it builds the slot and re-derives them on every transform
+/// update — a moving multimesh entity keeps fresh cull bounds with no
+/// group-array rebuild.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MeshGroup {
@@ -64,7 +72,7 @@ pub struct MeshGroup {
     pub index_count: u32,
     /// The group draws with this material's shader and GPU material row.
     pub material: MaterialHandle,
-    /// World-space AABB, taken as-is (see the type doc).
+    /// Model-space AABB relative to the entity transform (see the type doc).
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
 }
@@ -78,7 +86,7 @@ const _: () = assert!(std::mem::size_of::<MeshGroup>() == 36);
 /// under that contract and never copy them into engine-owned storage.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct MultiMeshRenderer {
+pub struct MultiMesh3D {
     /// The one mesh all groups index into (`MeshHandle`).
     pub mesh: MeshHandle,
     /// Caller-owned [`MeshGroup`] array, valid while the component lives.
@@ -92,11 +100,16 @@ pub struct MultiMeshRenderer {
     pub mask: [u64; MULTIMESH_INLINE_MASK_WORDS as usize],
     /// Mask word (u64) count: one bit per group, group `g` = bit `g`.
     pub mask_words: u32,
+    /// Camera bits the slot draws for (same meaning as
+    /// [`crate::components::Mesh3D::layer_mask`]; the parent and every
+    /// carrier row carry it). Fills the struct's tail padding — the size
+    /// stays 64.
+    pub layer_mask: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<MultiMeshRenderer>() == 64);
+const _: () = assert!(std::mem::size_of::<MultiMesh3D>() == 64);
 
-impl MultiMeshRenderer {
+impl MultiMesh3D {
     /// A component with no groups and an empty (nothing visible) mask.
     pub fn empty(mesh: MeshHandle) -> Self {
         Self {
@@ -105,6 +118,7 @@ impl MultiMeshRenderer {
             group_count: 0,
             mask: [0; MULTIMESH_INLINE_MASK_WORDS as usize],
             mask_words: 0,
+            layer_mask: crate::components::render_layer::RENDER_LAYER_DEFAULT_DRAW,
         }
     }
 
@@ -163,11 +177,11 @@ impl MultiMeshRenderer {
     }
 }
 
-impl std::fmt::Debug for MultiMeshRenderer {
+impl std::fmt::Debug for MultiMesh3D {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The pointers are print-neutral (caller-owned); only the counts
         // describe the component.
-        f.debug_struct("MultiMeshRenderer")
+        f.debug_struct("MultiMesh3D")
             .field("mesh", &self.mesh)
             .field("group_count", &self.group_count)
             .field("mask_words", &self.mask_words)
@@ -206,7 +220,7 @@ mod tests {
     /// never touches the pointer form.
     #[test]
     fn inline_mask_decode() {
-        let mut m = MultiMeshRenderer::empty(MeshHandle::INVALID);
+        let mut m = MultiMesh3D::empty(MeshHandle::INVALID);
         m.mask = [0b1011, 0, 1, 0];
         m.mask_words = 3;
         let words = unsafe { m.mask_words_slice() };
@@ -223,7 +237,7 @@ mod tests {
     #[test]
     fn pointer_mask_decode() {
         let owned = vec![u64::MAX, 0, 0, 0, 0b11, 5];
-        let mut m = MultiMeshRenderer::empty(MeshHandle::INVALID);
+        let mut m = MultiMesh3D::empty(MeshHandle::INVALID);
         m.mask[0] = owned.as_ptr() as u64;
         m.mask_words = owned.len() as u32;
         let words = unsafe { m.mask_words_slice() };
@@ -237,7 +251,7 @@ mod tests {
     /// trusted.
     #[test]
     fn validate_rejects_malformed_input() {
-        let mut m = MultiMeshRenderer::empty(MeshHandle::INVALID);
+        let mut m = MultiMesh3D::empty(MeshHandle::INVALID);
         assert_eq!(m.validate(), Ok(()));
         m.group_count = MULTIMESH_MAX_GROUPS + 1;
         assert!(m.validate().is_err());
@@ -259,7 +273,7 @@ mod tests {
     #[test]
     fn groups_copy_round_trips() {
         let owned = vec![group(0), group(1), group(2)];
-        let mut m = MultiMeshRenderer::empty(MeshHandle::INVALID);
+        let mut m = MultiMesh3D::empty(MeshHandle::INVALID);
         m.groups = owned.as_ptr();
         m.group_count = owned.len() as u32;
         assert_eq!(unsafe { m.copy_groups() }, owned);

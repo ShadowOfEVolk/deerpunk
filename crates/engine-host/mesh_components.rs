@@ -9,7 +9,6 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
-use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::world::World;
 
@@ -30,18 +29,3 @@ pub fn set_mesh3d_raw(
     world.set(entity, comp, new);
 }
 
-/// Install / replace a `SkinnedMesh3D` from raw FFI bytes.
-pub fn set_skinned_raw(
-    world: &World,
-    _registry: &mut MeshRegistry,
-    entity: u64,
-    comp: u64,
-    data: *const c_void,
-    size: usize,
-) {
-    if size != size_of::<SkinnedMesh3D>() || data.is_null() {
-        return;
-    }
-    let new = unsafe { std::ptr::read_unaligned(data as *const SkinnedMesh3D) };
-    world.set(entity, comp, new);
-}

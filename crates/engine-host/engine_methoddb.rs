@@ -26,8 +26,7 @@ use crate::user_messages::UmHookFn;
 use deerpunk_engine_api::components::ComponentRegisterDesc;
 use deerpunk_engine_api::resources::ResourceLoaderDesc;
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
-use deerpunk_engine_common::components::multi_mesh_renderer::MultiMeshRenderer;
-use deerpunk_engine_common::components::SkinnedMesh3D;
+use deerpunk_engine_common::components::multi_mesh_3d::MultiMesh3D;
 use deerpunk_engine_common::network::HostCommand;
 use deerpunk_engine_common::physics::ColliderPart;
 #[cfg(feature = "client")]
@@ -1333,18 +1332,6 @@ impl crate::Host {
                  (zero-sized component type?)"
             );
         }
-        if size == std::mem::size_of::<SkinnedMesh3D>() {
-            crate::mesh_components::set_skinned_raw(
-                &ce.world,
-                &mut self.mesh_registry,
-                entity,
-                comp,
-                data,
-                size,
-            );
-            ce.mesh_adopt_entity(&mut self.mesh_registry, entity);
-            return;
-        }
         if size == std::mem::size_of::<Mesh3D>() {
             crate::mesh_components::set_mesh3d_raw(
                 &ce.world,
@@ -1357,7 +1344,7 @@ impl crate::Host {
             ce.mesh_adopt_entity(&mut self.mesh_registry, entity);
             return;
         }
-        if size == std::mem::size_of::<MultiMeshRenderer>() {
+        if size == std::mem::size_of::<MultiMesh3D>() {
             ce.multi_mesh_set(entity, comp, data, size);
             ce.mesh_adopt_entity(&mut self.mesh_registry, entity);
             return;
@@ -1930,7 +1917,7 @@ impl crate::Host {
             .unwrap_or(u32::MAX)
     }
 
-    /// Keep a mesh that is not referenced by `Mesh3D` / `SkinnedMesh3D`.
+    /// Keep a mesh that is not referenced by `Mesh3D`.
     /// The game calls this when it owns the handle (chunk layers) and
     /// [`api_mesh_unpin`] when that owner drops it.
     #[methoddb::bind(name = "pin")]

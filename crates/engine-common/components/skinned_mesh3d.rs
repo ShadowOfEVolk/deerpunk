@@ -1,93 +1,44 @@
-use crate::components::render_layer::RENDER_LAYER_DEFAULT_DRAW;
-use crate::resource::mesh_handle::MeshHandle;
-
-/// Skinned drawable: shares [`BoneBufferComponent`] handle (variant B).
+/// Skinning marker: the entity's vertices are skinned with the bone palette
+/// `bone_buffer` (a [`crate::resource::bone_buffer_pool::BoneBufferPool`]
+/// handle, allocated by the game via `v1:bone_buffer:alloc` and written each
+/// frame by the animation system, which queries
+/// `AnimationPlayer + SkinnedMesh3D` on the same entity).
+///
+/// Supplementary component — geometry comes from [`crate::components::Mesh3D`]
+/// (standalone skinned slot) or [`crate::components::MultiMesh3D`] (skinned
+/// multimesh slot, the studio path); when both geometry components are
+/// present the `MultiMesh3D` slot wins, like the non-skinned rule. The
+/// renderer keys the skinned vertex path and the palette bind on this marker.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkinnedMesh3D {
-    pub mesh: MeshHandle,
+    /// Bone palette handle (`BoneBufferPool`); `0` = none — the entity is
+    /// not drawable until the game allocates its palette.
     pub bone_buffer: u32,
-    /// Camera bits. Same meaning as [`super::Mesh3D::layer_mask`].
-    pub layer_mask: u32,
-    pub bounds_min: [f32; 3],
-    pub bounds_max: [f32; 3],
-    pub world_min: [f32; 3],
-    pub world_max: [f32; 3],
-    pub baked_pos: [f32; 3],
-    pub baked_rot: [f32; 4],
-    pub baked_scale: [f32; 3],
-    pub world_baked: u32,
 }
 
 impl Default for SkinnedMesh3D {
     fn default() -> Self {
-        Self {
-            mesh: MeshHandle::INVALID,
-            bone_buffer: 0,
-            layer_mask: RENDER_LAYER_DEFAULT_DRAW,
-            bounds_min: [f32::INFINITY; 3],
-            bounds_max: [f32::NEG_INFINITY; 3],
-            world_min: [0.0; 3],
-            world_max: [0.0; 3],
-            baked_pos: [0.0; 3],
-            baked_rot: [0.0; 4],
-            baked_scale: [0.0; 3],
-            world_baked: 0,
-        }
+        Self { bone_buffer: 0 }
     }
 }
 
 impl SkinnedMesh3D {
-    pub fn new(mesh: MeshHandle, bone_buffer: u32) -> Self {
-        Self {
-            mesh,
-            bone_buffer,
-            ..Self::default()
-        }
+    pub fn new(bone_buffer: u32) -> Self {
+        Self { bone_buffer }
     }
+}
 
-    pub fn set_local_bounds(mut self, min: [f32; 3], max: [f32; 3]) -> Self {
-        self.bounds_min = min;
-        self.bounds_max = max;
-        self.world_baked = 0;
-        self
-    }
+const _: () = assert!(std::mem::size_of::<SkinnedMesh3D>() == 4);
 
-    pub fn has_local_bounds(&self) -> bool {
-        self.bounds_min[0] <= self.bounds_max[0]
-            && self.bounds_min[1] <= self.bounds_max[1]
-            && self.bounds_min[2] <= self.bounds_max[2]
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn fresh_world(
-        &self,
-        pos: [f32; 3],
-        rot: [f32; 4],
-        scale: [f32; 3],
-    ) -> Option<([f32; 3], [f32; 3])> {
-        if self.world_baked == 0
-            || self.baked_pos != pos
-            || self.baked_rot != rot
-            || self.baked_scale != scale
-        {
-            return None;
-        }
-        Some((self.world_min, self.world_max))
-    }
-
-    pub fn bake_world(
-        &mut self,
-        pos: [f32; 3],
-        rot: [f32; 4],
-        scale: [f32; 3],
-        world_min: [f32; 3],
-        world_max: [f32; 3],
-    ) {
-        self.baked_pos = pos;
-        self.baked_rot = rot;
-        self.baked_scale = scale;
-        self.world_min = world_min;
-        self.world_max = world_max;
-        self.world_baked = 1;
+    #[test]
+    fn marker_is_palette_only() {
+        let m = SkinnedMesh3D::new(7);
+        assert_eq!(m.bone_buffer, 7);
+        assert_eq!(SkinnedMesh3D::default().bone_buffer, 0);
     }
 }
