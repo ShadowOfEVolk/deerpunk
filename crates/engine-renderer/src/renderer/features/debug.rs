@@ -4,7 +4,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{DebugViewUniform, Renderer, DEPTH_FORMAT};
+use crate::renderer::{DEPTH_FORMAT, DebugViewUniform, Renderer};
 
 /// The debug-lines feature: its own globals buffer / bind group / pipeline
 /// layout / pipelines / vertex buffer (moved off the renderer struct).

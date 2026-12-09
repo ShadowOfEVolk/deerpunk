@@ -194,6 +194,82 @@ pub struct SceneEntry {
     /// GPU handle the geos were resolved with. `None` until the first resolve,
     /// so the mesh pass re-resolves when a mesh is re-uploaded elsewhere.
     pub gpu_handle: Option<GpuMeshHandle>,
+    /// `Some(owner)` = engine-managed row of multimesh slot `owner` (a
+    /// material-carrier row). These rows are not logical slots: `entity_id`
+    /// is `0` (the owner sweep removes them).
+    pub group_of: Option<SceneSlot>,
+    /// Multimesh slot only (see [`MultimeshState`]).
+    pub multimesh: Option<MultimeshState>,
+}
+
+/// Bookkeeping of ONE multimesh slot: its per-group material-carrier rows and
+/// the mask words the draw list was last built from.
+///
+/// The slot's draw list is its geo range (`face_geo_start..+face_geo_count`,
+/// pre-reserved to `groups.len()` rows at insert): row `g` holds group `g`'s
+/// index range when its mask bit is set, a zeroed row when it is not. A mask
+/// change rewrites that list in place ([`GpuScene::update_mask`]) — no rows
+/// are created or removed, nothing is allocated.
+#[derive(Clone, Debug)]
+pub struct MultimeshState {
+    /// The resolved submeshes, in group order — pre-reserved at insert
+    /// (capacity = group count) and read-only afterwards; [`GpuScene::update_mask`]
+    /// reads them to rewrite the draw list in place.
+    pub groups: Vec<MultimeshGroup>,
+    /// Material-carrier row slot per group, in group order (one row per
+    /// group: the carrier carries the group's material row for the mesh
+    /// shaders AND its group bbox as the cull target; its model mirrors the
+    /// slot's).
+    pub group_carriers: Vec<SceneSlot>,
+    /// The mask words the list was last built from (u64, bit `g` = group `g`).
+    pub mask: Vec<u64>,
+}
+
+/// One resolved submesh of a multimesh slot: index range + material. The
+/// caller (scene sync) resolves materials once per group-array identity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MultimeshGroup {
+    /// Mesh-relative index range (`index_count == 0` = to the end of the
+    /// mesh); drawn with face `0` — submeshes carry no cardinal face.
+    pub bin: SceneBin,
+    /// Resolved GPU material row (`material_data.x` of the carrier row).
+    pub material_row: u32,
+    /// Resolved shader (the submesh's batch key and vertex layout).
+    pub shader_id: ShaderId,
+    /// The submesh's shader draws in the transparent stream (depth write off).
+    pub transparent: bool,
+    /// The submesh's world-space bbox: its carrier row culls against this,
+    /// not the slot's union (each group is frustum- and HiZ-tested on its
+    /// own box; see [`GpuScene::insert_multimesh`]).
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+/// One multimesh slot: `groups` are submeshes (index ranges into `mesh`, one
+/// material each); `mask_words` gates them (`bit g` = group `g`). ONE slot id
+/// comes back — one transform, one union-bounds broad phase, one draw list —
+/// internally backed by `1 + groups.len()` meta rows (the identity row plus
+/// one engine-managed carrier row per group, carrying the group's material
+/// and bbox) and `groups.len()` pre-reserved geo rows (the draw list). Mask
+/// changes rewrite the list in place ([`GpuScene::update_mask`]); the cull,
+/// the mesh pass and the shadow pass treat the slot like any other
+/// multi-geo slot, each geo culled through its group's bbox.
+#[derive(Clone, Copy)]
+pub struct MultimeshRecord<'a> {
+    pub mesh: MeshHandle,
+    /// Column-major world matrix (the entity's transform).
+    pub model: [[f32; 4]; 4],
+    /// Union of the submeshes' bounds: the slot's ONE bbox (broad phase for
+    /// consumers reading a slot's bounds). The cull does not use it — each
+    /// geo row tests its carrier's per-group bbox.
+    pub bounds: Aabb,
+    pub layer_mask: u32,
+    /// Opaque id for consumers that keep state per object (game systems, logs).
+    pub entity_id: u64,
+    pub groups: &'a [MultimeshGroup],
+    /// One bit per submesh, little-endian words (`bit g` = word `g / 64`, bit
+    /// `g % 64`). Words past the end of a submesh's bit read as not visible.
+    pub mask_words: &'a [u64],
 }
 
 /// Stable ids with a free list: a freed id is handed out again, other ids never move.
@@ -386,9 +462,14 @@ impl GpuScene {
         self.generation
     }
 
-    /// Persistent slots currently alive.
+    /// Live logical slots: everything the scene was asked to draw, one per
+    /// object. A multimesh slot counts once; its engine-managed group rows
+    /// don't.
     pub fn slot_count(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_some()).count()
+        self.slots
+            .iter()
+            .filter(|slot| slot.as_ref().is_some_and(|entry| entry.group_of.is_none()))
+            .count()
     }
 
     /// Alive slot ids.
@@ -482,6 +563,48 @@ impl GpuScene {
             family: rec.family,
             entity_id: rec.entity_id,
             gpu_handle: None,
+            group_of: None,
+            multimesh: None,
+        }
+    }
+
+    /// One engine-managed material-carrier row of a multimesh slot: the
+    /// group's material row in its own meta row (the mesh shaders read the
+    /// row each command's `first_instance` addresses), mirroring the slot's
+    /// transform — with the GROUP's bbox, which the cull tests each of the
+    /// slot's geo rows against. Carriers own no geos — the slot's draw list
+    /// lives in the slot's own geo range.
+    fn build_carrier_entry(
+        &self,
+        rec: &MultimeshRecord<'_>,
+        material_row: u32,
+        shader_id: ShaderId,
+        owner: SceneSlot,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    ) -> SceneEntry {
+        SceneEntry {
+            meta: SceneMetaGpu {
+                model: rec.model,
+                material_data: [material_row, 0, self.fullbright, 0],
+                bounds_min,
+                aux: 0,
+                bounds_max,
+                face_geo_start: 0,
+                face_geo_count: 0,
+                layer_mask: rec.layer_mask,
+                flags: 0,
+                _pad: 0,
+            },
+            mesh: rec.mesh,
+            shader_id,
+            family: FAMILY_STATIC,
+            // Carriers are swept with their owner; the sweep's alive check
+            // must not fire on them.
+            entity_id: 0,
+            gpu_handle: None,
+            group_of: Some(owner),
+            multimesh: None,
         }
     }
 
@@ -508,6 +631,19 @@ impl GpuScene {
         }
     }
 
+    /// Allocate a contiguous geo range of `count` records (freed ranges by
+    /// count are reused, like slot ids).
+    fn alloc_geo_range(&mut self, count: u32) -> u32 {
+        match self.free_geo.get_mut(&count).and_then(Vec::pop) {
+            Some(start) => start,
+            None => {
+                let start = self.geos.len() as u32;
+                self.geos.resize((start + count) as usize, empty_geo());
+                start
+            }
+        }
+    }
+
     /// Add a slot. Its geos stay unresolved until the mesh pass resolves them.
     /// `None` (after an error log) for an invalid mesh handle.
     pub fn insert(&mut self, rec: SceneRecord<'_>) -> Option<SceneSlot> {
@@ -520,14 +656,7 @@ impl GpuScene {
         }
         let bins = Self::bins_of(&rec);
         let count = bins.len() as u32;
-        let start = match self.free_geo.get_mut(&count).and_then(Vec::pop) {
-            Some(start) => start,
-            None => {
-                let start = self.geos.len() as u32;
-                self.geos.resize((start + count) as usize, empty_geo());
-                start
-            }
-        };
+        let start = self.alloc_geo_range(count);
         let slot = self.allocator.alloc();
         if self.slots.len() <= slot as usize {
             self.slots.resize_with(slot as usize + 1, || None);
@@ -546,20 +675,287 @@ impl GpuScene {
         Some(slot)
     }
 
-    /// Move a persistent slot: new world matrix and bounds.
+    /// Add one multimesh slot (see [`MultimeshRecord`]). `None` (after an
+    /// error log) for an invalid mesh handle, empty groups, or a mask too
+    /// short to cover the groups.
+    pub fn insert_multimesh(&mut self, rec: MultimeshRecord<'_>) -> Option<SceneSlot> {
+        if !rec.mesh.is_valid() {
+            log::error!(
+                "[scene] multimesh insert refused: invalid mesh handle (entity {:#x})",
+                rec.entity_id
+            );
+            return None;
+        }
+        if rec.groups.is_empty() {
+            log::error!(
+                "[scene] multimesh insert refused: no groups (entity {:#x})",
+                rec.entity_id
+            );
+            return None;
+        }
+        // Group g reads mask bit g; a word range that ends early reads every
+        // group past it as not visible, which is never what an insert meant.
+        let bits_needed = rec.groups.len() as u64;
+        if rec.mask_words.len() as u64 * 64 < bits_needed {
+            log::error!(
+                "[scene] multimesh insert refused: {} group(s) need {} mask words, got {} (entity {:#x})",
+                rec.groups.len(),
+                bits_needed.div_ceil(64),
+                rec.mask_words.len(),
+                rec.entity_id
+            );
+            return None;
+        }
+
+        // The draw list: one pre-reserved geo row per group, in group order —
+        // row g = group g when its bit is set, zeroed when not. The list is
+        // rewritten in place by [`Self::update_mask`] and never resized.
+        let list_start = self.alloc_geo_range(rec.groups.len() as u32);
+        let slot = self.allocator.alloc();
+        if self.slots.len() <= slot as usize {
+            self.slots.resize_with(slot as usize + 1, || None);
+        }
+        let parent = SceneEntry {
+            meta: SceneMetaGpu {
+                model: rec.model,
+                material_data: [0, 0, self.fullbright, 0],
+                bounds_min: rec.bounds.min.to_array(),
+                aux: 0,
+                bounds_max: rec.bounds.max.to_array(),
+                face_geo_start: list_start,
+                face_geo_count: rec.groups.len() as u32,
+                layer_mask: rec.layer_mask,
+                flags: 0,
+                _pad: 0,
+            },
+            mesh: rec.mesh,
+            // Keys the vertex layout the mesh pass resolves the list's rows
+            // with; all submeshes share the one mesh, so any group's shader
+            // declares the same stride.
+            shader_id: rec.groups[0].shader_id,
+            family: FAMILY_STATIC,
+            entity_id: rec.entity_id,
+            gpu_handle: None,
+            group_of: None,
+            multimesh: Some(MultimeshState {
+                groups: rec.groups.to_vec(),
+                group_carriers: Vec::with_capacity(rec.groups.len()),
+                mask: rec.mask_words.to_vec(),
+            }),
+        };
+        self.slots[slot as usize] = Some(parent);
+
+        // Material-carrier rows: ONE PER GROUP. The mesh shaders read the
+        // carrier row each command's `first_instance` addresses, so a carrier
+        // carries its group's material row — and its group's bbox: the GPU
+        // cull (frustum, HiZ, shadows) tests each geo against
+        // `scene_meta[geo.slot]`, i.e. the carrier's bounds. Per-group bounds
+        // keep PVS-visible groups that are off-frustum from drawing (a union
+        // bbox spans the whole map and never culls anything).
+        let parent_slot = slot;
+        let mut group_carriers = Vec::with_capacity(rec.groups.len());
+        for group in rec.groups {
+            let carrier = self.allocator.alloc();
+            if self.slots.len() <= carrier as usize {
+                self.slots
+                    .resize_with(carrier as usize + 1, || None);
+            }
+            self.slots[carrier as usize] = Some(self.build_carrier_entry(
+                &rec,
+                group.material_row,
+                group.shader_id,
+                parent_slot,
+                group.bounds_min,
+                group.bounds_max,
+            ));
+            self.dirty_meta.mark(carrier, 1);
+            group_carriers.push(carrier);
+        }
+        if let Some(entry) = self.slots[slot as usize].as_mut() {
+            let state = entry.multimesh.as_mut().expect("set above");
+            state.group_carriers = group_carriers;
+        }
+
+        // Fill the list from the initial mask (unresolved rows: the mesh pass
+        // resolves them — the CPU fields are the source of truth).
+        for (g, group) in rec.groups.iter().enumerate() {
+            let visible = rec
+                .mask_words
+                .get(g / 64)
+                .is_some_and(|&w| w & (1u64 << (g % 64)) != 0);
+            let carrier = self.slots[slot as usize]
+                .as_ref()
+                .expect("set above")
+                .multimesh
+                .as_ref()
+                .expect("set above")
+                .group_carriers[g];
+            let row = &mut self.geos[list_start as usize + g];
+            if visible {
+                let shader_id = self.slots[carrier as usize]
+                    .as_ref()
+                    .expect("carrier set above")
+                    .shader_id;
+                Self::fill_group_row(row, group, carrier, shader_id, None);
+            }
+        }
+        self.dirty_geo.mark(list_start, rec.groups.len() as u32);
+        self.dirty_meta.mark(slot, 1);
+        self.epoch += 1;
+        Some(slot)
+    }
+
+    /// Fill one row of a multimesh slot's draw list from a resolved submesh:
+    /// the CPU range (mesh-relative; the source of truth for re-resolves)
+    /// plus the GPU form — pool-absolute once the mesh is resolved, a
+    /// `slot`/`batch_key`-only row before that (index_count 0 = not drawable
+    /// until the mesh pass resolves).
+    fn fill_group_row(
+        row: &mut SceneGeo,
+        group: &MultimeshGroup,
+        carrier: SceneSlot,
+        shader_id: ShaderId,
+        handle: Option<GpuMeshHandle>,
+    ) {
+        row.first_index = group.bin.first_index;
+        row.index_count = group.bin.index_count;
+        row.face = 0;
+        row.gpu = match handle {
+            None => SceneGeoGpu {
+                batch_key: shader_id,
+                slot: carrier,
+                cmd_index: 0,
+                ..SceneGeoGpu::zeroed()
+            },
+            Some(handle) => {
+                let mut resolved = resolve_geo(
+                    group.bin.first_index,
+                    group.bin.index_count,
+                    0,
+                    shader_id,
+                    handle,
+                    carrier,
+                );
+                resolved.cmd_index = row.gpu.cmd_index;
+                resolved
+            }
+        };
+    }
+
+    /// New visibility mask for a multimesh slot: rewrites the slot's draw
+    /// list IN PLACE (row `g` = group `g` when the bit is set, zeroed when
+    /// not), marks exactly that slot's list dirty, and moves the epoch (the
+    /// plan's group membership changed). No rows are created or removed, no
+    /// meta row is touched, nothing is allocated — the list, the resolved
+    /// groups and the mask words were pre-reserved at insert. Identical words
+    /// are a no-op (the steady state of visibility writes).
+    ///
+    /// A shorter slice zero-fills the stored mask tail; a longer one is
+    /// rejected — masks are sized at insert.
+    pub fn update_mask(&mut self, slot: SceneSlot, mask_words: &[u64]) -> bool {
+        let (gpu_handle, geo_start, geo_count) = {
+            let Some(entry) = self.slots.get(slot as usize).and_then(|e| e.as_ref()) else {
+                return false;
+            };
+            let Some(state) = entry.multimesh.as_ref() else {
+                return false;
+            };
+            if mask_words.len() > state.mask.len() {
+                log::error!(
+                    "[scene] mask update for slot {slot} needs {} words, the slot owns {}",
+                    mask_words.len(),
+                    state.mask.len()
+                );
+                return false;
+            }
+            // The steady state: an unchanged mask costs a slice compare.
+            if mask_words == state.mask.as_slice() {
+                return true;
+            }
+            (
+                entry.gpu_handle,
+                entry.meta.face_geo_start,
+                entry.meta.face_geo_count,
+            )
+        };
+        {
+            let state = self.slots[slot as usize]
+                .as_mut()
+                .expect("checked live above")
+                .multimesh
+                .as_mut()
+                .expect("checked above");
+            state.mask[..mask_words.len()].copy_from_slice(mask_words);
+            state.mask[mask_words.len()..].fill(0);
+        }
+
+        // Rewrite every row of the list from the stored resolved groups.
+        // `gpu_handle` reflects whether the mesh was already resolved —
+        // resolved rows are written pool-absolute (the mesh pass re-resolves
+        // only on a mesh re-upload).
+        for g in 0..geo_count as usize {
+            let visible = mask_words
+                .get(g / 64)
+                .is_some_and(|&w| w & (1u64 << (g % 64)) != 0);
+            let (group, carrier, shader_id) = {
+                let state = self.slots[slot as usize]
+                    .as_ref()
+                    .expect("checked live above")
+                    .multimesh
+                    .as_ref()
+                    .expect("checked above");
+                let group = state.groups[g];
+                let carrier = state.group_carriers[g];
+                let shader_id = self.slots[carrier as usize]
+                    .as_ref()
+                    .expect("carrier set at insert")
+                    .shader_id;
+                (group, carrier, shader_id)
+            };
+            let row = &mut self.geos[geo_start as usize + g];
+            if !visible {
+                *row = empty_geo();
+            } else {
+                Self::fill_group_row(row, &group, carrier, shader_id, gpu_handle);
+            }
+        }
+        self.dirty_geo.mark(geo_start, geo_count);
+        self.epoch += 1;
+        true
+    }
+
+    /// Move a persistent slot: new world matrix and bounds. Multimesh slots
+    /// propagate the matrix to their material-carrier rows (the mesh shaders
+    /// read the carrier row each command's `first_instance` addresses) but
+    /// NOT the bounds: each carrier keeps its group's baked world-space bbox
+    /// (the cull target; the caller moves world geometry by rebuilding the
+    /// group arrays, not by moving the slot).
     pub fn update_transform(
         &mut self,
         slot: SceneSlot,
         model: [[f32; 4]; 4],
         bounds: Aabb,
     ) -> bool {
+        if !self.is_live(slot) {
+            return false;
+        }
+        let carriers = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .map(|state| state.group_carriers.clone());
         self.edit_persistent(slot, |entry| {
             entry.meta.model = model;
             entry.meta.bounds_min = bounds.min.to_array();
             entry.meta.bounds_max = bounds.max.to_array();
-        })
-        .map(|_| self.epoch += 1)
-        .is_some()
+        });
+        for carrier in carriers.into_iter().flatten() {
+            self.edit_persistent(carrier, |entry| {
+                entry.meta.model = model;
+            });
+        }
+        self.epoch += 1;
+        true
     }
 
     /// New submitter data (`material_data.y`).
@@ -624,16 +1020,35 @@ impl GpuScene {
     }
 
     /// Hidden slots are never listed as visible, so this moves the cull epoch.
+    /// A multimesh slot's hidden bit mirrors onto its carrier rows (the cull
+    /// reads each command's own meta row).
     pub fn set_hidden(&mut self, slot: SceneSlot, hidden: bool) -> bool {
+        if !self.is_live(slot) {
+            return false;
+        }
+        let carriers = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .map(|state| state.group_carriers.clone());
         self.edit_persistent(slot, |entry| {
             entry.meta.flags = if hidden {
                 entry.meta.flags | SCENE_FLAG_HIDDEN
             } else {
                 entry.meta.flags & !SCENE_FLAG_HIDDEN
             }
-        })
-        .map(|_| self.epoch += 1)
-        .is_some()
+        });
+        for carrier in carriers.into_iter().flatten() {
+            self.edit_persistent(carrier, |entry| {
+                entry.meta.flags = if hidden {
+                    entry.meta.flags | SCENE_FLAG_HIDDEN
+                } else {
+                    entry.meta.flags & !SCENE_FLAG_HIDDEN
+                }
+            });
+        }
+        self.epoch += 1;
+        true
     }
 
     /// `r_fullbright`: rewrites `material_data.z` of every slot. The cvar is
@@ -656,7 +1071,8 @@ impl GpuScene {
     /// Remove a slot. Its id and geo range are reused by later inserts. The
     /// mirror's geo rows are emptied right away (and queued for the GPU): the
     /// GPU cull walks the arena by index, so a dead range must hold no command
-    /// until a later insert refills it.
+    /// until a later insert refills it. A multimesh slot's carrier rows and
+    /// draw list go with it.
     pub fn remove(&mut self, slot: SceneSlot) -> bool {
         if !self.is_live(slot) {
             return false;
@@ -674,6 +1090,15 @@ impl GpuScene {
             }
             self.free_geo.entry(count).or_default().push(start);
             self.dirty_geo.mark(start, count);
+        }
+        if let Some(state) = entry.multimesh {
+            for carrier in state.group_carriers {
+                // Carriers own no geos; drop their rows and ids only.
+                if self.slots[carrier as usize].take().is_some() {
+                    self.dirty_meta.mark(carrier, 1);
+                    self.allocator.free(carrier);
+                }
+            }
         }
         // The GPU meta row is zeroed by the upload (the slot is `None`); the
         // shadow schedule reads dirty meta ranges to attribute changes and
@@ -762,29 +1187,72 @@ impl GpuScene {
         let start = entry.meta.face_geo_start as usize;
         let count = entry.meta.face_geo_count as usize;
         let shader_id = entry.shader_id;
+        let is_multimesh = entry.multimesh.is_some();
 
         // A zero ↔ non-zero count transition adds or drops a draw, and a
         // slab move re-keys the group: either moves the cull's slot set, so
         // the epoch follows.
         let mut drawable_changed = false;
         let mut buffer_moved = false;
-        for geo in &mut self.geos[start..start + count] {
-            let cmd_index = geo.gpu.cmd_index;
-            let old_buffer_id = geo.gpu.buffer_id;
-            let was_drawable = geo.gpu.index_count != 0;
-            let resolved = resolve_geo(
-                geo.first_index,
-                geo.index_count,
-                geo.face,
-                shader_id,
-                handle,
-                slot,
-            );
-            drawable_changed |= was_drawable != (resolved.index_count != 0);
-            buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
-            let mut resolved = resolved;
-            resolved.cmd_index = cmd_index;
-            geo.gpu = resolved;
+        if is_multimesh {
+            // The list's rows draw through their per-group material-carrier
+            // rows: each row resolves with its carrier's shader and the
+            // carrier as the command's `first_instance` (the shader reads
+            // the material there).
+            let mut carriers: Vec<(SceneSlot, ShaderId)> = Vec::new();
+            for geo in &self.geos[start..start + count] {
+                // Zeroed (hidden) rows address no carrier; they resolve to
+                // nothing drawable anyway.
+                if geo.index_count == 0 {
+                    continue;
+                }
+                let carrier = geo.gpu.slot;
+                if !carriers.iter().any(|&(s, _)| s == carrier) {
+                    carriers.push((carrier, self.entry(carrier).shader_id));
+                }
+            }
+            for geo in &mut self.geos[start..start + count] {
+                let cmd_index = geo.gpu.cmd_index;
+                let old_buffer_id = geo.gpu.buffer_id;
+                let was_drawable = geo.gpu.index_count != 0;
+                let carrier = geo.gpu.slot;
+                let shader_id = carriers
+                    .iter()
+                    .find(|&&(s, _)| s == carrier)
+                    .map_or(shader_id, |&(_, s)| s);
+                let resolved = resolve_geo(
+                    geo.first_index,
+                    geo.index_count,
+                    geo.face,
+                    shader_id,
+                    handle,
+                    carrier,
+                );
+                drawable_changed |= was_drawable != (resolved.index_count != 0);
+                buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
+                let mut resolved = resolved;
+                resolved.cmd_index = cmd_index;
+                geo.gpu = resolved;
+            }
+        } else {
+            for geo in &mut self.geos[start..start + count] {
+                let cmd_index = geo.gpu.cmd_index;
+                let old_buffer_id = geo.gpu.buffer_id;
+                let was_drawable = geo.gpu.index_count != 0;
+                let resolved = resolve_geo(
+                    geo.first_index,
+                    geo.index_count,
+                    geo.face,
+                    shader_id,
+                    handle,
+                    slot,
+                );
+                drawable_changed |= was_drawable != (resolved.index_count != 0);
+                buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
+                let mut resolved = resolved;
+                resolved.cmd_index = cmd_index;
+                geo.gpu = resolved;
+            }
         }
         // Mark both arrays: the geo rows carry the new ranges; the meta mark
         // tells the shadow schedule a caster's bytes moved even when the
@@ -1459,5 +1927,228 @@ mod tests {
             );
             assert!(seen.insert(geo.gpu.cmd_index), "no duplicate command slot");
         }
+    }
+
+    // ── Multimesh slots ─────────────────────────────────────────────────────
+
+    fn multimesh_group(first: u32, count: u32, material_row: u32, shader: u32) -> MultimeshGroup {
+        MultimeshGroup {
+            bin: SceneBin {
+                first_index: first,
+                index_count: count,
+                face: 0,
+            },
+            material_row,
+            shader_id: shader,
+            transparent: false,
+            // Distinct per-group boxes (the cull target per carrier row).
+            bounds_min: [-10.0 + first as f32, -10.0, -10.0],
+            bounds_max: [first as f32, 10.0, 10.0],
+        }
+    }
+
+    fn multimesh_record<'a>(
+        groups: &'a [MultimeshGroup],
+        mask_words: &'a [u64],
+    ) -> MultimeshRecord<'a> {
+        MultimeshRecord {
+            mesh: MeshHandle::from_parts(1, 1),
+            model: MODEL,
+            bounds: Aabb::from_min_max(glam::Vec3::splat(-10.0), glam::Vec3::splat(10.0)),
+            layer_mask: 1,
+            entity_id: 42,
+            groups,
+            mask_words,
+        }
+    }
+
+    /// The slot: ONE logical slot (union bounds, no meta material of its own)
+    /// whose draw list is its geo range — row `g` = group `g` when visible,
+    /// zeroed when not — plus one carrier row per group (the group's material
+    /// and the group's bbox for the cull).
+    #[test]
+    fn multimesh_slot_draw_list_and_carriers() {
+        let mut scene = GpuScene::new();
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 4, 9),
+            multimesh_group(20, 10, 3, 7), // same material as group 0
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b010]))
+            .unwrap();
+        assert_eq!(scene.slot_count(), 1);
+
+        let entry = scene.entry(slot);
+        assert_eq!(entry.meta.face_geo_count, 3, "the list is pre-reserved");
+        assert_eq!(entry.meta.bounds_min, [-10.0, -10.0, -10.0]);
+        let state = entry.multimesh.as_ref().unwrap();
+        // One carrier per group, each carrying its group's material AND bbox
+        // (the per-row cull target).
+        let carriers = &state.group_carriers;
+        assert_ne!(carriers[0], carriers[2], "one carrier row per group");
+        assert_ne!(carriers[0], carriers[1]);
+        assert_eq!(
+            scene.entry(carriers[0]).meta.material_data[0],
+            3,
+            "the carrier carries the submesh's material row"
+        );
+        assert_eq!(scene.entry(carriers[0]).meta.model, MODEL);
+        assert_eq!(scene.entry(carriers[0]).meta.bounds_min, groups[0].bounds_min);
+        assert_eq!(scene.entry(carriers[0]).meta.bounds_max, groups[0].bounds_max);
+        assert_eq!(scene.entry(carriers[1]).meta.material_data[0], 4);
+        assert_eq!(scene.entry(carriers[1]).meta.bounds_min, groups[1].bounds_min);
+        // The list: only group 1's bit is set.
+        let rows = &scene.persistent_geos()
+            [entry.meta.face_geo_start as usize..(entry.meta.face_geo_start + 3) as usize];
+        assert_eq!(rows[0].index_count, 0);
+        assert_eq!(rows[1].index_count, 10);
+        assert_eq!(rows[1].first_index, 10);
+        assert_eq!(rows[2].index_count, 0);
+        assert_eq!(rows[1].gpu.slot, carriers[1], "commands address the carrier");
+    }
+
+    /// Mask change semantics: identical words are a no-op; changed words
+    /// rewrite the list IN PLACE (no allocation, no meta row touched, only
+    /// that slot's list dirty) and move the epoch once.
+    #[test]
+    fn mask_change_rewrites_the_list_in_place() {
+        let mut scene = GpuScene::new();
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 4, 7),
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b11]))
+            .unwrap();
+        // Resolve the list like the mesh pass would.
+        scene.resolve(slot, gpu_handle(500, 40));
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+
+        let state = scene.entry(slot).multimesh.as_ref().unwrap();
+        let (groups_cap, carriers_cap, mask_cap) = (
+            state.groups.capacity(),
+            state.group_carriers.capacity(),
+            state.mask.capacity(),
+        );
+        let (slots_len, geos_len) = (scene.slots.len(), scene.geos.len());
+        let epoch = scene.epoch();
+
+        // Same words: the steady state — a visibility write that changes
+        // nothing costs one slice compare.
+        assert!(scene.update_mask(slot, &[0b11]));
+        assert!(scene.dirty_geo.is_empty() && scene.dirty_meta.is_empty());
+        assert_eq!(scene.epoch(), epoch);
+
+        // Group 1 drops out: the list rewrites in place — no rows created or
+        // removed (nothing reallocated), no meta row touched, only that
+        // slot's list dirty, one epoch move.
+        assert!(scene.update_mask(slot, &[0b01]));
+        let list_start = scene.entry(slot).meta.face_geo_start;
+        assert_eq!(
+            (&scene.dirty_geo).into_iter().collect::<Vec<_>>(),
+            vec![(list_start, 2)]
+        );
+        assert!(scene.dirty_meta.is_empty());
+        assert_eq!(scene.epoch(), epoch + 1);
+        let state = scene.entry(slot).multimesh.as_ref().unwrap();
+        assert_eq!(
+            (
+                state.groups.capacity(),
+                state.group_carriers.capacity(),
+                state.mask.capacity()
+            ),
+            (groups_cap, carriers_cap, mask_cap),
+            "nothing reallocated on a mask change"
+        );
+        assert_eq!((scene.slots.len(), scene.geos.len()), (slots_len, geos_len));
+        let rows = &scene.persistent_geos()[list_start as usize..(list_start + 2) as usize];
+        // Group 0 still visible: its row resolves pool-absolute through the
+        // material carrier; group 1's row is zeroed.
+        assert_eq!(rows[0].index_count, 10);
+        assert_eq!(
+            rows[0].gpu.first_index,
+            500 + 0,
+            "resolved rows are pool-absolute (CPU field stays mesh-relative)"
+        );
+        assert_eq!(rows[0].gpu.slot, state.group_carriers[0]);
+        assert_eq!(rows[1].index_count, 0);
+        assert_eq!(rows[1].gpu, SceneGeoGpu::zeroed());
+        // The stored mask tracks the write (the next identical write is a
+        // no-op again — the sync consumed the range above).
+        scene.dirty_geo.clear();
+        assert!(scene.update_mask(slot, &[0b01]));
+        assert!(scene.dirty_geo.is_empty() && scene.dirty_meta.is_empty());
+
+        // A shorter slice zero-fills the stored tail; a longer one is
+        // rejected — masks are sized at insert.
+        assert!(scene.update_mask(slot, &[]));
+        let state = scene.entry(slot).multimesh.as_ref().unwrap();
+        assert!(state.mask.iter().all(|&w| w == 0));
+        let rows = &scene.persistent_geos()[list_start as usize..(list_start + 2) as usize];
+        assert!(rows.iter().all(|row| row.index_count == 0));
+        assert!(!scene.update_mask(slot, &[1, 1]));
+    }
+
+    /// The whole slot removes as one: carrier rows, the draw list and the
+    /// identity row go together; `set_hidden` and the transform reach the
+    /// carriers.
+    #[test]
+    fn multimesh_remove_cascades() {
+        let mut scene = GpuScene::new();
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 4, 7),
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[1]))
+            .unwrap();
+        let carriers: Vec<_> = scene
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .unwrap()
+            .group_carriers
+            .clone();
+        let geos_before = scene.geos.len();
+
+        assert!(scene.set_hidden(slot, true));
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_HIDDEN, 0);
+        for &carrier in &carriers {
+            assert_ne!(scene.entry(carrier).meta.flags & SCENE_FLAG_HIDDEN, 0);
+        }
+        let moved = Aabb::from_min_max(glam::Vec3::ZERO, glam::Vec3::splat(2.0));
+        assert!(scene.update_transform(slot, MODEL, moved));
+        for (g, &carrier) in carriers.iter().enumerate() {
+            assert_eq!(scene.entry(carrier).meta.model, MODEL);
+            // Carriers keep their group's baked world-space bbox (the cull
+            // target); the matrix moves, the bounds do not.
+            assert_eq!(scene.entry(carrier).meta.bounds_min, groups[g].bounds_min);
+            assert_eq!(scene.entry(carrier).meta.bounds_max, groups[g].bounds_max);
+        }
+
+        assert!(scene.remove(slot));
+        assert_eq!(scene.slot_count(), 0);
+        assert!(!scene.is_live(slot));
+        for &carrier in &carriers {
+            assert!(!scene.is_live(carrier));
+        }
+        assert_eq!(scene.geos.len(), geos_before, "the list range frees back");
+    }
+
+    /// Insert input is validated: no groups, a mask that does not cover the
+    /// groups, or an invalid mesh are refused.
+    #[test]
+    fn multimesh_insert_refuses_bad_input() {
+        let mut scene = GpuScene::new();
+        let groups = [multimesh_group(0, 10, 3, 7)];
+        assert!(scene
+            .insert_multimesh(multimesh_record(&groups, &[]))
+            .is_none());
+        assert!(scene.insert_multimesh(multimesh_record(&groups, &[0])).is_some());
+        let mut rec = multimesh_record(&groups, &[1]);
+        rec.mesh = MeshHandle::INVALID;
+        assert!(scene.insert_multimesh(rec).is_none());
     }
 }

@@ -10,6 +10,9 @@ inventory = "0.3"
 glam = { version = "0.33", features = ["serde"] }
 tiny-skia.workspace = true
 wgpu.workspace = true
+# Runtime BC1/BC3 encoding of RGBA uploads (tex_compress.rs): deterministic,
+# no_std-core scalar fallback, SIMD on x86 — zero-transcode GPU path.
+texture-compressor = "0.2.4"
 naga = "30"
 pollster.workspace = true
 bytemuck.workspace = true
@@ -35,6 +38,10 @@ harness = false
 # default, see `build.rs`).
 puffin = []
 tracy = ["dep:tracy-client"]
+
+[dev-dependencies]
+# BC1/BC3 decode for the tex_compress roundtrip tests.
+bcn-decode = "0.1.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

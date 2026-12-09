@@ -71,6 +71,27 @@ impl MeshGpuPool {
         self.live_count += 1;
     }
 
+    /// Ensure a slot exists for `content_id` even though no owner has
+    /// retained it yet (refs = 0): slab batches upload before their entities
+    /// spawn. The first `retain` adopts the slot (refs 0 → 1, `live_count`
+    /// unchanged); `release` / `drain_for_free` reclaim it like any other.
+    /// A slot that never gains an owner keeps its region until the next
+    /// drain (client disconnect / map teardown).
+    pub fn ensure_slot(&mut self, content_id: u64, allocator_id: AllocatorId) {
+        if content_id == MESH_CONTENT_INVALID {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Vacant(e) = self.slots.entry(content_id) {
+            e.insert(Slot {
+                allocator_id,
+                refs: 0,
+                uploaded_revision: 0,
+                uploads: HashMap::new(),
+            });
+            self.live_count += 1;
+        }
+    }
+
     /// Decrement owners. Returns `(allocator_id, handles)` when refs hit zero
     /// so the caller can call `allocator.free(handle)` on each upload.
     pub fn release(&mut self, content_id: u64) -> Option<(AllocatorId, Vec<MeshHandle>)> {

@@ -58,7 +58,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 
 /// `gpu_scene/ddgi_trace.wgsl`, embedded for the pipeline and the parse
 /// test.

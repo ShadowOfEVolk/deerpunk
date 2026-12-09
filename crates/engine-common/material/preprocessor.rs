@@ -10,7 +10,10 @@
 //! `#@prop` lines queue up and attach, in order, to the next binding-carrying
 //! lines (`@binding(M)`), which may sit inside an `#include`: N consecutive
 //! props bind to the next N binding lines. A prop that never reaches a
-//! binding line is a `DanglingProp` error.
+//! binding line is a `DanglingProp` error. `#@prop_free` is the escape for
+//! props whose data rides the materials SSBO row (or shader constants)
+//! instead of an individual binding: the value lands in [`ShaderMeta`]
+//! immediately with `binding: None`, no queue.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
@@ -200,6 +203,18 @@ impl ShaderPreprocessor {
                 } else if let Some(rest) = directive.strip_prefix("prop ") {
                     if let Some((name, kind, default)) = parse_prop_line(rest)? {
                         pending_props.push_back((name, kind, default));
+                    }
+                } else if let Some(rest) = directive.strip_prefix("prop_free ") {
+                    // Binding-free prop: data rides the materials SSBO row
+                    // (custom params) or a shader constant — no `@binding`
+                    // line follows it, so it never joins the FIFO queue.
+                    if let Some((name, kind, default)) = parse_prop_line(rest)? {
+                        meta.properties.push(ShaderPropertyMeta {
+                            name,
+                            kind,
+                            default,
+                            binding: None,
+                        });
                     }
                 } else {
                     return Err(ShaderError::UnknownDirective(directive.to_string()));
@@ -723,6 +738,38 @@ mod tests {
             Err(other) => panic!("expected DanglingProp(_B), got {other:?}"),
             Ok(_) => panic!("expected DanglingProp(_B), got Ok"),
         }
+    }
+
+    /// `#@prop_free` never queues: it lands in the meta immediately with
+    /// `binding: None` and needs no binding line, in any position relative
+    /// to queued props (source order between free props is preserved — the
+    /// custom-param packing of `fill_draw_fields` relies on it).
+    #[test]
+    fn free_props_need_no_binding() {
+        let src = "#@shader pass=mesh_opaque queue=1000\n\
+                   #@vertex position float3\n\
+                   #@prop _A float 1.0\n\
+                   #@prop_free _F1 float 0.5\n\
+                   #@prop _B color [1,1,1,1]\n\
+                   #@prop_free _F2 float 2.5\n\
+                   @group(0) @binding(0) var x: f32;\n\
+                   @group(0) @binding(1) var y: f32;\n";
+        let result = ShaderPreprocessor::process(src, &[]).unwrap();
+        let props: Vec<(String, Option<u32>)> = result
+            .meta
+            .properties
+            .iter()
+            .map(|p| (p.name.clone(), p.binding))
+            .collect();
+        assert_eq!(
+            props,
+            vec![
+                ("_F1".to_string(), None),
+                ("_F2".to_string(), None),
+                ("_A".to_string(), Some(0)),
+                ("_B".to_string(), Some(1)),
+            ]
+        );
     }
 
     /// Lines without a binding (comments, structs) do not consume a queued prop.

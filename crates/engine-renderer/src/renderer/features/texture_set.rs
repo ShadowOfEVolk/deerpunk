@@ -5,8 +5,8 @@
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
 //! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..3).
 
-use deerpunk_engine_common::texture_image::CompressedFormat;
 use deerpunk_engine_common::MeshTexture;
+use deerpunk_engine_common::texture_image::CompressedFormat;
 
 use super::super::Renderer;
 use crate::asset_inventory::{AssetEntry, AssetKind};
@@ -14,6 +14,8 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::tex_compress;
+use crate::texture_pool::COLOR_TEX_FORMAT;
 
 /// Group 1 bindings, in `internal://shaders/inc/texture_set.wgsl` order.
 const TEXTURE_SET_TEXTURES_BINDING: u32 = 1;
@@ -25,25 +27,89 @@ impl Renderer {
     /// colour, decoded by the sampler) or [`DATA_TEX_FORMAT`] (linear data).
     /// Returns its slot; [`MeshTexture::WHITE`] (after an error log) when the
     /// pool is full.
+    ///
+    /// Colour textures that pass the compression policy
+    /// ([`tex_compress`]) are encoded to BC1/BC3 with a full pre-baked mip
+    /// chain and stored block-compressed — a quarter (BC3) to an eighth
+    /// (BC1) of the RGBA8 bytes, decoded by the sampler like any other
+    /// texture. Linear data uploads keep their raw bytes.
+    ///
+    /// `max_mips` caps the mip chain of the uncompressed (RGBA8) path — the
+    /// payload's [`RgbaImage::max_mips`] descriptor (`None` = full chain).
+    /// A capped colour texture skips the compression policy, which only
+    /// produces full chains.
     pub fn upload_texture(
         &mut self,
         format: wgpu::TextureFormat,
         pixels: &[u8],
         w: u32,
         h: u32,
+        max_mips: Option<u32>,
     ) -> MeshTexture {
-        match self
-            .texture_pool
-            .upload(&self.gpu.device, &self.gpu.queue, format, w, h, pixels)
-        {
-            Ok(slot) => {
+        let compressible = max_mips.is_none()
+            && format == COLOR_TEX_FORMAT
+            && self.gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        let upload = if compressible {
+            match tex_compress::compression_format(format, pixels, w, h) {
+                Ok(_) => {
+                    let started = std::time::Instant::now();
+                    match tex_compress::compress_rgba_mips(pixels, w, h) {
+                        Ok((bc, levels)) => {
+                            let payload = levels.iter().map(|l| l.len()).sum::<usize>();
+                            log::debug!(
+                                "[tex-compress] {w}x{h} {} in {:.1} ms ({} -> {} bytes)",
+                                bc.name(),
+                                started.elapsed().as_secs_f64() * 1e3,
+                                pixels.len(),
+                                payload
+                            );
+                            Some((bc, levels, payload))
+                        }
+                        Err(err) => {
+                            log::warn!("[tex-compress] {w}x{h}: {err}; uploading RGBA8");
+                            None
+                        }
+                    }
+                }
+                Err(reason) => {
+                    log::trace!("[tex-compress] {w}x{h} stays RGBA8 ({reason:?})");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let result = match &upload {
+            Some((bc, levels, payload)) => self.texture_pool.upload_compressed(
+                &self.gpu.device,
+                &self.gpu.queue,
+                *bc,
+                // The policy only compresses sRGB colour textures: colour
+                // blocks go into the sRGB variant of the family.
+                true,
+                w,
+                h,
+                levels,
+            )
+            .map(|slot| ((*payload) as u64, slot)),
+            None => self
+                .texture_pool
+                .upload(&self.gpu.device, &self.gpu.queue, format, w, h, pixels, max_mips)
+                .map(|slot| (pixels.len() as u64, slot)),
+        };
+        match result {
+            Ok((size, slot)) => {
+                let kind = match &upload {
+                    Some((bc, _, _)) => format!("{format:?} {}", bc.name()),
+                    None => format!("{format:?} texture"),
+                };
                 self.asset_meta.insert(
                     slot.0 as u64,
                     AssetEntry {
                         id: slot.0 as u64,
                         kind: AssetKind::Texture2d,
-                        name: format!("{format:?} texture slot {:#x}", slot.0),
-                        size: pixels.len() as u64,
+                        name: format!("{kind} slot {:#x}", slot.0),
+                        size,
                         width: Some(w),
                         height: Some(h),
                         layers: Some(1),
@@ -63,10 +129,14 @@ impl Renderer {
         }
     }
 
-    /// Rewrite an uploaded slot's pixels in place (RGBA8 slots only).
-    /// Same slot: the identity — and the filter flag materials carry in it —
-    /// is untouched, only the bytes change. A size change retargets the
-    /// slot's texture (new mip chain, rebuilt bind groups).
+    /// Rewrite an uploaded slot's pixels in place. Same slot: the identity —
+    /// and the filter flag materials carry in it — is untouched, only the
+    /// bytes change. A size change retargets the slot's texture (new mip
+    /// chain, rebuilt bind groups).
+    ///
+    /// A slot the upload path stored block-compressed
+    /// ([`TexturePool::slot_compressed`]) is re-encoded the same way (BC1/
+    /// BC3, full chain) — an in-place RGBA overwrite is impossible there.
     pub(crate) fn rewrite_texture_slot(
         &mut self,
         slot: MeshTexture,
@@ -74,6 +144,23 @@ impl Renderer {
         height: u32,
         pixels: &[u8],
     ) -> Result<(), String> {
+        if let Some(compressed) = self.texture_pool.slot_compressed(slot) {
+            let (_, levels) = tex_compress::compress_rgba_mips(pixels, width, height)
+                .map_err(|err| format!("slot {:#x}: {err}", slot.0))?;
+            return self
+                .texture_pool
+                .rewrite_compressed(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    slot,
+                    compressed,
+                    true,
+                    width,
+                    height,
+                    &levels,
+                )
+                .map_err(|err| format!("slot {:#x}: {err}", slot.0));
+        }
         self.texture_pool
             .rewrite_rgba(
                 &self.gpu.device,

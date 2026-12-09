@@ -6,6 +6,15 @@ pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+    /// Upper bound on the mip chain the GPU upload may generate: the texture
+    /// carries at most this many levels (always including the base level).
+    /// `None` = the full chain down to 1×1.
+    ///
+    /// Set by producers whose consumer samples at an explicit LOD (e.g. the
+    /// BSP lightmap atlas, sampled at LOD 0 by the brush shader): levels the
+    /// sampler can never select are pure VRAM and upload-time waste. The
+    /// colour space declared by the `TextureImage` variant is unaffected.
+    pub max_mips: Option<u32>,
 }
 
 /// GPU block-compressed pixel format of a [`CompressedImage`].
@@ -15,6 +24,13 @@ pub struct RgbaImage {
 /// it is not part of the file format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CompressedFormat {
+    /// BC1 / DXT1 (desktop): RGB with 1-bit punch-through alpha, 8 bytes
+    /// per 4×4 block — half the bytes of BC7. The runtime choice for
+    /// fully opaque textures.
+    Bc1,
+    /// BC3 / DXT5 (desktop): RGB plus interpolated alpha, 16 bytes per
+    /// 4×4 block. The runtime choice for textures with alpha.
+    Bc3,
     /// ASTC 4×4 (Metal / Apple GPUs and most mobile GPUs).
     Astc4x4,
     /// BC7 (desktop DX12 / Vulkan GPUs).
@@ -24,12 +40,20 @@ pub enum CompressedFormat {
 impl CompressedFormat {
     /// Every supported format compresses 4×4-texel blocks.
     pub const BLOCK_TEXELS: u32 = 4;
-    /// Bytes of one compressed block (all supported formats).
-    pub const BLOCK_BYTES: usize = 16;
+
+    /// Bytes of one compressed 4×4 block (BC1 is the odd one out with 8).
+    pub fn block_bytes(self) -> usize {
+        match self {
+            Self::Bc1 => 8,
+            Self::Bc3 | Self::Astc4x4 | Self::Bc7 => 16,
+        }
+    }
 
     /// Short name for logs and asset listings.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Bc1 => "bc1",
+            Self::Bc3 => "bc3",
             Self::Astc4x4 => "astc4x4",
             Self::Bc7 => "bc7",
         }
@@ -53,12 +77,12 @@ pub struct CompressedImage {
 impl CompressedImage {
     /// Bytes of mip level `i` of a `width`×`height` compressed image
     /// (levels halve each axis, clamped at 1; every format is 4×4 blocks).
-    pub fn level_bytes(width: u32, height: u32, level: u32) -> usize {
+    pub fn level_bytes(format: CompressedFormat, width: u32, height: u32, level: u32) -> usize {
         let w = (width >> level).max(1);
         let h = (height >> level).max(1);
         (w.div_ceil(CompressedFormat::BLOCK_TEXELS) as usize)
             * (h.div_ceil(CompressedFormat::BLOCK_TEXELS) as usize)
-            * CompressedFormat::BLOCK_BYTES
+            * format.block_bytes()
     }
 
     /// Levels of the full mip chain down to 1×1.
@@ -82,7 +106,7 @@ impl CompressedImage {
             ));
         }
         for (level, data) in self.levels.iter().enumerate() {
-            let expected = Self::level_bytes(self.width, self.height, level as u32);
+            let expected = Self::level_bytes(self.format, self.width, self.height, level as u32);
             if data.len() != expected {
                 return Err(format!(
                     "mip level {level} holds {} bytes, expected {expected}",
@@ -152,6 +176,7 @@ impl RgbaImage {
             width: 1,
             height: 1,
             pixels: rgba.to_vec(),
+            max_mips: None,
         }
     }
 
@@ -167,6 +192,7 @@ impl RgbaImage {
             width: w,
             height: h,
             pixels,
+            max_mips: None,
         }
     }
 
@@ -190,6 +216,7 @@ impl RgbaImage {
             width: w,
             height: h,
             pixels,
+            max_mips: None,
         }
     }
 }
@@ -199,16 +226,32 @@ mod tests {
     use super::{CompressedFormat, CompressedImage};
 
     /// Level sizes follow the halving chain; 4×4 blocks quantize small
-    /// levels up to one block.
+    /// levels up to one block. BC1 blocks are half the bytes of the others.
     #[test]
     fn level_bytes_follow_the_block_chain() {
         // 1024²: level 0 is 256×256 blocks, level 10 is one 1×1 block.
-        assert_eq!(CompressedImage::level_bytes(1024, 1024, 0), 256 * 256 * 16);
-        assert_eq!(CompressedImage::level_bytes(1024, 1024, 10), 16);
+        assert_eq!(
+            CompressedImage::level_bytes(CompressedFormat::Astc4x4, 1024, 1024, 0),
+            256 * 256 * 16
+        );
+        assert_eq!(
+            CompressedImage::level_bytes(CompressedFormat::Astc4x4, 1024, 1024, 10),
+            16
+        );
         // Non-multiple-of-4 dimensions ceil to whole blocks.
-        assert_eq!(CompressedImage::level_bytes(1024, 683, 0), 256 * 171 * 16);
-        // Below 4×4 every level is one block.
-        assert_eq!(CompressedImage::level_bytes(4, 4, 2), 16);
+        assert_eq!(
+            CompressedImage::level_bytes(CompressedFormat::Bc7, 1024, 683, 0),
+            256 * 171 * 16
+        );
+        // BC1 is 8 bytes per block.
+        assert_eq!(
+            CompressedImage::level_bytes(CompressedFormat::Bc1, 512, 512, 0),
+            128 * 128 * 8
+        );
+        assert_eq!(
+            CompressedImage::level_bytes(CompressedFormat::Bc1, 4, 4, 2),
+            8
+        );
     }
 
     /// The chain is full down to 1×1 and matches the renderer's mip count
@@ -234,7 +277,14 @@ mod tests {
             width,
             height,
             levels: (0..CompressedImage::level_count(width, height))
-                .map(|level| vec![0u8; CompressedImage::level_bytes(width, height, level)])
+                .map(|level| {
+                    vec![0u8; CompressedImage::level_bytes(
+                        CompressedFormat::Astc4x4,
+                        width,
+                        height,
+                        level,
+                    )]
+                })
                 .collect(),
         };
         image(8, 8).validate().expect("full chain is valid");

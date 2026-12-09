@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 
 use crate::component_inspect::NativeInspectDumpFn;
 use crate::components::{
-    CameraComponent, EntityName, LuaScript, Mesh3D, NetworkEntity, PointLight, PrefabId,
-    SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
+    CameraComponent, EntityName, LuaScript, Mesh3D, MultiMeshRenderer, NetworkEntity, PointLight,
+    PrefabId, SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
+    MULTIMESH_INLINE_MASK_WORDS,
 };
 use crate::material::DrawMaterial;
 use crate::physics::{CharacterController, Collider, PhysBodyHandle, RigidBody, Velocity};
@@ -235,6 +236,46 @@ fn dump_phys_body_handle(
         "handle": h.0,
         "index": (h.0 as u32) as u64,
         "generation": (h.0 >> 32) as u32,
+    }))
+}
+
+fn dump_multi_mesh_renderer(
+    world: &World,
+    entity: EntityId,
+    comp: ComponentId,
+) -> Result<Value, String> {
+    let ptr = world.get_raw(entity, comp);
+    if ptr.is_null() {
+        return Err("MultiMeshRenderer missing".into());
+    }
+    // SAFETY: registered with this exact layout (size 64, align 8); the
+    // entity owns the bytes for the read.
+    let m = unsafe { &*(ptr as *const MultiMeshRenderer) };
+    // Pointer-form mask words are caller-owned per the component's lifetime
+    // contract — valid exactly while the component is installed, which is
+    // the only case this dump runs in (same trust level as the scene-sync
+    // slot build reading the same words).
+    let words = unsafe { m.mask_words_slice() };
+    let groups = m.group_count as u64;
+    let mut visible: u64 = 0;
+    for (i, &w) in words.iter().enumerate() {
+        let base = (i as u64) * 64;
+        if base >= groups {
+            break;
+        }
+        let bits = 64u64.min(groups - base);
+        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        visible += (w & mask).count_ones() as u64;
+    }
+    Ok(json!({
+        "mesh": m.mesh.0,
+        "mesh_valid": m.mesh.is_valid(),
+        "group_count": m.group_count,
+        "mask_words": m.mask_words,
+        "mask_pointer_form": m.mask_words > MULTIMESH_INLINE_MASK_WORDS,
+        "mask_words_hex": words.iter().map(|w| format!("0x{w:016X}")).collect::<Vec<_>>(),
+        "visible_groups": visible,
+        "hidden_groups": groups.saturating_sub(visible),
     }))
 }
 
@@ -481,5 +522,26 @@ pub fn register_engine_component_inspect(world: &World) {
             }
         }),
         dump_draw_material,
+    );
+
+    let id = world.component_init::<MultiMeshRenderer>();
+    reg(
+        world,
+        "MultiMeshRenderer",
+        id,
+        json!({
+            "type": "object",
+            "properties": {
+                "mesh": { "type": "integer" },
+                "mesh_valid": { "type": "boolean" },
+                "group_count": { "type": "integer" },
+                "mask_words": { "type": "integer" },
+                "mask_pointer_form": { "type": "boolean" },
+                "mask_words_hex": { "type": "array", "items": { "type": "string" } },
+                "visible_groups": { "type": "integer" },
+                "hidden_groups": { "type": "integer" },
+            }
+        }),
+        dump_multi_mesh_renderer,
     );
 }

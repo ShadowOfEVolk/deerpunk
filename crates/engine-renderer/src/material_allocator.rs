@@ -18,12 +18,17 @@ pub struct MaterialGpuEntry {
     pub emission: [f32; 4],
     pub sun_dir: [f32; 4],
     pub ambient: [f32; 4],
+    /// Free-form custom parameters (see `material_data.wgsl` `custom0..2`).
+    pub custom0: [f32; 4],
+    pub custom1: [f32; 4],
+    pub custom2: [f32; 4],
 }
 
 // Row layout is fixed by `internal://shaders/inc/material_data.wgsl`: six
 // scalar words between `params` and `emission` keep the row a whole number of
-// 16-byte WGSL uniforms.
-const _: () = assert!(std::mem::size_of::<MaterialGpuEntry>() == 96);
+// 16-byte WGSL uniforms; `custom0..2` extend the row without changing any
+// field position before them.
+const _: () = assert!(std::mem::size_of::<MaterialGpuEntry>() == 144);
 
 /// Invalid material ID sentinel.
 pub const MATERIAL_WHITE_ID: u32 = 0;
@@ -69,6 +74,9 @@ impl MaterialAllocator {
             emission: [0.0, 0.0, 0.0, 0.0],
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0, 0.0, 0.0, 0.0],
+            custom0: [0.0; 4],
+            custom1: [0.0; 4],
+            custom2: [0.0; 4],
         };
         allocator.entries.push(default);
         allocator.dirty = true;

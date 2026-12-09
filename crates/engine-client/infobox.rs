@@ -18,6 +18,7 @@ pub struct NetHudInfo {
 /// `compass_frame` — dial frame from [`crate::compass::prepare`]; `Some`
 /// adds the compass dial as a final image row (and keeps the overlay alive
 /// when there are no text lines).
+/// `systems` — server ECS-systems section lines (`sv_showsystems`).
 pub fn tick(
     show_fps: bool,
     show_pos: i32,
@@ -28,16 +29,19 @@ pub fn tick(
     net: Option<&NetHudInfo>,
     render: Option<&[String]>,
     phys: Option<&[String]>,
+    systems: Option<&[String]>,
     compass_frame: Option<usize>,
 ) {
     let net_lines = net.map(|n| n.lines.as_slice()).unwrap_or(&[]);
     let render_lines = render.unwrap_or(&[]);
     let phys_lines = phys.unwrap_or(&[]);
+    let systems_lines = systems.unwrap_or(&[]);
     if !show_fps
         && show_pos <= 0
         && net_lines.is_empty()
         && render_lines.is_empty()
         && phys_lines.is_empty()
+        && systems_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
@@ -88,31 +92,45 @@ pub fn tick(
         && net_lines.is_empty()
         && render_lines.is_empty()
         && phys_lines.is_empty()
+        && systems_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
     }
 
-    let lines =
-        fps_lines.len() + pos_lines.len() + net_lines.len() + render_lines.len() + phys_lines.len();
+    let lines = fps_lines.len()
+        + pos_lines.len()
+        + net_lines.len()
+        + render_lines.len()
+        + phys_lines.len()
+        + systems_lines.len();
     let mut seps = 0;
     if !fps_lines.is_empty()
         && (!pos_lines.is_empty()
             || !net_lines.is_empty()
             || !render_lines.is_empty()
-            || !phys_lines.is_empty())
+            || !phys_lines.is_empty()
+            || !systems_lines.is_empty())
     {
         seps += 1;
     }
     if !pos_lines.is_empty()
-        && (!net_lines.is_empty() || !render_lines.is_empty() || !phys_lines.is_empty())
+        && (!net_lines.is_empty()
+            || !render_lines.is_empty()
+            || !phys_lines.is_empty()
+            || !systems_lines.is_empty())
     {
         seps += 1;
     }
-    if !net_lines.is_empty() && (!render_lines.is_empty() || !phys_lines.is_empty()) {
+    if !net_lines.is_empty()
+        && (!render_lines.is_empty() || !phys_lines.is_empty() || !systems_lines.is_empty())
+    {
         seps += 1;
     }
-    if !render_lines.is_empty() && !phys_lines.is_empty() {
+    if !render_lines.is_empty() && (!phys_lines.is_empty() || !systems_lines.is_empty()) {
+        seps += 1;
+    }
+    if !phys_lines.is_empty() && !systems_lines.is_empty() {
         seps += 1;
     }
     // The compass dial rides below the text lines as its own image row.
@@ -163,6 +181,12 @@ pub fn tick(
         separator();
     }
     for line in phys_lines {
+        text(line);
+    }
+    if !phys_lines.is_empty() && !systems_lines.is_empty() {
+        separator();
+    }
+    for line in systems_lines {
         text(line);
     }
     if let Some(frame) = compass_frame {

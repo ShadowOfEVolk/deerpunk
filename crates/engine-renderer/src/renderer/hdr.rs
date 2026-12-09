@@ -43,6 +43,16 @@ pub(crate) struct Hdr {
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) texture: Option<wgpu::Texture>,
     pub(crate) view: Option<wgpu::TextureView>,
+    /// Snapshot of the opaque-scene result the transparent mesh stream
+    /// samples for refraction: the mesh pass copies HDR → scene color right
+    /// before encoding the transparent pass (reading the render target it
+    /// writes would be a feedback hazard). Same size/format as the HDR
+    /// texture; recreated with it.
+    pub(crate) scene_color_texture: Option<wgpu::Texture>,
+    pub(crate) scene_color_view: Option<wgpu::TextureView>,
+    /// Bumped whenever the scene color texture is recreated; the lights bind
+    /// groups cache its view and rebuild on the change.
+    pub(crate) scene_color_version: u64,
     /// Linear LDR tonemap target (`Rgba16Float`); the post-fx compositor
     /// samples it while its chain is active.
     pub(crate) ldr_texture: Option<wgpu::Texture>,
@@ -213,6 +223,9 @@ impl Hdr {
             format: wgpu::TextureFormat::Rgba16Float,
             texture: None,
             view: None,
+            scene_color_texture: None,
+            scene_color_view: None,
+            scene_color_version: 0,
             ldr_texture: None,
             ldr_view: None,
             tonemap_bg_layout,
@@ -293,6 +306,27 @@ impl super::Renderer {
             self.hdr.texture = Some(tex);
             // The probe bind group holds the HDR view.
             self.hdr.lum_bg_hdr = None;
+            // Scene-color snapshot rides the HDR's lifecycle (same size and
+            // format): TEXTURE_BINDING for the transparent stream, COPY_DST
+            // for the mesh pass's copy. The lights bind groups hold its view.
+            let scene_color = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("scene color"),
+                size: wgpu::Extent3d {
+                    width: scene_w,
+                    height: scene_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr.format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.hdr.scene_color_view =
+                Some(scene_color.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.hdr.scene_color_texture = Some(scene_color);
+            self.hdr.scene_color_version += 1;
         }
         if ldr_recreate {
             // Linear LDR tonemap target for the post chain (output size: the

@@ -15,7 +15,7 @@ use wgpu::util::DeviceExt;
 
 use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
 
-use super::super::{MeshViewUniform, Renderer, DEPTH_FORMAT};
+use super::super::{DEPTH_FORMAT, MeshViewUniform, Renderer};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;

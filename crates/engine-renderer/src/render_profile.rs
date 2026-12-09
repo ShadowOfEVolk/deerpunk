@@ -81,6 +81,14 @@ pub struct FrameSpeedsHud {
     /// `multi_draw_indexed_indirect` calls (each is one encoded draw).
     pub indirect_draws: u32,
     pub frame_total_tris: u32,
+    /// Post-cull truth from the GPU command arena (1 frame of readback
+    /// delay): `multi_draw` batches that emitted ≥ 1 command, the commands
+    /// they emitted (= drawn instances) and their index sum (÷3 = drawn
+    /// triangles). The plan-level counters above count everything the plan
+    /// holds before the GPU cull zeroes culled commands.
+    pub drawn_batches: u32,
+    pub drawn_commands: u32,
+    pub drawn_tris: u32,
     pub visible_world_lights: u32,
     pub visible_dyn_lights: u32,
     pub visible_sun_lights: u32,

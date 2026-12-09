@@ -1516,7 +1516,7 @@ fn upload_packed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deerpunk_engine_common::texture_image::{CompressedImage, TextureImage};
+    use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage, TextureImage};
 
     // ── LoadProgress::fraction ──
 
@@ -1763,7 +1763,7 @@ mod tests {
         let dir = fixture_dir("ktx2");
         write_file_uri_fixture(&dir);
         let lengths: Vec<usize> = (0..3u32)
-            .map(|level| CompressedImage::level_bytes(4, 4, level))
+            .map(|level| CompressedImage::level_bytes(CompressedFormat::Astc4x4, 4, 4, level))
             .collect();
         std::fs::write(
             dir.join("albedo.ktx2"),
@@ -1995,7 +1995,7 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/showcase/gamedir/scenes/bistro");
         if !dir.join("BistroExterior.gltf").is_file() {
-            eprintln!("bistro asset not present at {}", dir.display());
+            log::warn!("bistro asset not present at {}", dir.display());
             return;
         }
         let mut load =
@@ -2011,7 +2011,7 @@ mod tests {
             }
             let current = load.progress().stage;
             if current != stage {
-                eprintln!("bistro: {stage:?} {:?}", stage_start.elapsed());
+                log::info!("bistro: {stage:?} {:?}", stage_start.elapsed());
                 stage = current;
                 stage_start = Instant::now();
             }

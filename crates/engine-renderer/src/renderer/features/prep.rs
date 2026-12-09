@@ -6,13 +6,13 @@ use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
+use crate::gpu_scene::{SHADER_TERRAIN_SPLAT, SceneSlot};
 use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::gpu_cull::ring_index;
-use crate::renderer::{Renderer, SceneUploadStats, FRAME_RING_SLOTS};
-use std::collections::HashSet;
+use crate::renderer::{FRAME_RING_SLOTS, Renderer, SceneUploadStats};
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
 use crate::mesh_vertex_pack::VertexStrideMismatch;
@@ -255,6 +255,11 @@ impl Renderer {
     pub(crate) fn upload_prep_pass(&mut self, ctx: &mut FrameCtx<'_>) {
         if !self.upload_prepped {
             self.upload_prepped = true;
+            // 0. Slab batches upload first: every member's region exists
+            //    before slot resolution, so each slot below cache-hits into
+            //    its slice of the shared slab instead of uploading its mesh
+            //    one `allocate` at a time.
+            self.process_pending_slab_batches(ctx);
             // a. Resolve every live slot that has no GPU handle yet.
             self.resolve_unresolved_slots(ctx);
             // b. Record what this sync uploads, then upload it.
@@ -289,11 +294,153 @@ impl Renderer {
         // registry (same order as when this body built it last).
     }
 
-    /// Scene rows whose sync the provider plan build queues afterwards.
+    /// Scene rows whose sync the provider plan queues afterwards.
     pub(crate) fn sync_dirty_scene(&mut self) {
         let (dirty_meta, dirty_geo) = self.scene.dirty_bytes();
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
+        }
+    }
+
+    /// One slab allocation per pending batch (`v1:mesh:create_packed_batch`).
+    ///
+    /// Runs once per frame before slot resolution: every member of the batch
+    /// uploads as ONE vertex+index allocation — the BSP map's whole brush
+    /// geometry lands in a single slab — and each member's draw then slices
+    /// its own sub-range. Members without an entity yet (brush submodels
+    /// waiting for their replicated owner) upload too: the GPU pool keeps an
+    /// ownerless slot (`refs` 0) until the first `mesh_retain` adopts it.
+    ///
+    /// The vertex layout comes from the first scene slot whose mesh belongs
+    /// to the batch (all of a map's brush shaders declare the same
+    /// `#@vertex` spec); until such a slot exists the batch stays pending and
+    /// retries next frame. `mesh_for_draw` itself is untouched: after this
+    /// pass every member cache-hits, and non-batched meshes keep the exact
+    /// single-mesh upload path.
+    fn process_pending_slab_batches(&mut self, ctx: &mut FrameCtx<'_>) {
+        if self.slab_batches.is_empty() {
+            return;
+        }
+        render_scope!("render/slab_batches");
+        // Slot → shader layout map (read-only scene walk). Only batches with
+        // a resolvable layout are processed; the rest stay pending.
+        let mut slot_shader: HashMap<MeshHandle, ShaderId> = HashMap::new();
+        for slot in self.scene.live_slots() {
+            let entry = self.scene.entry(slot);
+            slot_shader.entry(entry.mesh).or_insert(entry.shader_id);
+        }
+        // Owned snapshot of keys: the map is mutated inside the loop.
+        let batch_ids: Vec<u64> = self.slab_batches.keys().copied().collect();
+        for batch_id in batch_ids {
+            let Some(pending) = self.slab_batches.get(&batch_id) else {
+                continue;
+            };
+            // Alive, prepacked members with a known batch layout. Stale
+            // handles (mesh freed before the batch ever drew) drop out.
+            let alive: Vec<MeshHandle> = pending
+                .iter()
+                .copied()
+                .filter(|h| {
+                    self.registry_mesh_opt(*h)
+                        .is_some_and(|m| m.uses_prepacked_vertices() && m.vertex_size > 0)
+                })
+                .collect();
+            if alive.is_empty() {
+                self.slab_batches.remove(&batch_id);
+                continue;
+            }
+            let Some(spec) = alive.iter().find_map(|m| {
+                slot_shader
+                    .get(m)
+                    .and_then(|&sid| slot_vertex_layout(ctx, sid))
+            }) else {
+                continue; // no slot owns a batch member yet — retry next frame
+            };
+            let layout_key = spec.layout_key();
+            // Pass 1 — plan + prune (mutable registry/GPU-pool bookkeeping).
+            // (mesh handle, content_id, gpu_revision, allocator_id)
+            let mut plan: Vec<(MeshHandle, u64, u64, u32)> = Vec::new();
+            for &m in &alive {
+                let mesh = self.registry_mesh_opt(m).expect("checked alive above");
+                if mesh.vertex_size != spec.stride || mesh.indices.is_empty() {
+                    continue; // stride mismatch / no indices: the per-mesh path reports or draws it
+                }
+                let (content_id, revision, allocator_id) =
+                    (mesh.content_id(), mesh.gpu_revision, mesh.allocator_id);
+                self.free_stale_mesh_uploads(content_id, revision);
+                if !self.mesh_gpu.needs_upload(content_id, layout_key, revision) {
+                    continue; // already on the GPU (another batch pass or update)
+                }
+                plan.push((m, content_id, revision, allocator_id));
+            }
+            if plan.is_empty() {
+                // Everything already uploaded or dropped: batch complete.
+                self.slab_batches.remove(&batch_id);
+                continue;
+            }
+            // Pass 2 — build the merged blobs (immutable registry reads).
+            let mut merged_v: Vec<u8> = Vec::new();
+            let mut merged_i: Vec<u32> = Vec::new();
+            let mut layout: Vec<(u32, u32)> = Vec::new();
+            for &(m, _, _, _) in &plan {
+                let mesh = self
+                    .registry_mesh_opt(m)
+                    .expect("registry unchanged this frame");
+                merged_v.extend_from_slice(&mesh.vertex_bytes);
+                merged_i.extend_from_slice(&mesh.indices);
+                layout.push((
+                    mesh.vertex_bytes.len() as u32 / spec.stride,
+                    mesh.indices.len() as u32,
+                ));
+            }
+            let allocator_id = plan[0].3;
+            assert!(
+                plan.iter().all(|&(_, _, _, a)| a == allocator_id),
+                "slab batch {batch_id} mixes mesh allocators; split it per allocator"
+            );
+            let handles = self.allocate_and_upload_slab(
+                allocator_id,
+                &layout,
+                &merged_v,
+                &merged_i,
+                spec.stride,
+            );
+            if handles.iter().any(|h| !h.is_valid()) {
+                log::error!(
+                    "[render] mesh slab batch {batch_id}: allocator refused a {}-sub-mesh layout; \
+                     falling back to per-mesh uploads",
+                    layout.len()
+                );
+                self.slab_batches.remove(&batch_id);
+                continue;
+            }
+            let (total_v, total_i): (u32, u32) = layout
+                .iter()
+                .fold((0, 0), |(v, i), &(dv, di)| (v + dv, i + di));
+            for (i, (mesh, content_id, revision, _)) in plan.iter().copied().enumerate() {
+                let handle = handles[i];
+                // Ownerless members (brush submodels before their entity
+                // spawns) get an refs-0 slot the first `mesh_retain` adopts.
+                if !self.mesh_gpu.is_retained(content_id) {
+                    self.mesh_gpu.ensure_slot(content_id, allocator_id);
+                }
+                self.mesh_gpu
+                    .set_uploaded(content_id, layout_key, handle, revision);
+                let revision_key = self.mesh_revision(mesh);
+                self.note_mesh_revision_uploaded(mesh, revision_key);
+                self.record_mesh_asset_upload(handle, content_id);
+                self.frame_mesh_gpu_uploads += 1;
+            }
+            self.slab_batches.remove(&batch_id);
+            let kib = (total_v as u64 * spec.stride as u64 + total_i as u64 * 4) / 1024;
+            log::info!(
+                "[render] mesh slab: batch {batch_id} → {} sub-meshes, {} verts, {} indices, \
+                 {kib} KiB in one vertex+index allocation (buffer {})",
+                layout.len(),
+                total_v,
+                total_i,
+                handles[0].buffer_id
+            );
         }
     }
 }

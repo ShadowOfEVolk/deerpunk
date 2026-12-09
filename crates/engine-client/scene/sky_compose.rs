@@ -78,7 +78,7 @@ pub fn fill_procedural_sky_default(
     let display = horizon.map(|c| c.clamp(0.0, 1.0).powf(1.0 / 2.2));
     io.clear = [display[0], display[1], display[2], 1.0];
     if sky_debug_log {
-        println!(
+        log::debug!(
             "[sky:extract] sun=[{:.4}, {:.4}, {:.4}, {:.4}] horizon=[{:.4}, {:.4}, {:.4}] zenith=[{:.4}, {:.4}, {:.4}] glow={:.3} day_fade={:.3}",
             scene_sun[0],
             scene_sun[1],

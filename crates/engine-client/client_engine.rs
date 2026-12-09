@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deerpunk_engine_common::components::{NetworkEntity, SoundEmitter, TransformComponent};
+use deerpunk_engine_common::components::{MultiMeshRenderer, NetworkEntity, SoundEmitter, TransformComponent};
 use deerpunk_engine_common::input::{
     Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
     KEY_RIGHT, KEY_RSHIFT,
@@ -12,7 +12,7 @@ use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::resource::mesh::Mesh;
 use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
-use deerpunk_engine_common::world::{QueryId, World};
+use deerpunk_engine_common::world::{ComponentId, QueryId, World};
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
@@ -1448,13 +1448,56 @@ impl ClientEngine {
         self.renderer.scene.clear_epoch()
     }
 
+    /// The `client_world::set` path for a `MultiMeshRenderer` component
+    /// (host-side size match). Lands the component bytes verbatim, then —
+    /// when the entity already has a live multimesh slot built from the SAME
+    /// group-array identity — applies the mask words straight into the slot's
+    /// `scene_masks` range: no groups touch, no allocation, and a plain
+    /// no-op when the words match the slot's current mask. A first set (or a
+    /// changed array identity) does nothing extra here; the scene sync
+    /// builds or rebuilds the slot's GPU group table from the caller-owned
+    /// arrays at the next extract.
+    pub fn multi_mesh_set(
+        &mut self,
+        entity: u64,
+        comp: ComponentId,
+        data: *const std::ffi::c_void,
+        size: usize,
+    ) {
+        let renderer = unsafe { &*(data as *const MultiMeshRenderer) };
+        if let Err(reason) = renderer.validate() {
+            log::error!("[scene] multimesh set for entity {entity:#x} rejected: {reason}");
+            return;
+        }
+        self.world.set_raw(entity, comp, data, size);
+        if let Some((slot, groups_ptr, groups_count)) = self
+            .extractor
+            .as_ref()
+            .and_then(|e| e.multimesh_slot_info(entity))
+        {
+            if groups_ptr == renderer.groups && groups_count == renderer.group_count {
+                // SAFETY: mask words alive per the component's pointer
+                // contract (inline words or the caller-owned row the setter
+                // points at).
+                let words = unsafe { renderer.mask_words_slice() };
+                self.renderer.scene.update_mask(slot, words);
+            }
+        }
+    }
+
     /// Remove every persistent slot whose entity is gone. Runs once per frame
     /// from `extract_scene_view`; dead ids park in a reused scratch vec.
     /// Slots with `entity_id == 0` are the submitter's own responsibility.
     fn sweep_dead_scene_slots(&mut self) {
         self.dead_scene_slots.clear();
         for slot in self.renderer.scene.live_slots() {
-            let entity = self.renderer.scene.entry(slot).entity_id;
+            let entry = self.renderer.scene.entry(slot);
+            // Group rows ride with their owner slot; the sweep checks the
+            // owner's entity only.
+            if entry.group_of.is_some() {
+                continue;
+            }
+            let entity = entry.entity_id;
             if entity != 0 && !self.world.is_alive(entity) {
                 self.dead_scene_slots.push(slot);
             }

@@ -13,6 +13,15 @@ struct MaterialData {
     emission: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient: vec4<f32>,
+    // Free-form per-material parameters for shaders with their own tuning
+    // surface (glass, water, ...): every non-PBR `#@prop` of the shader,
+    // in declaration order, packed sequentially — floats one slot each,
+    // colors 4, vec3 3 (+1 pad), vec4 4 (see `MaterialStore`
+    // `fill_draw_fields`, which mirrors the packing on the CPU). A shader
+    // reads them positionally: the WGSL `#@prop` list order IS the layout.
+    custom0: vec4<f32>,
+    custom1: vec4<f32>,
+    custom2: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> materials: array<MaterialData>;

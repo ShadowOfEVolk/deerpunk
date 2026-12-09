@@ -25,7 +25,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
 
 /// `internal://shaders/gpu_scene/hiz_down.wgsl`, embedded for the pipelines
 /// and the parse test.

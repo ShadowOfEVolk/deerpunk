@@ -69,6 +69,45 @@ pub trait MeshAllocator: Send + Sync {
     /// `allocate`. Implementations without reclamation may no-op.
     fn free(&mut self, handle: MeshAllocHandle);
 
+    /// Allocate ONE contiguous block covering `layout` sub-meshes and carve
+    /// it into per-sub-mesh handles, atomically: sub-mesh `i` gets the vertex
+    /// range `[block.vert_offset + Σ_{j<i} layout[j].0, +layout[i].0)` and the
+    /// mirrored index range, all sharing the block's buffer pair. Either the
+    /// whole layout fits and every handle covers its sub-mesh, or nothing is
+    /// committed and every handle is [`MeshAllocHandle::INVALID`].
+    ///
+    /// The default implementation is one `allocate` call for the summed
+    /// totals, carved into contiguous sub-ranges — any allocator (including
+    /// FFI-registered ones) supports it without extra vtable entries.
+    /// Allocators may override with a tighter packing policy.
+    fn allocate_slab(&mut self, layout: &[(u32, u32)], stride: u32) -> Vec<MeshAllocHandle> {
+        let (total_v, total_i) =
+            layout
+                .iter()
+                .fold((0u32, 0u32), |(v, i), &(dv, di)| {
+                    (v.saturating_add(dv), i.saturating_add(di))
+                });
+        let block = self.allocate(total_v, total_i, stride);
+        if !block.is_valid() && total_v + total_i > 0 {
+            return vec![MeshAllocHandle::INVALID; layout.len()];
+        }
+        let mut handles = Vec::with_capacity(layout.len());
+        let (mut v_off, mut i_off) = (block.vert_offset, block.idx_offset);
+        for &(dv, di) in layout {
+            handles.push(MeshAllocHandle {
+                buffer_id: block.buffer_id,
+                vert_offset: v_off,
+                vert_count: dv,
+                idx_offset: i_off,
+                idx_count: di,
+                stride: block.stride,
+            });
+            v_off = v_off.saturating_add(dv);
+            i_off = i_off.saturating_add(di);
+        }
+        handles
+    }
+
     /// The engine created a new GPU buffer (`buffer_id`) with the given
     /// capacities and `stride`, and offers it to this allocator for future
     /// `allocate` calls. Allocators that own their own buffers may no-op;

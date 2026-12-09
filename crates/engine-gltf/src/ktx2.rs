@@ -142,7 +142,7 @@ pub fn parse(data: &[u8]) -> Result<CompressedImage, String> {
         let entry = HEADER_BYTES + level * LEVEL_INDEX_ENTRY_BYTES as usize;
         let offset = u64_at(data, entry)?;
         let byte_length = u64_at(data, entry + 8)?;
-        let expected = CompressedImage::level_bytes(width, height, level as u32);
+        let expected = CompressedImage::level_bytes(format, width, height, level as u32);
         if byte_length != expected as u64 {
             return Err(format!(
                 "mip level {level} holds {byte_length} bytes, expected {expected} \
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn parses_astc_srgb_chain() {
         let lengths: Vec<usize> = (0..11u32)
-            .map(|level| CompressedImage::level_bytes(1024, 1024, level))
+            .map(|level| CompressedImage::level_bytes(CompressedFormat::Astc4x4, 1024, 1024, level))
             .collect();
         let file = build_ktx2(VK_FORMAT_ASTC_4X4_SRGB, 1024, 1024, &lengths, 0);
         let image = parse(&file).expect("valid file parses");
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn parses_bc7_unorm() {
         let lengths: Vec<usize> = (0..4u32)
-            .map(|level| CompressedImage::level_bytes(8, 8, level))
+            .map(|level| CompressedImage::level_bytes(CompressedFormat::Bc7, 8, 8, level))
             .collect();
         let file = build_ktx2(VK_FORMAT_BC7_UNORM, 8, 8, &lengths, 0);
         let image = parse(&file).expect("valid file parses");
@@ -360,7 +360,7 @@ mod tests {
         let textures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../examples/showcase/gamedir/scenes/bistro/Textures");
         if !textures.is_dir() {
-            eprintln!("bistro textures not present at {}", textures.display());
+            log::warn!("bistro textures not present at {}", textures.display());
             return;
         }
         let mut parsed = 0u32;
@@ -397,7 +397,7 @@ mod tests {
             parsed > 0,
             "no KTX2 files found — run prepare_bistro.py first"
         );
-        eprintln!("bistro: {parsed} KTX2 files parse");
+        log::info!("bistro: {parsed} KTX2 files parse");
     }
 
     /// The sibling convention: `tex.png` next to `tex.ktx2` resolves; other

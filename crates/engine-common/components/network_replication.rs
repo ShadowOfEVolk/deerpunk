@@ -32,23 +32,6 @@ impl NetworkDirty {
     }
 }
 
-/// Anchor for the `rep.destroy` sweep system: one synthetic server entity
-/// carries this tag so the system's query matches exactly once per run even
-/// while no [`NetworkEntity`] is alive — a query over net entities would stop
-/// firing exactly when the last binding needs its client destroy broadcast.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct NetworkReplicationAnchor {
-    /// Flecs/FFI reject zero-sized components; value unused.
-    pub _tag: u8,
-}
-
-impl NetworkReplicationAnchor {
-    pub const fn marker() -> Self {
-        Self { _tag: 0 }
-    }
-}
-
 /// Baseline entry value kinds.
 const KIND_EMPTY: u8 = 0;
 const KIND_VEC3: u8 = 1;

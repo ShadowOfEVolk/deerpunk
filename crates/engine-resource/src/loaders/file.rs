@@ -52,6 +52,7 @@ impl Loader for FileLoader {
                 width: w,
                 height: h,
                 pixels: img.into_raw(),
+                max_mips: None,
             };
             return Ok(LoadedAsset {
                 data: Box::new(rgba),

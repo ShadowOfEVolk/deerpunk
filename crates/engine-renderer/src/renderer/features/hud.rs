@@ -3,8 +3,8 @@
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
-use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 
 /// The HUD sprite pass. Stateless: the HUD instance buffers, the sprite
 /// atlas and the format-keyed sprite pipelines are shared renderer

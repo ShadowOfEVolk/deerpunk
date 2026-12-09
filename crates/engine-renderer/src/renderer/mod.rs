@@ -19,13 +19,13 @@ use crate::shader_registry::ShaderRegistry;
 use tiny_skia::Pixmap;
 use wgpu::util::DeviceExt;
 
-use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
+use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
-use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
+use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
 use crate::frame::context::{FrameCtx, FrameResources};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_pool::{TexturePool, COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES};
+use crate::texture_pool::{COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES, TextureInfoRow, TexturePool};
 
 pub(crate) mod feature;
 pub(crate) mod features;
@@ -36,7 +36,7 @@ pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 mod capture;
 mod frame_ring;
 
-pub(crate) use frame_ring::{per_slot, FRAME_RING_SLOTS};
+pub(crate) use frame_ring::{FRAME_RING_SLOTS, per_slot};
 pub mod frame;
 mod hdr;
 
@@ -115,15 +115,19 @@ fn downsample_rgba_half(src: &[u8], width: u32, height: u32) -> (u32, u32, Vec<u
     (out_w, out_h, out)
 }
 
+/// Mip chain of `base`: one `(w, h, bytes)` entry per level, halving down to
+/// 1×1 but never more than `max_levels` entries (the upload's payload cap;
+/// `u32::MAX` = full chain, always ≥ 1).
 pub(crate) fn build_rgba_mipmap_chain(
     base: &[u8],
     width: u32,
     height: u32,
+    max_levels: u32,
 ) -> Vec<(u32, u32, Vec<u8>)> {
     let mut levels = vec![(width, height, base.to_vec())];
     let mut w = width;
     let mut h = height;
-    while w > 1 || h > 1 {
+    while (w > 1 || h > 1) && levels.len() < max_levels as usize {
         let (nw, nh, data) = downsample_rgba_half(&levels.last().expect("mip").2, w, h);
         levels.push((nw, nh, data));
         w = nw;
@@ -165,12 +169,26 @@ pub(crate) fn fit_sprite(sprite: &Pixmap) -> (u32, u32, Vec<u8>) {
     (nw, nh, out)
 }
 
-/// Размер атласа спрайтов (квадрат) в пикселях.
-pub(crate) const SPRITE_ATLAS_SIZE: u32 = 2048;
-/// Сторона ячейки атласа. Танки 149×118 умещаются в 160×160.
+/// Start size of the growable sprite atlas (square, pixels): an idle scene
+/// sits here (~1 MB). The atlas doubles only when a batch run runs out of
+/// cells (see `Renderer::grow_sprite_atlas`).
+pub(crate) const SPRITE_ATLAS_MIN_SIZE: u32 = 512;
+/// Hard cap of the growable sprite atlas (square, pixels): 25 cell rows at
+/// [`SPRITE_CELL`]. At the cap a full atlas falls back to the cache reset.
+pub(crate) const SPRITE_ATLAS_MAX_SIZE: u32 = 4096;
+/// Cell side of the sprite atlas. Tanks 149×118 fit in 160×160.
 pub(crate) const SPRITE_CELL: u32 = 160;
-pub(crate) const SPRITE_COLS: u32 = SPRITE_ATLAS_SIZE / SPRITE_CELL;
-pub(crate) const SPRITE_CELLS: usize = (SPRITE_COLS * SPRITE_COLS) as usize;
+
+/// Cell grid columns/rows of a sprite atlas of `size` (row-major cells; the
+/// tail pixels beyond `cols * SPRITE_CELL` stay unused).
+pub(crate) fn sprite_cols(size: u32) -> u32 {
+    size / SPRITE_CELL
+}
+
+/// Total cells of a sprite atlas of `size`.
+pub(crate) fn sprite_cells(size: u32) -> usize {
+    (sprite_cols(size) * sprite_cols(size)) as usize
+}
 
 /// Максимум инстансов за кадр.
 const MAX_INSTANCES: usize = 8192;
@@ -340,7 +358,29 @@ const _: () = assert!(std::mem::size_of::<ClusterGridUniform>() == 32);
 
 #[derive(Clone, Copy)]
 pub(crate) struct SpriteSlot {
-    uv: [f32; 4],
+    /// Cell index in the atlas grid (row-major, [`sprite_cols`] columns at
+    /// the *current* atlas size).
+    cell: usize,
+    /// Fitted sprite size in pixels — the cell-space rect the pixels
+    /// occupy (the upload downscales oversized sprites to [`SPRITE_CELL`]).
+    w: u32,
+    h: u32,
+}
+
+/// Normalized UV rect of a sprite slot: derived from the cell index and the
+/// current atlas size at draw time. Cell indices survive an atlas growth;
+/// derived UVs make stale normalized coordinates impossible.
+pub(crate) fn sprite_slot_uv(slot: &SpriteSlot, atlas_size: u32) -> [f32; 4] {
+    let cols = sprite_cols(atlas_size);
+    let cell_x = (slot.cell as u32 % cols) * SPRITE_CELL;
+    let cell_y = (slot.cell as u32 / cols) * SPRITE_CELL;
+    let s = atlas_size as f32;
+    [
+        cell_x as f32 / s,
+        cell_y as f32 / s,
+        (cell_x + slot.w) as f32 / s,
+        (cell_y + slot.h) as f32 / s,
+    ]
 }
 
 /// Matches `gamedir/shaders/debug.wgsl` (view/proj only — not the sky dome).
@@ -599,8 +639,9 @@ pub struct Renderer {
     /// flag or the depth array); the lights bind groups cache it.
     shadow_map_version: u64,
     /// `(shadow map version, ambient occlusion generation, cluster buffer
-    /// version, DDGI atlas version)` the lights bind groups were built at.
-    lights_bgs_version: (u64, u64, u64, u64),
+    /// version, DDGI atlas version, scene color version)` the lights bind
+    /// groups were built at.
+    lights_bgs_version: (u64, u64, u64, u64, u64),
     /// Comparison sampler (LessEqual, linear, clamp-to-edge) receivers
     /// PCF/PCSS through.
     shadow_sampler: wgpu::Sampler,
@@ -611,6 +652,12 @@ pub struct Renderer {
     /// binding 4, `internal://shaders/inc/ao.wgsl`) while `r_ao 0`: the
     /// include reads 1 — unoccluded — from it.
     ao_dummy_view: wgpu::TextureView,
+    /// 1×1 black `Rgba16Float` view bound as the scene color (group 2 /
+    /// binding 13) while the HDR target (and with it the scene-color
+    /// snapshot) does not exist yet, and on the shadow caster twins, which
+    /// never read it. Refraction shaders are transparent-only, so no live
+    /// draw samples it.
+    scene_color_dummy_view: wgpu::TextureView,
     /// Per-(ring, cascade) light view uniforms of the caster pipelines
     /// (group 0 / binding 2).
     shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS],
@@ -654,9 +701,17 @@ pub struct Renderer {
     /// one persistent instance arena + the pass's pipelines/buffers.
     particles: features::particles::Particles,
 
+    /// Growable sprite atlas render source: an RGBA8 texture of
+    /// [`SPRITE_ATLAS_MIN_SIZE`]², doubled on demand up to
+    /// [`SPRITE_ATLAS_MAX_SIZE`]² (`sprite_atlas_size` tracks the current
+    /// size; the bind group is rebuilt on every resize).
     sprite_texture: wgpu::Texture,
+    sprite_atlas_size: u32,
     atlas: HashMap<usize, SpriteSlot>,
     free_cells: Vec<usize>,
+    /// The nearest sampler [`font_bg`](Self::font_bg) / `sprite_bg` bind;
+    /// kept on `self` so an atlas resize can rebuild `sprite_bg`.
+    nearest_sampler: wgpu::Sampler,
 
     surface: Option<wgpu::Surface<'static>>,
     surface_config: Option<wgpu::SurfaceConfiguration>,
@@ -729,6 +784,11 @@ pub struct Renderer {
     mesh_pool: crate::mesh_allocator::MeshBufferPool,
     mesh_allocators: Vec<Box<dyn crate::mesh_allocator::MeshAllocator>>,
     mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool,
+    /// Pending slab-upload batches (`v1:mesh:create_packed_batch`):
+    /// `batch_id → registry mesh handles` uploaded as one vertex+index
+    /// allocation each (see `features/mesh.rs::queue_slab_batch` /
+    /// `features/prep.rs::process_pending_slab_batches`).
+    slab_batches: HashMap<u64, Vec<deerpunk_engine_common::resource::mesh_handle::MeshHandle>>,
     /// Persistent scene storage every mesh draw reads (slots, bounds, geos).
     pub scene: crate::gpu_scene::GpuScene,
     /// What the last `upload_prep` sync uploaded (`r_speeds`).
@@ -1194,6 +1254,22 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Scene-color snapshot of the opaque pass (`scene color` on
+                // the Hdr), the transparent mesh stream's refraction source
+                // (gamelib shaders opt in by declaring group 2 / binding 13).
+                // Same opt-in rule as the entries above — pipelines carry it
+                // whether or not the module declares it. Caster twins bind
+                // the 1×1 dummy (see the field docs there).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         // The shadow map starts absent: bind groups go to the dummy view until
@@ -1235,6 +1311,26 @@ impl Renderer {
             view_formats: &[],
         });
         let ao_dummy_view = ao_dummy.create_view(&wgpu::TextureViewDescriptor::default());
+        // Scene-color stand-in for the lights bind groups before the first
+        // HDR allocate (and on the caster twins, which never read it): the
+        // refraction-sampling shaders are transparent-only, so the black 1×1
+        // is never actually sampled by a live draw.
+        let scene_color_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scene color dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let scene_color_dummy_view =
+            scene_color_dummy.create_view(&wgpu::TextureViewDescriptor::default());
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &ao_dummy,
@@ -1358,6 +1454,10 @@ impl Renderer {
                         binding: 12,
                         resource: wgpu::BindingResource::Sampler(ddgi.linear_sampler()),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(&scene_color_dummy_view),
+                    },
                 ],
             });
             lights_bufs.push(lights_buf);
@@ -1419,6 +1519,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 12,
                         resource: wgpu::BindingResource::Sampler(ddgi.linear_sampler()),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(&scene_color_dummy_view),
                     },
                 ],
             })
@@ -1693,15 +1797,19 @@ impl Renderer {
         let sprite_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sprite atlas"),
             size: wgpu::Extent3d {
-                width: SPRITE_ATLAS_SIZE,
-                height: SPRITE_ATLAS_SIZE,
+                width: SPRITE_ATLAS_MIN_SIZE,
+                height: SPRITE_ATLAS_MIN_SIZE,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: TEX_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            // COPY_SRC: an atlas growth copies the old texture's cells into
+            // the larger replacement before releasing it.
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let sprite_view = sprite_texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1822,7 +1930,7 @@ impl Renderer {
             shadow_scheduler: features::shadow::ShadowScheduler::new(0),
             shadow_map: None,
             shadow_map_version: 0,
-            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
             shadow_sampler,
             shadow_dummy_view,
             shadow_view_bufs,
@@ -1848,8 +1956,10 @@ impl Renderer {
 
             particles,
             sprite_texture,
+            sprite_atlas_size: SPRITE_ATLAS_MIN_SIZE,
             atlas: HashMap::new(),
-            free_cells: (0..SPRITE_CELLS).collect(),
+            free_cells: (0..sprite_cells(SPRITE_ATLAS_MIN_SIZE)).collect(),
+            nearest_sampler: sampler,
             surface: None,
             surface_config: None,
             vsync_enabled: true,
@@ -1871,6 +1981,7 @@ impl Renderer {
             ao,
             ssil,
             ao_dummy_view,
+            scene_color_dummy_view,
 
             shaders,
 
@@ -1882,6 +1993,7 @@ impl Renderer {
             mesh_pool,
             mesh_allocators,
             mesh_gpu: crate::mesh_gpu_pool::MeshGpuPool::default(),
+            slab_batches: HashMap::new(),
             scene: crate::gpu_scene::GpuScene::new(),
             scene_upload_stats: SceneUploadStats::default(),
             gpu_cull,
@@ -2084,6 +2196,36 @@ impl Renderer {
             targets,
             scene,
         }
+    }
+
+    /// Per-texture rows for `memreport`: every texture-pool entry plus the
+    /// renderer-owned sprite atlas and map texture. Render targets (HDR,
+    /// bloom, depth) stay in the `targets` bucket and are not listed.
+    pub fn texture_info_rows(&self) -> Vec<TextureInfoRow> {
+        let mut rows = self.texture_pool.info_rows();
+        rows.push(TextureInfoRow {
+            slot: None,
+            released: false,
+            tag: Some("sprite atlas"),
+            format: format!("{:?}", self.sprite_texture.format()),
+            width: self.sprite_texture.width(),
+            height: self.sprite_texture.height(),
+            mips: self.sprite_texture.mip_level_count(),
+            bytes: texture_bytes(&self.sprite_texture),
+        });
+        if let Some((tex, _, _)) = &self.map_texture {
+            rows.push(TextureInfoRow {
+                slot: None,
+                released: false,
+                tag: Some("map"),
+                format: format!("{:?}", tex.format()),
+                width: tex.width(),
+                height: tex.height(),
+                mips: tex.mip_level_count(),
+                bytes: texture_bytes(tex),
+            });
+        }
+        rows
     }
 
     /// One-line VRAM bar for `r_speeds` (e.g. `vram 318M [####...] 31% of 1G`).
@@ -3009,6 +3151,12 @@ impl Renderer {
             index_binds: draw_acc.index_binds,
             indirect_draws: draw_acc.indirect_draws,
             frame_total_tris: (draw_acc.index_count / 3).min(u32::MAX as u64) as u32,
+            drawn_batches: self.gpu_cull.last_drawn().map_or(0, |d| d.groups),
+            drawn_commands: self.gpu_cull.last_drawn().map_or(0, |d| d.commands),
+            drawn_tris: self
+                .gpu_cull
+                .last_drawn()
+                .map_or(0, |d| (d.indices / 3).min(u32::MAX as u64) as u32),
             visible_world_lights: post.visible_world_lights,
             visible_dyn_lights: primary.point_lights.len() as u32,
             visible_sun_lights: if self.scene_sun_dir[3] > 0.001 { 1 } else { 0 },
@@ -3534,6 +3682,12 @@ impl Renderer {
             index_binds: draw_acc.index_binds,
             indirect_draws: draw_acc.indirect_draws,
             frame_total_tris: (draw_acc.index_count / 3).min(u32::MAX as u64) as u32,
+            drawn_batches: self.gpu_cull.last_drawn().map_or(0, |d| d.groups),
+            drawn_commands: self.gpu_cull.last_drawn().map_or(0, |d| d.commands),
+            drawn_tris: self
+                .gpu_cull
+                .last_drawn()
+                .map_or(0, |d| (d.indices / 3).min(u32::MAX as u64) as u32),
             visible_world_lights: snapshot.visible_world_lights,
             visible_dyn_lights: snapshot.point_lights.len() as u32,
             visible_sun_lights: if self.scene_sun_dir[3] > 0.001 { 1 } else { 0 },

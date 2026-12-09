@@ -68,11 +68,11 @@ impl EventServer {
         let listener = match TcpListener::bind(&addr) {
             Ok(l) => l,
             Err(e) => {
-                eprintln!("[events] bind {addr} failed: {e}");
+                log::error!("[events] bind {addr} failed: {e}");
                 return;
             }
         };
-        eprintln!("[events] streaming on {addr}");
+        log::info!("[events] streaming on {addr}");
 
         let clients: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -87,7 +87,7 @@ impl EventServer {
                         }
                     }
                     Err(e) => {
-                        eprintln!("[events] accept error: {e}");
+                        log::error!("[events] accept error: {e}");
                         break;
                     }
                 }

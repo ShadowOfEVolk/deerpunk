@@ -62,6 +62,19 @@ impl RenderExtractor {
         }
     }
 
+    /// The set path's view into [`Self::scene_sync`]'s bookkeeping (see
+    /// `SceneSync::multimesh_slot_info`).
+    pub(crate) fn multimesh_slot_info(
+        &self,
+        entity: u64,
+    ) -> Option<(
+        deerpunk_engine_common::scene_submit::SceneSlot,
+        *const deerpunk_engine_common::components::MeshGroup,
+        u32,
+    )> {
+        self.scene_sync.multimesh_slot_info(entity)
+    }
+
     /// [`TransformComponent`] → [`WorldTransformComponent`]; run before [`Self::extract`].
     pub fn sync_world_transforms(
         &self,

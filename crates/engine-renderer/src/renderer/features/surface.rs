@@ -10,9 +10,9 @@ use deerpunk_engine_common::frame::{frame_height, frame_width};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
-use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
 use crate::renderer::SurfaceTexture;
+use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::ui_pass::UI_TEX_FORMAT;
 
 /// The UI-surface feature: pending surface frames, their per-frame upload

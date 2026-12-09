@@ -7,17 +7,17 @@
 
 use std::collections::HashMap;
 
+use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_common::material::{
     MaterialAsset, MaterialHandle, PropertyValueSer, RenderPass, ShaderId, ShaderMeta,
     TextureFilter,
 };
-use deerpunk_engine_common::MeshTexture;
 
-use crate::material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
+use crate::material_allocator::{MATERIAL_WHITE_ID, MaterialAllocator, MaterialGpuEntry};
 use crate::shader_registry::ShaderRegistry;
 use crate::texture_pool::{
-    is_default_slot, with_linear_filter, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_EMISSIVE,
-    DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT,
+    COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM,
+    FILTER_LINEAR_BIT, is_default_slot, with_linear_filter,
 };
 
 /// Resolved property value — textures resolved to GPU slots, scalars inline.
@@ -51,8 +51,14 @@ pub struct MaterialEntry {
     pub roughness: f32,
     /// Extra scalar params (`params.zw` of the GPU row): float shader props
     /// outside the PBR convention, in declaration order (see
-    /// [`fill_draw_fields`]).
+    /// [`fill_draw_fields`]). Legacy channel — the first two custom floats
+    /// also land in `custom` below; new shaders read `custom` positionally.
     pub extra_params: [f32; 2],
+    /// Free-form custom parameter slots (`custom0..2` of the GPU row): every
+    /// non-PBR prop in declaration order, packed sequentially (float 1 slot,
+    /// color 4, vec3 3, vec4 4). 12 slots is the row's capacity; extra props
+    /// beyond that are dropped.
+    pub custom: [f32; 12],
     pub emission: [f32; 4],
     /// From shader `#@shader pass=...` (opaque vs transparent queue, etc.).
     pub render_pass: RenderPass,
@@ -79,6 +85,7 @@ impl MaterialEntry {
             metallic: 0.0,
             roughness: 0.5,
             extra_params: [0.0; 2],
+            custom: [0.0; 12],
             emission: [0.0; 4],
             render_pass: RenderPass::MeshOpaque,
             texture_slots: Vec::new(),
@@ -595,6 +602,9 @@ impl MaterialStore {
             emission: entry.emission,
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0; 4],
+            custom0: entry.custom[0..4].try_into().expect("custom0 slice"),
+            custom1: entry.custom[4..8].try_into().expect("custom1 slice"),
+            custom2: entry.custom[8..12].try_into().expect("custom2 slice"),
         };
         let id = allocator.ensure_uploaded_raw(device, queue, &gpu_entry);
         entry.gpu_index = id;
@@ -650,7 +660,7 @@ impl MaterialStore {
             .map(|(_, &slot)| slot)
             .collect();
         if cached.is_empty() {
-            let slot = renderer.upload_texture(format, pixels, width, height);
+            let slot = renderer.upload_texture(format, pixels, width, height, None);
             if slot == MeshTexture::WHITE {
                 return Err(format!(
                     "update_texture '{uri}': the texture pool refused the {width}x{height} upload (see the renderer log)"
@@ -759,6 +769,15 @@ impl MaterialStore {
         SetTextureOutcome::Updated { freed }
     }
 
+    /// Texture URI cache entries as `(uri, slot)` pairs, for `memreport`'s
+    /// per-texture table. The cache holds live slots only — released slots
+    /// are dropped from it (see [`Self::release`]).
+    pub fn texture_uri_entries(&self) -> impl Iterator<Item = (&str, MeshTexture)> + '_ {
+        self.texture_by_uri
+            .iter()
+            .map(|((_, uri), slot)| (uri.as_str(), *slot))
+    }
+
     /// Number of live materials (allocated minus released).
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| e.is_some()).count()
@@ -834,8 +853,22 @@ fn resolve_properties(
 /// PBR convention (`_BaseColor`, `_Metallic`, `_Roughness`, `_BaseMap`,
 /// `_NormalMap`, `_ORMMap`, `_EmissionMap`, `_Emission`).
 fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
-    for (prop_meta, value) in meta.properties.iter().zip(entry.props.iter()) {
-        match (prop_meta.name.as_str(), value) {
+    // Sequential cursor into `entry.custom` (see the field docs): every
+    // non-PBR prop packs at the next free slots, in `#@prop` order.
+    let mut custom_cursor = 0usize;
+    let push_custom = |entry: &mut MaterialEntry, cursor: &mut usize, values: &[f32]| {
+        for &v in values {
+            if *cursor < entry.custom.len() {
+                entry.custom[*cursor] = v;
+            }
+            *cursor += 1;
+        }
+    };
+    for i in 0..meta.properties.len().min(entry.props.len()) {
+        let prop_meta = &meta.properties[i];
+        // Clone to release the `entry.props` borrow before mutating `entry`.
+        let value = entry.props[i].clone();
+        match (prop_meta.name.as_str(), &value) {
             ("_BaseColor", PropertyValue::Color(v)) => entry.color = *v,
             ("_Emission", PropertyValue::Color(v)) => entry.emission = *v,
             ("_Metallic", PropertyValue::Float(v)) => entry.metallic = *v,
@@ -847,13 +880,18 @@ fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
             // Float props outside the PBR convention land in the free
             // `params.zw` slots of the GPU row, in declaration order
             // (shader-defined extras, e.g. the sprite's `_SpriteScreen`).
+            // Legacy channel: the same floats also pack into `custom` below.
             (_, PropertyValue::Float(v)) => {
                 if entry.extra_params[0] == 0.0 && entry.extra_params[1] == 0.0 {
                     entry.extra_params[0] = *v;
                 } else {
                     entry.extra_params[1] = *v;
                 }
+                push_custom(entry, &mut custom_cursor, &[*v]);
             }
+            (_, PropertyValue::Color(v)) => push_custom(entry, &mut custom_cursor, v),
+            (_, PropertyValue::Vec3(v)) => push_custom(entry, &mut custom_cursor, v),
+            (_, PropertyValue::Vec4(v)) => push_custom(entry, &mut custom_cursor, v),
             _ => {}
         }
     }
@@ -1040,7 +1078,7 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
             TextureImage::Rgba(img) | TextureImage::RgbaLinear(img) => {
                 let slot = self
                     .renderer
-                    .upload_texture(format, &img.pixels, img.width, img.height);
+                    .upload_texture(format, &img.pixels, img.width, img.height, img.max_mips);
                 crate::upload_log::texture(
                     &format!("`{uri}`"),
                     img.width,

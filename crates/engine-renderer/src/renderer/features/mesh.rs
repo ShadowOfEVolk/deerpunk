@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
+use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec, shader_meta::CullMode};
 
-use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
-use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
+use crate::asset_inventory::{ASSET_ID_MESH, AssetEntry, AssetKind};
+use crate::bone_gpu::{GPU_BONE_BLOCK_SIZE, GpuBoneBlock};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{family_key, family_kind};
@@ -19,17 +19,18 @@ use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::gpu_cull::{
-    ring_index, shadow_ring_index, shadow_view_slot_of, CommandGroup, CullHiz, CullParams,
-    MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK, PARAM_SLOT_TRANSPARENT,
-    STREAM_OPAQUE, STREAM_TRANSPARENT,
+    CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
+    PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT, ring_index, shadow_ring_index,
+    shadow_view_slot_of,
 };
 use crate::renderer::features::shadow::{
-    bounds_reach_light_frame, cascade_radii, sun_light_frame, CascadeDecision, LightFrame,
-    SunShadowUniform, MAX_SHADOW_CASCADES,
+    CascadeDecision, LightFrame, MAX_SHADOW_CASCADES, SunShadowUniform, bounds_reach_light_frame,
+    cascade_radii, sun_light_frame,
 };
 use crate::renderer::{
-    build_rgba_mipmap_chain, texture_mip_levels, GpuPointLight, LightsUniform, Renderer, ShadowMap,
-    COLOR_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, MAX_POINT_LIGHTS, SHADOW_VIEW_SLOTS,
+    COLOR_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight, LightsUniform,
+    MAX_POINT_LIGHTS, Renderer, SHADOW_VIEW_SLOTS, ShadowMap, build_rgba_mipmap_chain,
+    texture_mip_levels,
 };
 use crate::shader_registry::ShaderRegistry;
 use crate::snapshot::PointLightDraw;
@@ -877,6 +878,27 @@ impl Renderer {
         // 5. Transparent stream: blends over everything opaque.
         if transparent_groups > 0 && self.mesh_feature.draw_transparent {
             render_scope!("encode_transparent_mesh_pass");
+            // Refraction source: snapshot the opaque result (sky included)
+            // into the scene-color texture before the transparent pass opens
+            // — the shaders that sample it are also writing the HDR target,
+            // so they must never read the target itself. Ordered on the same
+            // encoder: the copy lands between the two render passes (and per
+            // camera, so each camera's transparent stream reads its own
+            // opaque result).
+            if let (Some(src), Some(dst)) = (
+                self.hdr.texture.as_ref(),
+                self.hdr.scene_color_texture.as_ref(),
+            ) {
+                encoder.copy_texture_to_texture(
+                    src.as_image_copy(),
+                    dst.as_image_copy(),
+                    wgpu::Extent3d {
+                        width: src.width(),
+                        height: src.height(),
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
             let transparent_depth_load = if drew { wgpu::LoadOp::Load } else { depth_load };
             self.encode_group_stream_pass(
                 ctx,
@@ -1851,6 +1873,22 @@ impl Renderer {
         self.mesh_gpu.retain(content_id, allocator_id);
     }
 
+    /// Tag `mesh` for slab upload under `batch_id` (game side:
+    /// `v1:mesh:create_packed_batch`). At the next frame's prep the whole
+    /// batch uploads as ONE vertex+index allocation (see
+    /// [`Renderer::process_pending_slab_batches`]), and every member's draw
+    /// then slices its own sub-range from that shared slab.
+    pub fn queue_slab_batch(
+        &mut self,
+        batch_id: u64,
+        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+    ) {
+        if batch_id == 0 {
+            return;
+        }
+        self.slab_batches.entry(batch_id).or_default().push(mesh);
+    }
+
     /// Register a custom mesh allocator. Returns its id (stable for the
     /// renderer's lifetime). Id `0` is reserved for the built-in slab
     /// allocator and is never handed out here. The engine owns the GPU
@@ -1962,7 +2000,7 @@ impl Renderer {
         revision != 0 && self.uploaded_mesh_rev(mesh.idx() as usize) != revision
     }
 
-    fn mesh_revision(
+    pub(in crate::renderer) fn mesh_revision(
         &self,
         handle: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
     ) -> u64 {
@@ -1978,7 +2016,7 @@ impl Renderer {
         self.uploaded_mesh_revs.get(idx).copied().unwrap_or(0)
     }
 
-    fn note_mesh_revision_uploaded(
+    pub(in crate::renderer) fn note_mesh_revision_uploaded(
         &mut self,
         handle: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         revision: u64,
@@ -2001,7 +2039,7 @@ impl Renderer {
 
     /// Owned vertex and index bytes for one GPU upload. `Err` when the mesh's
     /// packed stride is not the shader's `#@vertex` stride.
-    fn copy_mesh_upload(
+    pub(in crate::renderer) fn copy_mesh_upload(
         &self,
         handle: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
         layout: &VertexLayoutSpec,
@@ -2023,6 +2061,18 @@ impl Renderer {
         reg.get(handle)
             .map(|mesh| mesh.as_ref())
             .unwrap_or_else(|| panic!("mesh {handle:?} missing from registry"))
+    }
+
+    /// `None` when the handle is stale or the registry slot is empty.
+    pub(in crate::renderer) fn registry_mesh_opt(
+        &self,
+        handle: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+    ) -> Option<&deerpunk_engine_common::resource::mesh::Mesh> {
+        if self.frame_meshes.is_null() {
+            return None;
+        }
+        let reg = unsafe { &*self.frame_meshes };
+        reg.get(handle).map(|mesh| mesh.as_ref())
     }
 
     /// CPU mesh registry for this frame. Pointer is only read during encode on this thread.
@@ -2120,6 +2170,91 @@ impl Renderer {
             bytemuck::cast_slice(&indices[..handle.idx_count as usize]),
         );
         handle
+    }
+
+    /// Allocate ONE slab region for `layout` sub-meshes (see
+    /// [`MeshAllocator::allocate_slab`](deerpunk_engine_resource::mesh_allocator::MeshAllocator::allocate_slab)),
+    /// grow the pool and retry when it does not fit, then upload the
+    /// concatenated blobs with exactly one `queue.write_buffer` per side.
+    /// `vertices` holds sub-mesh `i` at `Σ_{j<i} layout[j].0 * stride` bytes;
+    /// `indices` holds it at `Σ_{j<i} layout[j].1`.
+    ///
+    /// Returns one GPU handle per sub-mesh sharing the block (INVALID entries
+    /// only when the whole layout failed after the growth attempts).
+    pub(in crate::renderer) fn allocate_and_upload_slab(
+        &mut self,
+        allocator_id: u32,
+        layout: &[(u32, u32)],
+        vertices: &[u8],
+        indices: &[u32],
+        stride: u32,
+    ) -> Vec<crate::mesh_allocator::MeshHandle> {
+        let stride = stride.max(1);
+        let total_verts: u32 = layout.iter().map(|&(v, _)| v).sum();
+        let total_idxs: u32 = layout.iter().map(|&(_, i)| i).sum();
+        assert_eq!(
+            vertices.len() as u64,
+            total_verts as u64 * stride as u64,
+            "slab vertex blob {} bytes does not match layout totals {total_verts} × {stride}",
+            vertices.len()
+        );
+        assert_eq!(
+            indices.len() as u64,
+            total_idxs as u64,
+            "slab index blob {} does not match layout totals {total_idxs}",
+            indices.len()
+        );
+        if total_verts == 0 && total_idxs == 0 {
+            return vec![crate::mesh_allocator::MeshHandle::INVALID; layout.len()];
+        }
+        let alloc = self
+            .mesh_allocators
+            .get_mut(allocator_id as usize)
+            .expect("mesh allocator id out of range");
+        let mut handles = alloc.allocate_slab(layout, stride);
+        let mut grow_attempts = 0u32;
+        loop {
+            let fits = handles
+                .iter()
+                .all(|h| !h.is_valid() || self.mesh_pool.handle_fits(*h));
+            if handles.iter().all(|h| h.is_valid()) && fits {
+                break;
+            }
+            for h in &handles {
+                if h.is_valid() {
+                    alloc.free(*h);
+                }
+            }
+            grow_attempts += 1;
+            assert!(
+                grow_attempts <= 8,
+                "mesh pool growth failed for slab layout ({total_verts} verts, {total_idxs} indices, {stride}-byte stride)"
+            );
+            let (vert_cap, idx_cap) =
+                self.mesh_pool
+                    .slab_grow_caps(total_verts, total_idxs, stride);
+            let buffer_id = self
+                .mesh_pool
+                .add(&self.gpu.device, vert_cap, idx_cap, stride);
+            alloc.add_buffer(buffer_id, vert_cap, idx_cap, stride);
+            handles = alloc.allocate_slab(layout, stride);
+        }
+        let block = handles
+            .iter()
+            .find(|h| h.is_valid())
+            .expect("slab layout produced no valid handle after growth");
+        // Every sub-mesh lives in the same buffer pair, at the block base.
+        let vb = self.mesh_pool.vertex_buffer(block.buffer_id);
+        let ib = self.mesh_pool.index_buffer(block.buffer_id);
+        let v_off = (block.vert_offset as u64) * stride as u64;
+        let i_off = (block.idx_offset as u64) * crate::mesh_allocator::MESH_INDEX_SIZE as u64;
+        debug_assert!(v_off as u64 + vertices.len() as u64 <= vb.size());
+        debug_assert!(i_off as u64 + indices.len() as u64 * 4 <= ib.size());
+        self.gpu.queue.write_buffer(vb, v_off, vertices);
+        self.gpu
+            .queue
+            .write_buffer(ib, i_off, bytemuck::cast_slice(indices));
+        handles
     }
 
     pub(in crate::renderer) fn record_mesh_asset_upload(
@@ -2321,6 +2456,7 @@ impl Renderer {
                 ao_generation,
                 self.clustered.buffers_version(),
                 self.ddgi.version(),
+                self.hdr.scene_color_version,
             )
         {
             return;
@@ -2403,6 +2539,15 @@ impl Renderer {
                             binding: 12,
                             resource: wgpu::BindingResource::Sampler(self.ddgi.linear_sampler()),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 13,
+                            resource: wgpu::BindingResource::TextureView(
+                                self.hdr
+                                    .scene_color_view
+                                    .as_ref()
+                                    .unwrap_or(&self.scene_color_dummy_view),
+                            ),
+                        },
                     ],
                 });
             // Caster twin: never binds the live map (see the field doc).
@@ -2471,6 +2616,15 @@ impl Renderer {
                                     self.ddgi.linear_sampler(),
                                 ),
                             },
+                            // Caster pipelines never sample the scene color:
+                            // bind the dummy twin, same convention as the
+                            // shadow map above.
+                            wgpu::BindGroupEntry {
+                                binding: 13,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.scene_color_dummy_view,
+                                ),
+                            },
                         ],
                     });
         }
@@ -2479,6 +2633,7 @@ impl Renderer {
             ao_generation,
             self.clustered.buffers_version(),
             self.ddgi.version(),
+            self.hdr.scene_color_version,
         );
     }
 
@@ -2519,7 +2674,7 @@ impl Renderer {
         width: u32,
         height: u32,
     ) {
-        for (level, (w, h, data)) in build_rgba_mipmap_chain(pixels, width, height)
+        for (level, (w, h, data)) in build_rgba_mipmap_chain(pixels, width, height, texture.mip_level_count())
             .iter()
             .enumerate()
         {

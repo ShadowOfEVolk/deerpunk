@@ -28,6 +28,7 @@ mod shader_fallback;
 pub mod shader_registry;
 pub mod snapshot;
 pub mod text_util;
+mod tex_compress;
 pub mod texture_pool;
 pub mod tracy_lifecycle;
 pub mod ui_pass;

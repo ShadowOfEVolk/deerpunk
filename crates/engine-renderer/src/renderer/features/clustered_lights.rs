@@ -81,7 +81,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{Renderer, FRAME_RING_SLOTS};
+use crate::renderer::{FRAME_RING_SLOTS, Renderer};
 use crate::snapshot::PointLightDraw;
 
 /// Screen-space cluster grid of one camera frame. `tiles_x * tiles_y *

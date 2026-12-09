@@ -118,6 +118,7 @@ pub(crate) fn compose_orm(
         width,
         height,
         pixels: out,
+        max_mips: None,
     }
 }
 

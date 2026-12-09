@@ -248,6 +248,7 @@ pub fn load_obj_diffuse_albedo(obj_path: &Path) -> Option<RgbaImage> {
                 width: w,
                 height: h,
                 pixels: rgba.into_raw(),
+                max_mips: None,
             })
         }
         Err(e) => {

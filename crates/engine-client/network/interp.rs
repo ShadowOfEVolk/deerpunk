@@ -2,19 +2,25 @@
 //!
 //! Net apply captures timestamped snapshots per entity into that entity's own
 //! [`NetworkInterp`] component (POD, fixed size — it lives and dies with the
-//! entity, so stream-out / destroy cleanup is free). A sampling pass run each
-//! frame from `tick_world` lerps between `prev`/`curr` at
-//! `sample_t = now - cl_interp` and writes the result into
-//! `TransformComponent`. There is no extrapolation: under packet loss the
-//! entity freezes on the last snapshot (Source-style clamp).
+//! entity, so stream-out / destroy cleanup is free). Snapshots form a small
+//! ring ([`INTERP_HISTORY`] entries ≈ `INTERP_HISTORY` snapshot intervals of
+//! history); a sampling pass run each frame from `tick_world` finds the two
+//! snapshots bracketing `sample_t = now - cl_interp` and blends them into
+//! `TransformComponent`. The ring is what lets the delay exceed one snapshot
+//! interval: with `cl_interp` (100 ms) longer than the tick interval (33 ms
+//! at 30 Hz), a two-snapshot buffer would already sit entirely behind
+//! `sample_t`, so entities would clamp to one whole snapshot per interval and
+//! step at the tick rate instead of blending. There is no extrapolation:
+//! under packet loss the entity freezes on the last snapshot (Source-style
+//! clamp).
 //!
 //! Fields participate only when their descriptor carries
 //! [`FieldFlags::INTERPOLATE`] and the value is lerp-able (`Vec3` / `Quat`);
 //! everything else keeps the direct-apply path. The local pawn (view entity)
 //! is never captured — prediction owns it.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use deerpunk_engine_common::components::{NetworkEntity, TransformComponent};
@@ -24,9 +30,22 @@ use deerpunk_engine_common::world::{EntityId, QueryId, World};
 /// Maximum lerp-able fields captured in one snapshot.
 pub const MAX_INTERP_FIELDS: usize = 8;
 
-/// Snapshot age (seconds) under which an update collapses into `curr`
-/// instead of opening a new snapshot (fields of one batched tick land in the
-/// same snapshot).
+/// Snapshots kept per entity. Eight entries cover ~264 ms at a 30 Hz tick —
+/// the default `cl_interp` (100 ms) plus plenty of arrival jitter, so the
+/// window around `sample_t` stays bracketed even when several snapshots land
+/// in a burst after a stall.
+pub const INTERP_HISTORY: usize = 8;
+
+/// Position jump (engine units) between the two bracketing snapshots above
+/// which the sample snaps to the newer pose instead of blending. Faster than
+/// any legitimate entity covers within one snapshot interval (a 66 u/s scout
+/// travels ~2.2 u per 33 ms tick), so only teleports and stream-in pops hit
+/// it — blending those would visibly sweep the entity across the map.
+pub const TELEPORT_SNAP_DIST: f32 = 256.0;
+
+/// Snapshot age (seconds) under which an update collapses into the newest
+/// snapshot instead of opening a new one (fields of one batched tick land in
+/// the same snapshot).
 const COLLAPSE_WINDOW: f64 = 0.005;
 
 /// Default `cl_interp` (seconds of render lag behind the last applied state).
@@ -114,49 +133,122 @@ impl InterpSnap {
             );
         }
     }
+
+    /// Newest value captured for `field`, if this snapshot carries one.
+    fn get(&self, field: PropertyId) -> Option<InterpVal> {
+        self.vals
+            .iter()
+            .take(self.count as usize)
+            .find(|(id, _)| *id == field.0)
+            .map(|(_, v)| *v)
+    }
 }
 
 /// Client-side snapshot interpolation state for one replicated entity,
 /// stored as an ECS component on the entity itself (POD, fixed size).
 ///
-/// Empty state is `curr.count == 0` — the sampler skips such entities.
-/// [`NetworkInterp::seed`] pins `prev` and `curr` together so the first
-/// sample never lerps from identity.
+/// The snapshots form a ring: `head` is the slot the next snapshot will
+/// occupy, `len` the number of valid entries (`0` = empty state — the
+/// sampler skips such entities). Ring order is oldest first; slots beyond
+/// `len` hold stale data and are never read. Once the ring is full, a new
+/// snapshot overwrites the oldest entry.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NetworkInterp {
-    /// Older of the two most recent snapshots.
-    pub prev: InterpSnap,
-    /// Newest applied snapshot.
-    pub curr: InterpSnap,
+    /// Timestamped snapshot ring; the newest entry sits just before `head`.
+    pub snaps: [InterpSnap; INTERP_HISTORY],
+    /// Ring write cursor: index of the next snapshot slot.
+    pub head: u8,
+    /// Valid snapshot count (`0` = empty; capped at [`INTERP_HISTORY`]).
+    pub len: u8,
+}
+
+impl Default for NetworkInterp {
+    fn default() -> Self {
+        Self {
+            snaps: [InterpSnap::EMPTY; INTERP_HISTORY],
+            head: 0,
+            len: 0,
+        }
+    }
 }
 
 impl NetworkInterp {
-    /// Seed the baseline for a fresh entity (StreamIn): both snapshots hold
-    /// the value at `now()`, so the first sample does not lerp from identity.
-    pub fn seed(&mut self, field: PropertyId, val: InterpVal) {
-        let t = now();
-        self.prev.t = t;
-        self.prev.set(field, val);
-        self.curr = self.prev;
+    /// Ring slot of the snapshot at position `pos` (`0` = oldest,
+    /// `len - 1` = newest).
+    fn snap(&self, pos: usize) -> &InterpSnap {
+        let oldest = (self.head as usize + INTERP_HISTORY - self.len as usize) % INTERP_HISTORY;
+        &self.snaps[(oldest + pos) % INTERP_HISTORY]
     }
 
-    /// Record a StreamUpdate field. Updates within [`COLLAPSE_WINDOW`] of
-    /// `curr` merge into the current snapshot; otherwise a new snapshot opens
-    /// carrying the previous values for fields not present in this update.
+    /// Newest captured snapshot (the write cursor sits right after it).
+    fn newest_mut(&mut self) -> &mut InterpSnap {
+        let newest = (self.head as usize + INTERP_HISTORY - 1) % INTERP_HISTORY;
+        &mut self.snaps[newest]
+    }
+
+    /// Ring positions of the two snapshots used to pose the entity at
+    /// `sample_t` (`0` = oldest, `len - 1` = newest), clamped at both ends:
+    /// older than the oldest holds the oldest (alpha clamps to 0), newer
+    /// than the newest holds the newest — never extrapolate.
+    fn bracket(&self, sample_t: f64) -> (usize, usize) {
+        let len = self.len as usize;
+        let mut a = 0;
+        while a + 1 < len && self.snap(a + 1).t <= sample_t {
+            a += 1;
+        }
+        (a, (a + 1).min(len - 1))
+    }
+
+    /// Seed the baseline for a fresh entity (StreamIn): the history resets to
+    /// a single snapshot holding the field at `t`, so the first sample never
+    /// lerps from identity. Consecutive seeds (one per StreamIn field)
+    /// accumulate into that same baseline snapshot.
+    pub fn seed(&mut self, field: PropertyId, val: InterpVal) {
+        self.seed_at(now(), field, val);
+    }
+
+    fn seed_at(&mut self, t: f64, field: PropertyId, val: InterpVal) {
+        if self.len == 1 {
+            // Accumulate into the baseline snapshot opened by the first seed.
+            self.newest_mut().t = t;
+        } else {
+            *self = Self::default();
+            self.len = 1;
+            self.head = 1;
+            self.snaps[0].t = t;
+        }
+        self.newest_mut().set(field, val);
+    }
+
+    /// Record a StreamUpdate field. Updates within [`COLLAPSE_WINDOW`] of the
+    /// newest snapshot merge into it; otherwise a new snapshot opens carrying
+    /// the newest known value of every field, overwriting the oldest entry
+    /// once the ring is full.
     pub fn push(&mut self, field: PropertyId, val: InterpVal) {
-        let t = now();
-        if t - self.curr.t < COLLAPSE_WINDOW {
-            self.curr.set(field, val);
+        self.push_at(now(), field, val);
+    }
+
+    fn push_at(&mut self, t: f64, field: PropertyId, val: InterpVal) {
+        if self.len == 0 {
+            // No baseline yet: the first update seeds one, so the sampler
+            // never lerps from identity.
+            self.seed_at(t, field, val);
             return;
         }
-        // Inherit from `curr` (latest known value of every field), stamp the
-        // new time, then open a new snapshot for this update.
-        let mut snap = self.curr;
+        let newest = self.newest_mut();
+        if t - newest.t < COLLAPSE_WINDOW {
+            newest.set(field, val);
+            return;
+        }
+        // Inherit from the newest snapshot (latest known value of every
+        // field), stamp the new time, then append it at the ring head.
+        let mut snap = *newest;
         snap.t = t;
         snap.set(field, val);
-        self.prev = self.curr;
-        self.curr = snap;
+        self.snaps[self.head as usize] = snap;
+        self.head = ((self.head as usize + 1) % INTERP_HISTORY) as u8;
+        self.len = (self.len as usize + 1).min(INTERP_HISTORY) as u8;
     }
 }
 
@@ -187,6 +279,18 @@ fn alpha(prev_t: f64, curr_t: f64, sample_t: f64) -> f32 {
         return 1.0;
     }
     (((sample_t - prev_t) / width) as f32).clamp(0.0, 1.0)
+}
+
+/// Distance between the two snapshots' positions, if both carry one — the
+/// basis for the [`TELEPORT_SNAP_DIST`] snap.
+fn bracket_gap(older: &InterpSnap, newer: &InterpSnap) -> Option<f32> {
+    let (InterpVal::V3(a), InterpVal::V3(b)) = (
+        older.get(PropertyId::TRANSFORM_POSITION)?,
+        newer.get(PropertyId::TRANSFORM_POSITION)?,
+    ) else {
+        return None;
+    };
+    Some(glam::Vec3::from(a).distance(glam::Vec3::from(b)))
 }
 
 /// Mutable access to the entity's [`NetworkInterp`] component, attaching an
@@ -225,7 +329,7 @@ pub fn component_mut(world: &World, entity: EntityId) -> Option<&mut NetworkInte
 /// sampled value is compared first and then marked changed through Flecs
 /// (`World::mark_changed`) — without the mark the transform sync, which walks
 /// only Flecs-flagged tables, would never see interpolated movement. Writing
-/// the same value again (hold-`curr` frames between snapshots) marks nothing.
+/// the same value again (hold frames between snapshots) marks nothing.
 pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
     let sample_t = now() - delay();
     let transform_id = world.component_init::<TransformComponent>();
@@ -252,31 +356,31 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
         };
         for (i, &entity) in ents.iter().enumerate() {
             let interp = &interps[i];
-            if Some(entity) == exclude || interp.curr.count == 0 {
+            if Some(entity) == exclude || interp.len == 0 {
                 continue;
             }
-            let a = alpha(interp.prev.t, interp.curr.t, sample_t);
-            for &(id, val) in interp.curr.vals.iter().take(interp.curr.count as usize) {
+            let (older, newer) = interp.bracket(sample_t);
+            let snap_a = interp.snap(older);
+            let snap_b = interp.snap(newer);
+            let a = alpha(snap_a.t, snap_b.t, sample_t);
+            // Teleport guard: a jump larger than `TELEPORT_SNAP_DIST` between
+            // adjacent snapshots outruns any legitimate motion — show the
+            // newer pose directly instead of sweeping across the gap.
+            let snapped = bracket_gap(snap_a, snap_b).is_some_and(|d| d > TELEPORT_SNAP_DIST);
+            for &(id, val) in snap_b.vals.iter().take(snap_b.count as usize) {
                 let field = PropertyId(id);
-                let sampled = if a <= 0.0 {
-                    interp
-                        .prev
-                        .vals
-                        .iter()
-                        .find(|(p, _)| *p == id)
-                        .map(|(_, v)| *v)
-                } else if a >= 1.0 {
-                    Some(val)
+                let sampled = if snapped || a >= 1.0 {
+                    val
                 } else {
-                    interp
-                        .prev
-                        .vals
-                        .iter()
-                        .find(|(p, _)| *p == id)
-                        .and_then(|(_, pv)| InterpVal::lerp(*pv, val, a))
-                        .or(Some(val))
+                    match snap_a.get(field) {
+                        // `alpha` clamps at both ends, so this also holds the
+                        // older pose when `sample_t` sits before the ring.
+                        Some(older_val) => InterpVal::lerp(older_val, val, a).unwrap_or(val),
+                        // Unknown when the older snapshot was captured — the
+                        // field does not exist at `sample_t` yet; show `b`.
+                        None => val,
+                    }
                 };
-                let Some(sampled) = sampled else { continue };
                 let tc = &mut transforms[i];
                 let wrote = match (field, sampled) {
                     (PropertyId::TRANSFORM_POSITION, InterpVal::V3(v)) => {
@@ -310,6 +414,35 @@ pub fn sample_world(world: &World, query: QueryId, exclude: Option<EntityId>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deerpunk_engine_common::world::ComponentId;
+    use std::sync::Mutex;
+
+    /// Sampling reads the global `cl_interp` delay, so tests that touch it
+    /// serialize to stay deterministic under the parallel test runner.
+    static SAMPLER_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A world with one networked entity carrying an identity transform at
+    /// the origin, plus the production-shaped sample query
+    /// (`NetworkEntity, NetworkInterp, TransformComponent`).
+    fn interp_world() -> (World, EntityId, ComponentId, QueryId) {
+        let mut world = World::new();
+        let tid = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let sample_q =
+            world.query_prepare_ids(&[ne_id, world.component_init::<NetworkInterp>(), tid]);
+        let ent = world.spawn();
+        world.set(
+            ent,
+            tid,
+            TransformComponent {
+                position: glam::Vec3::ZERO,
+                rotation: glam::Quat::IDENTITY,
+                scale: glam::Vec3::ONE,
+            },
+        );
+        world.set(ent, ne_id, NetworkEntity::default());
+        (world, ent, tid, sample_q)
+    }
 
     #[test]
     fn alpha_clamps_and_handles_zero_width() {
@@ -323,35 +456,41 @@ mod tests {
 
     #[test]
     fn push_collapses_within_window_and_opens_new_snapshot() {
+        let t = now();
         let mut interp = NetworkInterp::default();
 
-        // First push seeds an empty component: curr opens with the value.
-        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([1.0; 3]));
-        // Collapse: immediately pushed field merges into curr.
-        interp.push(
+        // First push seeds an empty component: the baseline opens with the value.
+        interp.push_at(t, PropertyId::TRANSFORM_POSITION, InterpVal::V3([1.0; 3]));
+        // Collapse: immediately pushed field merges into the same snapshot.
+        interp.push_at(
+            t,
             PropertyId::TRANSFORM_ROTATION,
             InterpVal::Q([0.0, 0.0, 0.0, 1.0]),
         );
-        // Enough time passes → new snapshot; fields not in the update keep
-        // their previous values.
-        interp.curr.t = now() - 1.0;
+        assert_eq!(interp.len, 1);
+        assert_eq!(interp.snap(0).count, 2);
 
-        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([2.0; 3]));
-        assert!(interp.prev.count >= 1, "previous snapshot became prev");
-        let curr_pos = interp
-            .curr
-            .vals
-            .iter()
-            .find(|(id, _)| *id == PropertyId::TRANSFORM_POSITION.0)
-            .unwrap();
-        assert_eq!(curr_pos.1, InterpVal::V3([2.0; 3]));
+        // Enough time passes → a second snapshot opens; fields not in the
+        // update keep their previous values.
+        interp.push_at(
+            t + 1.0,
+            PropertyId::TRANSFORM_POSITION,
+            InterpVal::V3([2.0; 3]),
+        );
+        assert_eq!(interp.len, 2);
+        assert_eq!(
+            interp.snap(0).get(PropertyId::TRANSFORM_POSITION),
+            Some(InterpVal::V3([1.0; 3])),
+            "older snapshot keeps its own value"
+        );
+        assert_eq!(
+            interp.snap(1).get(PropertyId::TRANSFORM_POSITION),
+            Some(InterpVal::V3([2.0; 3]))
+        );
         // Carried-over field: rotation survives into the new snapshot.
-        assert!(
-            interp
-                .curr
-                .vals
-                .iter()
-                .any(|(id, _)| *id == PropertyId::TRANSFORM_ROTATION.0),
+        assert_eq!(
+            interp.snap(1).get(PropertyId::TRANSFORM_ROTATION),
+            Some(InterpVal::Q([0.0, 0.0, 0.0, 1.0])),
             "fields not in the update keep their previous values"
         );
     }
@@ -374,30 +513,257 @@ mod tests {
     }
 
     #[test]
-    fn seed_fills_both_snapshots() {
+    fn seed_resets_history_to_a_single_snapshot() {
+        let t = now();
         let mut interp = NetworkInterp::default();
-        interp.seed(PropertyId::TRANSFORM_POSITION, InterpVal::V3([5.0; 3]));
-        assert_eq!(interp.prev, interp.curr, "seed pins prev and curr together");
-        assert_eq!(interp.curr.count, 1);
-        assert_eq!(interp.curr.vals[0].1, InterpVal::V3([5.0; 3]));
+        interp.seed_at(t, PropertyId::TRANSFORM_POSITION, InterpVal::V3([5.0; 3]));
+        // Consecutive StreamIn seeds (one per field, same instant) accumulate
+        // into the same baseline snapshot.
+        interp.seed_at(
+            t,
+            PropertyId::TRANSFORM_ROTATION,
+            InterpVal::Q([0.0, 0.0, 0.0, 1.0]),
+        );
+        assert_eq!(interp.len, 1);
+        assert_eq!(interp.snap(0).count, 2);
+        assert_eq!(
+            interp.snap(0).get(PropertyId::TRANSFORM_POSITION),
+            Some(InterpVal::V3([5.0; 3]))
+        );
+
+        // A seed after streamed updates resets the history to one snapshot.
+        interp.push_at(
+            t + 1.0,
+            PropertyId::TRANSFORM_POSITION,
+            InterpVal::V3([9.0; 3]),
+        );
+        assert_eq!(interp.len, 2);
+        interp.seed_at(
+            t + 2.0,
+            PropertyId::TRANSFORM_POSITION,
+            InterpVal::V3([7.0; 3]),
+        );
+        assert_eq!(interp.len, 1);
+        assert_eq!(interp.snap(0).t, t + 2.0);
+        assert_eq!(
+            interp.snap(0).get(PropertyId::TRANSFORM_ROTATION),
+            None,
+            "reset drops streamed field values"
+        );
     }
 
-    /// Two snapshots one second apart: sampling halfway between them yields
-    /// the blended position. Timestamps are derived from the current
-    /// `cl_interp` so the sample lands mid-window regardless of other tests
-    /// touching the global delay.
+    /// Sampling halfway between two snapshots yields the blended position.
     #[test]
     fn sample_lerps_between_two_snapshots() {
-        let mut world = World::new();
-        let tid = world.component_init::<TransformComponent>();
-        let ne_id = world.component_init::<NetworkEntity>();
-        let sample_q =
-            world.query_prepare_ids(&[ne_id, world.component_init::<NetworkInterp>(), tid]);
+        let _guard = SAMPLER_LOCK.lock().unwrap();
+        let (mut world, ent, tid, sample_q) = interp_world();
 
-        let ent = world.spawn();
-        world.set(ent, ne_id, NetworkEntity::default());
+        set_delay(0.5);
+        let sample_t = now() - delay();
+        {
+            let interp = component_mut(&world, ent).expect("networked entity gets an interp");
+            interp.push_at(
+                sample_t - 1.0,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([0.0; 3]),
+            );
+            interp.push_at(
+                sample_t + 1.0,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([10.0; 3]),
+            );
+        }
+
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert!(
+            t.position.abs_diff_eq(glam::Vec3::splat(5.0), 0.1),
+            "halfway sample blends older → newer, got {:?}",
+            t.position
+        );
+    }
+
+    /// Regression: `cl_interp` (100 ms) longer than the snapshot interval
+    /// (33 ms) must still blend. The old two-snapshot buffer sat entirely
+    /// behind `sample_t`, so `alpha` clamped to 0 every frame and entities
+    /// stepped at the tick rate — each sampled pose equalled one whole
+    /// snapshot.
+    #[test]
+    fn delay_longer_than_interval_blends_instead_of_stepping() {
+        let _guard = SAMPLER_LOCK.lock().unwrap();
+        let (mut world, ent, tid, sample_q) = interp_world();
+
+        set_delay(0.1);
+        let sample_t = now() - delay();
+        let dt = 1.0 / 30.0;
+        // Phase offset like real arrival jitter: keeps `sample_t` strictly
+        // inside a bracket even though 100 ms is exactly 3 × 33 ms.
+        let phase = 0.6 * dt;
+        {
+            let interp = component_mut(&world, ent).unwrap();
+            let iv = |x: f32| InterpVal::V3([x, 0.0, 0.0]);
+            interp.push_at(
+                sample_t - 2.0 * dt + phase,
+                PropertyId::TRANSFORM_POSITION,
+                iv(0.0),
+            );
+            interp.push_at(
+                sample_t - dt + phase,
+                PropertyId::TRANSFORM_POSITION,
+                iv(5.0),
+            );
+            interp.push_at(sample_t + phase, PropertyId::TRANSFORM_POSITION, iv(10.0));
+            interp.push_at(
+                sample_t + dt + phase,
+                PropertyId::TRANSFORM_POSITION,
+                iv(15.0),
+            );
+        }
+
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        // Bracketed by the 5.0 and 10.0 snapshots, 40 % of the way across;
+        // tolerance absorbs the µs of clock drift between grid construction
+        // and the sampler's own `now()`.
+        assert!(
+            t.position.x > 5.0 && t.position.x < 10.0,
+            "sample blends across the delay gap, got {}",
+            t.position.x
+        );
+        assert!(
+            (t.position.x - 7.0).abs() < 0.1,
+            "old bug: alpha clamped to 0 and stepped (5.0 exactly), got {}",
+            t.position.x
+        );
+    }
+
+    /// With ≥ 4 snapshots in the ring the sampler must pick the correct
+    /// consecutive pair deep in the middle of the history.
+    #[test]
+    fn sample_brackets_across_five_snapshots() {
+        let _guard = SAMPLER_LOCK.lock().unwrap();
+        let (mut world, ent, tid, sample_q) = interp_world();
+
+        set_delay(0.0);
+        let base = now();
+        {
+            let interp = component_mut(&world, ent).unwrap();
+            for k in 0..5_u32 {
+                interp.push_at(
+                    base + f64::from(k),
+                    PropertyId::TRANSFORM_POSITION,
+                    InterpVal::V3([10.0 * k as f32; 3]),
+                );
+            }
+            // Rewind the whole grid so `sample_t` (≈ base) lands between
+            // snapshot 2 (base − 0.5, pos 20) and snapshot 3 (base + 0.5,
+            // pos 30) instead of past the newest.
+            for snap in &mut interp.snaps {
+                snap.t -= 2.5;
+            }
+        }
+        let sample_t = now() - delay();
+        assert_eq!(
+            component_mut(&world, ent).unwrap().bracket(sample_t),
+            (2, 3),
+            "two snapshots before, one after — the middle pair brackets"
+        );
+
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert!(
+            t.position.abs_diff_eq(glam::Vec3::splat(25.0), 0.5),
+            "blend across snapshots 3 and 4 of 5, got {:?}",
+            t.position
+        );
+    }
+
+    /// Outside the captured window the pose holds: before the oldest
+    /// snapshot it stays there, after the newest it freezes (no
+    /// extrapolation), as today.
+    #[test]
+    fn sample_holds_before_oldest_and_after_newest() {
+        let _guard = SAMPLER_LOCK.lock().unwrap();
+        let (mut world, ent, tid, sample_q) = interp_world();
+
+        set_delay(0.0);
+        let sample_t = now();
+        {
+            let interp = component_mut(&world, ent).unwrap();
+            let iv = |x: f32| InterpVal::V3([x, 0.0, 0.0]);
+            interp.push_at(sample_t - 10.0, PropertyId::TRANSFORM_POSITION, iv(1.0));
+            interp.push_at(sample_t - 5.0, PropertyId::TRANSFORM_POSITION, iv(2.0));
+        }
+
+        // `sample_t` past the newest snapshot → hold the newest pose.
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert!(
+            t.position.abs_diff_eq(glam::Vec3::new(2.0, 0.0, 0.0), 1e-4),
+            "after the newest snapshot holds its pose, got {:?}",
+            t.position
+        );
+
+        // Push `sample_t` before the oldest snapshot → hold the oldest pose.
+        set_delay(20.0);
+        sample_world(&world, sample_q, None);
+        let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert!(
+            t.position.abs_diff_eq(glam::Vec3::new(1.0, 0.0, 0.0), 1e-4),
+            "before the oldest snapshot holds its pose, got {:?}",
+            t.position
+        );
+    }
+
+    /// Once the ring is full, new snapshots overwrite the oldest entry and
+    /// the surviving history stays ordered oldest → newest across the wrap.
+    #[test]
+    fn ring_overwrites_oldest_when_full() {
+        let t0 = now();
+        let mut interp = NetworkInterp::default();
+        for k in 0..(INTERP_HISTORY + 2) as u32 {
+            interp.push_at(
+                t0 + f64::from(k) * 0.01,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([k as f32; 3]),
+            );
+        }
+        assert_eq!(
+            interp.len as usize, INTERP_HISTORY,
+            "ring capped at capacity"
+        );
+        assert_eq!(
+            interp.snap(0).get(PropertyId::TRANSFORM_POSITION),
+            Some(InterpVal::V3([2.0; 3])),
+            "two oldest snapshots were overwritten"
+        );
+        assert_eq!(
+            interp
+                .snap(INTERP_HISTORY - 1)
+                .get(PropertyId::TRANSFORM_POSITION),
+            Some(InterpVal::V3([9.0; 3]))
+        );
+        for pos in 1..INTERP_HISTORY {
+            assert!(
+                interp.snap(pos).t >= interp.snap(pos - 1).t,
+                "surviving history stays ordered across the wrap"
+            );
+        }
+    }
+
+    /// A position jump larger than `TELEPORT_SNAP_DIST` between the
+    /// bracketing snapshots snaps to the newer pose instead of sweeping; a
+    /// sub-threshold jump under the same window still blends.
+    #[test]
+    fn teleport_gap_snaps_instead_of_blending() {
+        let _guard = SAMPLER_LOCK.lock().unwrap();
+        let (mut world, ent, tid, sample_q) = interp_world();
+        // Second entity in the same world walks the same sampling window
+        // without a teleport, so one `sample_world` compares both paths.
+        let ne_id = world.component_init::<NetworkEntity>();
+        let walker = world.spawn();
         world.set(
-            ent,
+            walker,
             tid,
             TransformComponent {
                 position: glam::Vec3::ZERO,
@@ -405,24 +771,68 @@ mod tests {
                 scale: glam::Vec3::ONE,
             },
         );
+        world.set(walker, ne_id, NetworkEntity::default());
 
-        set_delay(0.5);
-        let sample_t = now() - delay();
-        let interp = component_mut(&world, ent).expect("networked entity gets an interp component");
-        interp.seed(PropertyId::TRANSFORM_POSITION, InterpVal::V3([0.0; 3]));
-        // Age both snapshots around the sample time: prev a second before it,
-        // curr a second after, then overwrite curr's position via a collapse
-        // push (curr's future stamp keeps the merge inside the window).
-        interp.prev.t = sample_t - 1.0;
-        interp.curr.t = sample_t + 1.0;
-        interp.push(PropertyId::TRANSFORM_POSITION, InterpVal::V3([10.0; 3]));
+        let yaw_pi = [0.0, 0.0, 1.0, 0.0]; // 180° yaw, x y z w order
+        set_delay(0.0);
+        let sample_t = now();
+        {
+            // Teleporting entity: 1000 u between the bracketing snapshots.
+            let interp = component_mut(&world, ent).unwrap();
+            interp.push_at(
+                sample_t - 0.033,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([0.0; 3]),
+            );
+            interp.push_at(
+                sample_t - 0.033,
+                PropertyId::TRANSFORM_ROTATION,
+                InterpVal::Q(glam::Quat::IDENTITY.to_array()),
+            );
+            interp.push_at(
+                sample_t + 0.033,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([1000.0, 0.0, 0.0]),
+            );
+            interp.push_at(
+                sample_t + 0.033,
+                PropertyId::TRANSFORM_ROTATION,
+                InterpVal::Q(yaw_pi),
+            );
+            // Walking entity: 200 u across the same window — below
+            // `TELEPORT_SNAP_DIST`, must blend.
+            let walk = component_mut(&world, walker).unwrap();
+            walk.push_at(
+                sample_t - 0.033,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([0.0; 3]),
+            );
+            walk.push_at(
+                sample_t + 0.033,
+                PropertyId::TRANSFORM_POSITION,
+                InterpVal::V3([200.0, 0.0, 0.0]),
+            );
+        }
 
         sample_world(&world, sample_q, None);
         let t = world.get::<TransformComponent>(ent, tid).unwrap();
+        assert_eq!(
+            t.position,
+            glam::Vec3::new(1000.0, 0.0, 0.0),
+            "teleport shows the newer snapshot instead of sweeping (unblended would be 500)"
+        );
+        assert_eq!(
+            t.rotation,
+            glam::Quat::from_array(yaw_pi),
+            "teleport skips the rotation blend too"
+        );
+        let walk_t = world.get::<TransformComponent>(walker, tid).unwrap();
         assert!(
-            t.position.abs_diff_eq(glam::Vec3::splat(5.0), 1e-3),
-            "halfway sample blends prev → curr, got {:?}",
-            t.position
+            walk_t
+                .position
+                .abs_diff_eq(glam::Vec3::new(100.0, 0.0, 0.0), 1.0),
+            "sub-threshold jump blends halfway, got {:?}",
+            walk_t.position
         );
     }
 
@@ -431,6 +841,7 @@ mod tests {
     /// — otherwise the change-detected transform sync never sees the move.
     #[test]
     fn sample_marks_changed_only_on_real_changes() {
+        let _guard = SAMPLER_LOCK.lock().unwrap();
         let mut world = World::new();
         let tid = world.component_init::<TransformComponent>();
         let ne_id = world.component_init::<NetworkEntity>();

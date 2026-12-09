@@ -7,6 +7,7 @@ pub mod lua_script;
 pub mod mesh3d;
 pub mod mesh_draw_hidden;
 pub mod mesh_renderer;
+pub mod multi_mesh_renderer;
 pub mod net_replicated;
 pub mod network_entity;
 pub mod network_replication;
@@ -35,11 +36,10 @@ pub use lua_script::LuaScript;
 pub use mesh3d::Mesh3D;
 pub use mesh_draw_hidden::MeshDrawHidden;
 pub use mesh_renderer::{MeshRenderer, MeshTexture};
+pub use multi_mesh_renderer::{mask_bit_set, MeshGroup, MultiMeshRenderer, MULTIMESH_INLINE_MASK_WORDS, MULTIMESH_MAX_GROUPS, MULTIMESH_MAX_MASK_WORDS};
 pub use net_replicated::NetReplicatedComponent;
 pub use network_entity::{NetworkEntity, NET_FIELDS_MAX, NET_PREFAB_MAX};
-pub use network_replication::{
-    BaselineEntry, NetworkBaseline, NetworkDirty, NetworkReplicationAnchor, REPL_VEC3_EPS,
-};
+pub use network_replication::{BaselineEntry, NetworkBaseline, NetworkDirty, REPL_VEC3_EPS};
 pub use particles::ParticleEmitter;
 pub use pending_albedo_atlas::PendingAlbedoAtlas;
 pub use point_light::PointLight;

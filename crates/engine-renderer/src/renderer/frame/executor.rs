@@ -10,7 +10,7 @@
 use crate::frame::context::FrameCtx;
 use crate::frame::scope::Phase;
 use crate::render_graph::ForwardPass;
-use crate::render_profile::{lap_ms, GraphNodeTiming};
+use crate::render_profile::{GraphNodeTiming, lap_ms};
 use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
 
 /// Sealed proof that the executor (and only the executor) dispatched a pass.

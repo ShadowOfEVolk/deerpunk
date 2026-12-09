@@ -278,6 +278,7 @@ pub(crate) fn image_data_to_rgba(
         width: data.width,
         height: data.height,
         pixels: out,
+        max_mips: None,
     })
 }
 
@@ -301,6 +302,7 @@ pub(crate) fn clamp_size(image: RgbaImage, max: u32) -> RgbaImage {
         width: nw,
         height: nh,
         pixels: thumb.into_raw(),
+        max_mips: image.max_mips,
     }
 }
 

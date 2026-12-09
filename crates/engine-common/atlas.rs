@@ -85,6 +85,7 @@ pub fn pack(images: &[&RgbaImage], pad: u32) -> Atlas {
             width: atlas_w,
             height: atlas_h,
             pixels,
+            max_mips: None,
         },
         rects,
     }

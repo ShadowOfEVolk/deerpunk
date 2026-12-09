@@ -1,5 +1,5 @@
-//! ECS → GpuScene diff sync for `Mesh3D` statics, `SkinnedMesh3D` slots and
-//! terrain splats.
+//! ECS → GpuScene diff sync for `Mesh3D` statics, `SkinnedMesh3D` slots,
+//! terrain splats and `MultiMeshRenderer` world slots.
 //!
 //! One persistent scene slot per `WorldTransformComponent + Mesh3D +
 //! DrawMaterial` entity (statics), one per `WorldTransformComponent +
@@ -8,6 +8,14 @@
 //! family per palette), and one per `WorldTransformComponent + Mesh3D +
 //! TerrainSplatMaterial` entity (terrain splat: the built-in
 //! [`SHADER_TERRAIN_SPLAT`] pass, one bind family per splat material).
+//!
+//! One slot per `WorldTransformComponent + MultiMeshRenderer` entity too:
+//! the world geometry draws as ONE slot whose groups (index ranges, own
+//! material and bounds each) the GPU cull gates on the component's visibility
+//! mask. The group array and mask words are caller-owned for the component's
+//! lifetime (see the component doc); the diff keys on the array identity, and
+//! mask writes apply in the set path straight into the slot's flat
+//! `scene_masks` words — they never come through the per-frame sync.
 //!
 //! `uniform_aux` per slot: an optional per-entity `?MeshUniformAux` override
 //! wins, else `DrawMaterial::material_data_y` (reveal/crack).
@@ -21,17 +29,18 @@
 use std::collections::{HashMap, HashSet};
 
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
+use deerpunk_engine_common::components::multi_mesh_renderer::MultiMeshRenderer;
 use deerpunk_engine_common::components::terrain_splat::TerrainSplatMaterial;
 use deerpunk_engine_common::components::SkinnedMesh3D;
-use deerpunk_engine_common::components::{MeshDrawHidden, WorldTransformComponent};
+use deerpunk_engine_common::components::{MeshDrawHidden, WorldTransformComponent, RENDER_LAYER_DEFAULT_DRAW};
 use deerpunk_engine_common::material::DrawMaterial;
 use deerpunk_engine_common::material::{MaterialHandle, MeshUniformAux, ShaderId};
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::world::{ComponentId, EntityId, QueryId, World};
 use deerpunk_engine_renderer::gpu_scene::{
-    GpuScene, SceneRecord, SceneSlot, FAMILY_SKINNED, FAMILY_STATIC, SCENE_FLAG_SKINNED,
-    SCENE_FLAG_TRANSPARENT, SHADER_TERRAIN_SPLAT,
+    GpuScene, MultimeshGroup, MultimeshRecord, SceneRecord, SceneSlot, FAMILY_SKINNED,
+    FAMILY_STATIC, SCENE_FLAG_SKINNED, SCENE_FLAG_TRANSPARENT, SHADER_TERRAIN_SPLAT,
 };
 use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
@@ -225,6 +234,25 @@ struct SyncedTerrain {
     hidden: bool,
 }
 
+/// Mirror of one synced multimesh slot (one per `MultiMeshRenderer` entity).
+/// The group array is caller-owned and immutable while its identity
+/// `(groups ptr, count)` holds (the component contract), so the diff keys on
+/// the identity, never on group values. The mask is NOT mirrored here: the
+/// set path applies mask writes straight into the slot's `scene_masks` range.
+#[derive(Clone)]
+struct SyncedMultimesh {
+    slot: SceneSlot,
+    stamp: u64,
+    model: [[f32; 4]; 4],
+    /// Union of the groups' world-space bounds, as inserted.
+    bounds: Aabb,
+    mesh: MeshHandle,
+    /// Identity of the caller-owned group array the slot was built from.
+    groups_ptr: *const deerpunk_engine_common::components::MeshGroup,
+    groups_count: u32,
+    hidden: bool,
+}
+
 /// Per-frame inputs for [`SceneSync::sync`]; one struct to keep the call sane.
 pub struct SceneSyncFrame<'a> {
     pub world: &'a World,
@@ -242,14 +270,18 @@ pub struct SceneSyncFrame<'a> {
 }
 
 /// Keeps one persistent [`GpuScene`] slot per static mesh, skinned mesh and
-/// terrain splat entity, updated diff-only.
+/// terrain splat entity, updated diff-only. One slot per `MultiMeshRenderer`
+/// entity too — the world geometry's visibility is that slot's group mask,
+/// not per-group hidden flags.
 pub struct SceneSync {
     slots: HashMap<EntityId, SyncedSlot>,
     skinned: HashMap<EntityId, SyncedSkinned>,
     terrain_slots: HashMap<EntityId, SyncedTerrain>,
+    multimesh: HashMap<EntityId, SyncedMultimesh>,
     q_static: QueryId,
     q_skinned: QueryId,
     q_terrain: QueryId,
+    q_multimesh: QueryId,
     mesh3d_id: ComponentId,
     skinned3d_id: ComponentId,
     mesh_draw_hidden_id: ComponentId,
@@ -278,10 +310,12 @@ impl SceneSync {
         // resolves by name.
         let _ = world.component_init::<MeshUniformAux>();
         let _ = world.component_init::<TerrainSplatMaterial>();
+        let _ = world.component_init::<MultiMeshRenderer>();
         Self {
             slots: HashMap::new(),
             skinned: HashMap::new(),
             terrain_slots: HashMap::new(),
+            multimesh: HashMap::new(),
             q_static: world.query_prepare_detect_changes(
                 "WorldTransformComponent, Mesh3D, DrawMaterial, ?MeshUniformAux",
             ),
@@ -290,6 +324,9 @@ impl SceneSync {
             ),
             q_terrain: world.query_prepare_detect_changes(
                 "WorldTransformComponent, Mesh3D, TerrainSplatMaterial",
+            ),
+            q_multimesh: world.query_prepare_detect_changes(
+                "WorldTransformComponent, MultiMeshRenderer",
             ),
             mesh3d_id,
             skinned3d_id,
@@ -342,20 +379,26 @@ impl SceneSync {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         stats: &mut SceneExtractGpuStats,
-        dm: &DrawMaterial,
+        handle: MaterialHandle,
         resolve_ms: &mut f32,
     ) -> (u32, ShaderId) {
         let t0 = std::time::Instant::now();
-        let row = material_store.resolve_gpu_tracked(
-            dm.handle,
-            material_allocator,
-            device,
-            queue,
-            Some(stats),
-        );
+        let row =
+            material_store.resolve_gpu_tracked(handle, material_allocator, device, queue, Some(stats));
         *resolve_ms += t0.elapsed().as_secs_f32() * 1000.0;
-        let shader_id = material_store.get(dm.handle).map(|e| e.shader).unwrap_or(0);
+        let shader_id = material_store.get(handle).map(|e| e.shader).unwrap_or(0);
         (row, shader_id)
+    }
+
+    /// The set path's handle on the bookkeeping: the entity's live multimesh
+    /// slot and the group-array identity it was built from (`None` when the
+    /// entity has no slot yet — its first insert happens in [`Self::sync`]).
+    pub(crate) fn multimesh_slot_info(
+        &self,
+        entity: EntityId,
+    ) -> Option<(SceneSlot, *const deerpunk_engine_common::components::MeshGroup, u32)> {
+        let synced = self.multimesh.get(&entity)?;
+        Some((synced.slot, synced.groups_ptr, synced.groups_count))
     }
 
     /// Upsert every static / skinned / terrain-splat entity into `frame.scene`
@@ -393,6 +436,7 @@ impl SceneSync {
             self.slots.clear();
             self.skinned.clear();
             self.terrain_slots.clear();
+            self.multimesh.clear();
         }
 
         // ── Statics ─────────────────────────────────────────────────────────
@@ -444,7 +488,7 @@ impl SceneSync {
                         device,
                         queue,
                         stats,
-                        dm,
+                        dm.handle,
                         &mut resolve_ms,
                     );
                     if shader_id == 0 {
@@ -676,7 +720,7 @@ impl SceneSync {
                         device,
                         queue,
                         stats,
-                        dm,
+                        dm.handle,
                         &mut resolve_ms,
                     );
                     if shader_id == 0 {
@@ -950,6 +994,193 @@ impl SceneSync {
             }
         }
 
+        // ── Multimesh: ONE slot per `MultiMeshRenderer` entity, visibility ──
+        // ── by group mask (see `GpuScene::insert_multimesh`).            ──
+        if let Some(batches) = world.query_batches(self.q_multimesh) {
+            for batch in batches {
+                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                if !force_full && !batch.changed {
+                    for &ent in entities {
+                        if let Some(synced) = self.multimesh.get_mut(&ent) {
+                            synced.stamp = stamp;
+                        }
+                    }
+                    continue;
+                }
+                let world_xforms = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const WorldTransformComponent,
+                        batch.count,
+                    )
+                };
+                let renderers = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[1] as *const MultiMeshRenderer,
+                        batch.count,
+                    )
+                };
+                for i in 0..batch.count {
+                    let ent = entities[i];
+                    let wt = &world_xforms[i];
+                    let m = &renderers[i];
+                    if !m.mesh.is_valid() || m.group_count == 0 {
+                        continue;
+                    }
+                    let model = glam::Mat4::from_scale_rotation_translation(
+                        wt.scale,
+                        wt.rotation,
+                        wt.position,
+                    )
+                    .to_cols_array_2d();
+                    let hidden = world.has(ent, self.mesh_draw_hidden_id);
+
+                    if self
+                        .multimesh
+                        .get(&ent)
+                        .is_some_and(|synced| !scene.is_live(synced.slot))
+                    {
+                        self.multimesh.remove(&ent);
+                    }
+
+                    // The group array is caller-owned and immutable while its
+                    // `(groups, group_count)` identity holds (the component's
+                    // pointer contract): the diff keys on the identity, and
+                    // the arrays are only dereferenced on a rebuild. Mask
+                    // writes never come through here — the set path applies
+                    // them straight into the slot's `scene_masks` range.
+                    let rebuild = match self.multimesh.get(&ent) {
+                        None => true,
+                        Some(synced) => {
+                            synced.mesh != m.mesh
+                                || synced.groups_ptr != m.groups
+                                || synced.groups_count != m.group_count
+                        }
+                    };
+                    if !rebuild {
+                        let prev = self.multimesh.get_mut(&ent).expect("checked above");
+                        prev.stamp = stamp;
+                        if prev.model != model {
+                            // Group rows take the matrix; group bounds stay
+                            // baked world-space.
+                            if scene.update_transform(prev.slot, model, prev.bounds) {
+                                updates += 1;
+                            }
+                            prev.model = model;
+                        }
+                        if prev.hidden != hidden {
+                            if scene.set_hidden(prev.slot, hidden) {
+                                updates += 1;
+                            }
+                            prev.hidden = hidden;
+                        }
+                        continue;
+                    }
+
+                    // Resolve every group's material row and shader. One
+                    // group with no shader keeps the whole slot out (the
+                    // statics rule — a half-inserted world draws holes).
+                    // SAFETY: the group array is alive per the component's
+                    // pointer contract (set-time `validate` checked the
+                    // counts and the non-null pointer).
+                    let raw_groups = unsafe { m.copy_groups() };
+                    let mut groups = Vec::with_capacity(raw_groups.len());
+                    let mut all_resolved = true;
+                    for group in &raw_groups {
+                        let (material_row, shader_id) = Self::resolve_material(
+                            material_store,
+                            material_allocator,
+                            device,
+                            queue,
+                            stats,
+                            group.material,
+                            &mut resolve_ms,
+                        );
+                        if shader_id == 0 {
+                            if self.missing_shader.insert(ent) {
+                                log::warn!(
+                                    "[scene] multimesh entity {ent:#x} material {:?}: shader not loaded (shader_id=0) — not added to the scene",
+                                    group.material
+                                );
+                            }
+                            all_resolved = false;
+                            break;
+                        }
+                        let transparent = shaders
+                            .get(shader_id)
+                            .is_some_and(|def| def.mesh_transparent());
+                        groups.push(MultimeshGroup {
+                            bin: deerpunk_engine_renderer::SceneBin {
+                                first_index: group.first_index,
+                                index_count: group.index_count,
+                                face: 0,
+                            },
+                            material_row,
+                            shader_id,
+                            transparent,
+                            // The group's baked world-space bbox: its carrier
+                            // row is the per-row cull target (frustum, HiZ,
+                            // shadows) — not the slot's union.
+                            bounds_min: group.bounds_min,
+                            bounds_max: group.bounds_max,
+                        });
+                    }
+                    if !all_resolved {
+                        continue;
+                    }
+                    self.missing_shader.remove(&ent);
+
+                    // The slot's ONE bbox: union of the submeshes' boxes
+                    // (broad phase; every geo of the slot culls against it).
+                    let mut bounds = Aabb::from_min_max(
+                        glam::Vec3::from_array(raw_groups[0].bounds_min),
+                        glam::Vec3::from_array(raw_groups[0].bounds_max),
+                    );
+                    for group in &raw_groups[1..] {
+                        bounds = bounds.merge(Aabb::from_min_max(
+                            glam::Vec3::from_array(group.bounds_min),
+                            glam::Vec3::from_array(group.bounds_max),
+                        ));
+                    }
+                    if let Some(prev) = self.multimesh.get(&ent).cloned() {
+                        scene.remove(prev.slot);
+                        removes += 1;
+                    }
+                    let rec = MultimeshRecord {
+                        mesh: m.mesh,
+                        model,
+                        bounds,
+                        layer_mask: RENDER_LAYER_DEFAULT_DRAW,
+                        entity_id: ent,
+                        groups: &groups,
+                        // SAFETY: mask words alive per the component's
+                        // pointer contract (inline or caller-owned array).
+                        mask_words: unsafe { m.mask_words_slice() },
+                    };
+                    if let Some(slot) = scene.insert_multimesh(rec) {
+                        self.multimesh.insert(
+                            ent,
+                            SyncedMultimesh {
+                                slot,
+                                stamp,
+                                model,
+                                bounds,
+                                mesh: m.mesh,
+                                groups_ptr: m.groups,
+                                groups_count: m.group_count,
+                                hidden,
+                            },
+                        );
+                        inserts += 1;
+                        if hidden && scene.set_hidden(slot, true) {
+                            updates += 1;
+                        }
+                    } else {
+                        self.multimesh.remove(&ent);
+                    }
+                }
+            }
+        }
+
         // Not seen this frame: entity despawned or became unrenderable — free the slot.
         let before = self.slots.len();
         self.slots.retain(|_, synced| {
@@ -978,6 +1209,15 @@ impl SceneSync {
             false
         });
         removes += (before_terrain - self.terrain_slots.len()) as u32;
+        let before_multimesh = self.multimesh.len();
+        self.multimesh.retain(|_, synced| {
+            if synced.stamp == stamp {
+                return true;
+            }
+            scene.remove(synced.slot);
+            false
+        });
+        removes += (before_multimesh - self.multimesh.len()) as u32;
 
         stats.scene_inserts = inserts;
         stats.scene_updates = updates;

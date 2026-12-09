@@ -8,6 +8,15 @@
 //! ranges instead of growing GPU memory monotonically. Games that want a
 //! custom allocation policy can still register their own allocator via
 //! the `v1:mesh:register_allocator` FFI.
+//!
+//! Batch path: `MeshAllocator::allocate_slab` commits ONE contiguous
+//! block for N sub-meshes and carves per-sub-mesh handles (see the trait
+//! docs). The renderer pairs it with
+//! `Renderer::allocate_and_upload_slab` (one `write_buffer` per side) and
+//! the `v1:mesh:create_packed_batch` → `process_pending_slab_batches`
+//! pipeline: a game tags related meshes with one `batch_id` and the whole
+//! batch lands in a single vertex+index allocation, each mesh drawing its
+//! own sub-range. The per-mesh `allocate` path is unchanged.
 
 use deerpunk_engine_common::resource::mesh_allocator as res;
 
@@ -541,5 +550,68 @@ mod tests {
         assert!(slab_size_class(1_000_000, MIN_SLAB_VERT_CAP) >= 1_000_000);
         assert_eq!(slab_size_class(0, MIN_SLAB_IDX_CAP), 8192);
         assert!(slab_size_class(u32::MAX - 10, MIN_SLAB_VERT_CAP) >= u32::MAX - 10);
+    }
+
+    #[test]
+    fn slab_layout_carves_contiguous_sub_ranges() {
+        let mut a = setup(256);
+        let layout = [(40u32, 80u32), (24, 48), (8, 16)];
+        let h = a.allocate_slab(&layout, 80);
+        assert_eq!(h.len(), 3);
+        assert!(h.iter().all(|x| x.is_valid()), "all sub-handles valid");
+        // All sub-meshes share one buffer pair.
+        assert!(h.iter().all(|x| x.buffer_id == h[0].buffer_id));
+        // Vert ranges tile the block back-to-back; index ranges mirror it.
+        assert_eq!(h[0].vert_offset, 0);
+        assert_eq!(h[0].idx_offset, 0);
+        assert_eq!(h[1].vert_offset, h[0].vert_offset + h[0].vert_count);
+        assert_eq!(h[1].idx_offset, h[0].idx_offset + h[0].idx_count);
+        assert_eq!(h[2].vert_offset, h[1].vert_offset + h[1].vert_count);
+        assert_eq!(h[2].idx_offset, h[1].idx_offset + h[1].idx_count);
+        for (i, x) in h.iter().enumerate() {
+            assert_eq!(x.vert_count, layout[i].0);
+            assert_eq!(x.idx_count, layout[i].1);
+            assert_eq!(x.stride, 80);
+        }
+        // The whole block really was one allocation: a full-slab request
+        // fails while the block is live, then a single `free` of every
+        // sub-handle coalesces the block back to one range.
+        assert!(!a.allocate(256, 512, 80).is_valid());
+        for x in &h {
+            a.free(*x);
+        }
+        let again = a.allocate(256, 512, 80);
+        assert!(again.is_valid());
+        assert_eq!(again.vert_offset, h[0].vert_offset);
+        assert_eq!(again.idx_offset, h[0].idx_offset);
+    }
+
+    #[test]
+    fn slab_layout_failure_is_atomic() {
+        // Layout totals exceed the slab: nothing is committed, all INVALID.
+        let mut a = setup(64);
+        let h = a.allocate_slab(&[(40u32, 80u32), (40, 80)], 80);
+        assert!(h.iter().all(|x| !x.is_valid()));
+        // Slab untouched: the full 64-vert request still fits.
+        let probe = a.allocate(64, 128, 80);
+        assert!(probe.is_valid());
+        assert_eq!(probe.vert_offset, 0);
+    }
+
+    #[test]
+    fn slab_layout_reuses_freed_block_for_whole_map() {
+        // Streaming shape: a map-sized slab freed wholesale must be
+        // reusable wholesale by the next map's batch.
+        let mut a = setup(128);
+        let layout = [(64u32, 128u32), (64, 128)];
+        let h = a.allocate_slab(&layout, 80);
+        assert!(h.iter().all(|x| x.is_valid()));
+        for x in &h {
+            a.free(*x);
+        }
+        let h2 = a.allocate_slab(&layout, 80);
+        assert!(h2.iter().all(|x| x.is_valid()));
+        assert_eq!(h2[0].vert_offset, 0);
+        assert_eq!(h2[0].idx_offset, 0);
     }
 }

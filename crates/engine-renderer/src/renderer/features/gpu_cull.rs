@@ -34,12 +34,12 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
+use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneGeoGpu, SceneMetaGpu};
 use crate::render_graph::ForwardPass;
+use crate::renderer::FRAME_RING_SLOTS;
+use crate::renderer::Renderer;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
-use crate::renderer::Renderer;
-use crate::renderer::FRAME_RING_SLOTS;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -363,6 +363,18 @@ pub struct CullArena {
     stats: wgpu::Buffer,
     /// `stats` readback staging (`map_async` after submit, polled next frame).
     staging: wgpu::Buffer,
+    /// Camera arenas only: copy of the arena's command array for the drawn
+    /// counters (`map_async` after submit, polled next frame; the same
+    /// one-frame-late pattern as `staging`).
+    commands_staging: wgpu::Buffer,
+    /// Commands the pending `commands_staging` copy covers.
+    commands_copy_commands: u32,
+    /// `index_count` of each copied command, valid after a completed
+    /// `commands_staging` map (stride `INDIRECT_CMD_SIZE / 4` words).
+    drawn_image: Vec<u32>,
+    /// Scene epoch the pending commands copy was produced under (the plan's
+    /// group ranges must match at compute time).
+    drawn_plan_epoch: Option<u64>,
     /// Uniforms for the frame's dispatches (`PARAM_SLOT_*`), addressed by
     /// dynamic offset.
     params: wgpu::Buffer,
@@ -373,6 +385,9 @@ pub struct CullArena {
     /// A stats copy is recorded and not yet mapped.
     copy_pending: bool,
     map_rx: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
+    /// A commands copy is recorded and not yet mapped.
+    commands_copy_pending: bool,
+    commands_map_rx: Option<mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>>,
 }
 
 /// The cull compute pipeline and its bind group layout, with one bind group
@@ -599,6 +614,46 @@ pub struct CullHiz<'a> {
     pub generation: u64,
 }
 
+/// Post-cull counters computed from a camera arena's command readback
+/// against the plan the copy was produced under. What the GPU actually
+/// emitted last frame — the drawn counterparts of the plan-level
+/// `CommandGroup::index_count` / batch counts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrawnFrame {
+    /// Commands with `index_count != 0` in the arena (= drawn instances).
+    pub commands: u32,
+    /// Their index sum (÷3 = drawn triangles).
+    pub indices: u64,
+    /// Batches that emitted ≥ 1 command (= drawn `multi_draw` calls and
+    /// drawn shader/bins: one batch is one indirect draw and one bind).
+    pub groups: u32,
+}
+
+/// Count the emitted commands of every plan group over the arena's
+/// `index_count` column (the cull zeroes culled commands completely).
+/// `image` holds one `index_count` per copied command slot, arena order.
+fn drawn_frame(image: &[u32], plan: &CommandGroups) -> DrawnFrame {
+    let mut frame = DrawnFrame::default();
+    for group in plan.groups() {
+        let start = group.cmd_offset as usize;
+        let end = (start + group.cmd_count as usize).min(image.len());
+        let mut emitted = 0u32;
+        let mut indices = 0u64;
+        for &index_count in image.get(start..end).into_iter().flatten() {
+            if index_count != 0 {
+                emitted += 1;
+                indices += u64::from(index_count);
+            }
+        }
+        if emitted > 0 {
+            frame.groups += 1;
+            frame.commands += emitted;
+            frame.indices += indices;
+        }
+    }
+    frame
+}
+
 /// GPU cull: command arenas per camera ring slot, the compute pipeline, and
 /// the per-frame draw plan over the persistent geos
 /// ([`CommandGroups`], rebuilt by this provider's `prepare`).
@@ -615,6 +670,10 @@ pub struct GpuCull {
     dummy_hiz_view: wgpu::TextureView,
     /// Counters of the most recent completed readback.
     last_stats: Option<(u32, u32, u32)>,
+    /// Post-cull truth of the most recent completed command readback: what
+    /// the GPU cull actually emitted last frame (1 frame of delay), counted
+    /// against the plan the copy was produced under.
+    last_drawn: Option<DrawnFrame>,
     /// Same, per shadow cascade (`shadow_ring_index` slots): cascades
     /// overwrite each other otherwise, and `r_speeds` sums them.
     last_shadow_stats: [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
@@ -695,6 +754,13 @@ impl GpuCull {
                         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }),
+                    commands_staging: Self::create_commands_staging(
+                        device,
+                        MIN_ARENA_COMMANDS,
+                    ),
+                    commands_copy_commands: 0,
+                    drawn_image: Vec::new(),
+                    drawn_plan_epoch: None,
                     params: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_params"),
                         size: u64::from(params_align) * PARAM_SLOTS as u64,
@@ -710,6 +776,8 @@ impl GpuCull {
                     generation: arena_generation,
                     copy_pending: false,
                     map_rx: None,
+                    commands_copy_pending: false,
+                    commands_map_rx: None,
                 }
             })
             .collect();
@@ -737,6 +805,7 @@ impl GpuCull {
             arena_generation,
             dummy_hiz_view: dummy_hiz.create_view(&Default::default()),
             last_stats: None,
+            last_drawn: None,
             last_shadow_stats: std::array::from_fn(|_| None),
             plan: CommandGroups::default(),
             death_frames: 0,
@@ -760,6 +829,16 @@ impl GpuCull {
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// Readback staging for a camera arena's command array (drawn counters).
+    fn create_commands_staging(device: &wgpu::Device, commands: u32) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_scene_cull_commands_staging"),
+            size: u64::from(commands) * INDIRECT_CMD_SIZE,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
     }
@@ -916,6 +995,7 @@ impl GpuCull {
             pipelines,
             arenas,
             dummy_hiz_view,
+            plan,
             ..
         } = self;
         let arena = &mut arenas[ring_index];
@@ -973,6 +1053,24 @@ impl GpuCull {
             encoder.copy_buffer_to_buffer(&arena.stats, 0, &arena.staging, 0, STATS_BYTES);
             arena.copy_pending = true;
         }
+        // Camera dispatches also copy the command array for the drawn
+        // counters (`r_speeds` post-cull truth). The opaque run's provisional
+        // and re-check dispatches both copy — the later one captures the run's
+        // final state. Shadow arenas skip it: their commands feed no HUD
+        // counter.
+        if params.shadow == 0 && arena.commands_map_rx.is_none() {
+            let copy_commands = params.geo_count.min(arena.commands);
+            encoder.copy_buffer_to_buffer(
+                &arena.buffer,
+                0,
+                &arena.commands_staging,
+                0,
+                u64::from(copy_commands) * INDIRECT_CMD_SIZE,
+            );
+            arena.commands_copy_commands = copy_commands;
+            arena.drawn_plan_epoch = plan.built_for;
+            arena.commands_copy_pending = true;
+        }
     }
 
     /// Recreate an arena that no longer fits, bumping its generation and
@@ -990,6 +1088,13 @@ impl GpuCull {
         let commands = commands.max(MIN_ARENA_COMMANDS).next_power_of_two();
         arena.buffer = Self::create_arena_buffer(&self.device, commands);
         arena.positions = Self::create_positions_buffer(&self.device, commands);
+        // A pending commands map belongs to the old staging buffer — drop it
+        // (one drawn readback lost, the counters keep the previous frame's).
+        arena.commands_map_rx = None;
+        arena.commands_copy_pending = false;
+        arena.drawn_image.clear();
+        arena.drawn_plan_epoch = None;
+        arena.commands_staging = Self::create_commands_staging(&self.device, commands);
         arena.commands = commands;
         let old_generation = arena.generation;
         self.arena_generation += 1;
@@ -1016,6 +1121,86 @@ impl GpuCull {
         if let Some(words) = camera_words {
             self.note_camera_stats(words);
         }
+        // Drawn counters: the camera arena whose command copy completed this
+        // call, counted against the plan the copy was produced under.
+        let plan_epoch = self.plan.built_for;
+        let arena_idx = Self::pump_commands_arenas(&self.device, &mut self.arenas);
+        if let Some(idx) = arena_idx {
+            let arena = &self.arenas[idx];
+            if arena.drawn_plan_epoch.is_some() && arena.drawn_plan_epoch == plan_epoch {
+                self.last_drawn = Some(drawn_frame(&arena.drawn_image, &self.plan));
+            }
+        }
+    }
+
+    /// Map/poll every arena's pending commands copy; returns the camera-arena
+    /// index that completed this call, if any (shadow arenas copy nothing).
+    fn pump_commands_arenas(
+        device: &wgpu::Device,
+        arenas: &mut [CullArena],
+    ) -> Option<usize> {
+        let mut mapped = false;
+        for arena in arenas.iter_mut() {
+            if !arena.commands_copy_pending || arena.commands_map_rx.is_some() {
+                continue;
+            }
+            let (tx, rx) = mpsc::channel();
+            arena
+                .commands_staging
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _ = tx.send(result);
+                });
+            arena.commands_map_rx = Some(rx);
+            mapped = true;
+        }
+        if mapped {
+            let _ = device.poll(wgpu::PollType::Poll);
+        }
+        let mut completed = None;
+        for (i, arena) in arenas.iter_mut().enumerate() {
+            let Some(rx) = arena.commands_map_rx.as_ref() else {
+                continue;
+            };
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    let words_per_cmd = (INDIRECT_CMD_SIZE / 4) as usize;
+                    let data = arena
+                        .commands_staging
+                        .slice(..)
+                        .get_mapped_range()
+                        .expect("commands readback map");
+                    let words: &[u32] = bytemuck::cast_slice(&data);
+                    arena.drawn_image.clear();
+                    arena.drawn_image.extend(
+                        words
+                            .chunks_exact(words_per_cmd)
+                            .take(arena.commands_copy_commands as usize)
+                            .map(|cmd| cmd[0]), // index_count
+                    );
+                    drop(data);
+                    arena.commands_staging.unmap();
+                    arena.commands_map_rx = None;
+                    arena.commands_copy_pending = false;
+                    if i < CAMERA_ARENAS {
+                        completed = Some(i);
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::error!("[gpu_cull] commands readback failed: {e}");
+                    arena.commands_staging.unmap();
+                    arena.commands_map_rx = None;
+                    arena.commands_copy_pending = false;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    arena.commands_staging.unmap();
+                    arena.commands_map_rx = None;
+                    arena.commands_copy_pending = false;
+                }
+            }
+        }
+        completed
     }
 
     /// Map/poll every arena's pending stats copy; returns the camera-arena
@@ -1259,6 +1444,16 @@ impl GpuCull {
     /// dropped this frame.
     pub fn last_stats(&self) -> Option<(u32, u32, u32)> {
         self.last_stats
+    }
+
+    /// Post-cull truth of the most recent completed command readback (one
+    /// frame of delay): the commands the GPU cull actually emitted last
+    /// frame, their index sum and the `(shader, buffer)` batches that
+    /// emitted ≥ 1 command. `None` until the first readback completes.
+    /// NOT consumed yet — the infobox wiring is the next change (keep
+    /// `scene_visible` as-is).
+    pub fn last_drawn(&self) -> Option<DrawnFrame> {
+        self.last_drawn
     }
 
     /// Visible sun-shadow caster commands summed over the cascades

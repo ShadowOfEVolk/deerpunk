@@ -39,7 +39,7 @@ fn ensure_frame_initialized() {
     if FRAME_W.load(Ordering::Relaxed) == 0 {
         let (w, h) = output_frame_size();
         set_frame_size(w, h);
-        eprintln!("[frame] {w}x{h}");
+        log::info!("[frame] {w}x{h}");
     }
 }
 
