@@ -54,6 +54,8 @@ const scrubId = `mv-scrub-${label.toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 8px;
+    /* Own row under the title bar: the bar is a flex row and the chip set is wide. */
+    flex-basis: 100%;
   }
   :global(html:not([data-dp-live])) .mv-controls,
   :global(html:not([data-dp-live])) .mv-chips {

@@ -1,0 +1,253 @@
+---
+description: "Meshes on entities: the GPU slab allocator, Mesh3D, MultiMesh3D and SkinnedMesh3D — how a model id becomes a render, how meshes are allocated and freed on the GPU, how groups and masks cull world geometry, and how a game adds, updates and re-materials its models."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { AllocatorViz, PipelineViz, MultimeshViz } from '@/components/meshviz';
+
+# Mesh3D, MultiMesh3D and SkinnedMesh3D
+
+Three components put geometry into the world, and one allocator decides where it lives on the GPU. `Mesh3D` draws one mesh per entity, `MultiMesh3D` draws one mesh as many material groups gated by a visibility mask (the BSP world path), and `SkinnedMesh3D` is a marker that attaches a bone palette to either. This page follows the whole path — load, upload, allocate, slot, cull, draw — with the real names from the code, and shows a game library how to add its own models, update them at runtime and bind materials. The data format side (`Mesh`, the host registry, loaders) is on [Meshes](../assets/meshes.mdx); how a slot becomes commands is on [Draw submission](./draw-submission.mdx).
+
+<PipelineViz />
+
+## Mesh allocators
+
+The engine owns the GPU vertex/index buffers; an allocator is an offset-only bookkeeper that decides *where* a mesh lives — buffer id, vertex/index offsets, stride. Implementations are pure u32 math with no `wgpu` types (`crates/engine-resource/src/mesh_allocator.rs`), so a game library that never links the renderer can register its own across the FFI vtable.
+
+The default is `SlabMeshAllocator` (`crates/engine-renderer/src/mesh_allocator.rs`), paired with the engine's `MeshBufferPool`:
+
+- **One buffer pair per stride.** Every mesh with the same vertex stride packs into the same vertex + index buffer pair, no matter who uploaded it. The two standard strides are 80 B (`MESH_VERTEX_SIZE`) and 64 B (`SKINNED_MESH_VERTEX_SIZE`); the packed blob must match the drawing shader's `#@vertex` layout.
+- **Best-fit free lists.** Each side of a slab keeps a sorted, non-overlapping list of `(offset, count)` ranges. `allocate(vert_count, idx_count, stride)` plans *both* sides before committing either — a mesh always lives in a single buffer pair — and picks the smallest range that fits.
+- **Coalescing on free.** `free` returns ranges to the lists and merges with adjacent holes, so streaming workloads (voxel chunks, staged glTF scenes) keep GPU memory bounded instead of growing monotonically.
+- **Geometric growth.** A new slab is a power-of-two size class — the request plus 25% headroom, at least `MIN_SLAB_VERT_CAP` 4096 / `MIN_SLAB_IDX_CAP` 8192, at least double the largest existing slab of that stride, capped at 1 M vertices / 2 M indices. When `allocate` returns `MeshHandle::INVALID` the engine adds a buffer pair, calls the allocator's `add_buffer`, and retries (up to 8 attempts).
+
+<AllocatorViz />
+
+### One upload for many sub-meshes
+
+`MeshAllocator::allocate_slab(layout, stride)` commits **one** contiguous block for N sub-meshes and carves per-sub-mesh handles, atomically — sub-mesh `i` gets the vertex range `[block + Σ_{j<i} layout[j].0, +layout[i].0)` and the mirrored index range. The default implementation is one `allocate` call for the summed totals, so *any* allocator — including FFI-registered ones — supports it without extra vtable entries. The renderer pairs it with `Renderer::allocate_and_upload_slab`: the concatenated blobs land with exactly **one `queue.write_buffer` per side**. From a gamelib, `v1:mesh:create_packed_batch` (`api.mesh.create_packed_batch(&mesh, allocator_id, batch_id)`) tags related meshes with one `batch_id`; the host queues the batch and `process_pending_slab_batches` uploads it once the scene can resolve its vertex layout.
+
+### Lifetime: two refcounts and a pin
+
+Mesh lifetime is usage-based; there is no release call to balance an upload:
+
+- **Registry slots** — `MeshRegistry::attach(handle)` / `detach(handle)` run when `Mesh3D` / `SkinnedMesh3D` / `MultiMesh3D` are set or destroyed (`MeshGpuLifecycle` in `crates/engine-client/mesh_lifecycle.rs`). At refs 0 the slot is dropped, its CPU buffers return to a power-of-two block arena (64 B … 1 MiB classes), and the slot's generation bumps — a stale handle resolves to `None` instead of someone else's mesh.
+- **GPU pool refs** — `renderer.mesh_retain(content_id, allocator_id)` / `mesh_release(content_id)` mirror the same lifecycle for the *uploaded* region (`MeshGpuPool` in `crates/engine-renderer/src/mesh_gpu_pool.rs`). At refs 0 the region returns to the owning allocator's free lists. Slab batches upload before their entities spawn: `ensure_slot` keeps a refs-0 slot alive until the first `retain` adopts it, or the next drain (disconnect / map teardown) reclaims it.
+- **Pin** — `v1:mesh:pin` / `v1:mesh:unpin` (`api.mesh.pin(handle)`) holds a mesh with refs > 0 while no component references it: chunk-layer meshes a game owns between rebuilds.
+
+A mesh that was freed and reallocated is identified by `mesh_revision(handle)` — generation (high 32 bits) and `gpu_revision` (low 32) packed into one u64 — so a leftover GPU record can never match a recycled slot. `r_showalloc` dumps the live pool: per-buffer caps, merged occupied ranges, refcounts.
+
+## Mesh3D
+
+`Mesh3D` (`crates/engine-common/components/mesh3d.rs`) is a POD component: **URI is authoritative on the server / after a net apply; the `mesh` handle is client-local**, resolved from the URI through the asset pipeline.
+
+| Field | Meaning |
+|---|---|
+| `uri` (256 B) + `uri_len` | What to load: `cube` (built-in unit cube), `file://…`, or a gamelib loader URI such as `mygame://chunks/7,3`. Resolved client-side via `v1:host:client_apply_mesh_uri`. |
+| `mesh` | The client-local registry `MeshHandle { idx, gen }` after resolution. |
+| `layer_mask` | Camera bits this mesh draws on: `layer_mask & camera.layer_mask != 0`. Default is layer 0 (`RENDER_LAYER_DEFAULT_DRAW`); games name their own bits (world, viewmodel, …). |
+| `bounds_min` / `bounds_max` | Object-space AABB copied at mesh assign — readers never scan vertices. |
+| `world_min` / `world_max`, `baked_*` | World AABB cache: `bake_world` writes it per transform, `fresh_world` validates the cache against the current position/rotation/scale before reuse. |
+
+The component travels on the wire (see [Replication](../networking/replication.mdx)); the renderer never sees the URI, only the resolved handle. Two more components modify the draw without touching `Mesh3D`:
+
+- `MeshDrawHidden` — excludes the entity from the draw-material extract query. Cheaper than despawning; the scene slot stays, hidden.
+- `MeshUniformAux { value }` — overrides the slot's `material_data.y` uniform (per-draw aux data, e.g. a baked light packed client-side). Without it the value falls back to `DrawMaterial`'s reveal/crack field.
+
+## MultiMesh3D
+
+`MultiMesh3D` (`crates/engine-common/components/multi_mesh_3d.rs`) draws **one mesh as many groups** — the map-world path. A BSP leaf-per-group world reaches thousands of groups, so the whole entity is one scene slot with per-group culling instead of one slot per mesh.
+
+<MultimeshViz />
+
+| Field | Meaning |
+|---|---|
+| `mesh` | The one `MeshHandle` all groups index into. |
+| `groups` + `group_count` | **Caller-owned** `MeshGroup` array (`first_index`, `index_count`, `material`, model-space `bounds_min`/`bounds_max`). `index_count == 0` spans to the end of the mesh. Must stay alive while the component exists — same contract as `Collider.parts`. |
+| `mask` + `mask_words` | One visibility bit per group. Up to 4 u64 words live inline in the struct (256 groups); beyond that `mask[0]` reinterprets as `*const u64` to caller-owned words. |
+| `layer_mask` | Camera bits, same meaning as `Mesh3D`. |
+
+Caps at set time (`validate`): `MULTIMESH_MAX_GROUPS` 65 536, `MULTIMESH_MAX_MASK_WORDS` 4096 (262 144 group bits); a null `groups` with a non-zero count is rejected.
+
+How the engine consumes it (`GpuScene::insert_multimesh` in `crates/engine-renderer/src/gpu_scene.rs`):
+
+- **One slot id**, internally backed by `1 + group_count` meta rows: the identity row (union bounds, broad phase) plus one **material-carrier row per group**, which carries the group's material row *and* its world bbox — the GPU cull tests each draw against its group's own box, so PVS-visible groups off the frustum still cull.
+- **Pre-reserved draw list**: one `scene_geo` row per group, in group order. A mask write (`update_mask`) rewrites rows **in place** — row `g` holds group `g`'s index range when its bit is set, a zeroed row when not. No rows are created or removed, nothing is allocated; a cleared bit skips the group before any cull test, render and shadow passes alike.
+- **Set-path diff**: the group array is identity-keyed — the same `(groups, group_count)` across sets means "groups unchanged, mask write only". A new identity re-resolves materials and rebuilds the slot. One group whose shader fails to resolve keeps the whole slot out (a half-inserted world draws holes).
+- **Moving entity**: `update_transform` propagates the matrix to every carrier and re-derives each group's world bbox from its model-space box — no group-array rebuild.
+
+Typical uses: a BSP world with one group per (leaf, texture) and the PVS row as the mask; a studio model whose body/skin selectors are mask rows over a skinned multimesh (below).
+
+## SkinnedMesh3D
+
+`SkinnedMesh3D` (`crates/engine-common/components/skinned_mesh3d.rs`) is a **4-byte marker**: `{ bone_buffer: u32 }`. Geometry comes from `Mesh3D` (standalone skinned slot) or `MultiMesh3D` (skinned multimesh slot — the studio path); **`MultiMesh3D` wins when both geometry components exist**, same as the non-skinned rule. `bone_buffer` is a handle into the engine's `BoneBufferPool`:
+
+| Step | Call |
+|---|---|
+| Allocate a palette (≤ 128 bones — `MAX_BONES`) | `api.bone_buffer.alloc(bone_count)` → handle, `0` on failure |
+| Fill per frame, **column-major** 4×4 (16 floats/bone) | `api.bone_buffer.write(handle, matrices_ptr, bone_count)` |
+| Release | `api.bone_buffer.free(handle)` |
+
+`0` means "no palette yet": the entity is not drawable, and a skinned multimesh entity stays out of the scene until the palette exists — the slot re-inserts as skinned when `SkinnedMesh3D` is set. The family packed into the slot is `FAMILY_SKINNED | palette`, which keys both the skinned vertex pipeline and the palette bind; the group's material shader must be a skinned-vertex-layout shader matching the mesh's stride (`SKINNED_MESH_VERTEX_SIZE` 64 B).
+
+What fills the palette every frame — `AnimationPlayer` (up to `ANIM_MAX_CLIPS` 255 clips), the playback system, and the additive layer (`PoseOverride` + `AnimParams`) — is the [Skinning and animation](../world/animation.mdx) page. Loading skeletons/clips is `v1:anim:*` (`skeleton_load`, `animation_load`, `clip_find`, …).
+
+## Adding your own models
+
+Formats the engine loads out of the box: **glTF** (`.gltf`/`.glb` via `engine-gltf`, staged with a per-frame budget — one engine mesh per primitive, packed to the shader's vertex stride) and **OBJ** (`loaders/obj.rs`, deliberately minimal). A game adds its own format by registering a loader URI in the `ResourceManager` — darkdemo's studio MDL pipeline is the reference (`darkdemo-studio` parses the model, the client packs it into skinned `Mesh` values and uploads them itself). The upload paths:
+
+| Call | When to use |
+|---|---|
+| `api.mesh.create_packed(&mesh, allocator_id)` | One-off static meshes: vertices + caller AABB in, `MeshHandle` out. The host validates stride divisibility and the AABB, then inserts into the registry. |
+| `api.mesh.create_packed_batch(&mesh, allocator_id, batch_id)` | Many related meshes (a chunk's sections, a map's props): tagged meshes land in ONE slab allocation with one `write_buffer` per side. |
+| `Mesh3D::with_uri("file://…")` + `refresh_stream_meshes` | Replicated entities: set the URI, let the engine resolve and adopt when the asset arrives. |
+| `api.mesh.register_allocator(name, vtable, ctx)` | A custom placement policy (voxel region arenas): pure u32 math across the FFI vtable; tag meshes with `create_packed(&mesh, allocator_id)`. |
+
+Every path ends in the same place: a registry slot, an AABB, and (on first draw) a slab region. Meshes inserted without `has_local_bounds()` panic — the AABB is what culling eats.
+
+## Updating meshes at runtime
+
+Meshes are re-uploaded by **revision**, never replaced on the GPU behind a handle's back:
+
+- `api.mesh.update_packed(handle, &mesh)` — new CPU geometry under the same handle; keeps `content_id` and `allocator_id`, bumps `gpu_revision`. No GPU work happens here; the renderer re-uploads when its snapshot differs.
+- `api.mesh.write_packed_dirty(handle)` — the streaming fast path: resize the existing vertex/index storage in place (the registry's `resize_buffers` refits the block arena) and copy new bytes, then `mark_dirty`. No new `Mesh` allocation.
+- Replacing a mesh **under an existing component** is just the lifecycle diff: set `Mesh3D` again with a different handle (or URI) — `MeshGpuLifecycle` detaches the old, attaches the new, and the scene slot re-creates (mesh + shader changes are slot identity).
+- Material pixels vs slots: `api.materials.set_texture(handle, "_BaseMap", slot)` swaps a texture slot on every entity sharing the material; `api.textures.update_texture` rewrites the pixels of an already-uploaded URI (lightstyle animation). See [Materials](../materials/materials.mdx) and [Textures](../materials/textures.mdx).
+
+<Aside type="caution">
+`write_packed_dirty` hands out raw pointers into the registry's storage; the renderer's snapshot may still alias the previous `Arc<Mesh>`. Copy what you need during extract — do not hold the pointer across frames.
+</Aside>
+
+## Binding materials
+
+A material binds **per entity** for `Mesh3D` (`DrawMaterial` next to it; handle `0` = white default until resolved) and **per group** for `MultiMesh3D` — each `MeshGroup.material` resolves to its own GPU row, and the group's carrier row carries it. Rules that matter to game code:
+
+- **URI or asset id.** `DrawMaterial::with_uri("materials/brick.mat.json")` or load first with `api.materials.load(path)` and set the asset id. Resolution to a `MaterialStore` handle happens during scene sync; the GPU row uploads lazily at first draw.
+- **Pass routing is the shader's.** A shader whose `#@shader` line declares `pass=mesh_transparent` draws in the transparent stream (depth write off, sorted). The material does not choose the pass — [Writing shaders](./shader-authoring.mdx) does.
+- **Cull mode defaults to the pass.** `#@shader cull=…` overrides; the default is *auto*: `mesh_opaque` culls back faces, `mesh_transparent` culls **nothing**. Glass/transparent shaders are two-sided unless they say `cull=back` — foliage and cloth cards need `cull=none` explicitly.
+- **Per-draw aux** (`material_data.y`) comes from the slot: `MeshUniformAux` on the entity (multimesh: the aux is copied to the identity row and every carrier), else `DrawMaterial`'s crack/reveal field.
+- **Dedup**: materials loaded twice by path are one; runtime materials dedup by content (shader URI + defines + every property by bit pattern). All entities sharing a handle pick up `set_texture` changes together.
+
+## Examples
+
+Rust, gamelib side, through the SDK facade (`deerpunk_engine_sdk::EngineApi`). Component types are registered by name, idempotently, in the client world — the engine's own types included.
+
+### A static prop
+
+```rust
+use deerpunk_engine_common::components::{DrawMaterial, Mesh3D, TransformComponent};
+use deerpunk_engine_common::resource::mesh::Mesh;
+use deerpunk_engine_sdk::EngineApi;
+
+fn spawn_barrel(api: &EngineApi) -> deerpunk_engine_common::world::EntityId {
+    let w = &api.client_world;
+
+    // Register the component types (idempotent by name) and remember the ids.
+    let mesh3d_id = w
+        .register_component("Mesh3D", std::mem::size_of::<Mesh3D>(), std::mem::align_of::<Mesh3D>())
+        .expect("register Mesh3D");
+    let draw_mat_id = w
+        .register_component("DrawMaterial", std::mem::size_of::<DrawMaterial>(), std::mem::align_of::<DrawMaterial>())
+        .expect("register DrawMaterial");
+
+    // Packed vertices + indices + a real AABB (the registry asserts it).
+    let mesh = Mesh::cube_sized(glam::vec3(8.0, 12.0, 8.0), glam::Vec3::ZERO);
+    let handle = api.mesh.create_packed(&mesh, 0); // 0 = built-in slab allocator
+
+    let entity = w.spawn();
+    w.set(entity, mesh3d_id, Mesh3D::with_handle(handle).with_layer_mask(1 << 0));
+    w.set(entity, draw_mat_id, DrawMaterial::with_uri("materials/barrel.mat.json"));
+    // TransformComponent next — the scene slot bakes its world AABB per frame.
+    entity
+}
+```
+
+### A world chunk with a visibility mask
+
+The darkdemo pattern (`crates/client/src/world_pvs.rs`): the world is **one** `MultiMesh3D` entity; the game owns the group array and the mask rows and re-points the mask on every PVS change. Nothing is copied engine-side, so the vectors must outlive the component.
+
+```rust
+struct WorldVisual {
+    mesh: MeshHandle,
+    groups: Vec<MeshGroup>,   // caller-owned, alive for the component's lifetime
+    rows: Vec<Vec<u64>>,      // per-leaf mask rows (pointer form)
+    comp_id: ComponentId,
+}
+
+impl WorldVisual {
+    fn attach(&self, api: &EngineApi, entity: EntityId, leaf: usize) {
+        // > 4 words: mask[0] re-points at the row (inline form would copy into [u64; 4]).
+        let row = &self.rows[leaf];
+        let mut mask = [0u64; 4];
+        if row.len() <= 4 {
+            mask[..row.len()].copy_from_slice(row);
+        } else {
+            mask[0] = row.as_ptr() as u64;
+        }
+        let value = MultiMesh3D {
+            mesh: self.mesh,
+            groups: self.groups.as_ptr(),
+            group_count: self.groups.len() as u32,
+            mask,
+            mask_words: self.words as u32,
+            layer_mask: RENDER_LAYER_DEFAULT_DRAW,
+        };
+        api.client_world.set(entity, self.comp_id, value);
+    }
+}
+```
+
+### A skinned character
+
+```rust
+// Skeleton + clips once per model (v1:anim, .ozz archives on the gamedir).
+let skeleton = api.anim.skeleton_load("models/player_skeleton.ozz");
+let clips: Vec<u32> = ["Run.ozz", "Walk.ozz", "Survey.ozz"]
+    .iter()
+    .map(|p| api.anim.animation_load(&format!("models/clips/{p}")))
+    .collect();
+
+// Per entity: palette + player + marker; geometry is the entity's MultiMesh3D
+// (body/skin as mask rows), so this is the skinned multimesh path.
+let bone_buffer = api.bone_buffer.alloc(joint_count);
+let w = &api.client_world;
+w.set(entity, skinned_id, SkinnedMesh3D::new(bone_buffer));
+w.set(entity, anim_id, AnimationPlayer::new(skeleton, bind_pose, &clips));
+// The engine's playback system fills the palette every frame from
+// AnimationPlayer + SkinnedMesh3D on this entity.
+```
+
+### Runtime material swap
+
+```rust
+// Swap the albedo on everything sharing a material handle:
+let slot = api.renderer.upload_texture_raw(&pixels, w, h);
+api.materials.set_texture(handle, "_BaseMap", slot); // GPU row invalidates; next frame draws it
+
+// Or re-point one entity at another material entirely:
+w.set(entity, draw_mat_id, DrawMaterial::with_uri("materials/barrel_burning.mat.json"));
+```
+
+## Where it lives in the source
+
+- `crates/engine-resource/src/mesh_allocator.rs` — the `MeshAllocator` trait, `MeshAllocHandle`, the FFI vtable.
+- `crates/engine-renderer/src/mesh_allocator.rs` — `MeshBufferPool`, `SlabMeshAllocator`, size classes, `r_showalloc` views.
+- `crates/engine-renderer/src/mesh_gpu_pool.rs` — refcounted GPU uploads keyed by `content_id`.
+- `crates/engine-renderer/src/gpu_scene.rs` — `scene_meta` / `scene_geo`, `insert_multimesh`, `update_mask`.
+- `crates/engine-resource/src/mesh_registry.rs` — slots, generations, refcounts, CPU block arena.
+- `crates/engine-client/mesh_lifecycle.rs` — attach/detach + retain/release on component set/destroy.
+- `crates/engine-client/scene_sync.rs` — the ECS → GpuScene diff, multimesh rebuild rules.
+- `crates/engine-common/components/{mesh3d,multi_mesh_3d,skinned_mesh3d}.rs` — the components.
+- `crates/engine-api/src/mesh.rs` — the SDK `MeshApi` wrappers; `engine-host/engine_methoddb.rs` — the `v1:mesh` / `v1:bone_buffer` / `v1:anim` binds.
+
+## Related pages
+
+- [Meshes](../assets/meshes.mdx) — the `Mesh` struct, loaders, packed upload and streaming helpers.
+- [The GPU scene](./gpu-scene.mdx) — slots, `scene_meta`/`scene_geo` and the cull's view of them.
+- [Draw submission](./draw-submission.mdx) — from visible geos to indirect commands.
+- [Culling](./culling.mdx) — frustum, HiZ and layer masks on the GPU.
+- [Materials](../materials/materials.mdx) — `.mat.json`, the material store and `v1:materials`.
+- [Vertex layouts](../materials/vertex-layouts.mdx) — the packed strides a blob must match.
+- [Skinning and animation](../world/animation.mdx) — `AnimationPlayer`, bone palettes, `PoseOverride`.
+- [Replication](../networking/replication.mdx) — how `Mesh3D.uri` travels on the wire.

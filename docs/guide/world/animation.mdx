@@ -67,7 +67,7 @@ The loader refuses what cannot render and says why:
 
 Every skinned primitive draws with `GltfLoadOptions::skinned_shader` (default `file://shaders/gltf_pbr_skinned.wgsl`) and keeps the properties of its material. A glTF material that serves both skinned and static primitives gets two variants of its shader: the static one for the static primitives, the skinned one for the skinned primitives.
 
-The skinned node spawns a `SkinnedMesh3D` — the mesh handle, the bone-buffer handle, the camera `layer_mask` and object-space bounds. The loader then allocates one bone palette per skin that a skinned node draws with, sized to the joint count and filled with identity matrices. An identity palette moves nothing, so a freshly loaded scene stands in its bind pose until something writes the palette.
+The skinned node spawns a `Mesh3D` — the mesh handle, the camera `layer_mask` and object-space bounds — plus a `SkinnedMesh3D` marker, which carries only the bone-buffer handle (`SkinnedMesh3D { bone_buffer }`; the component's semantics and the skinned multimesh path live in [Meshes on entities](../rendering/mesh3d.mdx#skinnedmesh3d)). The loader then allocates one bone palette per skin that a skinned node draws with, sized to the joint count and filled with identity matrices. An identity palette moves nothing, so a freshly loaded scene stands in its bind pose until something writes the palette.
 
 ## The palette and the shader
 
@@ -105,7 +105,7 @@ Four rules stay the same whichever shader draws:
 - The scene sync leaves out a skinned entity that has no palette handle, no valid mesh, a zero `layer_mask`, no loaded shader or no object-space bounds. The missing shader is logged once per entity; the rest is silent.
 
 <Aside type="caution">
-  A pose that moves vertices outside the mesh's object-space bounds can be culled while it is still on screen. Give a `SkinnedMesh3D` bounds that cover the whole animation, not only the bind pose.
+  A pose that moves vertices outside the mesh's object-space bounds can be culled while it is still on screen. Give the entity's `Mesh3D` bounds that cover the whole animation, not only the bind pose.
 </Aside>
 
 ## Animation: from clip to pose
@@ -244,7 +244,7 @@ A game with its own model pipeline skips the glTF loader and makes the same five
 2. Allocate the palette with `BoneBufferApi::alloc(joint_count)`. It starts as identity, the bind pose.
 3. Load the animation resources with `AnimApi`: `skeleton_load`, `bind_set` with the skin's inverse-bind matrices, and `animation_load` per clip.
 4. Create a material from a skinned shader, for example `file://shaders/gltf_pbr_skinned.wgsl` ([Materials](../materials/materials.mdx)).
-5. Spawn the entity with a transform, `SkinnedMesh3D::new(mesh, palette).set_local_bounds(min, max)`, a `DrawMaterial` for that material and an `AnimationPlayer::new(skeleton, bind_pose, &clips)`. Set `playing = 1` to start; `AnimationPlayer::new` starts paused.
+5. Spawn the entity with a transform, the skinned geometry as `Mesh3D::with_handle(mesh).set_local_bounds(min, max)`, the `SkinnedMesh3D::new(palette)` marker carrying the palette handle, a `DrawMaterial` for that material and an `AnimationPlayer::new(skeleton, bind_pose, &clips)`. Set `playing = 1` to start; `AnimationPlayer::new` starts paused. (`SkinnedMesh3D` is a 4-byte marker — geometry comes from the entity's `Mesh3D` or `MultiMesh3D`, see [Meshes on entities](../rendering/mesh3d.mdx#skinnedmesh3d).)
 
 From there the engine does the rest every frame. The handles are yours to free: `BoneBufferApi::free` and the `*_free` methods of `AnimApi`.
 
@@ -321,6 +321,7 @@ anim fade walk 0.3          # crossfade to walk over 0.3 s
 ## Related pages
 
 - [Meshes](../assets/meshes.mdx) — the skinned mesh upload and the `v1:bone_buffer` binds a game uses to write palettes itself.
+- [Meshes on entities](../rendering/mesh3d.mdx) — `SkinnedMesh3D` as the palette marker and the skinned multimesh path.
 - [The GPU scene](../rendering/gpu-scene.mdx) — bone buffers as the per-frame data of skinned slots.
 - [Vertex layouts](../materials/vertex-layouts.mdx) — the `legacy_skinned` layout.
 - [Writing shaders](../materials/shader-authoring.mdx) — the `skinned` flag and how the registry detects it.

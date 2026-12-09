@@ -1,20 +1,19 @@
 /**
  * Shared runtime for the interactive mesh infographics (guide/rendering/mesh3d).
  *
- * One master clock per figure: a Motion `MotionValue` driven by Motion's `animate()`.
- * Every layer of the figure (buffer ruler, free list, handle table, event log, hints)
- * re-renders from the clock value inside `def.render`, so play, pause, scrub, the scene
- * chips and hover details stay in sync by construction — there is no second clock to
- * drift. Rendering is a pure function of the clock, which is what makes scrubbing
- * backwards deterministic.
+ * One master clock per figure: Motion's `animate(from, to, { onUpdate })` single-value
+ * tween (the vanilla-package form that runs everywhere) drives a `t` in seconds; every
+ * layer of the figure (buffer ruler, free list, handle table, event log, hints)
+ * re-renders inside the `onUpdate`, so play, pause, scrub, the scene chips and hover
+ * details stay in sync by construction — there is no second clock to drift. Rendering
+ * is a pure function of `t`, which is what makes scrubbing backwards deterministic.
  *
- * Motion is the animation library of this page (vanilla `motion` package, no React):
- * the master clock is its MotionValue primitive, and the one-shot tweens (entrances,
- * flashes) run through `animate()`. Colors come from the site tokens only; figures
- * re-render on theme change through the token values, never hard-coded colors.
+ * Motion is the animation library of this page (vanilla `motion` package, no React).
+ * Colors come from the site tokens only; figures re-render on theme change through the
+ * token values, never hard-coded colors.
  */
 
-import { animate, MotionValue } from 'motion';
+import { animate } from 'motion';
 
 /** Ease-in-out (cubic-ish), used for block growth and chip moves. */
 export const easeInOut = (p) => (p < 0.5 ? 2 * p * p : 1 - (-2 * p + 2) ** 2 / 2);
@@ -59,7 +58,7 @@ export function runViz(fig, def) {
   const toggle = fig.querySelector('[data-dp-action="toggle"]');
   const restart = fig.querySelector('[data-dp-action="restart"]');
 
-  const t = new MotionValue(0);
+  const t = { value: 0 }; // the clock, in seconds; every layer renders from it
   let ctl = null;
   let playing = false;
   let userPaused = false;
@@ -67,9 +66,11 @@ export function runViz(fig, def) {
   let visible = false;
   let hover = null;
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  // Same contract as the figure kit: controls stay hidden until scripts ran.
+  document.documentElement.setAttribute('data-dp-live', '');
 
   function view() {
-    const tv = t.get();
+    const tv = t.value;
     let index = scenes.findIndex((s) => tv < s.t1);
     if (index < 0) index = scenes.length - 1;
     const scene = scenes[index];
@@ -111,14 +112,21 @@ export function runViz(fig, def) {
     if (reduced) return;
     stop();
     playing = true;
-    const remain = Math.max(total - t.get(), 0.01);
-    const current = animate(t, total, { duration: remain, ease: 'linear' });
+    const remain = Math.max(total - t.value, 0.01);
+    const current = animate(t.value, total, {
+      duration: remain,
+      ease: 'linear',
+      onUpdate: (v) => {
+        t.value = v;
+        render();
+      },
+    });
     ctl = current;
     setToggle(true);
     // Loop while the figure is on screen and the user has not paused it.
-    current.then(() => {
+    current.then?.(() => {
       if (ctl === current && playing && visible && !userPaused) {
-        t.set(0);
+        t.value = 0;
         play();
       }
     });
@@ -127,7 +135,7 @@ export function runViz(fig, def) {
   function seek(seconds) {
     const wasPlaying = playing;
     stop();
-    t.set(Math.min(Math.max(seconds, 0), total));
+    t.value = Math.min(Math.max(seconds, 0), total);
     render();
     if (wasPlaying && !autoPaused) play();
   }
@@ -150,7 +158,7 @@ export function runViz(fig, def) {
     if (playing) stop();
     else {
       userPaused = false;
-      if (t.get() >= total) t.set(0);
+      if (t.value >= total) t.value = 0;
       play();
     }
   });
@@ -182,7 +190,7 @@ export function runViz(fig, def) {
 
   if (reduced) {
     // Static reading: every layer at its final state.
-    t.set(total);
+    t.value = total;
     render();
     return;
   }

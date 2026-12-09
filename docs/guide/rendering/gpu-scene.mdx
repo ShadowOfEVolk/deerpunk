@@ -94,20 +94,7 @@ The matrices come from the engine's animation system: [Skinning and skeletal ani
 
 ## Mesh upload paths and allocator tags
 
-Slots reference meshes; meshes reach the GPU through the pool and allocators
-(`crates/engine-renderer/src/mesh_allocator.rs`, `mesh_gpu_pool.rs`):
-
-- **Slab allocator (id 0, default).** Append-only sub-allocator over large shared
-  vertex/index buffers, one slab per vertex stride. `free` is a no-op — for long-lived
-  geometry.
-- **Game allocators.** `v1:mesh:register_allocator` installs a `MeshAllocatorVTable`
-  (`alloc`, `free`, `add_buffer`) and returns an id; meshes created with
-  `v1:mesh:create_packed(..., allocator_id)` are tagged with it, so streaming voxel
-  chunks get real `free` and slab reuse (`update_packed` keeps the mesh's tag).
-- **Upload happens on first draw**, not at create: `upload_prep` resolves each
-  unresolved slot via `mesh_for_draw`, which uploads the mesh into the tagged
-  allocator's slab. `v1:mesh:mark_dirty` / `update_packed` bump `gpu_revision`, and the
-  next extract re-uploads and re-resolves.
+Slots reference meshes; how a mesh reaches the GPU — the default `SlabMeshAllocator` (best-fit free lists, coalescing on free, one-upload slab batches), game-registered allocators, upload on first draw and re-upload by `gpu_revision` — is covered in [Meshes on entities](mesh3d.mdx#mesh-allocators). One GPU-side fact stays here: `upload_prep` resolves each unresolved slot through `mesh_for_draw`, which packs the CPU blob, allocates the slab region and re-resolves the slot's geo rows against the uploaded range.
 
 ## What a game must do
 
@@ -137,6 +124,7 @@ Slots reference meshes; meshes reach the GPU through the pool and allocators
 ## Related pages
 
 - [Draw submission](draw-submission.mdx) — how geos become batch groups and indirect commands.
+- [Meshes on entities](mesh3d.mdx) — the components feeding the slots, multimesh masks and skinned slots.
 - [Culling](culling.mdx) — how slots and face bins are tested per frame.
 - [Light, tonemap and post FX](lighting-and-post.mdx) — what the per-slot material row feeds.
 - MethodDB namespaces: [API](../gamelib/methoddb-api.mdx) — the v1:scene, v1:mesh and v1:bone_buffer signatures.

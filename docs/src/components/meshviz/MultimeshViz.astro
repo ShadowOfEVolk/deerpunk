@@ -129,12 +129,9 @@ import Controls from './Controls.astro';
       const frame = el('rect', rowG, { x: 24, y: y - 12, width: 292, height: 15, fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border)' });
       const name = txt(rowG, 32, y, g.tag, { style: `${LABEL} font-weight: 600;` });
       const range = txt(rowG, 62, y, `idx ${fmt(g.first)}..${fmt(g.first + g.count)}`, { style: MONO });
-      const mat = txt(rowG, 178, y, `${g.mat} → row ${g.matRow}`, { style: MONO, fill: 'var(--dp-ice)' });
-      const bbox = txt(rowG, 24, 0, '', { style: DIM });
-      bbox.textContent = g.bbox;
-      attrs(bbox, { x: 324 - 8, y, 'text-anchor': 'end' });
+      const mat = txt(rowG, 190, y, `${g.mat} → row ${g.matRow}`, { style: MONO, fill: 'var(--dp-ice)' });
       wire(rowG, `group:${i}`, `MeshGroup { first_index: ${g.first}, index_count: ${g.count}, material: MaterialHandle(${g.matRow}), bounds: model-space ${g.bbox} } — the engine never copies this array; identity (groups, group_count) keys it`);
-      pool.groups.push({ rowG, frame, name, range, mat, bbox });
+      pool.groups.push({ rowG, frame, name, range, mat });
     });
     txt(q('#mm-static'), 24, 178, 'identity-keyed: same (groups, group_count) across sets', { style: DIM });
     txt(q('#mm-static'), 24, 192, '= mask write only; new identity = slot rebuild', { style: DIM });
@@ -189,11 +186,9 @@ import Controls from './Controls.astro';
     const flash = (phase) => (phase > 0.25 && phase < 0.9 ? Math.sin(((phase - 0.25) / 0.65) * Math.PI) : 0);
     const entering = easeOut(clamp01(p / 0.3));
 
-    // Group table: rows appear at insert, stay; bbox suffix moves in scene 5.
+    // Group table: rows appear at insert, stay.
     pool.groups.forEach((row, i) => {
       attrs(row.rowG, { opacity: s === 0 ? entering : 1 });
-      const moved = s === 4;
-      row.bbox.textContent = moved ? `${GROUPS[i].bbox} → re-derived` : GROUPS[i].bbox;
       attrs(row.frame, { stroke: hover === `group:${i}` ? 'var(--dp-ice)' : 'var(--dp-border)' });
     });
 

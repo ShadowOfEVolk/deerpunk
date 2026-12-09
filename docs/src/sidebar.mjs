@@ -54,6 +54,7 @@ export const SIDEBAR = [
       { slug: 'guide/rendering/gpu-scene', label: 'The GPU scene' },
       { slug: 'guide/rendering/culling', label: 'Culling' },
       { slug: 'guide/rendering/draw-submission', label: 'Draw submission' },
+      { slug: 'guide/rendering/mesh3d', label: 'Meshes on entities' },
       { slug: 'guide/rendering/lighting-and-post', label: 'Light, tonemap and post FX' },
     ],
   },

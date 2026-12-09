@@ -407,7 +407,7 @@ import Controls from './Controls.astro';
         attrs(slot.g, { opacity: alpha * 0.85 });
         attrs(slot.rect, { x, y: top, width: w, height });
         attrs(slot.label, { x: x + w / 2, y: top + 15, opacity: w >= 74 ? 1 : 0 });
-        slot.label.textContent = w >= 74 ? `hole (${fmt(off)}, ${fmt(count)})` : '';
+        slot.label.textContent = w >= 74 ? `(${fmt(off)}, ${fmt(count)})` : '';
       });
       for (let n = union.length; n < slots.length; n++) attrs(slots[n].g, { opacity: 0 });
     };
@@ -468,7 +468,8 @@ import Controls from './Controls.astro';
       attrs(els.handle, { opacity: r.stale ? 0.45 : 1, fill: hot ? 'var(--dp-ice-bright)' : null });
     }
 
-    // Log: the last five beats, the newest brightest.
+    // Log: the last five beats, newest at the bottom, the newest brightest.
+    const windowStart = Math.max(0, b - 4);
     for (let k = 0; k < STEPS.length; k++) {
       const item = pool.log[k];
       const shown = k <= b && b - k < 5;
@@ -477,6 +478,7 @@ import Controls from './Controls.astro';
         continue;
       }
       attrs(item.g, { opacity: k === b ? (b > 0 ? easeOut(e) : 1) : 0.5 });
+      attrs(item.line, { y: 360 + (k - windowStart) * 14 });
       item.line.textContent = STEPS[k].log;
     }
   }
