@@ -444,9 +444,10 @@ impl Inspector {
         // requests in the same tick share one request slot per collection —
         // the later request wins (pre-existing latest-wins behavior).
         for (&id, client) in insp.clients.iter_mut() {
-            if let Some(msg) =
-                take_list_reply(&mut client.pending_entities_list, share.entities_list_reply())
-            {
+            if let Some(msg) = take_list_reply(
+                &mut client.pending_entities_list,
+                share.entities_list_reply(),
+            ) {
                 if client.socket.send_text(&msg).is_err() {
                     disconnected.push(id);
                 }
@@ -578,11 +579,9 @@ fn take_list_reply(
     let fresh = reply.as_ref().is_some_and(|(gen, _)| *gen > p.wait_gen);
     let msg = match (fresh, reply) {
         (true, Some((_, value))) => proto::ok(&p.request_id, (*value).clone()),
-        (false, _) if p.since.elapsed() >= PENDING_GET_TIMEOUT => proto::err(
-            &p.request_id,
-            proto::ERR_INTERNAL,
-            p.timeout_what,
-        ),
+        (false, _) if p.since.elapsed() >= PENDING_GET_TIMEOUT => {
+            proto::err(&p.request_id, proto::ERR_INTERNAL, p.timeout_what)
+        }
         _ => return None,
     };
     *pending = None;

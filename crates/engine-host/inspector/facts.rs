@@ -474,6 +474,9 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
         "speeds_hud_frame_total_tris",
         h.frame_total_tris,
     );
+    push_scalar(&mut scalars, "speeds_hud_drawn_batches", h.drawn_batches);
+    push_scalar(&mut scalars, "speeds_hud_drawn_commands", h.drawn_commands);
+    push_scalar(&mut scalars, "speeds_hud_drawn_tris", h.drawn_tris);
     push_scalar(
         &mut scalars,
         "speeds_hud_visible_world_lights",

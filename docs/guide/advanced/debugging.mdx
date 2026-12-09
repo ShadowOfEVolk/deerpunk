@@ -50,7 +50,7 @@ The dump happens before unwinding, so it reflects the state at the panic point e
 | Level | Adds |
 |---|---|
 | 0 | Off |
-| 1 | GoldSrc-style block: draw calls, shader binds, bind groups, render passes, triangles, visible lights, cull counters, a VRAM bar (`r_vram_budget_mb` sets its scale) |
+| 1 | GoldSrc-style block: draw calls, shader binds, bind groups, render passes, triangles, visible lights, cull counters, post-cull drawn counters (`drawn inst/tris/indirect`, one frame late), a VRAM bar (`r_vram_budget_mb` sets its scale) |
 | 2 | Render-graph listing — each pass with CPU ms, `skip` for passes that did not run, `xN` for per-camera sums — plus CPU encode and extract timings |
 | 3 | Extract/cull detail: material resolves, scene-slot inserts/updates/removes, indirect batch counts and candidates |
 | 4 | Shader diagnostics: per-shader draw bins with the shader file path |
@@ -82,6 +82,7 @@ Row names are the flattened field paths of their source structs (`mesh_stats_ind
 | Culled (zeroed) commands | `zero cmds` in the scene line | `render.scene_zero_cmds` |
 | Scene candidates → visible | `scene total→visible v/c` | `render.scene_candidates`, `render.scene_visible` |
 | HiZ-occluded commands | `hiz-occluded N` | `render.scene_occluded` |
+| Drawn (post-cull) instances / tris / indirect batches | `drawn tris T batches B inst N (plan cand C)` | `render.speeds_hud_drawn_commands`, `render.speeds_hud_drawn_tris`, `render.speeds_hud_drawn_batches` (readback numbers one frame late) |
 | Transparent sort mode / geos / time | `transparent sort <mode> <geos> <ms>` | `render.transparent_sort_gpu` (bit), `render.transparent_sorted`, `render.transparent_sort_ms` |
 | Particle upload bytes | `particles … upload N B` | `render.particle_upload_bytes` |
 

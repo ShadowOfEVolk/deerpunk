@@ -161,11 +161,12 @@ with its neighbours: capture happens in the client net apply
 [engine-host/client_sync.rs](../../../crates/engine-host/client_sync.rs), and the sampling
 pass runs from `ClientEngine::tick_world`.
 
-**Storage.** One global `InterpArena`: a contiguous `Vec` of slots (a `prev` and a `curr`
-snapshot per entity) plus a freelist. Handles are 1-based indices stored in the
-`NetworkEntity.interp` field — allocated on the first captured field, released on
-stream-out and destroy, and the whole arena cleared on scene teardown. No per-entity heap
-and no sidecar map.
+**Storage.** One `NetworkInterp` ECS component per replicated entity: a fixed-size POD ring
+of the last 8 timestamped snapshots (`INTERP_HISTORY`, ~1.6 KB) that lives and dies with the
+entity — no sidecar arena, nothing to free on stream-out or scene teardown. Updates append
+at the ring head; once full, the oldest snapshot is overwritten. Eight entries cover ~264 ms
+at a 30 Hz tick, comfortably more than the default `cl_interp`, so the window around the
+sample time stays bracketed even when several snapshots land in a burst after a stall.
 
 **Capture rules.** A field is captured only when *all* of these hold:
 
@@ -175,19 +176,23 @@ and no sidecar map.
 - the wire value is lerp-able (`Vec3` or `Quat`);
 - the entity is not the local pawn (the view entity — prediction owns it).
 
-**Snapshots.** On `StreamIn` both snapshots are seeded with the value at *now*, and the
-first pose is also written directly into the component — a freshly spawned entity never
-lerps from identity or from the origin. On `StreamUpdate` an update arriving within 5 ms
-of `curr` merges into `curr` (fields of one batched tick land in the same snapshot);
-otherwise a new snapshot opens, carrying the previous values of fields the update did not
-touch. A newer value for the same field replaces the old one.
+**Snapshots.** On `StreamIn` the history resets to a single snapshot seeded at *now*, and
+the first pose is also written directly into the component — a freshly spawned entity never
+lerps from identity or from the origin. On `StreamUpdate` an update arriving within 5 ms of
+the newest snapshot merges into it (fields of one batched tick land in the same snapshot);
+otherwise a new snapshot opens, carrying the newest known values of fields the update did
+not touch. A newer value for the same field replaces the old one.
 
-**Sampling.** Each frame `tick_world` runs the sampler before the ECS simulate. The
-sample time is `now() - cl_interp` and the fraction is clamped to `0..=1` between
-`prev.t` and `curr.t`. There is no extrapolation: when the connection stalls the entity
-freezes on its last snapshot instead of drifting into walls. Positions lerp linearly,
-rotations slerp along the shortest arc (sign flip at 90°, with a normalized-lerp
-fallback for near-identical quaternions).
+**Sampling.** Each frame `tick_world` runs the sampler before the ECS simulate. The sample
+time is `now() - cl_interp`; the sampler picks the two consecutive snapshots in the ring
+that bracket it and blends them with the fraction clamped to `0..=1`. Sample time older
+than the oldest snapshot holds that pose, newer than the newest holds the newest — no
+extrapolation, so under packet loss the entity freezes on its last snapshot instead of
+drifting into walls. A position jump larger than `TELEPORT_SNAP_DIST` (256 units — faster
+than any legitimate entity covers within one snapshot interval) between the bracketing
+snapshots snaps to the newer pose instead of sweeping across the gap. Positions lerp
+linearly, rotations slerp along the shortest arc (sign flip at 90°, with a
+normalized-lerp fallback for near-identical quaternions).
 
 <Aside title="Interpolation adds delay by design">
 With the default `cl_interp = 0.1` a remote entity's rendered pose is a tenth of a second
@@ -220,7 +225,7 @@ sets them.
 | [engine-network/src/move_ack.rs](../../../crates/engine-network/src/move_ack.rs) | `UserCmdAckRpc` payload |
 | [engine-client/usercmd_channel.rs](../../../crates/engine-client/usercmd_channel.rs) | Outbound ring, ack tracking |
 | [engine-client/local_sim.rs](../../../crates/engine-client/local_sim.rs) | Predicted feet, server feet, display ease |
-| [engine-client/network/interp.rs](../../../crates/engine-client/network/interp.rs) | Snapshot arena and sampler |
+| [engine-client/network/interp.rs](../../../crates/engine-client/network/interp.rs) | Snapshot ring and sampler |
 | [engine-host/engine_methoddb.rs](../../../crates/engine-host/engine_methoddb.rs) | `send_usercmd` throttle, ack/lookup methods |
 | [engine-host/lib.rs](../../../crates/engine-host/lib.rs) | Per-frame order: net, apply, gamelib frame, simulate, display |
 

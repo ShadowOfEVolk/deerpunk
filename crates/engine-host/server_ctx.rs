@@ -290,11 +290,40 @@ impl ServerThreadCtx {
         // (the backend writes only what changed). Floors guard the values
         // Rapier cannot survive: length_unit 0 zeroes the solver epsilons,
         // zero solver iterations would skip the solver entirely.
+        // Contact/penetration tuning (jelly-sink report): the three
+        // length-scaled tolerances use the 0 sentinel = Rapier's normalized
+        // default; springs guard the zeros Rapier's softness math divides by.
         self.engine.physics.set_units(PhysicsUnits {
             gravity: self.cvar.get_f32_or("ph_gravity", 9.0),
             length_unit: self.cvar.get_f32_or("ph_length_unit", 1.0).max(0.001),
             solver_iterations: self.cvar.get_f32_or("ph_solver_iterations", 2.0).max(1.0) as usize,
             sleep_threshold: self.cvar.get_f32_or("ph_sleep_threshold", 0.2),
+            stabilization_iterations: self
+                .cvar
+                .get_f32_or("ph_stabilization_iterations", 1.0)
+                .max(1.0) as usize,
+            contact_natural_frequency: self
+                .cvar
+                .get_f32_or("ph_contact_frequency", 30.0)
+                .max(0.001),
+            contact_damping_ratio: self.cvar.get_f32_or("ph_contact_damping", 10.0).max(0.001),
+            static_contact_natural_frequency: self
+                .cvar
+                .get_f32_or("ph_static_contact_frequency", 60.0)
+                .max(0.001),
+            static_contact_damping_ratio: self
+                .cvar
+                .get_f32_or("ph_static_contact_damping", 10.0)
+                .max(0.001),
+            allowed_linear_error: self
+                .cvar
+                .get_f32_or("ph_allowed_linear_error", 0.0)
+                .max(0.0),
+            max_penetration_correction_speed: self
+                .cvar
+                .get_f32_or("ph_max_penetration_correction_speed", 0.0)
+                .max(0.0),
+            prediction_distance: self.cvar.get_f32_or("ph_prediction_distance", 0.0).max(0.0),
         });
         if let Some(ref dll) = self.engine.dll {
             unsafe {
@@ -1756,6 +1785,36 @@ impl ServerThreadCtx {
             .add_named("gamelib", CallbackSystem::new(system_fn, user_data));
     }
 
+    /// Named per-tick gamelib system. The name is owned by the schedule
+    /// entry and becomes the `sv_showsystems` row.
+    #[methoddb::bind(name = "add_named_system")]
+    pub fn api_schedule_add_named_system(
+        &mut self,
+        name: &str,
+        system_fn: crate::gamelib_abi::ScheduleSystemFn,
+        user_data: *mut c_void,
+    ) {
+        self.gamelib_schedule
+            .add_named(name, CallbackSystem::new(system_fn, user_data));
+    }
+
+    /// Named gamelib system running at most `rate_hz` times per second
+    /// (dt-accumulator wrapper; see [`crate::schedule::Schedule::add_named_rate`]).
+    #[methoddb::bind(name = "add_named_rate_system")]
+    pub fn api_schedule_add_named_rate_system(
+        &mut self,
+        name: &str,
+        rate_hz: f32,
+        system_fn: crate::gamelib_abi::ScheduleSystemFn,
+        user_data: *mut c_void,
+    ) {
+        self.gamelib_schedule.add_named_rate(
+            name,
+            rate_hz,
+            CallbackSystem::new(system_fn, user_data),
+        );
+    }
+
     #[methoddb::bind(name = "clear")]
     pub fn api_schedule_clear(&mut self) {
         self.gamelib_schedule.clear();
@@ -1781,14 +1840,19 @@ impl ServerThreadCtx {
 
 #[methoddb::namespace(name = "v1:profile", on_host, ctx = "server", scope = ["server", "client"])]
 impl ServerThreadCtx {
+    /// Zones also feed the `sv_showsystems` collector (self/inclusive
+    /// per-tick timings on the server thread); the tracy/puffin routing
+    /// below is unchanged.
     #[methoddb::bind(name = "zone_begin")]
     pub fn api_profile_zone_begin(&self, name: &str) -> i32 {
+        crate::server_systems::zone_begin(name);
         deerpunk_engine_renderer::gamelib_profile::zone_begin(name);
         0
     }
 
     #[methoddb::bind(name = "zone_end")]
     pub fn api_profile_zone_end(&self) -> i32 {
+        crate::server_systems::zone_end();
         deerpunk_engine_renderer::gamelib_profile::zone_end();
         0
     }

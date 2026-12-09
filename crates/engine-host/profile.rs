@@ -101,8 +101,9 @@ pub(crate) enum Source {
 pub(crate) struct HostFrameSample {
     /// Frame wall time, µs.
     pub(crate) wall_us: u64,
-    /// Phase µs for this frame only (name, µs).
-    pub(crate) phases: Vec<(&'static str, u64)>,
+    /// Phase µs for this frame only (name, µs). Owned names: phase names
+    /// come from FFI-registered schedule systems as run-time strings.
+    pub(crate) phases: Vec<(Box<str>, u64)>,
     /// Render-graph node timings of this frame (name, ms); skipped nodes
     /// already filtered out by the sender.
     pub(crate) gpu_passes: Vec<(String, f32)>,
@@ -891,7 +892,7 @@ mod tests {
     fn sample(wall_us: u64, phases: &[(&'static str, u64)]) -> HostFrameSample {
         HostFrameSample {
             wall_us,
-            phases: phases.to_vec(),
+            phases: phases.iter().map(|(n, us)| (Box::from(*n), *us)).collect(),
             gpu_passes: Vec::new(),
         }
     }

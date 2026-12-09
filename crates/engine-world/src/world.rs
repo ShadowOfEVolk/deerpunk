@@ -285,6 +285,9 @@ pub struct World {
     inner: *mut sys::ecs_world_t,
     queries: Vec<PreparedQuery>,
     prefab_appliers: Mutex<HashMap<String, PrefabApplier>>,
+    /// Memoized [`Self::component_lookup`] results (flecs component ids are
+    /// name-stable per world; the cache dies with the world).
+    component_ids: Mutex<HashMap<String, ComponentId>>,
     inspect: ComponentInspectRegistry,
     layout_meta: LayoutMetaRegistry,
     /// Entities to [`Self::destroy`] after each [`Self::simulate`] (safe from Flecs OnUpdate).
@@ -321,6 +324,7 @@ impl World {
             inner,
             queries: Vec::new(),
             prefab_appliers: Mutex::new(HashMap::new()),
+            component_ids: Mutex::new(HashMap::new()),
             inspect: ComponentInspectRegistry::new(),
             layout_meta: LayoutMetaRegistry::new(),
             deferred_destroy: Mutex::new(Vec::new()),
@@ -648,14 +652,30 @@ impl World {
     }
 
     /// Resolve a registered component type id by Flecs symbol name (e.g. `ItemDropComponent`).
+    ///
+    /// Results are memoized per world (component ids are name-stable; flecs
+    /// never reuses a component entity name for a different id), so hot paths
+    /// that resolve a component per call (net field reads, layout apply) pay
+    /// one map lookup instead of a `CString` build + `ecs_lookup` hash.
     pub fn component_lookup(&self, name: &str) -> Option<ComponentId> {
+        if let Some(&id) = self
+            .component_ids
+            .lock()
+            .expect("component id cache lock poisoned")
+            .get(name)
+        {
+            return Some(id);
+        }
         let c_name = CString::new(name).ok()?;
         let id = unsafe { sys::ecs_lookup(self.inner, c_name.as_ptr()) };
         if id == 0 {
-            None
-        } else {
-            Some(id)
+            return None;
         }
+        self.component_ids
+            .lock()
+            .expect("component id cache lock poisoned")
+            .insert(name.to_string(), id);
+        Some(id)
     }
 
     // ── Entity CRUD ────────────────────────────────────────────

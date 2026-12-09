@@ -32,9 +32,10 @@ pub struct RayCastHit {
 }
 
 /// World-unit tuning the sim thread reads from cvars each tick (`ph_gravity`,
-/// `ph_length_unit`, `ph_solver_iterations`, `ph_sleep_threshold`) and hands
-/// to [`PhysicsBackend::set_units`]. All values are in engine units; Rapier
-/// works in meters/normalized scales internally, so the backend translates.
+/// `ph_length_unit`, `ph_solver_iterations`, `ph_sleep_threshold`, plus the
+/// contact/penetration knobs below) and hands to [`PhysicsBackend::set_units`].
+/// All values are in engine units; Rapier works in meters/normalized scales
+/// internally, so the backend translates.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PhysicsUnits {
     /// Gravity magnitude along -Z (units/s²).
@@ -46,6 +47,72 @@ pub struct PhysicsUnits {
     pub solver_iterations: usize,
     /// Rigid-body sleep threshold (units/s).
     pub sleep_threshold: f32,
+    /// Rapier `num_internal_stabilization_iterations` (cvar
+    /// `ph_stabilization_iterations`): small penetration-stabilization pass
+    /// per solver iteration. Rapier default 1.
+    pub stabilization_iterations: usize,
+    /// Contact spring for dynamic-vs-dynamic pairs (cvars
+    /// `ph_contact_frequency` / `ph_contact_damping`): natural frequency (Hz)
+    /// and damping ratio. Rapier defaults 30 Hz / 10 (heavily overdamped).
+    pub contact_natural_frequency: f32,
+    pub contact_damping_ratio: f32,
+    /// Contact spring for pairs against fixed world geometry — props on the
+    /// brush world (cvars `ph_static_contact_frequency` /
+    /// `ph_static_contact_damping`). Rapier defaults 60 Hz / 10: double the
+    /// dynamic frequency so bodies are held firmly to floors/walls.
+    pub static_contact_natural_frequency: f32,
+    pub static_contact_damping_ratio: f32,
+    /// Penetration slop in engine units (cvar `ph_allowed_linear_error`): how
+    /// much contact overlap the solver leaves unresolved. 0 = Rapier default
+    /// (normalized 0.005 × `length_unit`).
+    pub allowed_linear_error: f32,
+    /// Cap on the biased penetration push-out speed, units/s (cvar
+    /// `ph_max_penetration_correction_speed`). 0 = Rapier default
+    /// (normalized 3.0 × `length_unit`).
+    pub max_penetration_correction_speed: f32,
+    /// Speculative-contact margin in engine units (cvar
+    /// `ph_prediction_distance`): contacts are generated when bodies come
+    /// this close, so thin geometry is seen before tunneling. 0 = Rapier
+    /// default (normalized 0.02 × `length_unit`).
+    pub prediction_distance: f32,
+}
+
+impl PhysicsUnits {
+    /// Rapier's normalized defaults for the length-scaled tolerances — what a
+    /// 0 sentinel resolves to, independent of `length_unit`.
+    const RAPIER_NORMALIZED_ALLOWED_LINEAR_ERROR: f32 = 0.005;
+    const RAPIER_NORMALIZED_MAX_CORRECTIVE_VELOCITY: f32 = 3.0;
+    const RAPIER_NORMALIZED_PREDICTION_DISTANCE: f32 = 0.02;
+
+    /// [`PhysicsUnits::allowed_linear_error`] in Rapier's normalized scale
+    /// (engine units ÷ `length_unit`); 0 keeps Rapier's default.
+    pub fn normalized_allowed_linear_error(&self) -> f32 {
+        if self.allowed_linear_error > 0.0 {
+            self.allowed_linear_error / self.length_unit
+        } else {
+            Self::RAPIER_NORMALIZED_ALLOWED_LINEAR_ERROR
+        }
+    }
+
+    /// [`PhysicsUnits::max_penetration_correction_speed`] in Rapier's
+    /// normalized scale (units/s ÷ `length_unit`); 0 keeps Rapier's default.
+    pub fn normalized_max_corrective_velocity(&self) -> f32 {
+        if self.max_penetration_correction_speed > 0.0 {
+            self.max_penetration_correction_speed / self.length_unit
+        } else {
+            Self::RAPIER_NORMALIZED_MAX_CORRECTIVE_VELOCITY
+        }
+    }
+
+    /// [`PhysicsUnits::prediction_distance`] in Rapier's normalized scale
+    /// (engine units ÷ `length_unit`); 0 keeps Rapier's default.
+    pub fn normalized_prediction_distance(&self) -> f32 {
+        if self.prediction_distance > 0.0 {
+            self.prediction_distance / self.length_unit
+        } else {
+            Self::RAPIER_NORMALIZED_PREDICTION_DISTANCE
+        }
+    }
 }
 
 /// One fast awake dynamic body row for [`PhysicsStats::top_bodies`].

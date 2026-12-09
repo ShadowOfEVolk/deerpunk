@@ -25,12 +25,13 @@ use crate::physics_trace::PhysicsTraceResult;
 use crate::user_messages::UmHookFn;
 use deerpunk_engine_api::components::ComponentRegisterDesc;
 use deerpunk_engine_api::resources::ResourceLoaderDesc;
-#[cfg(feature = "client")]
-use deerpunk_engine_ffi::audio_provider::AudioProvider;
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
+use deerpunk_engine_common::components::multi_mesh_renderer::MultiMeshRenderer;
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::network::HostCommand;
 use deerpunk_engine_common::physics::ColliderPart;
+#[cfg(feature = "client")]
+use deerpunk_engine_ffi::audio_provider::AudioProvider;
 use deerpunk_engine_renderer::COLOR_TEX_FORMAT;
 
 #[methoddb::namespace(name = "v1:net", on_host, scope = ["server", "client"])]
@@ -916,7 +917,11 @@ impl crate::Host {
                 let pixels = rgba.into_raw();
                 self.client_engine
                     .as_mut()
-                    .map(|ce| ce.renderer_mut().upload_texture(COLOR_TEX_FORMAT, &pixels, w, h).0)
+                    .map(|ce| {
+                        ce.renderer_mut()
+                            .upload_texture(COLOR_TEX_FORMAT, &pixels, w, h, None)
+                            .0
+                    })
                     .unwrap_or(0)
             }
             Err(e) => {
@@ -1349,6 +1354,11 @@ impl crate::Host {
                 data,
                 size,
             );
+            ce.mesh_adopt_entity(&mut self.mesh_registry, entity);
+            return;
+        }
+        if size == std::mem::size_of::<MultiMeshRenderer>() {
+            ce.multi_mesh_set(entity, comp, data, size);
             ce.mesh_adopt_entity(&mut self.mesh_registry, entity);
             return;
         }
@@ -1810,6 +1820,51 @@ impl crate::Host {
         }
     }
 
+    /// Like [`api_mesh_create_packed`] but tags the mesh with `batch_id`:
+    /// the client renderer uploads the whole batch as ONE vertex+index slab
+    /// allocation at its next prep (see `Renderer::queue_slab_batch`), and
+    /// each mesh's draw slices its own sub-range. `batch_id` 0 = unbatched
+    /// (identical to `create_packed`). Creation stays CPU-only; the batch
+    /// upload replaces the N separate first-draw uploads.
+    #[methoddb::bind(name = "create_packed_batch")]
+    pub fn api_mesh_create_packed_batch(
+        &mut self,
+        bounds_min_x: f32,
+        bounds_min_y: f32,
+        bounds_min_z: f32,
+        bounds_max_x: f32,
+        bounds_max_y: f32,
+        bounds_max_z: f32,
+        vertex_size: u32,
+        vertex_bytes: *mut u8,
+        vertex_byte_len: u32,
+        indices: *const c_void,
+        index_count: u32,
+        allocator_id: u32,
+        batch_id: u64,
+    ) -> usize {
+        let desc = crate::mesh_upload::MeshPackedDesc {
+            bounds_min: [bounds_min_x, bounds_min_y, bounds_min_z],
+            bounds_max: [bounds_max_x, bounds_max_y, bounds_max_z],
+            vertex_size,
+            vertex_bytes,
+            vertex_byte_len,
+            indices: indices as *const u32,
+            index_count,
+            allocator_id,
+        };
+        let Some(mesh) = crate::mesh_upload::mesh_from_packed(&desc) else {
+            return 0;
+        };
+        let handle = self.mesh_registry.insert(mesh);
+        if batch_id != 0 {
+            if let Some(ce) = self.client_engine.as_mut() {
+                ce.renderer_mut().queue_slab_batch(batch_id, handle);
+            }
+        }
+        handle.0 as usize
+    }
+
     /// Register a custom (game-supplied) mesh allocator. The engine wraps
     /// the FFI vtable + opaque ctx in a `ForeignMeshAllocator`, pushes it
     /// onto the client renderer's allocator table, and returns a stable
@@ -2031,7 +2086,12 @@ impl crate::Host {
     /// for unnamed joints, else a NUL-separated blob with exactly one
     /// NUL-terminated name per joint.
     #[methoddb::bind(name = "skeleton_build")]
-    pub fn api_anim_skeleton_build(&mut self, parents: &[u8], rest_soa: &[u8], names: &[u8]) -> u32 {
+    pub fn api_anim_skeleton_build(
+        &mut self,
+        parents: &[u8],
+        rest_soa: &[u8],
+        names: &[u8],
+    ) -> u32 {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
@@ -2076,8 +2136,9 @@ impl crate::Host {
             }
             Some(split)
         };
-        let name_refs: Option<Vec<&str>> =
-            names.as_deref().map(|n| n.iter().map(String::as_str).collect());
+        let name_refs: Option<Vec<&str>> = names
+            .as_deref()
+            .map(|n| n.iter().map(String::as_str).collect());
         let handle = ce.anim_skeleton_build(&parents, &rest_soa, name_refs.as_deref());
         if handle == 0 {
             log::error!("[anim] skeleton_build failed (engine log has the cause)");
@@ -2094,7 +2155,12 @@ impl crate::Host {
     /// effective duration). Keys may arrive in any order; per-track times
     /// must be strictly ascending.
     #[methoddb::bind(name = "animation_build")]
-    pub fn api_anim_animation_build(&mut self, duration: f32, track_count: u32, keys: &[u8]) -> u32 {
+    pub fn api_anim_animation_build(
+        &mut self,
+        duration: f32,
+        track_count: u32,
+        keys: &[u8],
+    ) -> u32 {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
@@ -2473,6 +2539,25 @@ impl crate::Host {
     #[methoddb::bind(name = "add_system")]
     pub fn api_schedule_add_system(
         &mut self,
+        _system_fn: ScheduleSystemFn,
+        _user_data: *mut c_void,
+    ) {
+    }
+
+    #[methoddb::bind(name = "add_named_system")]
+    pub fn api_schedule_add_named_system(
+        &mut self,
+        _name: &str,
+        _system_fn: ScheduleSystemFn,
+        _user_data: *mut c_void,
+    ) {
+    }
+
+    #[methoddb::bind(name = "add_named_rate_system")]
+    pub fn api_schedule_add_named_rate_system(
+        &mut self,
+        _name: &str,
+        _rate_hz: f32,
         _system_fn: ScheduleSystemFn,
         _user_data: *mut c_void,
     ) {

@@ -40,9 +40,10 @@ pub mod schedule;
 mod screenshot;
 #[cfg(feature = "client")]
 mod server_ctx;
+mod server_systems;
+mod server_thread;
 #[cfg(feature = "client")]
 mod signal_bus;
-mod server_thread;
 pub mod stdin_cmd;
 pub mod system_profiler;
 mod world_host_api;
@@ -717,8 +718,9 @@ impl Host {
         }
         // One deref here; the adapter copies the vtable and never touches the
         // caller's memory again.
-        let provider_backend =
-            Box::new(deerpunk_engine_client::GamelibAudio::new(unsafe { *provider }));
+        let provider_backend = Box::new(deerpunk_engine_client::GamelibAudio::new(unsafe {
+            *provider
+        }));
         if let Some(client) = self.client_engine.as_mut() {
             client.set_audio_backend(provider_backend, &gamedir, &self.resources);
         }
@@ -1084,6 +1086,15 @@ impl Host {
         } else {
             None
         };
+        // `sv_showsystems`: server ECS-systems section. The server thread
+        // records only while the cvar is on; lines are None until the first
+        // tick completed.
+        let systems_lines = if self.cvar.get_bool_or("sv_showsystems", false) {
+            let tickrate = self.cvar.get_f32_or("sv_tickrate", 60.0).clamp(1.0, 240.0);
+            crate::server_systems::infobox_lines(1000.0 / tickrate as f64)
+        } else {
+            None
+        };
 
         let Some(client) = self.client_engine.as_mut() else {
             return;
@@ -1112,6 +1123,7 @@ impl Host {
             net_hud.as_ref(),
             render_hud.as_deref(),
             phys_hud.as_deref(),
+            systems_lines.as_deref(),
             compass_frame,
         );
 
@@ -1281,6 +1293,16 @@ impl Host {
             "cmds pass {} bind {} vb {} ib {} indirect {}",
             s.render_passes, s.bind_groups, s.vertex_binds, s.index_binds, s.indirect_draws
         ));
+        // Post-cull truth (GPU readback, one frame late): what the indirect
+        // draws actually emitted — `batches` counts multi-draws with ≥ 1
+        // command (the shader bins that drew) — vs the plan-level counters
+        // above. Hidden when the frame had no indirect plan (no GPU cull).
+        if p.mesh_stats.indirect_commands > 0 {
+            lines.push(format!(
+                "drawn tris {}  batches {}  inst {}  (plan cand {}, 1 frame late)",
+                s.drawn_tris, s.drawn_batches, s.drawn_commands, p.scene_candidates
+            ));
+        }
         lines.push(format!(
             "vis inst {}  occluders {}  lights w{} d{} s{}",
             s.visible_instances,

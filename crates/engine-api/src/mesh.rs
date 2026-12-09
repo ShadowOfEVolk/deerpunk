@@ -55,10 +55,30 @@ type MeshPackedCreateFn = extern "C" fn(
 type MeshGetBufferFn = extern "C" fn(*mut u8, usize, u32, u32, *mut u64, *mut u64) -> i32;
 type MeshMarkDirtyFn = extern "C" fn(*mut u8, usize) -> i32;
 
+/// `v1:mesh:create_packed_batch(...)` — like `MeshPackedCreateFn` plus a
+/// trailing `batch_id` tagging the mesh for one-slab batch upload.
+type MeshPackedCreateBatchFn = extern "C" fn(
+    *mut u8,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    u32,
+    *mut u8,
+    u32,
+    *const c_void,
+    u32,
+    u32,
+    u64,
+) -> usize;
+
 pub struct MeshApi {
     ctx: *mut u8,
     update_packed_fn: Option<MeshPackedUpdateFn>,
     create_packed_fn: Option<MeshPackedCreateFn>,
+    create_packed_batch_fn: Option<MeshPackedCreateBatchFn>,
     get_buffer_fn: Option<MeshGetBufferFn>,
     mark_dirty_fn: Option<MeshMarkDirtyFn>,
     register_allocator_fn: Option<MeshRegisterAllocatorFn>,
@@ -77,6 +97,8 @@ impl MeshApi {
             update_packed_fn: resolve(r, "v1:mesh:update_packed")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             create_packed_fn: resolve(r, "v1:mesh:create_packed")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            create_packed_batch_fn: resolve(r, "v1:mesh:create_packed_batch")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             get_buffer_fn: resolve(r, "v1:mesh:get_buffer")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
@@ -226,6 +248,50 @@ impl MeshApi {
             indices,
             mesh.indices.len() as u32,
             allocator_id,
+        ))
+    }
+
+    /// Like [`create_from_mesh`](Self::create_from_mesh) but tags the mesh
+    /// with `batch_id`: the renderer uploads every mesh of one batch as a
+    /// single vertex+index slab allocation (see `MeshAllocator::allocate_slab`),
+    /// and each mesh's draw slices its own sub-range. Meshes of a batch are
+    /// created individually, in any order; `batch_id` 0 disables batching.
+    pub fn create_from_mesh_batch(&self, mesh: &Mesh, batch_id: u64) -> MeshHandle {
+        if !mesh.uses_prepacked_vertices() {
+            return MeshHandle::INVALID;
+        }
+        self.create_packed_batch(mesh, 0, batch_id)
+    }
+
+    /// [`create_packed`](Self::create_packed) plus a `batch_id` tag for
+    /// one-slab batch upload (`v1:mesh:create_packed_batch`).
+    pub fn create_packed_batch(&self, mesh: &Mesh, allocator_id: u32, batch_id: u64) -> MeshHandle {
+        if !mesh.uses_prepacked_vertices() || !mesh.has_local_bounds() {
+            return MeshHandle::INVALID;
+        }
+        let Some(f) = self.create_packed_batch_fn else {
+            return MeshHandle::INVALID;
+        };
+        let indices = if mesh.indices.is_empty() {
+            std::ptr::null()
+        } else {
+            mesh.indices.as_ptr() as *const c_void
+        };
+        MeshHandle(f(
+            self.ctx,
+            mesh.bounds_min[0],
+            mesh.bounds_min[1],
+            mesh.bounds_min[2],
+            mesh.bounds_max[0],
+            mesh.bounds_max[1],
+            mesh.bounds_max[2],
+            mesh.vertex_size,
+            mesh.vertex_bytes.as_ptr() as *mut u8,
+            mesh.vertex_bytes.len() as u32,
+            indices,
+            mesh.indices.len() as u32,
+            allocator_id,
+            batch_id,
         ))
     }
 

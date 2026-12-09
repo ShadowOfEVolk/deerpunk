@@ -27,9 +27,17 @@ pub struct AudioParam {
 pub struct AudioApi {
     ctx: *mut u8,
     play_2d_fn: extern "C" fn(*mut u8, *const u8, usize, u32) -> u32,
-    play_3d_fn:
-        extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, u32, *const AudioParam, usize)
-        -> u32,
+    play_3d_fn: extern "C" fn(
+        *mut u8,
+        *const u8,
+        usize,
+        f32,
+        f32,
+        f32,
+        u32,
+        *const AudioParam,
+        usize,
+    ) -> u32,
     start_attached_fn: extern "C" fn(*mut u8, u64, *const u8, usize, f32, f32, f32, u32) -> u32,
     stop_sound_fn: extern "C" fn(*mut u8, u32) -> i32,
     set_world_mesh_fn: extern "C" fn(*mut u8, u64) -> i32,
@@ -52,9 +60,7 @@ impl AudioApi {
             set_world_mesh_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:audio:set_world_mesh"))
             },
-            set_provider_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:audio:set_provider"))
-            },
+            set_provider_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:set_provider")) },
         }
     }
 

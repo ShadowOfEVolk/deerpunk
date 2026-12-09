@@ -224,11 +224,23 @@ impl RapierPhysicsBackend {
             capsule_skin: 0.5,
             // Mirrors `PhysicsWorld::new` + the pre-cvar sleep constant, so
             // the first `set_units` writes exactly what the cvars changed.
+            // The contact/penetration fields are Rapier's own defaults
+            // (`IntegrationParameters::default`, untouched by `world.rs`) and
+            // the three length-scaled tolerances carry the 0 sentinel, which
+            // resolves to Rapier's normalized default at any length_unit.
             units: PhysicsUnits {
                 gravity: 9.81,
                 length_unit: 64.0,
                 solver_iterations: 2,
                 sleep_threshold: 0.2,
+                stabilization_iterations: 1,
+                contact_natural_frequency: 30.0,
+                contact_damping_ratio: 10.0,
+                static_contact_natural_frequency: 60.0,
+                static_contact_damping_ratio: 10.0,
+                allowed_linear_error: 0.0,
+                max_penetration_correction_speed: 0.0,
+                prediction_distance: 0.0,
             },
         }
     }
@@ -1271,6 +1283,71 @@ impl PhysicsBackend for RapierPhysicsBackend {
                 .inner
                 .integration_parameters
                 .num_solver_iterations = units.solver_iterations;
+        }
+        if units.stabilization_iterations != self.units.stabilization_iterations {
+            self.world
+                .inner
+                .integration_parameters
+                .num_internal_stabilization_iterations = units.stabilization_iterations;
+        }
+        if (units.contact_natural_frequency - self.units.contact_natural_frequency).abs()
+            > f32::EPSILON
+            || (units.contact_damping_ratio - self.units.contact_damping_ratio).abs()
+                > f32::EPSILON
+        {
+            self.world.inner.integration_parameters.contact_softness =
+                SpringCoefficients::new(
+                    units.contact_natural_frequency,
+                    units.contact_damping_ratio,
+                );
+        }
+        if (units.static_contact_natural_frequency
+            - self.units.static_contact_natural_frequency)
+            .abs()
+            > f32::EPSILON
+            || (units.static_contact_damping_ratio - self.units.static_contact_damping_ratio)
+                .abs()
+                > f32::EPSILON
+        {
+            self.world.inner.integration_parameters.static_contact_softness =
+                SpringCoefficients::new(
+                    units.static_contact_natural_frequency,
+                    units.static_contact_damping_ratio,
+                );
+        }
+        // The three length-scaled tolerances live normalized in Rapier: a set
+        // cvar (engine units) divides by length_unit, a length_unit change
+        // re-scales values that were set in engine units, and the 0 sentinel
+        // re-resolves to Rapier's own normalized default every time.
+        let allowed_error_changed = (units.allowed_linear_error
+            - self.units.allowed_linear_error)
+            .abs()
+            > f32::EPSILON;
+        if allowed_error_changed || (length_unit_changed && units.allowed_linear_error > 0.0) {
+            self.world
+                .inner
+                .integration_parameters
+                .normalized_allowed_linear_error = units.normalized_allowed_linear_error();
+        }
+        let correction_speed_changed = (units.max_penetration_correction_speed
+            - self.units.max_penetration_correction_speed)
+            .abs()
+            > f32::EPSILON;
+        if correction_speed_changed
+            || (length_unit_changed && units.max_penetration_correction_speed > 0.0)
+        {
+            self.world
+                .inner
+                .integration_parameters
+                .normalized_max_corrective_velocity = units.normalized_max_corrective_velocity();
+        }
+        let prediction_changed =
+            (units.prediction_distance - self.units.prediction_distance).abs() > f32::EPSILON;
+        if prediction_changed || (length_unit_changed && units.prediction_distance > 0.0) {
+            self.world
+                .inner
+                .integration_parameters
+                .normalized_prediction_distance = units.normalized_prediction_distance();
         }
         let threshold_changed =
             (units.sleep_threshold - self.units.sleep_threshold).abs() > f32::EPSILON;
@@ -2886,5 +2963,96 @@ mod tests {
         // Destroy entities while the world is alive: the OnRemove RigidBody
         // observer must never run during flecs teardown (ecs_fini).
         world.destroy(e);
+    }
+
+    #[test]
+    fn units_sentinel_and_normalized_conversion() {
+        fn units(
+            allowed_linear_error: f32,
+            max_penetration_correction_speed: f32,
+            prediction_distance: f32,
+        ) -> PhysicsUnits {
+            PhysicsUnits {
+                gravity: 800.0,
+                length_unit: 64.0,
+                solver_iterations: 4,
+                sleep_threshold: 3.2,
+                stabilization_iterations: 1,
+                contact_natural_frequency: 30.0,
+                contact_damping_ratio: 10.0,
+                static_contact_natural_frequency: 60.0,
+                static_contact_damping_ratio: 10.0,
+                allowed_linear_error,
+                max_penetration_correction_speed,
+                prediction_distance,
+            }
+        }
+
+        // Sentinel 0 keeps Rapier's own normalized defaults at any length_unit.
+        let default = units(0.0, 0.0, 0.0);
+        assert_eq!(default.normalized_allowed_linear_error(), 0.005);
+        assert_eq!(default.normalized_max_corrective_velocity(), 3.0);
+        assert_eq!(default.normalized_prediction_distance(), 0.02);
+
+        // Set values convert engine units -> normalized via length_unit.
+        let hl = units(0.032, 192.0, 1.28);
+        assert!((hl.normalized_allowed_linear_error() - 0.032 / 64.0).abs() < 1e-9);
+        assert!((hl.normalized_max_corrective_velocity() - 3.0).abs() < 1e-6);
+        assert!((hl.normalized_prediction_distance() - 0.02).abs() < 1e-9);
+    }
+
+    #[test]
+    fn set_units_applies_contact_tuning() {
+        // Fresh backend: new fields must hold Rapier's defaults (world.rs
+        // overrides only length_unit/iterations/pgs/ccd), and re-applying the
+        // baseline must be a no-op.
+        let mut fresh = RapierPhysicsBackend::new();
+        let baseline = fresh.units;
+        fresh.set_units(baseline);
+        let p = &fresh.world.inner.integration_parameters;
+        assert_eq!(p.num_internal_stabilization_iterations, 1);
+        assert!((p.contact_softness.natural_frequency - 30.0).abs() < 1e-6);
+        assert!((p.contact_softness.damping_ratio - 10.0).abs() < 1e-6);
+        assert!((p.static_contact_softness.natural_frequency - 60.0).abs() < 1e-6);
+        assert!((p.static_contact_softness.damping_ratio - 10.0).abs() < 1e-6);
+        assert!((p.normalized_allowed_linear_error - 0.005).abs() < 1e-9);
+        assert!((p.normalized_max_corrective_velocity - 3.0).abs() < 1e-9);
+        assert!((p.normalized_prediction_distance - 0.02).abs() < 1e-9);
+
+        // Tuned units (autoexec-style HL-scale values) land in the solver.
+        let mut backend = RapierPhysicsBackend::new();
+        backend.set_units(PhysicsUnits {
+            gravity: 800.0,
+            length_unit: 64.0,
+            solver_iterations: 4,
+            sleep_threshold: 3.2,
+            stabilization_iterations: 2,
+            contact_natural_frequency: 60.0,
+            contact_damping_ratio: 1.0,
+            static_contact_natural_frequency: 120.0,
+            static_contact_damping_ratio: 1.0,
+            allowed_linear_error: 0.032,
+            max_penetration_correction_speed: 192.0,
+            prediction_distance: 1.28,
+        });
+        let p = &backend.world.inner.integration_parameters;
+        assert_eq!(p.num_internal_stabilization_iterations, 2);
+        assert!((p.contact_softness.natural_frequency - 60.0).abs() < 1e-6);
+        assert!((p.contact_softness.damping_ratio - 1.0).abs() < 1e-6);
+        assert!((p.static_contact_softness.natural_frequency - 120.0).abs() < 1e-6);
+        assert!((p.static_contact_softness.damping_ratio - 1.0).abs() < 1e-6);
+        assert!((p.normalized_allowed_linear_error - 0.032 / 64.0).abs() < 1e-9);
+        assert!((p.normalized_max_corrective_velocity - 3.0).abs() < 1e-6);
+        assert!((p.normalized_prediction_distance - 0.02).abs() < 1e-9);
+
+        // A length_unit change re-scales engine-unit tolerances that were set.
+        backend.set_units(PhysicsUnits {
+            length_unit: 32.0,
+            ..backend.units
+        });
+        let p = &backend.world.inner.integration_parameters;
+        assert!((p.normalized_allowed_linear_error - 0.032 / 32.0).abs() < 1e-9);
+        assert!((p.normalized_prediction_distance - 1.28 / 32.0).abs() < 1e-9);
+        assert!((p.normalized_max_corrective_velocity - 192.0 / 32.0).abs() < 1e-6);
     }
 }

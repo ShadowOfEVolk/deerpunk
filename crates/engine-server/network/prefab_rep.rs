@@ -4,8 +4,9 @@
 //! (net id + paths), [`NetworkBaseline`] (last values known sent), the
 //! [`NetworkDirty`] tag (written since the last emit). This module keeps only
 //! the process-wide singletons (net id counter, prefab id registry, AOI slot
-//! sets, staged input/output) and drives the work through three Flecs systems
-//! run in order: destroy sweep → spawn gate → hot deltas.
+//! sets, staged input/output) and drives the work through two Flecs systems
+//! run in order: spawn gate → hot deltas, plus Flecs observers (`OnSet`
+//! dirty marks, `OnRemove` unbinds + destroy stream-outs).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -13,7 +14,7 @@ use std::path::Path;
 use std::slice;
 
 use deerpunk_engine_common::components::{
-    BaselineEntry, NetworkBaseline, NetworkDirty, NetworkEntity, NetworkReplicationAnchor,
+    BaselineEntry, NetworkBaseline, NetworkDirty, NetworkEntity,
 };
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::FieldValue;
@@ -84,8 +85,15 @@ struct BindOutcome {
 #[derive(Default)]
 pub struct ServerPrefabReplication {
     next_net_id: u16,
-    /// net_ids currently bound to a live server [`NetworkEntity`].
-    bound: HashSet<u16>,
+    /// net_ids currently bound to a live server [`NetworkEntity`] → the prefab
+    /// id resolved at bind time (re-entry `stream.in` skips the name lookup).
+    bindings: HashMap<u16, PrefabNetId>,
+    /// Reverse of [`Self::bindings`]: entity → net id. Lets the OnRemove
+    /// observer unbind without reading the (possibly already freed) component.
+    entity_net: HashMap<EntityId, u16>,
+    /// Net ids whose entity / component went away since the last
+    /// [`Self::run_systems`]; drained as broadcast `StreamOut`s at the next run.
+    pending_stream_out: Vec<u16>,
     /// Delivery sets: which net_ids each play-phase slot currently holds
     /// (non-dormant entities via the AOI gate, dormant ones via the join
     /// snapshot / bind broadcast).
@@ -96,12 +104,18 @@ pub struct ServerPrefabReplication {
     /// Staged input for the replication systems (written by [`Self::stage_aoi`]).
     staged_slots: Vec<AoiSlot>,
     staged_radius: f32,
+    /// Per-slot anchor from the last [`Self::stage_aoi`]: slots whose anchor
+    /// moved (or were seen for the first time) re-run the full AOI sweep that
+    /// tick; static anchors skip per-entity re-evaluation in the spawn gate.
+    slot_anchor_cache: HashMap<u32, Option<[f32; 3]>>,
+    /// Staged slots whose anchor moved since the previous stage (full sweep).
+    moved_slots: Vec<u32>,
     /// Accumulated output of the last system run; taken by [`Self::take_output`].
     output: ReplicationOutput,
-    /// Flecs `OnSet` observer + replication systems registered (once per world).
+    /// Flecs `OnSet`/`OnRemove` observers + replication systems registered
+    /// (once per world).
     systems_registered: bool,
-    /// Manual system ids (0 until registered): destroy → spawn gate → hot delta.
-    sys_destroy: SystemId,
+    /// Manual system ids (0 until registered): spawn gate → hot delta.
     sys_gate: SystemId,
     sys_delta: SystemId,
 }
@@ -114,14 +128,13 @@ impl ServerPrefabReplication {
         }
     }
 
-    /// Reset per-map replication state. The Flecs observer and systems stay
+    /// Reset per-map replication state. The Flecs observers and systems stay
     /// registered — they belong to the world, which outlives map loads.
     pub fn clear(&mut self) {
         let systems_registered = self.systems_registered;
-        let (sys_destroy, sys_gate, sys_delta) = (self.sys_destroy, self.sys_gate, self.sys_delta);
+        let (sys_gate, sys_delta) = (self.sys_gate, self.sys_delta);
         *self = Self::new();
         self.systems_registered = systems_registered;
-        self.sys_destroy = sys_destroy;
         self.sys_gate = sys_gate;
         self.sys_delta = sys_delta;
     }
@@ -254,21 +267,48 @@ impl ServerPrefabReplication {
     /// Stage the per-tick AOI input for the replication systems. Call before
     /// [`Self::run_systems`]; `radius <= 0` disables AOI (everything relevant
     /// everywhere, packets still split per slot).
+    ///
+    /// Per-slot anchors are diffed against the previous stage: a slot whose
+    /// anchor moved (or is staged for the first time) re-runs the full AOI
+    /// sweep that tick; otherwise the spawn gate only re-evaluates entities
+    /// written since the last pass.
     pub fn stage_aoi(&mut self, slots: &[AoiSlot], radius: f32) {
         // Prune state for disconnected slots.
         self.per_slot_spawned
             .retain(|slot, _| slots.iter().any(|s| s.slot == *slot));
+        self.slot_anchor_cache
+            .retain(|slot, _| slots.iter().any(|s| s.slot == *slot));
+        self.moved_slots.clear();
+        // A radius change re-classifies every entity at once: treat it like
+        // an anchor move so the gate re-runs the full sweep.
+        let radius_changed = self.staged_radius != radius;
+        for slot in slots {
+            let moved = radius_changed
+                || match self.slot_anchor_cache.get(&slot.slot) {
+                    Some(prev) => prev != &slot.anchor,
+                    None => true,
+                };
+            self.slot_anchor_cache.insert(slot.slot, slot.anchor);
+            if moved {
+                self.moved_slots.push(slot.slot);
+            }
+        }
         self.staged_slots = slots.to_vec();
         self.staged_radius = radius;
     }
 
-    /// Run the replication systems in order: destroy sweep → spawn gate →
+    /// Run the replication systems in order: destroy flush → spawn gate →
     /// hot deltas. Packets accumulate into [`Self::take_output`].
     pub fn run_systems(&mut self, world: &World) {
         self.ensure_systems(world);
         self.output = ReplicationOutput::default();
-        let (destroy, gate, delta) = (self.sys_destroy, self.sys_gate, self.sys_delta);
-        world.run_system(destroy, 0.0);
+        // Stream-outs for entities destroyed since the last pass (staged by
+        // the OnRemove observer, including during map teardown — `clear()`
+        // drops them again before the next snapshot).
+        for net_id in std::mem::take(&mut self.pending_stream_out) {
+            self.output.broadcast.push(StreamOutRpc { net_id }.to_packet());
+        }
+        let (gate, delta) = (self.sys_gate, self.sys_delta);
         world.run_system(gate, 0.0);
         world.run_system(delta, 0.0);
     }
@@ -313,7 +353,7 @@ impl ServerPrefabReplication {
     /// Record that `slot` received the full join snapshot (its AOI set starts
     /// at "everything bound"); later out-of-radius ticks trim it via StreamOut.
     pub fn mark_slot_full(&mut self, slot: u32) {
-        let all: HashSet<u16> = self.bound.iter().copied().collect();
+        let all: HashSet<u16> = self.bindings.keys().copied().collect();
         self.per_slot_spawned.insert(slot, all);
     }
 
@@ -344,6 +384,18 @@ impl ServerPrefabReplication {
         // below patches `net_id` in place, mirroring the previous plain-struct
         // bookkeeping (no OnSet event → no dirty mark for id assignment).
         let net = unsafe { &mut *ptr };
+        // Fast path: already bound (the common per-tick case). The prefab id
+        // was resolved at bind time; no name work, no registry lookups.
+        if net.net_id != 0 {
+            if let Some(&prefab_id) = self.bindings.get(&net.net_id) {
+                return Some(BindOutcome {
+                    net_id: net.net_id,
+                    prefab_id,
+                    newly_bound: false,
+                    dormant: net.is_dormant(),
+                });
+            }
+        }
         let prefab = net.prefab_str().to_string();
         if prefab.is_empty() {
             log::warn!("[prefab_rep] NetworkEntity {entity:#x} has empty prefab name — skip");
@@ -364,9 +416,21 @@ impl ServerPrefabReplication {
         } else {
             self.alloc_net_id()
         };
-        let newly_bound = !self.bound.contains(&net_id);
+        let newly_bound = !self.bindings.contains_key(&net_id);
+        // A replaced `NetworkEntity` (component re-`set` with a fresh id) is
+        // not an OnRemove: retire the entity's previous binding so the client
+        // sees StreamOut(old) before StreamIn(new).
+        if let Some(&old_net_id) = self.entity_net.get(&entity) {
+            if old_net_id != net_id && self.bindings.remove(&old_net_id).is_some() {
+                for set in self.per_slot_spawned.values_mut() {
+                    set.remove(&old_net_id);
+                }
+                self.pending_stream_out.push(old_net_id);
+            }
+        }
         net.net_id = net_id;
-        self.bound.insert(net_id);
+        self.bindings.insert(net_id, prefab_id);
+        self.entity_net.insert(entity, net_id);
         Some(BindOutcome {
             net_id,
             prefab_id,
@@ -449,9 +513,9 @@ impl ServerPrefabReplication {
         generation
     }
 
-    /// Register the Flecs `OnSet` observer (tags written entities) and the
-    /// three replication systems. Idempotent, called lazily from the emit /
-    /// run paths — they always receive the same world.
+    /// Register the Flecs observers (`OnSet` dirty marks, `OnRemove` unbinds)
+    /// and the two replication systems. Idempotent, called lazily from the
+    /// emit / run paths — they always receive the same world.
     fn ensure_systems(&mut self, world: &World) {
         if self.systems_registered {
             return;
@@ -474,20 +538,17 @@ impl ServerPrefabReplication {
         {
             log::warn!("[prefab_rep] OnSet observer failed — replicated writes stay unmarked");
         }
-        // The destroy sweep must also run while no [`NetworkEntity`] is alive
-        // (a query over net entities would stop firing exactly when the last
-        // binding needs its destroy broadcast), so it is anchored on a
-        // synthetic tag entity instead — the callback sweeps the `bound` set.
-        let anchor_id = world.component_init::<NetworkReplicationAnchor>();
-        let anchor = world.spawn();
-        world.add_component(anchor, anchor_id);
-        self.sys_destroy = world.register_system(
-            "rep.destroy",
-            "NetworkReplicationAnchor",
-            SystemSchedule::Manual,
-            ctx_ptr,
-            rep_destroy_system,
-        );
+        // Entities whose `NetworkEntity` goes away (component removed or the
+        // entity deleted) unbind immediately and stage a broadcast StreamOut
+        // for the next [`Self::run_systems`]. The observer reads only the
+        // rep-owned reverse map — the component may already be freed.
+        if world
+            .register_observer("NetworkEntity", &[WatchEvent::OnRemove], ctx_ptr, on_net_entity_removed)
+            .is_err()
+        {
+            log::warn!("[prefab_rep] NetworkEntity OnRemove observer failed — destroys stay unannounced");
+        }
+        // Only entities written since the last emit (O(dirty), not O(all)).
         self.sys_gate = world.register_system(
             "rep.spawn_gate",
             "NetworkEntity",
@@ -495,7 +556,6 @@ impl ServerPrefabReplication {
             ctx_ptr,
             rep_spawn_gate_system,
         );
-        // Only entities written since the last emit (O(dirty), not O(all)).
         self.sys_delta = world.register_system(
             "rep.hot_delta",
             "NetworkDirty",
@@ -503,9 +563,7 @@ impl ServerPrefabReplication {
             ctx_ptr,
             rep_hot_delta_system,
         );
-        log::info!(
-            "[prefab_rep] OnSet observer + rep.destroy/rep.spawn_gate/rep.hot_delta registered"
-        );
+        log::info!("[prefab_rep] OnSet/OnRemove observers + rep.spawn_gate/rep.hot_delta registered");
     }
 }
 
@@ -553,52 +611,39 @@ extern "C-unwind" fn on_set_mark_dirty(
     }
 }
 
-/// `rep.destroy` — drop bindings whose entity is gone and stream the destroy
-/// to everyone. The query matches the synthetic [`NetworkReplicationAnchor`]
-/// entity (see `ensure_systems`), so the sweep runs once per pass regardless
-/// of world contents; the live net ids come from an ECS walk over the
-/// [`NetworkEntity`] components. The id-reuse guard is implicit: a live entity
-/// contributes its current `NetworkEntity.net_id`, so a stale binding (dead
-/// entity, or a net id the component no longer carries) is exactly what gets
-/// swept.
-extern "C-unwind" fn rep_destroy_system(
-    _entities: *const EntityId,
-    _count: u32,
+/// `NetworkEntity` OnRemove bridge: unbind the entity and stage a broadcast
+/// `StreamOut` for the next [`ServerPrefabReplication::run_systems`].
+///
+/// Replaces the former per-tick destroy sweep (a full `NetworkEntity` walk +
+/// live-id set rebuild every tick). The id-reuse guard is implicit: only
+/// [`ServerPrefabReplication::bind_entity`] assigns net ids and records them
+/// in the reverse map, so a binding removed here is exactly a component /
+/// entity that went away.
+extern "C-unwind" fn on_net_entity_removed(
+    entities: *const EntityId,
+    count: u32,
     _dt: f32,
     ctx: *mut c_void,
 ) {
+    if entities.is_null() || count == 0 {
+        return;
+    }
     // SAFETY: `ctx` is the `RepFfiCtx` leaked at registration (see its SAFETY
-    // contract); both pointers are address-stable for the server lifetime.
+    // contract); `rep` is address-stable for the server lifetime.
     let c = unsafe { &*(ctx as *const RepFfiCtx) };
-    let world = unsafe { &*c.world };
     let rep = unsafe { &mut *c.rep };
-    let mut live: HashSet<u16> = HashSet::with_capacity(rep.bound.len());
-    world.for_each_with_component(c.ne_id, |entity| {
-        let ptr = world.get_raw(entity, c.ne_id) as *const NetworkEntity;
-        if ptr.is_null() {
-            return;
+    for i in 0..count as usize {
+        let entity = unsafe { *entities.add(i) };
+        let Some(net_id) = rep.entity_net.remove(&entity) else {
+            continue;
+        };
+        if rep.bindings.remove(&net_id).is_none() {
+            continue;
         }
-        // SAFETY: `get_raw` returned non-null for this live entity, and the
-        // pointer targets the registered `NetworkEntity` layout.
-        let net_id = unsafe { &*ptr }.net_id;
-        if net_id != 0 {
-            live.insert(net_id);
-        }
-    });
-    let stale: Vec<u16> = rep
-        .bound
-        .iter()
-        .copied()
-        .filter(|net_id| !live.contains(net_id))
-        .collect();
-    for net_id in stale {
-        rep.bound.remove(&net_id);
         for set in rep.per_slot_spawned.values_mut() {
             set.remove(&net_id);
         }
-        rep.output
-            .broadcast
-            .push(StreamOutRpc { net_id }.to_packet());
+        rep.pending_stream_out.push(net_id);
     }
 }
 
@@ -623,6 +668,11 @@ extern "C-unwind" fn rep_spawn_gate_system(
     // add, tag drop) that Flecs applies after the run — never iterate storage
     // that callbacks mutate.
     let ids = unsafe { slice::from_raw_parts(entities, count as usize) }.to_vec();
+    // AOI membership for an entity can only change when the entity moved
+    // (OnSet dirty tag this tick) or a slot's pawn anchor moved (full sweep,
+    // see `stage_aoi`). Static world + static entities → skip the position
+    // read and the per-slot distance checks entirely.
+    let full_sweep = !rep.moved_slots.is_empty();
     for entity in ids {
         let Some(bind) = rep.bind_entity(world, entity, c.ne_id) else {
             continue;
@@ -641,6 +691,9 @@ extern "C-unwind" fn rep_spawn_gate_system(
                     }
                 }
             }
+            continue;
+        }
+        if !bind.newly_bound && !full_sweep && !world.has(entity, c.dirty_id) {
             continue;
         }
         let pos = read_field(world, entity, PropertyId::TRANSFORM_POSITION).and_then(|v| match v {
@@ -779,6 +832,12 @@ mod dirty_delta_tests {
     /// sweep their binding into a broadcast `StreamOut`.
     #[test]
     fn hot_deltas_follow_dirty_marks_only() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        // `rep` must outlive `world`: flecs fires OnRemove observers during
+        // `ecs_fini` teardown, and the observer ctx points at `rep`.
         let world = World::new();
         register_engine_layout_properties(&world);
         let pos = PropertyRegistry::global()
@@ -786,11 +845,6 @@ mod dirty_delta_tests {
             .unwrap()
             .resolve_path("TransformComponent.position")
             .expect("position property registered");
-
-        let mut rep = ServerPrefabReplication::new();
-        rep.prefab_ids
-            .register(PrefabNetId(1), "test_ent")
-            .expect("register test prefab");
 
         let t_id = world.component_init::<TransformComponent>();
         let ne_id = world.component_init::<NetworkEntity>();
@@ -873,6 +927,12 @@ mod dirty_delta_tests {
     /// leaving the radius emits `stream.out`, re-entering re-streams in.
     #[test]
     fn aoi_gates_spawns_and_hot_per_slot() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        // `rep` must outlive `world`: flecs fires OnRemove observers during
+        // `ecs_fini` teardown, and the observer ctx points at `rep`.
         let world = World::new();
         register_engine_layout_properties(&world);
         let pos = PropertyRegistry::global()
@@ -880,11 +940,6 @@ mod dirty_delta_tests {
             .unwrap()
             .resolve_path("TransformComponent.position")
             .expect("position property registered");
-
-        let mut rep = ServerPrefabReplication::new();
-        rep.prefab_ids
-            .register(PrefabNetId(1), "test_ent")
-            .expect("register test prefab");
 
         let t_id = world.component_init::<TransformComponent>();
         let ne_id = world.component_init::<NetworkEntity>();
@@ -992,6 +1047,107 @@ mod dirty_delta_tests {
         );
     }
 
+    /// The pawn anchor drives AOI on its own: moving the pawn (without any
+    /// entity write) re-runs the full sweep — far entities stream in / out as
+    /// the radius crosses them — while a static pawn costs nothing per tick.
+    #[test]
+    fn aoi_anchor_move_triggers_full_sweep() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        // `rep` must outlive `world`: flecs fires OnRemove observers during
+        // `ecs_fini` teardown, and the observer ctx points at `rep`.
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let pos = PropertyRegistry::global()
+            .lock()
+            .unwrap()
+            .resolve_path("TransformComponent.position")
+            .expect("position property registered");
+
+        let t_id = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let spawn_at = |x: f32| {
+            let e = world.spawn();
+            world.set(
+                e,
+                t_id,
+                TransformComponent {
+                    position: Vec3::new(x, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
+            let mut ne = NetworkEntity::from_paths(&[pos], &[]);
+            ne.set_prefab("test_ent");
+            world.set(e, ne_id, ne);
+            e
+        };
+        let _near = spawn_at(10.0);
+        let far = spawn_at(100.0);
+
+        let slot1 = |x: f32| AoiSlot {
+            slot: 1,
+            anchor: Some([x, 0.0, 0.0]),
+        };
+        let net_id = |p: &[(u32, Vec<Vec<u8>>)], slot: u32| {
+            p.iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, pkts)| pkts.len())
+                .unwrap_or(0)
+        };
+
+        // Pawn at 0: near streams in on the first (full) sweep, far not.
+        let out = rep.tick_aoi(&world, &[slot1(0.0)], 64.0);
+        assert_eq!(net_id(&out.per_slot, 1), 1, "near streams in");
+
+        // Static pawn + static entities: no evaluation, no packets.
+        let out = rep.tick_aoi(&world, &[slot1(0.0)], 64.0);
+        assert!(
+            out.broadcast.is_empty() && out.per_slot.is_empty(),
+            "static world is free"
+        );
+
+        // Pawn walks toward the far entity (no entity writes): full sweep
+        // streams it in; the near one is already held.
+        let out = rep.tick_aoi(&world, &[slot1(60.0)], 64.0);
+        let pkts = &out
+            .per_slot
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .expect("slot 1 gets packets")
+            .1;
+        let stream_ins = pkts
+            .iter()
+            .filter(|p| StreamInRpc::decode(&p[1..]).is_some())
+            .count();
+        assert_eq!(stream_ins, 1, "far entity streams in on pawn approach");
+
+        // Static again: free.
+        let out = rep.tick_aoi(&world, &[slot1(60.0)], 64.0);
+        assert!(out.broadcast.is_empty() && out.per_slot.is_empty());
+
+        // Pawn walks back: the far entity falls out of radius → stream.out.
+        let out = rep.tick_aoi(&world, &[slot1(0.0)], 64.0);
+        let pkts = &out
+            .per_slot
+            .iter()
+            .find(|(s, _)| *s == 1)
+            .expect("slot 1 gets packets")
+            .1;
+        assert_eq!(
+            pkts.len(),
+            1,
+            "only the stream.out for the far entity"
+        );
+        assert_eq!(
+            StreamOutRpc::decode(&pkts[0][1..])
+                .expect("decode stream.out")
+                .net_id,
+            rep.net_id_of(&world, far).unwrap()
+        );
+    }
+
     /// CharacterController move state flows through the generic hot-field
     /// path: the pawn delta carries velocity (`Vec3`) and grounded (`U32`)
     /// raw, and rewriting the same state emits nothing.
@@ -999,6 +1155,12 @@ mod dirty_delta_tests {
     fn character_controller_hot_fields_flow_as_deltas() {
         use deerpunk_engine_common::physics::CharacterController;
 
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        // `rep` must outlive `world`: flecs fires OnRemove observers during
+        // `ecs_fini` teardown, and the observer ctx points at `rep`.
         let world = World::new();
         register_engine_layout_properties(&world);
         let (velocity, grounded) = {
@@ -1010,11 +1172,6 @@ mod dirty_delta_tests {
                     .expect("grounded property registered"),
             )
         };
-
-        let mut rep = ServerPrefabReplication::new();
-        rep.prefab_ids
-            .register(PrefabNetId(1), "test_ent")
-            .expect("register test prefab");
 
         let cc_id = world.component_init::<CharacterController>();
         let ne_id = world.component_init::<NetworkEntity>();
@@ -1068,6 +1225,12 @@ mod dirty_delta_tests {
     /// empty and no delta ever fires.
     #[test]
     fn character_controller_fields_skip_without_component() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        // `rep` must outlive `world`: flecs fires OnRemove observers during
+        // `ecs_fini` teardown, and the observer ctx points at `rep`.
         let world = World::new();
         register_engine_layout_properties(&world);
         let (velocity, grounded) = {
@@ -1079,11 +1242,6 @@ mod dirty_delta_tests {
                     .expect("grounded property registered"),
             )
         };
-
-        let mut rep = ServerPrefabReplication::new();
-        rep.prefab_ids
-            .register(PrefabNetId(1), "test_ent")
-            .expect("register test prefab");
 
         let ne_id = world.component_init::<NetworkEntity>();
         let ghost = world.spawn();

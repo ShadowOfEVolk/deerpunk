@@ -19,7 +19,8 @@ pub struct PostFxApi {
     /// Stage a variable's vec4 value → 0 ok, -1 error.
     set_fn: extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, f32) -> i32,
     /// Register an effect module from WGSL at a URI → 0 ok, -1 error.
-    register_fn: extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> i32,
+    register_fn:
+        extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> i32,
     /// Unregister an effect by name → 0 ok, -1 error.
     unregister_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
     /// Enable/disable a registered effect → 0 ok, -1 error.

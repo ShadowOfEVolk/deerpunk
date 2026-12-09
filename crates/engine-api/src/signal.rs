@@ -217,16 +217,15 @@ impl SignalApi {
         // nothing, and this API degrades to `Err(Unsupported)` calls.
         let erased = |name: &str| resolve_fn_opt(resolver, name);
 
-        let register_fn = erased("v1:signal:register")
-            .map(|p| unsafe { fn_from_erased::<RegisterFn>(p) });
-        let set_drain_fn = erased("v1:signal:set_drain")
-            .map(|p| unsafe { fn_from_erased::<SetDrainFn>(p) });
-        let publish_fn = erased("v1:signal:publish")
-            .map(|p| unsafe { fn_from_erased::<PublishFn>(p) });
-        let pull_fn =
-            erased("v1:signal:pull").map(|p| unsafe { fn_from_erased::<PullFn>(p) });
-        let release_fn = erased("v1:signal:release")
-            .map(|p| unsafe { fn_from_erased::<ReleaseFn>(p) });
+        let register_fn =
+            erased("v1:signal:register").map(|p| unsafe { fn_from_erased::<RegisterFn>(p) });
+        let set_drain_fn =
+            erased("v1:signal:set_drain").map(|p| unsafe { fn_from_erased::<SetDrainFn>(p) });
+        let publish_fn =
+            erased("v1:signal:publish").map(|p| unsafe { fn_from_erased::<PublishFn>(p) });
+        let pull_fn = erased("v1:signal:pull").map(|p| unsafe { fn_from_erased::<PullFn>(p) });
+        let release_fn =
+            erased("v1:signal:release").map(|p| unsafe { fn_from_erased::<ReleaseFn>(p) });
 
         let owner_thread = if register_fn.is_some()
             || set_drain_fn.is_some()
@@ -310,8 +309,7 @@ impl SignalApi {
         // SAFETY: `callback` is a valid `extern "C" fn()`; the tramp ABI has
         // no bare fn-pointer type, so it crosses as an opaque pointer and the
         // host casts it back. Pointer and fn pointer have the same layout.
-        let callback_ptr =
-            unsafe { std::mem::transmute::<extern "C" fn(), *mut c_void>(callback) };
+        let callback_ptr = unsafe { std::mem::transmute::<extern "C" fn(), *mut c_void>(callback) };
         let code = set_drain_fn(self.ctx, callback_ptr);
         if code == 0 {
             Ok(())
@@ -412,15 +410,13 @@ impl SignalLoan<'_> {
         }
         // SAFETY: `records` is non-null, aligned, and `record_count` entries
         // stay valid and unmodified until the loan is released.
-        let records = unsafe {
-            std::slice::from_raw_parts(self.raw.records, self.raw.record_count as usize)
-        };
+        let records =
+            unsafe { std::slice::from_raw_parts(self.raw.records, self.raw.record_count as usize) };
         // SAFETY: `bytes` is non-null (even for empty payloads, the host
         // hands out a non-null pointer) and `byte_len` bytes stay readable
         // and unmodified until the loan is released.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(self.raw.bytes, self.raw.byte_len as usize)
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(self.raw.bytes, self.raw.byte_len as usize) };
         for record in records {
             let start = record.offset as usize;
             let end = start + record.len as usize;
@@ -439,7 +435,10 @@ impl Drop for SignalLoan<'_> {
         // `extern "C" fn` pointer (host trampoline); `self.raw` identifies
         // the loan and the host validates the identity before clearing it.
         let release_fn = self.api.release_fn.unwrap();
-        release_fn(self.api.ctx, &self.raw as *const SignalBatchRaw as *const c_void);
+        release_fn(
+            self.api.ctx,
+            &self.raw as *const SignalBatchRaw as *const c_void,
+        );
     }
 }
 

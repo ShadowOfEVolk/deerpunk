@@ -97,6 +97,30 @@ mesh contact.
 Tracing also has a skin: `ph_capsule_skin` (default 0.5) is the contact distance swept
 capsules stop at. Small values hug voxel scale; larger values give the HL air-cushion feel.
 
+### Solver cvars
+
+The server re-reads these every tick, so console changes apply live. `ph_length_unit`
+(engine units per meter) scales every tolerance Rapier derives internally; the `0`
+sentinel on an engine-unit cvar keeps Rapier's own default, which is normalized and
+tracks `ph_length_unit` automatically.
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `ph_gravity` | `9` | Gravity magnitude along -Z, engine units/s². |
+| `ph_length_unit` | `1` | Engine units per meter; scales the solver epsilons only. |
+| `ph_solver_iterations` | `2` | Rapier `num_solver_iterations` (≥ 1). |
+| `ph_sleep_threshold` | `0.2` | Sleep threshold, engine units/s. |
+| `ph_stabilization_iterations` | `1` | Rapier `num_internal_stabilization_iterations`: a small penetration-stabilization pass per solver iteration (≥ 1). |
+| `ph_contact_frequency` / `ph_contact_damping` | `30` / `10` | Contact spring (Hz / damping ratio) for dynamic-vs-dynamic pairs. Ratio 1 is critically damped; Rapier's default 10 is heavily overdamped. |
+| `ph_static_contact_frequency` / `ph_static_contact_damping` | `60` / `10` | Same, for pairs against fixed world geometry. |
+| `ph_allowed_linear_error` | `0` | Penetration slop in engine units: how much overlap the solver leaves unresolved. Normalized default 0.005. |
+| `ph_max_penetration_correction_speed` | `0` | Cap on penetration push-out speed, engine units/s. Normalized default 3.0. |
+| `ph_prediction_distance` | `0` | Speculative-contact margin, engine units: contacts generate while bodies are this close, so thin geometry is seen before tunneling. Normalized default 0.02. |
+| `ph_capsule_skin` | `0.5` | Contact skin for swept capsule casts (see above). |
+
+Rapier has no angular counterpart to `ph_allowed_linear_error` — angular contact
+error is resolved inside the solver and is not configurable.
+
 ## What a game library calls
 
 Most games need no calls at all — a prefab `RigidBody`/`Collider` is enough:

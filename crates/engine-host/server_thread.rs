@@ -123,6 +123,8 @@ fn server_main(
     server_to_host: crossbeam_channel::Sender<ServerToMain>,
 ) {
     log::info!("[server-thread] simulation thread running");
+    // Enable `server_systems` (`sv_showsystems`) recording on this thread.
+    crate::server_systems::mark_server_thread();
     // Per-side registries (um ids match the client side by register order;
     // resources/mesh registry are RefCell-based, so the thread keeps its own).
     let mut resources = ResourceManager::new();
@@ -228,7 +230,13 @@ fn server_main(
             tick_accum -= tick_dt;
             let dt = tick_dt.as_secs_f32();
             let tick_t0 = Instant::now();
+            // `sv_showsystems` read once per tick: while off the systems
+            // collector costs one atomic store.
+            let systems_cvar = ctx.cvar.get_bool_or("sv_showsystems", false);
+            crate::server_systems::tick_begin(systems_cvar);
+            let mut sim_ran = false;
             if ctx.tick_sim(dt) {
+                sim_ran = true;
                 // Signal drain phase between completed ctx borrows: the
                 // copied drain fn runs with no live borrow into the facade,
                 // so the DLL re-entering through its stored ctx pointer
@@ -240,6 +248,7 @@ fn server_main(
                 }
                 ctx.tick_replicate();
             }
+            crate::server_systems::tick_complete(sim_ran);
             ticks += 1;
             ticks_this_loop += 1;
             if profile {
@@ -262,7 +271,7 @@ fn server_main(
         if profile && ticks_this_loop > 0 {
             let hz = ticks_this_loop as f64 / frame_dt.as_secs_f64().max(1e-6);
             if hz < tickrate as f64 * 0.75 && ctx.warn_throttled() {
-                eprintln!(
+                log::warn!(
                     "[server-thread] catch-up loop: frame_dt={:.1}ms ran {} tick(s) (~{:.1}hz, want {:.0}hz)",
                     frame_dt.as_secs_f64() * 1000.0,
                     ticks_this_loop,

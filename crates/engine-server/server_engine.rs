@@ -34,6 +34,60 @@ deerpunk_engine_common::cvar_def!(
     "Rigid-body sleep threshold in engine units/s, translated to Rapier's \
      normalized scale via ph_length_unit."
 );
+deerpunk_engine_common::cvar_def!(
+    "ph_stabilization_iterations",
+    "1",
+    "Rapier num_internal_stabilization_iterations (>= 1): small penetration-\
+     stabilization pass per solver iteration. 2 resolves deep/stacked contacts \
+     faster; cost grows linearly with contact count."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_contact_frequency",
+    "30",
+    "Contact spring natural frequency (Hz) for dynamic-vs-dynamic pairs \
+     (Rapier contact_softness). Higher = stiffer contacts."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_contact_damping",
+    "10",
+    "Contact spring damping ratio for dynamic-vs-dynamic pairs. 1 = critically \
+     damped (stiff, no overshoot); the Rapier default 10 is heavily overdamped \
+     (loaded bodies sink deeper and recover slowly)."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_static_contact_frequency",
+    "60",
+    "Contact spring natural frequency (Hz) for pairs against fixed world \
+     geometry (Rapier static_contact_softness). Default is twice \
+     ph_contact_frequency's default."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_static_contact_damping",
+    "10",
+    "Contact spring damping ratio for pairs against fixed world geometry."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_allowed_linear_error",
+    "0",
+    "Penetration slop in engine units: how much contact overlap the solver \
+     leaves unresolved. 0 = Rapier default (normalized 0.005 x \
+     ph_length_unit; 0.32 units at length_unit 64). Set well below 0.1 so \
+     resting bodies do not visibly sink into floors."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_max_penetration_correction_speed",
+    "0",
+    "Cap on the biased penetration push-out speed, engine units/s. 0 = Rapier \
+     default (normalized 3.0 x ph_length_unit; 192 u/s at length_unit 64)."
+);
+deerpunk_engine_common::cvar_def!(
+    "ph_prediction_distance",
+    "0",
+    "Speculative-contact margin in engine units: contacts are generated while \
+     bodies are this far apart, so thin geometry is seen before tunneling. \
+     0 = Rapier default (normalized 0.02 x ph_length_unit; 1.28 units at \
+     length_unit 64). Too large wastes broad-phase pairs."
+);
 
 use deerpunk_engine_common::network::field_apply::read_field;
 use deerpunk_engine_common::network::field_path::FieldValue;
@@ -162,8 +216,8 @@ impl ServerEngine {
             // single authoritative first delivery.
             return ReplicationOutput::default();
         }
-        // Staged slots feed the replication systems; the three run in order
-        // (destroy sweep → spawn gate → hot deltas) and accumulate packets.
+        // Staged slots feed the replication systems; the two run in order
+        // (spawn gate → hot deltas) and accumulate packets.
         self.rep.stage_aoi(&slots, radius);
         self.rep.run_systems(&self.world);
         self.rep.take_output()

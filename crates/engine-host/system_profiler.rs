@@ -15,12 +15,13 @@ struct PhaseWindow {
 }
 
 struct ProfilerState {
-    /// Accumulator for the current ~1s window.
-    phases: HashMap<&'static str, PhaseWindow>,
+    /// Accumulator for the current ~1s window. Owned keys: phase names
+    /// arrive from FFI-registered schedule systems as run-time strings.
+    phases: HashMap<Box<str>, PhaseWindow>,
     /// Per-frame phase values, fed only while a `profile` capture runs (the
     /// capture needs the frame-by-frame numbers the window drops). Idle
     /// frames skip this map entirely.
-    frame_phases: HashMap<&'static str, u64>,
+    frame_phases: HashMap<Box<str>, u64>,
     frame_count: u32,
     frame_wall_sum_us: u64,
     frame_wall_last_us: u64,
@@ -75,9 +76,10 @@ fn with_profiler<R>(f: impl FnOnce(&mut ProfilerState) -> R) -> R {
     f(&mut g)
 }
 
-fn record_phase(state: &mut ProfilerState, name: &'static str, elapsed: Duration) {
+fn record_phase(state: &mut ProfilerState, name: &str, elapsed: Duration) {
     let micros = elapsed.as_micros().min(u128::from(u32::MAX)) as u64;
-    let slot = state.phases.entry(name).or_insert(PhaseWindow {
+    let key: Box<str> = Box::from(name);
+    let slot = state.phases.entry(key.clone()).or_insert(PhaseWindow {
         sum_us: 0,
         last_us: 0,
     });
@@ -86,7 +88,7 @@ fn record_phase(state: &mut ProfilerState, name: &'static str, elapsed: Duration
     // Frame-by-frame values only while a capture runs (relaxed flag; the
     // capture holds them for the report, the window keeps only sums).
     if crate::profile::capture_active() {
-        *state.frame_phases.entry(name).or_insert(0) += micros;
+        *state.frame_phases.entry(key).or_insert(0) += micros;
     }
 }
 
@@ -98,12 +100,12 @@ pub fn begin_frame() {
 }
 
 /// Record one named phase duration for the current frame.
-pub fn record(name: &'static str, elapsed: Duration) {
+pub fn record(name: &str, elapsed: Duration) {
     with_profiler(|state| record_phase(state, name, elapsed));
 }
 
 /// Record a duration given in milliseconds (e.g. render profile).
-pub fn record_ms(name: &'static str, ms: f32) {
+pub fn record_ms(name: &str, ms: f32) {
     if ms > 0.0 {
         record(name, Duration::from_secs_f32(ms / 1000.0));
     }
@@ -133,16 +135,16 @@ pub fn ingest_render_profile(profile: &RenderFrameProfile) {
 
 /// RAII timer for a named phase.
 pub struct Scope {
-    name: &'static str,
+    name: Box<str>,
     start: Instant,
 }
 
 impl Scope {
-    pub fn new(name: &'static str) -> Self {
+    pub fn new(name: &str) -> Self {
         // No-op unless a recorder is compiled in (`profiler_recorder` / tracy).
         deerpunk_engine_renderer::gamelib_profile::zone_begin(name);
         Self {
-            name,
+            name: Box::from(name),
             start: Instant::now(),
         }
     }
@@ -150,13 +152,13 @@ impl Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        record(self.name, self.start.elapsed());
+        record(&self.name, self.start.elapsed());
         deerpunk_engine_renderer::gamelib_profile::zone_end();
     }
 }
 
 #[inline]
-pub fn scope(name: &'static str) -> Scope {
+pub fn scope(name: &str) -> Scope {
     Scope::new(name)
 }
 

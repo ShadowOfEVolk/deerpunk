@@ -21,7 +21,8 @@ type FreeFn = extern "C" fn(*mut u8, u32);
 type BindSetFn = extern "C" fn(*mut u8, u32, *const f32) -> u32;
 type ClipFindFn = extern "C" fn(*mut u8, *const u64, usize, *const u8, usize) -> i32;
 type StatsFn = extern "C" fn(*mut u8) -> usize;
-type SkeletonBuildFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> u32;
+type SkeletonBuildFn =
+    extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> u32;
 type AnimationBuildFn = extern "C" fn(*mut u8, f32, u32, *const u8, usize) -> u32;
 
 pub struct AnimApi {

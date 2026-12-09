@@ -40,6 +40,15 @@ The project is under active prototyping. These rules aim to preserve development
 - Do not use macros when ordinary functions, traits, or types are clearer.
 - Do not suppress compiler or Clippy warnings without understanding them. Keep any necessary lint allowance as narrow as possible and explain non-obvious exceptions.
 - Do not leave commented-out implementations, stale TODOs, debug prints, temporary hacks, or dead code behind unless they are intentional and clearly explained.
+- **Logger only.** Never use `println!`, `eprintln!`, `print!`, or `dbg!` in
+  engine code: output written that way bypasses the logger (no level, no
+  target, no file, not filtered by `DEERPUNK_LOG`) and goes straight to the
+  console. Use the `log` crate macros instead — `log::error!` for failures,
+  `log::warn!` for throttled degradation notices, `log::info!` for lifecycle
+  events, `log::debug!`/`trace!` for diagnostics — and keep the subsystem tag
+  in the message (e.g. `[server-thread] …`). The only exceptions are
+  `build.rs` (`cargo:` protocol lines) and the cvar console printer, which is
+  a console feature by design.
 
 ### Comments and documentation language
 
@@ -223,6 +232,16 @@ Tests are especially valuable for:
 - Core invariants and tricky boundary conditions.
 
 Guidelines:
+- Scope rule (project decision): write Rust unit/integration tests ONLY for critical or
+  near-critical engine systems — ECS (entities spawn, components move between them),
+  physics, replication/networking, scene/texture data paths, parsers, FFI/MethodDB
+  contracts. Everything else (debug UI such as the infobox, cvars, cosmetic rendering,
+  console commands) is verified with a compile check, a short manual smoke run, or a
+  screenshot looked at by a human when graphics are involved. Never write tests that
+  assert "pixels match", "the console drew", or formatting of debug text.
+- Do not block a task on a headless smoke run or screenshot when a compile check proves
+  the change; smoke runs are for changes that can break loading or rendering.
+
 - Add focused tests for critical behavior when practical. Tests should verify observable behavior, not merely mirror the implementation.
 - Prefer small deterministic tests over brittle integration tests when both give useful coverage.
 - Do not add tests that only assert a constant or restate a trivial line without protecting a meaningful contract.

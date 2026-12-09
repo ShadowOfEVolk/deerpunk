@@ -175,6 +175,7 @@ A gamedir shader opts in by including the file; shaders that do not are simply u
 | `scene total→visible v/c` | Candidates vs drawn commands from the last completed readback |
 | `(zero cmds N)` | Candidates minus visible: commands the GPU zeroed (frustum, face, hidden) |
 | `hiz-occluded N` | Commands the occlusion test dropped (subset of the same run) |
+| `drawn tris T batches B inst N (plan cand C)` | What the indirect draws actually emitted after culling (`r_speeds 1`): surviving commands = drawn instances, their index sum ÷ 3 = drawn triangles, batches with ≥ 1 surviving command = drawn indirect calls = shader bins that drew; `plan cand` repeats the pre-cull candidate count for comparison |
 | `cull_compute` graph row | CPU time of the dispatch encode (`r_speeds 2`) |
 
 Stats read back one frame late — the dispatch is async by nature, like the occlusion

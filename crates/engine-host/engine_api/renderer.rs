@@ -19,7 +19,7 @@ impl crate::Host {
             return 0;
         };
         ce.renderer_mut()
-            .upload_texture(COLOR_TEX_FORMAT, pixels, w, h)
+            .upload_texture(COLOR_TEX_FORMAT, pixels, w, h, None)
             .0
     }
 
@@ -299,4 +299,5 @@ impl crate::Host {
     ) -> i32 {
         0
     }
+
 }

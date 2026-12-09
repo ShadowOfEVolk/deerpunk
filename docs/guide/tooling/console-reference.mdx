@@ -166,6 +166,7 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `sv_port` | `28015` | UDP listen port for multiplayer. ARCHIVE. | `engine-server/lan_advertiser.rs`, `engine-host/net_console.rs` |
 | `hostname` | `My Server` | Server name shown in the LAN browser. ARCHIVE. | `engine-server/lan_advertiser.rs` |
 | `sv_tickrate` | `60` | Server simulation ticks per second (fixed timestep). ARCHIVE. | `engine-host/net_tick.rs` |
+| `sv_showsystems` | `0` | Nuklear panel: top server-side systems by average self time over the last 120 ticks, with inclusive/last/max columns and % of the tick wall. The server thread always records; the panel draws only while on. | `engine-host/server_systems.rs` |
 | `sv_thread_profile` | `1` | Log server ticks slower than 1.5× the tickrate budget. ARCHIVE. | `engine-host/net_tick.rs` |
 | `sv_aoi_radius` | `64.0` | Area-of-interest radius for per-player replication, in world units; 0 replicates everything. ARCHIVE. | `engine-host/server_ctx.rs` |
 | `net_showpackets` | `0` | Packet dump logging. | `engine-host/net_packet_log.rs` |

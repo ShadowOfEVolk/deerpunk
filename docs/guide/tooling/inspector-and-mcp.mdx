@@ -143,6 +143,7 @@ The server holds one inspector WebSocket behind a mutex and reconnects lazily wi
 | `frame_step` | `frames`, `capture`, `ui`, `name`, `inline`, `max_width` | `{frames, paused: true, capture}` |
 | `frame_resume` | none | `{paused: false}` |
 | `screenshot` | `name`, `ui`, `max_width` | `{frames: 1, paused: true, capture}` — shorthand for `frame_step {frames: 1, capture: true}` |
+| `screenshot_at` | `pos` (required), `angles` (required), `hud` (default false), `frames` (default 2), `name`, `max_width` | `{frames, paused, capture, screenshot_at}` — places the fly camera via `cam` (angles in the `cam` convention: forward = `(sin yaw, cos yaw)`, positive pitch up), captures, and restores: freecam toggled once when the view was possessed (pawn view angles saved and handed back), an already-on flycam pose restored, loop resumed only if it was running. `hud: false` captures scene-only (`ui: false` copy — RmlUi documents + the Nuklear infobox excluded without touching cvars) |
 | `log_tail` | `since`, `max_lines` | `{lines, mark}` |
 
 Two conveniences are layered on top of the raw protocol: captures default to inline with `max_width: 1280` (the native 2560x1440 PNG is needlessly heavy for a chat reply), and when a `frame_step` or `screenshot` returns an inline capture the MCP reply carries it as an image content block, so the agent sees the frame, not base64 text.
