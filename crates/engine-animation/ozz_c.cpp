@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -40,24 +41,21 @@ struct ozc_animation {
 struct ozc_sampler {
     ozc_sampler(int max_tracks_, int slot_count_)
         : max_tracks(max_tracks_), slots(static_cast<size_t>(slot_count_)) {
-        for (int i = 0; i < slot_count_; ++i) {
-            slots[static_cast<size_t>(i)] = new ozz::animation::SamplingJob::Context(max_tracks);
+        for (size_t i = 0; i < slots.size(); ++i) {
+            slots[i] = std::make_unique<ozz::animation::SamplingJob::Context>(max_tracks);
         }
     }
-
-    ~ozc_sampler() {
-        for (ozz::animation::SamplingJob::Context* context : slots) {
-            delete context;
-        }
-    }
-
-    ozc_sampler(const ozc_sampler&) = delete;
-    ozc_sampler& operator=(const ozc_sampler&) = delete;
 
     // Maximum track count the sampling contexts can handle; clips with more
     // tracks are rejected so a mismatched clip cannot overflow a context.
     int max_tracks;
-    std::vector<ozz::animation::SamplingJob::Context*> slots;
+
+    // One context per slot (created up front; slot count = addressable clip
+    // index range). Contexts remember the previous frame's sampling state per
+    // slot, so sampling a given clip through a stable slot keeps that cache
+    // warm; alternating clips through the same slot stays correct but pays a
+    // full re-decomposition each frame.
+    std::vector<std::unique_ptr<ozz::animation::SamplingJob::Context>> slots;
 };
 
 namespace {
@@ -222,10 +220,13 @@ int32_t ozc_skeleton_build(const int16_t* parents, int32_t joint_count, const fl
     }
     *out = nullptr;
     return ozc_guard([&]() -> int32_t {
-        // ozz stores joints in depth-first order, so the caller's indices must
-        // already be depth-first: a parent index is always smaller than its
-        // child's. Enforced here so the builder reproduces the caller's joint
-        // indices exactly.
+        // ozz stores joints in its own depth-first traversal order, so it
+        // cannot preserve the caller's array indices for arbitrary input.
+        // Any topological order (a parent index smaller than its child's —
+        // enforced here) is accepted; the Rust `Skeleton` keeps the caller's
+        // joint indices by remapping through `caller_to_ozz`, and every
+        // caller-order payload (clip tracks, inverse binds, override bones)
+        // goes through that remap engine-side.
         for (int32_t i = 0; i < joint_count; ++i) {
             const int16_t parent = parents[i];
             if (parent != ozz::animation::Skeleton::kNoParent &&
@@ -437,7 +438,7 @@ int32_t ozc_sampler_sample(ozc_sampler* sampler, const ozc_animation* animation,
         ozz::animation::SamplingJob job;
         job.animation = &animation->animation;
         job.ratio = ratio;
-        job.context = sampler->slots[static_cast<size_t>(slot)];
+        job.context = sampler->slots[static_cast<size_t>(slot)].get();
         job.output = ozz::span<ozz::math::SoaTransform>(reinterpret_cast<ozz::math::SoaTransform*>(out),
                                                         static_cast<size_t>(soa_joints));
         if (!job.Run()) {

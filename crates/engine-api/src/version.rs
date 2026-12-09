@@ -166,11 +166,9 @@ pub fn gamelib_abi_fingerprint() -> u64 {
         "NetReplicatedComponent",
         common::components::NetReplicatedComponent
     );
-    abi_type!(
-        &mut hash,
-        "PendingAlbedoAtlas",
-        common::components::PendingAlbedoAtlas
-    );
+    abi_type!(&mut hash, "PendingAlbedoAtlas", common::components::PendingAlbedoAtlas);
+    abi_type!(&mut hash, "AnimParams", common::components::AnimParams);
+    abi_type!(&mut hash, "PoseOverride", common::components::PoseOverride);
 
     // Dynamic-loader payload types (`v1:resources:register` loaders hand
     // these to the host by raw pointer; the host reconstructs the box with

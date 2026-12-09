@@ -3,7 +3,7 @@
 use glam::Mat4;
 
 use crate::error::AnimationError;
-use crate::ffi::{self, AlignedVec, SOA_ELEMENT_F32};
+use crate::ffi::{self, AlignedVec};
 use crate::skeleton::Skeleton;
 
 /// A 16-byte aligned buffer of SoA transforms, the currency of the ozz
@@ -49,6 +49,48 @@ impl Pose {
     /// The raw SoA lanes, mutable for debugging or upload preparation.
     pub fn as_mut_f32(&mut self) -> &mut [f32] {
         self.buffer.as_mut_slice()
+    }
+}
+
+/// f32 lanes per SoA element (public so pose post-processing — e.g. an
+/// additive override layer — can walk the buffer without duplicating the
+/// layout constants).
+pub const SOA_ELEMENT_F32: usize = ffi::SOA_ELEMENT_F32;
+
+/// Offset of the rotation lane group within one SoA element: 3 translation
+/// float4 lanes come first (`translation.x[4], translation.y[4],
+/// translation.z[4]`), then `rotation.x[4] .. rotation.w[4]`.
+const SOA_ROTATION_OFFSET_F32: usize = 12;
+
+/// Absolute lane index of quaternion component `c` (0=x .. 3=w) of `joint`.
+fn rotation_lane(joint: usize, c: usize, len: usize) -> Option<usize> {
+    let base = (joint / 4)
+        .checked_mul(SOA_ELEMENT_F32)?
+        + SOA_ROTATION_OFFSET_F32
+        + c * 4
+        + joint % 4;
+    (base + 4 <= len).then_some(base)
+}
+
+/// Joint `joint`'s local rotation quaternion `[x, y, z, w]` from raw SoA
+/// pose lanes; `None` when the joint is out of range for the buffer.
+pub fn get_joint_rotation(data: &[f32], joint: usize) -> Option<[f32; 4]> {
+    let lanes: [f32; 4] = [
+        data[rotation_lane(joint, 0, data.len())?],
+        data[rotation_lane(joint, 1, data.len())?],
+        data[rotation_lane(joint, 2, data.len())?],
+        data[rotation_lane(joint, 3, data.len())?],
+    ];
+    Some(lanes)
+}
+
+/// Overwrites joint `joint`'s local rotation quaternion `[x, y, z, w]` in
+/// raw SoA pose lanes. No-op when the joint is out of range.
+pub fn set_joint_rotation(data: &mut [f32], joint: usize, q: [f32; 4]) {
+    for (c, &v) in q.iter().enumerate() {
+        if let Some(lane) = rotation_lane(joint, c, data.len()) {
+            data[lane] = v;
+        }
     }
 }
 

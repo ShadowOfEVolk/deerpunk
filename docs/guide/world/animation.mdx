@@ -199,7 +199,8 @@ For each entity that has both `AnimationPlayer` and `SkinnedMesh3D`, one pass:
 1. Advance the clock by `dt × speed`, wrapped per loop mode. `Once` stops at the end.
 2. Advance a running crossfade: the outgoing clip's clock moves on, and the target's weight ramps linearly to `1` over `fade_duration`; a finished fade clears itself.
 3. Sample the target clip — and the outgoing clip while fading — through the skeleton's sampler slots, then blend the two poses by the fade weight.
-4. Compute model matrices, compose the palette (`pose(j) × inverse_bind(j)`) and write it into the entity's bone buffer.
+4. Apply the entity's additive layer (`PoseOverride`, if the component is present) to the sampled local rotations.
+5. Compute model matrices, compose the palette (`pose(j) × inverse_bind(j)`) and write it into the entity's bone buffer.
 
 A held player (`playing = 0`) is still evaluated at its frozen clock: a written `time` or `clip` shows up on the next frame, and a pause freezes a running fade together with the clock.
 
@@ -211,6 +212,16 @@ Steady state performs no heap allocation: every buffer the system touches is all
 | `stale clip handle` / `stale skeleton handle` / `stale bind-pose handle` | A freed resource, or none |
 | `bone palette size differs from the skeleton joint count` | The `SkinnedMesh3D` palette was allocated for another skeleton |
 | `bind-pose count differs from the skeleton joint count` | The inverse-bind palette does not match the skeleton |
+
+## The additive layer: `PoseOverride` and `AnimParams`
+
+Games drive per-bone offsets (head look, aim lean, ...) through two POD components on the animated entity. The engine stores and applies them; there are no look/aim semantics in the engine.
+
+`AnimParams` is generic storage for named scalar parameters: a fixed table of 16 `(key, value)` pairs, keys are 64-bit FNV-1a hashes from `anim_param_key(name)`. The game hashes its parameter names once, writes values each frame (`set` updates in place or appends; returns `false` when the table is full), and its own systems read them back by key — the engine never interprets a key.
+
+`PoseOverride` is the additive layer the playback system applies after sampling (step 4 above): up to 16 entries of `{ bone, weight, rotation }`. Each entry rotates that joint's sampled local rotation by `slerp(identity, delta, weight) × sampled` — the delta acts in the joint's parent frame, after the clip's local rotation. Entries with zero weight, out-of-range joints or non-normalizable deltas are skipped, so a bad write degrades to "no offset", never to NaN bones. Entities without the component sample untouched.
+
+Both ride the entity through `v1:client_world:set` like `AnimationPlayer`: register the component names `AnimParams` and `PoseOverride` (with their `size_of`/`align_of`) in the client world, then write the component on the skinned entity each frame.
 
 ## Loading an animated scene
 

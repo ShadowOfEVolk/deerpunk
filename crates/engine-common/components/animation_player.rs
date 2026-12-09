@@ -2,8 +2,11 @@
 //! entity; the client animation system samples the referenced clips each
 //! frame and writes the entity's bone palette.
 
-/// Clips one player can reference (fixed POD array size).
-pub const ANIM_MAX_CLIPS: usize = 8;
+/// Clips one player can reference (fixed POD array size). Sized to the
+/// `u8` range of [`AnimationPlayer::clip`]/`clip_count`: studio models carry
+/// up to ~100 sequences, and a player with a small cap silently drops the
+/// tail of a big model.
+pub const ANIM_MAX_CLIPS: usize = 255;
 
 /// Clip clock behaviour at the end of a clip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

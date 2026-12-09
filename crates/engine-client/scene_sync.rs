@@ -1058,7 +1058,20 @@ impl SceneSync {
                     // palette: the multimesh slot draws through the skinned
                     // vertex path (the cull plan keys each draw on its
                     // carrier's family; the mesh pass binds the palette from
-                    // it). No palette yet — nothing to skin with.
+                    // it). No palette yet — keep the slot out of the scene
+                    // until the animation system allocates one (its
+                    // `SkinnedMesh3D` write re-detects this query and the
+                    // slot re-inserts skinned). Falling back to the static
+                    // family would draw skinned shaders through the
+                    // non-skinned pipeline layout — group 0 binding 1 (the
+                    // bone palette) is missing there, so the pipeline build
+                    // fails and the draw would error every frame.
+                    if skinned_col
+                        .and_then(|c| c.get(i))
+                        .is_some_and(|sm| sm.bone_buffer == 0)
+                    {
+                        continue;
+                    }
                     let family = skinned_col
                         .and_then(|c| c.get(i))
                         .filter(|sm| sm.bone_buffer != 0)

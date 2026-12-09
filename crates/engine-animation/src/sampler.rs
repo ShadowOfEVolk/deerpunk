@@ -10,10 +10,11 @@ use crate::skeleton::Skeleton;
 
 /// Samples [`Animation`] clips into local-space [`Pose`] buffers.
 ///
-/// The sampler owns one ozz sampling context per slot. Contexts remember the
-/// previous frame's sampling state per slot, so sampling a given clip through
-/// a stable slot keeps that cache warm; alternating clips through the same
-/// slot stays correct but pays a full re-decomposition each frame.
+/// The sampler owns one ozz sampling context per slot, created up front.
+/// Contexts remember the previous frame's sampling state per slot, so
+/// sampling a given clip through a stable slot keeps that cache warm;
+/// alternating clips through the same slot stays correct but pays a full
+/// re-decomposition each frame.
 ///
 /// Clips are passed per call rather than bound to slots, so the sampler keeps
 /// no animation pointers and cannot dangle.

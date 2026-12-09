@@ -12,6 +12,41 @@ pub struct Skeleton {
     handle: NonNull<ffi::OzcSkeleton>,
     num_joints: usize,
     num_soa_joints: usize,
+    /// Caller-order joint `i` lives at ozz position `caller_to_ozz[i]`.
+    /// ozz stores joints in its own depth-first traversal order, while
+    /// [`Skeleton::build`] accepts any topological parent order — the two
+    /// differ whenever the caller's array is not already a DFS preorder
+    /// (each node followed by its whole subtree before the next sibling).
+    /// Identity for `from_bytes` archives: the archive order *is* the ozz
+    /// order, so externally authored content is unaffected.
+    caller_to_ozz: Vec<u32>,
+}
+
+/// Depth-first preorder of the joint tree described by `parents` (roots in
+/// ascending caller order, children in ascending caller order): position k
+/// of the preorder holds caller joint `order[k]`.
+fn dfs_preorder(parents: &[i16]) -> Vec<u32> {
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); parents.len()];
+    for (i, &parent) in parents.iter().enumerate() {
+        if parent >= 0 {
+            children[parent as usize].push(i);
+        }
+    }
+    let mut order = Vec::with_capacity(parents.len());
+    // Recursion depth = tree depth; ozz caps joints at 256, so a stack
+    // overflow is not reachable even for a fully linear skeleton.
+    fn visit(root: usize, children: &[Vec<usize>], order: &mut Vec<u32>) {
+        order.push(root as u32);
+        for &child in &children[root] {
+            visit(child, children, order);
+        }
+    }
+    for (i, &parent) in parents.iter().enumerate() {
+        if parent < 0 {
+            visit(i, &children, &mut order);
+        }
+    }
+    order
 }
 
 // The C++ skeleton is immutable through this API and touched only through
@@ -23,21 +58,26 @@ impl Skeleton {
     /// Deserializes a skeleton from an in-memory `.ozz` archive.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AnimationError> {
         let handle = ffi::skeleton_load(bytes)?;
+        let num_joints = ffi::skeleton_num_joints(handle);
         Ok(Self {
-            num_joints: ffi::skeleton_num_joints(handle),
+            num_joints,
             num_soa_joints: ffi::skeleton_num_soa_joints(handle),
+            // The archive stores ozz's own joint order; callers index it as-is.
+            caller_to_ozz: (0..num_joints as u32).collect(),
             handle,
         })
     }
 
     /// Builds a skeleton at runtime from raw joint data instead of an `.ozz`
-    /// archive: `parents` are depth-first parent indices (-1 for a root; a
-    /// parent index is always smaller than its child's, which is validated),
-    /// `rest_soa` is the same SoA layout [`Skeleton::rest_pose`] reads
-    /// (`ceil(joints / 4)` elements of 40 f32), `names` optionally names every
-    /// joint. Returns the same owned handle `from_bytes` produces; joints past
-    /// `num_joints` in the last SoA group get an identity rest pose (ozz
-    /// semantics).
+    /// archive: `parents` are parent indices in the caller's joint order (-1
+    /// for a root; a parent index is always smaller than its child's — any
+    /// topological order, not necessarily a DFS preorder — which is
+    /// validated), `rest_soa` is the same SoA layout [`Skeleton::rest_pose`]
+    /// reads (`ceil(joints / 4)` elements of 40 f32), `names` optionally
+    /// names every joint. The caller's joint indices are preserved exactly
+    /// ([`Skeleton::caller_to_ozz`] bridges to ozz's internal DFS order);
+    /// joints past `num_joints` in the last SoA group get an identity rest
+    /// pose (ozz semantics).
     pub fn build(
         parents: &[i16],
         rest_soa: &[f32],
@@ -65,8 +105,25 @@ impl Skeleton {
         Ok(Self {
             num_joints: ffi::skeleton_num_joints(handle),
             num_soa_joints: ffi::skeleton_num_soa_joints(handle),
+            caller_to_ozz: {
+                let order = dfs_preorder(parents);
+                let mut caller_to_ozz = vec![0u32; order.len()];
+                for (ozz, &caller) in order.iter().enumerate() {
+                    caller_to_ozz[caller as usize] = ozz as u32;
+                }
+                caller_to_ozz
+            },
             handle,
         })
+    }
+
+    /// Caller joint index → ozz joint position: caller-order joint `i` lives
+    /// at ozz position `caller_to_ozz()[i]`. Every caller-order payload —
+    /// clip track indices, inverse-bind palettes, mesh `JOINTS_0`, additive
+    /// override bones — must go through this remap when it meets ozz-ordered
+    /// pose data. Identity for archive-loaded skeletons.
+    pub fn caller_to_ozz(&self) -> &[u32] {
+        &self.caller_to_ozz
     }
 
     pub(crate) fn handle(&self) -> NonNull<ffi::OzcSkeleton> {
