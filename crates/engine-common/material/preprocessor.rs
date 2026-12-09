@@ -19,9 +19,8 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 
 use crate::material::shader_meta::{
-    BlendMode, CullMode, CvarDefine, PropDefault, PropertyKind, RenderPass, ShaderDepth, ShaderMeta,
-    ShaderPropertyMeta,
-    TextureFilter,
+    BlendMode, CullMode, CvarDefine, PropDefault, PropertyKind, RenderPass, ShaderDepth,
+    ShaderMeta, ShaderPropertyMeta, TextureFilter,
 };
 
 /// Error during shader preprocessing.
@@ -1030,7 +1029,11 @@ mod particle_shader_tests {
         .expect("preprocess");
         assert_eq!(out.meta.cvar_defines.len(), 2);
 
-        for bad in ["define=FULLBRIGHT", "define=:r_fullbright", "define=FULLBRIGHT:"] {
+        for bad in [
+            "define=FULLBRIGHT",
+            "define=:r_fullbright",
+            "define=FULLBRIGHT:",
+        ] {
             let err = ShaderPreprocessor::process_at(&src_for(bad), &[], Some(Path::new("/")));
             assert!(
                 matches!(err, Err(ShaderError::CvarDefineParse(_))),

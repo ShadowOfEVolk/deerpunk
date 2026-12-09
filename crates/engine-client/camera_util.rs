@@ -1,11 +1,13 @@
 //! Generic camera helpers (no FPS-specific tags). Games pick cameras via [`CameraComponent::layer_mask`] + hierarchy.
 
 use deerpunk_engine_common::components::render_layer::{render_layer_visible, RENDER_LAYER_WORLD};
-use deerpunk_engine_common::components::{CameraComponent, TransformComponent, WorldTransformComponent};
+use deerpunk_engine_common::components::{
+    CameraComponent, TransformComponent, WorldTransformComponent,
+};
 use deerpunk_engine_common::physics::CHAR_EYE_HEIGHT;
 use deerpunk_engine_common::transform_hierarchy::{camera_world_pose, entity_in_subtree};
 use deerpunk_engine_common::world::World;
-use glam::{EulerRot, Quat, Vec3};
+use glam::{Quat, Vec3};
 
 use crate::client_engine::LocalViewStamp;
 
@@ -57,10 +59,7 @@ pub fn camera_world_at_entity(world: &World, entity: u64) -> Option<(Vec3, Quat)
 /// [`read_local_view_stamp`] this follows any active camera — a possessed
 /// pawn's view camera as well as a freecam fly camera that is not parented
 /// to the pawn. Powers overlays that must mirror the active view.
-pub fn active_world_camera_pose(
-    world: &World,
-    view_root: Option<u64>,
-) -> Option<(Vec3, Quat)> {
+pub fn active_world_camera_pose(world: &World, view_root: Option<u64>) -> Option<(Vec3, Quat)> {
     let tid = world.component_init::<TransformComponent>();
     let cid = world.component_init::<CameraComponent>();
     let wtid = world.component_init::<WorldTransformComponent>();
@@ -99,13 +98,11 @@ pub fn read_local_view_stamp(world: &World, pawn: u64) -> Option<LocalViewStamp>
     let local = world.get::<TransformComponent>(cam, tid)?;
     let cam_lens = world.get::<CameraComponent>(cam, cid)?;
     let body = world.get::<TransformComponent>(pawn, tid)?;
-    let (_, _, z) = body.rotation.to_euler(EulerRot::ZYX);
-    let yaw = -z;
-    let (pitch, roll, _) = local.rotation.to_euler(EulerRot::ZYX);
+    // Quaternions end to end: the stamp carries the rotations as the game
+    // wrote them; angles are re-derived only at the display/demo edges.
     Some(LocalViewStamp {
-        yaw,
-        pitch,
-        roll,
+        body_rotation: body.rotation,
+        local_rotation: local.rotation,
         eye_height: local.position.z,
         fov_y: cam_lens.fov_y,
     })
@@ -209,6 +206,46 @@ mod tests {
         let (pawn, world_cam, _) = spawn_pawn_with_cameras(&world);
         let found = find_child_camera_with_layer(&world, pawn, RENDER_LAYER_WORLD);
         assert_eq!(found, Some(world_cam));
+    }
+
+    /// The view stamp must read the angles back from the same convention the
+    /// game writes: body `Rz(-yaw)`, camera local `Rx(pitch)·Ry(roll)`
+    /// (glam euler tuples come back in variant order — a wrong slot read
+    /// made the stamp report yaw ≈ 0 / pitch ≈ 0 for any real view).
+    #[test]
+    fn view_stamp_reads_yaw_pitch_roll_in_engine_convention() {
+        let world = World::new();
+        let (pawn, world_cam, _) = spawn_pawn_with_cameras(&world);
+        let tid = world.component_init::<TransformComponent>();
+        let yaw = 2.0_f32;
+        let pitch = 0.3_f32;
+        let roll = 0.1_f32;
+        let body = world.get::<TransformComponent>(pawn, tid).unwrap();
+        world.set(
+            pawn,
+            tid,
+            TransformComponent {
+                rotation: Quat::from_rotation_z(-yaw),
+                ..body
+            },
+        );
+        let cam_tf = world.get::<TransformComponent>(world_cam, tid).unwrap();
+        world.set(
+            world_cam,
+            tid,
+            TransformComponent {
+                rotation: Quat::from_rotation_x(pitch) * Quat::from_rotation_y(roll),
+                ..cam_tf
+            },
+        );
+        let stamp = read_local_view_stamp(&world, pawn).unwrap();
+        assert!((stamp.yaw() - yaw).abs() < 1e-5, "yaw: {}", stamp.yaw());
+        assert!(
+            (stamp.pitch() - pitch).abs() < 1e-5,
+            "pitch: {}",
+            stamp.pitch()
+        );
+        assert!((stamp.roll() - roll).abs() < 1e-5, "roll: {}", stamp.roll());
     }
 
     #[test]

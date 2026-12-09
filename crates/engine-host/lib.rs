@@ -1102,15 +1102,16 @@ impl Host {
         };
         client.console.tick_draw(&self.cvar, &self.cmd, &self.cvar);
         client.fastpanel.tick_draw(&self.cvar, &self.cmd);
-        let (view_yaw, view_pitch) = view.map(|v| (v.yaw, v.pitch)).unwrap_or((0.0, 0.0));
+        let (view_yaw, view_pitch) = view.map(|v| (v.yaw(), v.pitch())).unwrap_or((0.0, 0.0));
+        let view_pose = deerpunk_engine_client::camera_util::active_world_camera_pose(
+            &client.world,
+            local_client_ent,
+        );
         let compass_frame = if self.cvar.get_usize_or("cl_showcompass", 0) != 0 {
-            deerpunk_engine_client::camera_util::active_world_camera_pose(
-                &client.world,
-                local_client_ent,
-            )
-            .and_then(|(_, rotation)| {
-                deerpunk_engine_client::compass::prepare(rotation, client.renderer_mut())
-            })
+            view_pose
+                .and_then(|(_, rotation)| {
+                    deerpunk_engine_client::compass::prepare(rotation, client.renderer_mut())
+                })
         } else {
             None
         };
@@ -1121,6 +1122,7 @@ impl Host {
             local_client_ent,
             view_yaw,
             view_pitch,
+            view_pose,
             net_hud.as_ref(),
             render_hud.as_deref(),
             phys_hud.as_deref(),
@@ -1657,9 +1659,9 @@ impl Host {
         };
         let t = self.time_secs;
         let dv = demo::DemoView {
-            yaw: view.yaw,
-            pitch: view.pitch,
-            roll: view.roll,
+            yaw: view.yaw(),
+            pitch: view.pitch(),
+            roll: view.roll(),
             eye_height: view.eye_height,
             fov_y: view.fov_y,
         };
@@ -1694,17 +1696,10 @@ impl Host {
             if let (Some(v), Some(pawn)) =
                 (client.demo_player.as_ref().and_then(|p| p.last_view), pawn)
             {
-                use deerpunk_engine_client::client_engine::LocalViewStamp;
                 deerpunk_engine_client::local_view::stamp_view_on_entity(
                     &client.world,
                     pawn,
-                    LocalViewStamp {
-                        yaw: v.yaw,
-                        pitch: v.pitch,
-                        roll: v.roll,
-                        eye_height: v.eye_height,
-                        fov_y: v.fov_y,
-                    },
+                    deerpunk_engine_client::client_engine::LocalViewStamp::from_demo_view(v),
                 );
             }
         }

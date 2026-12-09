@@ -165,6 +165,7 @@ The following are architectural goals, not assumptions about what is already imp
 - Keep map-format-specific concepts out of general renderer APIs unless they are truly part of the engine's intended abstraction.
 - Do not introduce visibility, batching, caching, or optimization frameworks speculatively. Measure or identify a concrete requirement first.
 - Preserve intentional compatibility with GoldSrc-style assets and tools where the project requires it. Do not silently change file interpretation or coordinate conventions.
+- Camera and view orientation is **quaternions end to end**: entity transform rotation → extracted camera pose → view matrix built from that rotation's basis. Euler angles exist only at the edges: UI/debug display (decompose the quaternion where it is shown, then stop) and mouse-look input accumulation (compose the rotation from the accumulated angles once). Never rebuild a view or rotation via `to_euler`/`from_euler` mid-path, and never build a view with `look_at`/`look_to` plus an up hint — the hint re-derives the frame from the forward vector alone, so yaw collapses near the poles and roll is dropped everywhere.
 
 ### Simulation, physics, and movement
 - Keep authoritative gameplay/simulation rules distinct from presentation where the architecture supports that separation.

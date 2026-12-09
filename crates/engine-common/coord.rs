@@ -7,59 +7,17 @@ pub const FORWARD: [f32; 3] = [0.0, 1.0, 0.0];
 /// Ось Z — вверх.
 pub const UP: [f32; 3] = [0.0, 0.0, 1.0];
 
-/// Матрица4x4 (column-major, WGSL layout): view-projection.
-///
-/// Камера位于 `(pos_x, pos_y, pos_z)`,Yawaround Z, pitch around X.
-/// pitch=0 → смотрит вперёд (+Y), pitch<0 → вниз, pitch>0 → вверх.
+/// Scalar-interface view-projection for the sample client camera
+/// (`pos` + `yaw`/`pitch`, 60° fov, 0.1/1024 depth). Converts the
+/// accumulated mlook angles to a rotation once and shares the quaternion
+/// view builder. `yaw` is clockwise-positive (mlook convention), hence the
+/// mirrored world rotation.
 pub fn build_view_proj(pos_x: f32, pos_y: f32, pos_z: f32, yaw: f32, pitch: f32) -> [[f32; 4]; 4] {
     let aspect = crate::frame::frame_width() as f32 / crate::frame::frame_height() as f32;
-
-    // pitch=0 → forward (+Y). Rx(π/2) поворачивает из -Z в +Y.
-    let ep = pitch + std::f32::consts::FRAC_PI_2;
-    let cp = ep.cos();
-    let sp = ep.sin();
-    let cy = yaw.cos();
-    let sy = yaw.sin();
-
-    // Translation matrix (column-major): T(-pos)
-    let t: [[f32; 4]; 4] = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [-pos_x, -pos_y, -pos_z, 1.0],
-    ];
-
-    // Ry(yaw) rotation around Z axis (column-major, Z-up)
-    let ry: [[f32; 4]; 4] = [
-        [cy, -sy, 0.0, 0.0],
-        [sy, cy, 0.0, 0.0],
-        [0.0, 0.0, 1.0, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-
-    // Rx(-ep) rotation around X axis (column-major)
-    let rx: [[f32; 4]; 4] = [
-        [1.0, 0.0, 0.0, 0.0],
-        [0.0, cp, -sp, 0.0],
-        [0.0, sp, cp, 0.0],
-        [0.0, 0.0, 0.0, 1.0],
-    ];
-
-    let vt = mat4_mul(&rx, &mat4_mul(&ry, &t));
-
-    // Perspective projection (column-major, wgpu [0..1] depth range)
-    let fov_y_half = (60.0_f32).to_radians() * 0.5;
-    let f = 1.0 / fov_y_half.tan();
-    let near = 0.1;
-    let far = 1024.0;
-    let proj: [[f32; 4]; 4] = [
-        [f / aspect, 0.0, 0.0, 0.0],
-        [0.0, f, 0.0, 0.0],
-        [0.0, 0.0, far / (near - far), -1.0],
-        [0.0, 0.0, far * near / (near - far), 0.0],
-    ];
-
-    mat4_mul(&proj, &vt)
+    let rotation = glam::Quat::from_rotation_z(-yaw) * glam::Quat::from_rotation_x(pitch);
+    let view = view_matrix_z_up_rh(glam::Vec3::new(pos_x, pos_y, pos_z), rotation);
+    let projection = perspective_rh_wgpu(60.0_f32.to_radians(), aspect, 0.1, 1024.0);
+    (projection * view).to_cols_array_2d()
 }
 
 /// Умножение4x4 матриц (column-major): C = A * B.
@@ -208,14 +166,23 @@ pub fn view_proj_world_mesh_clip(projection: glam::Mat4, rotation: glam::Quat) -
     projection * view_matrix_z_up_rh(glam::Vec3::ZERO, rotation)
 }
 
-/// Z-up view matrix: camera local +Y is forward. Uses world +Z as up hint (fallback +Y at pole).
+/// Z-up view matrix from the camera's full rotation quaternion (local +X
+/// right, +Y forward, +Z up). The RH view looks down −Z, so the view rows
+/// are (right, up, −forward) and the translation is `view_rot · (−eye)`.
+/// Built straight from the rotation basis: a `look_to` with a world-up hint
+/// would re-derive the frame from the forward vector alone, collapsing yaw
+/// above ~87.4° pitch (where the hint degenerates) and dropping roll
+/// everywhere.
 pub fn view_matrix_z_up_rh(eye: glam::Vec3, rotation: glam::Quat) -> glam::Mat4 {
-    let forward = (rotation * glam::Vec3::Y).normalize_or_zero();
-    let mut up_ref = glam::Vec3::Z;
-    if forward.dot(up_ref).abs() > 0.999 {
-        up_ref = glam::Vec3::Y;
-    }
-    glam::Mat4::look_to_rh(eye, forward, up_ref)
+    let right = rotation * glam::Vec3::X;
+    let up = rotation * glam::Vec3::Z;
+    let back = -(rotation * glam::Vec3::Y);
+    glam::Mat4::from_cols_array_2d(&[
+        [right.x, up.x, back.x, 0.0],
+        [right.y, up.y, back.y, 0.0],
+        [right.z, up.z, back.z, 0.0],
+        [-right.dot(eye), -up.dot(eye), -back.dot(eye), 1.0],
+    ])
 }
 
 #[cfg(test)]
@@ -314,6 +281,117 @@ mod tests {
         assert!(
             (0.0..=1.0).contains(&ndc_z),
             "steep pitch ndc_z in [0,1], got {ndc_z}"
+        );
+    }
+
+    /// Mlook pose: yaw about world Z (clockwise-positive), then pitch about
+    /// the yawed local X.
+    fn mlook_rotation(yaw_deg: f32, pitch_rad: f32) -> glam::Quat {
+        glam::Quat::from_rotation_z(-yaw_deg.to_radians()) * glam::Quat::from_rotation_x(pitch_rad)
+    }
+
+    /// Looking almost straight up, a world point east of the eye must orbit
+    /// the screen centre as yaw sweeps 0→90→180→270°: the old up-hint view
+    /// froze the image against yaw above ~87.4° pitch (asin 0.999), where
+    /// its world-up guard swapped the whole frame.
+    #[test]
+    fn z_up_view_tracks_yaw_at_top_pole() {
+        let eye = glam::Vec3::new(100.0, -50.0, 30.0);
+        let target = eye + glam::Vec3::X * 10.0;
+        let pitch = 89.9_f32.to_radians();
+        let expected_dirs = [
+            glam::Vec2::new(1.0, 0.0),
+            glam::Vec2::new(0.0, -1.0),
+            glam::Vec2::new(-1.0, 0.0),
+            glam::Vec2::new(0.0, 1.0),
+        ];
+        for (yaw_deg, want) in [0.0_f32, 90.0, 180.0, 270.0].into_iter().zip(expected_dirs) {
+            let view = view_matrix_z_up_rh(eye, mlook_rotation(yaw_deg, pitch));
+            let p = view.transform_point3(target);
+            let radius = glam::Vec2::new(p.x, p.y).length();
+            assert!(
+                (radius - 10.0).abs() < 1e-3,
+                "yaw {yaw_deg}: point must stay 10 units from centre, got {radius}"
+            );
+            let dir = glam::Vec2::new(p.x, p.y) / radius;
+            assert!(
+                dir.dot(want) > 0.999,
+                "yaw {yaw_deg}: east point drifted to {:?}, want screen dir {want:?}",
+                dir
+            );
+        }
+    }
+
+    /// Same at the bottom pole.
+    #[test]
+    fn z_up_view_tracks_yaw_at_bottom_pole() {
+        let eye = glam::Vec3::new(5.0, 5.0, 400.0);
+        let target = eye + glam::Vec3::X * 10.0;
+        let pitch = -89.9_f32.to_radians();
+        let mut seen = Vec::new();
+        for yaw_deg in [0.0_f32, 90.0, 180.0, 270.0] {
+            let view = view_matrix_z_up_rh(eye, mlook_rotation(yaw_deg, pitch));
+            seen.push(view.transform_point3(target));
+        }
+        for (a, b) in seen.windows(2).map(|w| (w[0], w[1])) {
+            let da = glam::Vec2::new(a.x, a.y).normalize_or_zero();
+            let db = glam::Vec2::new(b.x, b.y).normalize_or_zero();
+            assert!(
+                da.dot(db) < 0.7,
+                "90° of yaw must visibly rotate the image at the bottom pole"
+            );
+        }
+    }
+
+    /// Roll about forward must reach the view: the old up-hint view rebuilt
+    /// the frame from the forward vector alone, so camera roll never showed.
+    #[test]
+    fn z_up_view_carries_roll() {
+        let eye = glam::Vec3::ZERO;
+        let lamp = glam::Vec3::Z * 5.0;
+        let view_at = |roll_deg: f32| {
+            view_matrix_z_up_rh(
+                eye,
+                glam::Quat::from_axis_angle(glam::Vec3::Y, roll_deg.to_radians()),
+            )
+            .transform_point3(lamp)
+        };
+        let p0 = view_at(0.0);
+        let p45 = view_at(45.0);
+        assert!(
+            (p0.x.abs() < 1e-4) && (p0.y - 5.0).abs() < 1e-4,
+            "unrolled up-point must sit straight up in view, got {p0:?}"
+        );
+        assert!(
+            ((p45.x * p45.x + p45.y * p45.y).sqrt() - 5.0).abs() < 1e-3
+                && p45.x < -1.0
+                && p45.y > 1.0,
+            "45° roll must swing the up-point left, got {p45:?}"
+        );
+    }
+
+    /// Contract for an arbitrary pose (yaw + pitch + roll): the view maps the
+    /// camera basis to the view axes and the eye to the origin.
+    #[test]
+    fn z_up_view_maps_camera_basis_to_view_axes() {
+        let eye = glam::Vec3::new(10.0, -3.0, 2.0);
+        let rot = glam::Quat::from_rotation_z(-1.1)
+            * glam::Quat::from_rotation_x(-0.6)
+            * glam::Quat::from_axis_angle(glam::Vec3::Y, 0.3);
+        let view = view_matrix_z_up_rh(eye, rot);
+        let fwd = view.transform_point3(eye + rot * glam::Vec3::Y);
+        assert!(
+            (fwd - glam::Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4,
+            "camera forward must map to view -Z, got {fwd:?}"
+        );
+        let up = view.transform_point3(eye + rot * glam::Vec3::Z);
+        assert!(
+            (up - glam::Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4,
+            "camera up must map to view +Y, got {up:?}"
+        );
+        assert!(
+            view.transform_point3(eye).length() < 1e-4,
+            "eye must map to the view origin"
         );
     }
 }

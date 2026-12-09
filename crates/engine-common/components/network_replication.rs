@@ -192,7 +192,9 @@ mod tests {
         assert_eq!(entry.kind, 1);
         assert_eq!(entry.vec, [1.0, 2.0, 3.0, 0.0]);
         match entry.to_field_value() {
-            Some(FieldValue::Vec3(v)) => assert_eq!(v, [1.0, 2.0, 3.0], "roundtrip keeps the value"),
+            Some(FieldValue::Vec3(v)) => {
+                assert_eq!(v, [1.0, 2.0, 3.0], "roundtrip keeps the value")
+            }
             other => panic!("expected Vec3 roundtrip, got {other:?}"),
         }
         assert!(

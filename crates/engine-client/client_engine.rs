@@ -2,7 +2,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use deerpunk_engine_common::components::{MultiMesh3D, NetworkEntity, SoundEmitter, TransformComponent};
+use deerpunk_engine_common::components::{
+    MultiMesh3D, NetworkEntity, SoundEmitter, TransformComponent,
+};
 use deerpunk_engine_common::input::{
     Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
     KEY_RIGHT, KEY_RSHIFT,
@@ -24,6 +26,7 @@ use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::{COLOR_TEX_FORMAT, DATA_TEX_FORMAT};
 
 use crate::camera_compose::pack_surface_camera;
+use glam::{EulerRot, Quat};
 
 /// Per-frame sky colors from gamelib (Hosek on CPU).
 #[derive(Clone, Copy, Debug)]
@@ -54,13 +57,54 @@ use crate::ui_controller::UiController;
 use deerpunk_engine_server::ClientNet;
 
 /// Client-owned camera stamp (reapplied after world replicate).
+///
+/// Carries the camera rotations as quaternions end to end. Euler angles
+/// exist only at the edges that need them: the debug HUD and the demo file
+/// format ([`Self::yaw`] / [`Self::pitch`] / [`Self::roll`] read them back
+/// from the rotations; [`Self::from_demo_view`] composes the rotations
+/// once at playback).
 #[derive(Clone, Copy, Debug)]
 pub struct LocalViewStamp {
-    pub yaw: f32,
-    pub pitch: f32,
-    pub roll: f32,
+    /// Pawn body world rotation (pure Z yaw in practice).
+    pub body_rotation: Quat,
+    /// View camera rotation relative to the pawn body.
+    pub local_rotation: Quat,
     pub eye_height: f32,
     pub fov_y: f32,
+}
+
+impl LocalViewStamp {
+    /// Body yaw, clockwise-positive (mlook convention). Display/demo edge
+    /// only. glam returns the euler tuple in variant order: `ZYX` →
+    /// (z, y, x), so the body's pure-Z yaw is the FIRST element.
+    pub fn yaw(&self) -> f32 {
+        -self.body_rotation.to_euler(EulerRot::ZYX).0
+    }
+
+    /// View pitch from the camera local rotation. Display/demo edge only.
+    /// The camera composes Rz·Rx·Ry, exactly glam's `ZXY` order: (z, x, y).
+    pub fn pitch(&self) -> f32 {
+        self.local_rotation.to_euler(EulerRot::ZXY).1
+    }
+
+    /// View roll from the camera local rotation. Display/demo edge only.
+    pub fn roll(&self) -> f32 {
+        self.local_rotation.to_euler(EulerRot::ZXY).2
+    }
+
+    /// Playback edge: convert a demo file view (angles are the stored
+    /// format) into a stamp. The only place demo angles become rotations.
+    pub fn from_demo_view(view: crate::demo::DemoView) -> Self {
+        Self {
+            body_rotation: Quat::from_rotation_z(-view.yaw),
+            // Playback has always clamped stored pitch; keep the sanitation
+            // for old / hand-edited demo files.
+            local_rotation: Quat::from_rotation_x(view.pitch.clamp(-1.5, 1.5))
+                * Quat::from_rotation_y(view.roll),
+            eye_height: view.eye_height,
+            fov_y: view.fov_y,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

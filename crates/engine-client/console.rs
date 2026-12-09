@@ -791,8 +791,11 @@ impl Console {
     /// no text copies, no wrap measurement. New records are decoded, colored
     /// and wrap-measured exactly once, then reused across frames.
     fn sync_log_cache(&mut self, layout: &ConsoleLayout) {
-        let (font_h, wide, narrow) =
-            (layout.font_h, layout.log_wrap_w, layout.log_wrap_w_scrollbar);
+        let (font_h, wide, narrow) = (
+            layout.font_h,
+            layout.log_wrap_w,
+            layout.log_wrap_w_scrollbar,
+        );
         let total = logger::mark();
         if total == self.log_cache.seen
             && self.log_cache.font_h == font_h
@@ -806,8 +809,7 @@ impl Console {
             self.log_cache.reset();
         }
         let first_line = logger::first_line_mark();
-        let mut measure =
-            |text: &str, avail: f32| host_ui::console_log_rows(text, avail);
+        let mut measure = |text: &str, avail: f32| host_ui::console_log_rows(text, avail);
         self.log_cache.advance(
             first_line,
             font_h,
@@ -972,8 +974,8 @@ impl Default for Console {
 #[cfg(test)]
 mod tests {
     use super::{
-        log_level_of, log_row_height, tail_step, visible_band, ConsoleLayout, GROUP_CHROME_Y,
-        MAX_SUGGESTION_ROWS, MIN_LOG_ROWS, ROW_GAP_Y, ROW_PAD_Y, WINDOW_PAD_Y, LogCache,
+        log_level_of, log_row_height, tail_step, visible_band, ConsoleLayout, LogCache,
+        GROUP_CHROME_Y, MAX_SUGGESTION_ROWS, MIN_LOG_ROWS, ROW_GAP_Y, ROW_PAD_Y, WINDOW_PAD_Y,
     };
 
     /// Content height nuklear records for the rows `visible_band` submits:
@@ -997,8 +999,7 @@ mod tests {
             heights.push(tail_h);
         }
         let n = heights.len();
-        heights.iter().sum::<f32>()
-            + if n > 1 { (n - 1) as f32 * gap } else { 0.0 }
+        heights.iter().sum::<f32>() + if n > 1 { (n - 1) as f32 * gap } else { 0.0 }
     }
 
     /// Full content height of drawing every cell (the pre-cache behavior).
@@ -1027,7 +1028,10 @@ mod tests {
     ) {
         let (head, tail_start, head_h, tail_h) =
             visible_band(count, cell_h, band_top, band_bottom, gap);
-        assert!(head <= tail_start && tail_start <= count, "{head}..{tail_start}");
+        assert!(
+            head <= tail_start && tail_start <= count,
+            "{head}..{tail_start}"
+        );
         // Every skipped side sums to the height it replaces: the submitted
         // rows reproduce nuklear's full content height exactly.
         let emitted = submitted_content(count, cell_h, (head, tail_start, head_h, tail_h), gap);
@@ -1183,10 +1187,22 @@ mod tests {
             log_level_of("[12:00:00.000 ERROR] net: dropped"),
             Some(Level::Error)
         );
-        assert_eq!(log_level_of("[12:00:00.000 WARN] net: retry"), Some(Level::Warn));
-        assert_eq!(log_level_of("[12:00:00.000 INFO] ui: ok"), Some(Level::Info));
-        assert_eq!(log_level_of("[12:00:00.000 DEBUG] ui: d"), Some(Level::Debug));
-        assert_eq!(log_level_of("[12:00:00.000 TRACE] ui: t"), Some(Level::Trace));
+        assert_eq!(
+            log_level_of("[12:00:00.000 WARN] net: retry"),
+            Some(Level::Warn)
+        );
+        assert_eq!(
+            log_level_of("[12:00:00.000 INFO] ui: ok"),
+            Some(Level::Info)
+        );
+        assert_eq!(
+            log_level_of("[12:00:00.000 DEBUG] ui: d"),
+            Some(Level::Debug)
+        );
+        assert_eq!(
+            log_level_of("[12:00:00.000 TRACE] ui: t"),
+            Some(Level::Trace)
+        );
         // Unparsed / legacy lines and garbage have no level: they render
         // neutral-legacy, not in a severity color.
         assert_eq!(log_level_of("] bare command"), None);
@@ -1227,8 +1243,7 @@ mod tests {
     #[test]
     fn visible_band_includes_straddling_cells_whole() {
         // One tall cell spanning the whole band: submitted, no spacers.
-        let (head, tail_start, head_h, tail_h) =
-            visible_band(1, |_| 100.0, 30.0, 40.0, BAND_GAP);
+        let (head, tail_start, head_h, tail_h) = visible_band(1, |_| 100.0, 30.0, 40.0, BAND_GAP);
         assert_eq!((head, tail_start), (0, 1));
         assert_eq!((head_h, tail_h), (0.0, 0.0));
         // The viewport smaller than one cell keeps that cell submitted.
@@ -1238,8 +1253,7 @@ mod tests {
 
     #[test]
     fn visible_band_empty_log_is_a_noop() {
-        let (head, tail_start, head_h, tail_h) =
-            visible_band(0, band_cell_h, 0.0, 100.0, BAND_GAP);
+        let (head, tail_start, head_h, tail_h) = visible_band(0, band_cell_h, 0.0, 100.0, BAND_GAP);
         assert_eq!((head, tail_start, head_h, tail_h), (0, 0, 0.0, 0.0));
     }
 
@@ -1267,14 +1281,7 @@ mod tests {
                 sink(line);
             }
         };
-        cache.advance(
-            first_line,
-            font_h,
-            wide,
-            narrow,
-            &mut records,
-            &mut measure,
-        );
+        cache.advance(first_line, font_h, wide, narrow, &mut records, &mut measure);
     }
 
     #[test]

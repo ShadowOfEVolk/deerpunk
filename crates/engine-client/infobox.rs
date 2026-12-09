@@ -4,6 +4,7 @@ use crate::compass;
 use deerpunk_engine_common::components::TransformComponent;
 use deerpunk_engine_common::physics::CharacterController;
 use deerpunk_engine_common::world::World;
+use glam::{EulerRot, Quat, Vec3};
 use std::time::Instant;
 
 /// Extra lines from host (`net_show`).
@@ -15,6 +16,10 @@ pub struct NetHudInfo {
 /// Draw top-left HUD. Call only inside the host UI frame.
 ///
 /// `view_yaw` / `view_pitch` — client view stamp (radians).
+/// `view_pose` — world-space pose of the active view camera (eye position
+/// + world rotation); the basis-derived `viewang` / `viewpos` lines come
+/// from it, so they always match what the renderer's camera sees
+/// (possessed view camera as well as freecam).
 /// `compass_frame` — dial frame from [`crate::compass::prepare`]; `Some`
 /// adds the compass dial as a final image row (and keeps the overlay alive
 /// when there are no text lines).
@@ -26,6 +31,7 @@ pub fn tick(
     local_entity: Option<u64>,
     view_yaw: f32,
     view_pitch: f32,
+    view_pose: Option<(Vec3, Quat)>,
     net: Option<&NetHudInfo>,
     render: Option<&[String]>,
     phys: Option<&[String]>,
@@ -68,6 +74,23 @@ pub fn tick(
         }
         pos_lines.push(format!("ang:  {:.2} {:.2} {:.2}", 0.0, ang_y, 0.0));
         pos_lines.push(format!("view: {view_p:.2} {view_y:.2} {:.2}", 0.0));
+        // Active view camera (what the renderer sees): world eye position and
+        // the view basis angles in engine convention (deg). glam returns the
+        // tuple in variant order, so `EulerRot::ZXY` gives (z, x, y) = the
+        // view composition Rz(-yaw)·Rx(pitch)·Ry(roll) exactly.
+        if let Some((eye, rot)) = view_pose {
+            let (wz, pitch, roll) = rot.to_euler(EulerRot::ZXY);
+            pos_lines.push(format!(
+                "viewang: {:.2} {:.2} {:.2}",
+                pitch * to_deg,
+                -wz * to_deg,
+                roll * to_deg
+            ));
+            pos_lines.push(format!("viewpos: {:.2} {:.2} {:.2}", eye.x, eye.y, eye.z));
+        } else {
+            pos_lines.push("viewang: —".into());
+            pos_lines.push("viewpos: —".into());
+        }
 
         if show_pos >= 2 {
             if let Some((v, grounded)) = local_move_state(world, local_entity) {

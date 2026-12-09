@@ -19,8 +19,8 @@
 //! everything else keeps the direct-apply path. The local pawn (view entity)
 //! is never captured — prediction owns it.
 
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use deerpunk_engine_common::components::{NetworkEntity, TransformComponent};

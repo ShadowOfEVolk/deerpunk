@@ -54,10 +54,5 @@ deerpunk_engine_common::cvar_def!(
     "Async render pipeline: 0=sync submit/present on main, 1=encode on main + async submit/present (`deerpunk-submit`). Values >1 treated as 1.",
     RENDERINFO
 );
-deerpunk_engine_common::cvar_def!(
-    "s_volume",
-    "1",
-    "Master audio volume (0..1).",
-    ARCHIVE
-);
+deerpunk_engine_common::cvar_def!("s_volume", "1", "Master audio volume (0..1).", ARCHIVE);
 deerpunk_engine_common::cvar_def!("s_debug", "0", "Audio debug output (1=on).");

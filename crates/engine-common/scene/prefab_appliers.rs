@@ -3,9 +3,9 @@
 use std::path::Path;
 
 use crate::components::{
-    CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight, Sprite3D,
-    SpriteDepth, SpriteSizeMode,
-    SimpleEntity, SoundEmitter, TransformComponent, UiDocumentComponent,
+    CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight,
+    SimpleEntity, SoundEmitter, Sprite3D, SpriteDepth, SpriteSizeMode, TransformComponent,
+    UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
 use crate::network::net_field::register_engine_layout_net_fields;

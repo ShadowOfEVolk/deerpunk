@@ -1318,6 +1318,13 @@ impl GpuScene {
                 }
             }
             for geo in &mut self.geos[start..start + count] {
+                // Zeroed (hidden) rows stay zeroed: a hidden row's CPU span
+                // reads `index_count == 0`, which resolves as "rest of the
+                // mesh" — resolving it would turn every masked-out group
+                // into a whole-mesh command on slot 0.
+                if geo.index_count == 0 {
+                    continue;
+                }
                 let cmd_index = geo.gpu.cmd_index;
                 let old_buffer_id = geo.gpu.buffer_id;
                 let was_drawable = geo.gpu.index_count != 0;
@@ -2204,6 +2211,38 @@ mod tests {
         let rows = &scene.persistent_geos()[list_start as usize..(list_start + 2) as usize];
         assert!(rows.iter().all(|row| row.index_count == 0));
         assert!(!scene.update_mask(slot, &[1, 1]));
+    }
+
+    /// Resolving the draw list must leave mask-hidden rows zeroed. A hidden
+    /// row's CPU span reads `index_count == 0`, which `mesh_index_span`
+    /// expands to "rest of the mesh" — resolving it used to turn every
+    /// masked-out group into a whole-mesh command addressed at slot 0,
+    /// exploding the cull plan's triangle count.
+    #[test]
+    fn resolve_leaves_hidden_multimesh_rows_zeroed() {
+        let mut scene = GpuScene::new();
+        // Group 0 visible, group 1 hidden: the whole-mesh bait is group 1
+        // starting at index 0.
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(0, 10, 4, 7),
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b01]))
+            .unwrap();
+        scene.resolve(slot, gpu_handle(500, 1000));
+
+        let state = scene.entry(slot).multimesh.as_ref().unwrap();
+        let start = scene.entry(slot).meta.face_geo_start as usize;
+        let rows = &scene.persistent_geos()[start..start + 2];
+        assert_eq!(rows[0].index_count, 10);
+        assert_eq!(rows[0].gpu.index_count, 10, "visible row resolves normally");
+        assert_eq!(rows[0].gpu.slot, state.group_carriers[0]);
+        assert_eq!(
+            rows[1].gpu,
+            SceneGeoGpu::zeroed(),
+            "hidden row must stay zeroed, not resolve to the rest of the mesh"
+        );
     }
 
     /// The whole slot removes as one: carrier rows, the draw list and the

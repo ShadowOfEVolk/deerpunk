@@ -472,7 +472,8 @@ int32_t ozc_local_to_model(const ozc_skeleton* skeleton, const float* local_soa,
     });
 }
 
-int32_t ozc_blend(const ozc_skeleton* skeleton, const float* const* layers_soa, const float* weights,
+int32_t ozc_blend(const ozc_skeleton* skeleton, const float* const* layers_soa,
+                  const float* const* joint_weights, const float* weights,
                   int32_t layer_count, int32_t soa_count, float* out) {
     if (!skeleton || !layers_soa || !weights || !out || layer_count <= 0) {
         return OZC_ERR_INVALID_ARGUMENT;
@@ -499,6 +500,14 @@ int32_t ozc_blend(const ozc_skeleton* skeleton, const float* const* layers_soa, 
             layer.transform = ozz::span<const ozz::math::SoaTransform>(
                 reinterpret_cast<const ozz::math::SoaTransform*>(layers_soa[i]),
                 static_cast<size_t>(soa_count));
+            // Optional per-joint weights in SoA lanes (4 joints per
+            // SimdFloat4); a null entry blends the layer at weight 1 on
+            // every joint.
+            if (joint_weights && joint_weights[i]) {
+                layer.joint_weights = ozz::span<const ozz::math::SimdFloat4>(
+                    reinterpret_cast<const ozz::math::SimdFloat4*>(joint_weights[i]),
+                    static_cast<size_t>(soa_count));
+            }
             layer.weight = weights[i];
         }
 

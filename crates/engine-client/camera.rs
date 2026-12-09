@@ -40,13 +40,12 @@ impl FreecamController {
             std::f32::consts::FRAC_PI_2 - 0.01,
         );
 
-        let ep = self.pitch + std::f32::consts::FRAC_PI_2;
-        let forward = Vec3::new(
-            -self.yaw.sin() * ep.cos(),
-            self.yaw.cos() * ep.cos(),
-            ep.sin(),
-        );
-        let right = Vec3::new(self.yaw.cos(), self.yaw.sin(), 0.0);
+        // One rotation from the accumulated mlook angles; movement uses its
+        // basis so the camera flies where it looks. Space/shift stay on the
+        // world vertical.
+        let rotation = Quat::from_rotation_z(-self.yaw) * Quat::from_rotation_x(self.pitch);
+        let forward = rotation * Vec3::Y;
+        let right = rotation * Vec3::X;
         let up = Vec3::Z;
 
         let mut move_dir = Vec3::ZERO;
@@ -79,7 +78,7 @@ impl FreecamController {
             self.speed
         }; // LCtrl = fast
         transform.position += move_dir * speed * dt;
-        transform.rotation = Quat::from_rotation_z(-self.yaw) * Quat::from_rotation_x(self.pitch);
+        transform.rotation = rotation;
     }
 }
 

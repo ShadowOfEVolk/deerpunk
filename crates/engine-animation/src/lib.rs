@@ -27,7 +27,8 @@ pub use animation::Animation;
 pub use error::AnimationError;
 pub use ffi::KEY_ELEMENT_F32;
 pub use pose::{
-    blend, get_joint_rotation, local_to_model, set_joint_rotation, Pose, SOA_ELEMENT_F32,
+    blend, get_joint_rotation, local_to_model, set_joint_rotation, BlendLayer, Pose,
+    SOA_ELEMENT_F32,
 };
 pub use sampler::Sampler;
 pub use skeleton::Skeleton;

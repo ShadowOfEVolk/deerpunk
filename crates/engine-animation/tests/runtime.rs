@@ -3,7 +3,7 @@
 //! runtime (see `tests/data/fox_run_r037_model.txt`).
 
 use deerpunk_engine_animation::{
-    blend, local_to_model, Animation, AnimationError, Pose, Sampler, Skeleton,
+    blend, local_to_model, Animation, AnimationError, BlendLayer, Pose, Sampler, Skeleton,
 };
 use glam::Mat4;
 
@@ -165,7 +165,15 @@ fn blend_weights_select_and_mix_clips() {
     // Weight (0, 1): the walk layer wins outright. ozz renormalizes rotations
     // with an estimated reciprocal even for a single layer, so lanes match the
     // pure clip to ~1 ulp rather than bit-exactly.
-    blend(&skeleton, &[(&run_pose, 0.0), (&walk_pose, 1.0)], &mut out).expect("blend succeeds");
+    blend(
+        &skeleton,
+        &[
+            BlendLayer::new(&run_pose, 0.0),
+            BlendLayer::new(&walk_pose, 1.0),
+        ],
+        &mut out,
+    )
+    .expect("blend succeeds");
     assert_all_finite(&out);
     let first = skeleton.num_soa_joints() * 40;
     for (blended, pure) in out.as_f32()[..first]
@@ -179,7 +187,15 @@ fn blend_weights_select_and_mix_clips() {
     }
 
     // Weight (1, 0): the run layer wins outright.
-    blend(&skeleton, &[(&run_pose, 1.0), (&walk_pose, 0.0)], &mut out).expect("blend succeeds");
+    blend(
+        &skeleton,
+        &[
+            BlendLayer::new(&run_pose, 1.0),
+            BlendLayer::new(&walk_pose, 0.0),
+        ],
+        &mut out,
+    )
+    .expect("blend succeeds");
     for (blended, pure) in out.as_f32()[..first]
         .iter()
         .zip(run_pose.as_f32()[..first].iter())
@@ -191,7 +207,15 @@ fn blend_weights_select_and_mix_clips() {
     }
 
     // Weight (0.5, 0.5): translation lanes lie strictly between the two inputs.
-    blend(&skeleton, &[(&run_pose, 0.5), (&walk_pose, 0.5)], &mut out).expect("blend succeeds");
+    blend(
+        &skeleton,
+        &[
+            BlendLayer::new(&run_pose, 0.5),
+            BlendLayer::new(&walk_pose, 0.5),
+        ],
+        &mut out,
+    )
+    .expect("blend succeeds");
     assert_all_finite(&out);
     for joint in 0..skeleton.num_joints() {
         for component in 0..3 {
@@ -207,6 +231,76 @@ fn blend_weights_select_and_mix_clips() {
             assert!(
                 blended >= lo - 1e-6 && blended <= hi + 1e-6,
                 "joint {joint} translation {component}: {blended} not between {a} and {b}"
+            );
+        }
+    }
+}
+
+/// Partial blending: a masked layer influences only its masked joints.
+/// Unmasked joints must reproduce the unmasked layer set exactly (the mask
+/// lane contributes weight 0 there), masked joints the per-joint weighted
+/// average — and the mask must hit the right SoA lanes (joint `j` ↔ linear
+/// index `j`, i.e. lane `j % 4` of SoA element `j / 4`).
+#[test]
+fn blend_joint_weights_mask_layers_per_joint() {
+    let skeleton = fox_skeleton();
+    let run = fox_run();
+    let walk = fox_walk();
+    let mut sampler = Sampler::new(&skeleton, 3).expect("sampler allocates");
+    let run_pose = sampler.sample(0, &run, 0.37).expect("sampling succeeds");
+    let walk_pose = sampler.sample(1, &walk, 0.5).expect("sampling succeeds");
+    let mut out = Pose::new(skeleton.num_soa_joints()).expect("pose allocates");
+
+    // References: the pure run layer, and the plain 50/50 average.
+    let mut pure_run = Pose::new(skeleton.num_soa_joints()).expect("pose allocates");
+    blend(&skeleton, &[BlendLayer::new(&run_pose, 1.0)], &mut pure_run).expect("blend succeeds");
+    let mut half = Pose::new(skeleton.num_soa_joints()).expect("pose allocates");
+    blend(
+        &skeleton,
+        &[
+            BlendLayer::new(&run_pose, 0.5),
+            BlendLayer::new(&walk_pose, 0.5),
+        ],
+        &mut half,
+    )
+    .expect("blend succeeds");
+
+    // Walk masked to joints 3, 7 and 20 — spanning SoA elements 0, 1 and 5.
+    let masked_joints = [3usize, 7, 20];
+    let mut walk_mask = vec![0.0f32; skeleton.num_soa_joints() * 4];
+    for &j in &masked_joints {
+        walk_mask[j] = 1.0;
+    }
+    blend(
+        &skeleton,
+        &[
+            BlendLayer::new(&run_pose, 1.0),
+            BlendLayer {
+                pose: &walk_pose,
+                weight: 1.0,
+                joints: Some(&walk_mask),
+            },
+        ],
+        &mut out,
+    )
+    .expect("blend succeeds");
+    assert_all_finite(&out);
+
+    for joint in 0..skeleton.num_joints() {
+        // Compare translations (rotation lanes go through reciprocal-estimate
+        // normalization, so an exact lane diff is too strict; a masked or
+        // unmasked joint moves translations measurably either way).
+        for component in 0..3 {
+            let index = (joint / 4) * 40 + component * 4 + joint % 4;
+            let got = out.as_f32()[index];
+            let (reference, what) = if masked_joints.contains(&joint) {
+                (half.as_f32()[index], "the 50/50 average")
+            } else {
+                (pure_run.as_f32()[index], "the pure run pose")
+            };
+            assert!(
+                (got - reference).abs() < 1e-4,
+                "joint {joint} translation {component}: got {got}, want {what} ({reference})"
             );
         }
     }

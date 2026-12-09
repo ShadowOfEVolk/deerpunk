@@ -21,11 +21,11 @@
 use std::time::{Duration, Instant};
 
 use deerpunk_engine_animation::{
-    blend, get_joint_rotation, local_to_model, set_joint_rotation, Animation, Pose, Sampler,
-    Skeleton, KEY_ELEMENT_F32,
+    blend, get_joint_rotation, local_to_model, set_joint_rotation, Animation, BlendLayer, Pose,
+    Sampler, Skeleton, KEY_ELEMENT_F32,
 };
 use deerpunk_engine_common::components::{
-    AnimLoopMode, AnimationPlayer, PoseOverride, SkinnedMesh3D, ANIM_MAX_CLIPS,
+    AnimLoopMode, AnimationPlayer, PoseOverride, SkinnedMesh3D, ANIM_MAX_CLIPS, ANIM_UPPER_LAYERS,
     POSE_OVERRIDE_MAX,
 };
 use deerpunk_engine_common::world::{QueryId, World};
@@ -162,6 +162,14 @@ struct SkeletonRuntime {
     pose_target: Pose,
     pose_from: Pose,
     pose_out: Pose,
+    /// Per-upper-layer samples, one pose per [`AnimationPlayer::upper`] slot;
+    /// sampled only when that layer is active.
+    pose_layers: [Pose; ANIM_UPPER_LAYERS],
+    /// Per-upper-layer joint-weight scratch (SoA lanes,
+    /// `ANIM_UPPER_LAYERS * num_soa_joints * 4` f32), filled from the layer's
+    /// mask each frame it blends. Padding joints past `num_joints` stay 0 —
+    /// ozz only accumulates lanes the layers' transforms cover.
+    layer_weights: Vec<f32>,
     /// Caller clip handle → skeleton-bound clip handle. Raw-built clips
     /// carry track indices in the caller's joint order; the bound variant
     /// (built lazily once per clip, see `AnimationResources::clip_for_skeleton`)
@@ -261,12 +269,21 @@ impl AnimationResources {
                     return 0;
                 }
             };
+        let pose_layers = match (Pose::new(soa), Pose::new(soa), Pose::new(soa)) {
+            (Ok(a), Ok(b), Ok(c)) => [a, b, c],
+            (Err(e), ..) | (_, Err(e), _) | (_, _, Err(e)) => {
+                log::error!("[anim] layer pose allocation for {joints} joints failed: {e}");
+                return 0;
+            }
+        };
         self.skeletons.insert(SkeletonRuntime {
             skeleton,
             sampler,
             pose_target,
             pose_from,
             pose_out,
+            pose_layers,
+            layer_weights: vec![0.0; ANIM_UPPER_LAYERS * soa * 4],
             bound_clips: std::collections::HashMap::new(),
             models: Vec::with_capacity(joints),
             palette: Vec::with_capacity(joints),
@@ -554,7 +571,11 @@ pub fn apply_pose_overrides(
             continue;
         };
         let rotated = Quat::IDENTITY.slerp(delta, weight) * Quat::from_array(base);
-        set_joint_rotation(data, caller_to_ozz[bone] as usize, rotated.normalize().to_array());
+        set_joint_rotation(
+            data,
+            caller_to_ozz[bone] as usize,
+            rotated.normalize().to_array(),
+        );
     }
 }
 
@@ -567,6 +588,26 @@ pub struct AnimationSystemState {
     last_warn: Option<Instant>,
 }
 
+/// One active upper blend layer, resolved for the frame. Plain data so the
+/// resolve pass (which advances clocks through `anim.clips`) and the sample
+/// pass (which holds the skeleton runtime mutably) stay borrow-clean.
+#[derive(Clone, Copy)]
+struct LayerInput {
+    /// Layer's index into `AnimationPlayer::upper` (scratch slot).
+    index: usize,
+    /// Clip index into `clips` — the sampler slot.
+    slot: usize,
+    /// Raw clip handle (durations resolve through it).
+    handle: u32,
+    /// Sample ratio for this frame.
+    ratio: f32,
+    /// Influence weight.
+    weight: f32,
+    /// Mask covers every joint — pass no per-joint weights (ozz's implicit
+    /// all-ones) instead of filling the scratch.
+    full_body: bool,
+}
+
 /// Samples every [`AnimationPlayer`] that has resources and writes its bone
 /// palette. Runs after the gamelib tick so gamelib-set state is current,
 /// before the render extract reads the pools.
@@ -574,7 +615,10 @@ pub struct AnimationSystemState {
 /// The query is `AnimationPlayer + SkinnedMesh3D + ?PoseOverride`: an entity
 /// with an additive layer gets it blended onto the sampled local rotations
 /// (see [`apply_pose_overrides`]); without the component the sample is
-/// untouched.
+/// untouched. Active [`AnimationPlayer::upper`] blend layers sample their
+/// own clips and blend over the base in the same pass (see `LayerInput`);
+/// with every layer off, the entity takes the single-layer path and the
+/// output is exactly what the pre-layer system produced.
 ///
 /// Clocks advance only while `playing`; a paused player is still evaluated
 /// at its frozen clock, so a seek (or any gamelib write of `time` / `clip`)
@@ -688,6 +732,60 @@ pub fn run_animation_system(
                 None
             };
 
+            // Upper blend layers: advance their clocks and resolve the frame's
+            // inputs. A layer that cannot resolve (out-of-range clip index or
+            // a stale/empty clip) is skipped with the shared warning and the
+            // base keeps the entity posed; `weight = 0` is the off switch.
+            let mut uppers: [LayerInput; ANIM_UPPER_LAYERS] = [LayerInput {
+                index: 0,
+                slot: 0,
+                handle: 0,
+                ratio: 0.0,
+                weight: 0.0,
+                full_body: true,
+            }; ANIM_UPPER_LAYERS];
+            let mut upper_count = 0usize;
+            for k in 0..player.upper.len() {
+                // `AnimLayer` is Copy: read the layer, then advance its clock
+                // in place below.
+                let layer = player.upper[k];
+                if layer.weight <= 0.0 {
+                    continue;
+                }
+                if (layer.clip as usize) >= player.clip_count as usize {
+                    warn_throttled(state, "upper layer clip index out of range; layer skipped");
+                    continue;
+                }
+                let handle = player.clips[layer.clip as usize];
+                let Some(layer_clip) = anim.clips.get(handle) else {
+                    warn_throttled(state, "upper layer clip handle is stale; layer skipped");
+                    continue;
+                };
+                let layer_duration = layer_clip.animation.duration();
+                if layer_duration <= 0.0 {
+                    continue;
+                }
+                let layer_mode = AnimLoopMode::from_u8(layer.loop_mode);
+                let mut layer_time = layer.time;
+                if playing {
+                    // A finished `Once` layer keeps clamping at its end and
+                    // holds the last frame, like the base clock.
+                    let (advanced, _) =
+                        advance_clock(layer_time, dt, layer.rate, layer_duration, layer_mode);
+                    layer_time = advanced;
+                    player.upper[k].time = layer_time;
+                }
+                uppers[upper_count] = LayerInput {
+                    index: k,
+                    slot: layer.clip as usize,
+                    handle,
+                    ratio: clip_ratio(layer_time, layer_duration, layer_mode),
+                    weight: layer.weight,
+                    full_body: layer.joints == [u64::MAX; 4],
+                };
+                upper_count += 1;
+            }
+
             let palette_handle = skinned[i].bone_buffer;
             let joint_count_expected = bones
                 .matrices(BoneBufferHandle(palette_handle))
@@ -727,6 +825,19 @@ pub fn run_animation_system(
             let bound_target = anim.clip_for_skeleton(player.skeleton, clip_handle);
             let bound_fade = fade_from_handle
                 .and_then(|from_handle| anim.clip_for_skeleton(player.skeleton, from_handle));
+            let mut bound_uppers = [0u32; ANIM_UPPER_LAYERS];
+            for upper in uppers[..upper_count].iter_mut() {
+                match anim.clip_for_skeleton(player.skeleton, upper.handle) {
+                    Some(bound) => bound_uppers[upper.index] = bound,
+                    None => {
+                        warn_throttled(
+                            state,
+                            "upper layer clip rebind to skeleton failed; layer skipped",
+                        );
+                        upper.weight = 0.0;
+                    }
+                }
+            }
             let Some(clip) = bound_target.and_then(|bound| anim.clips.get(bound)) else {
                 warn_throttled(state, "clip rebind to skeleton failed; skipping entity");
                 continue;
@@ -744,26 +855,98 @@ pub fn run_animation_system(
             let ratio = clip_ratio(player.time, duration, mode);
             if runtime
                 .sampler
-                .sample_into(player.clip as usize, &clip.animation, ratio, &mut runtime.pose_target)
+                .sample_into(
+                    player.clip as usize,
+                    &clip.animation,
+                    ratio,
+                    &mut runtime.pose_target,
+                )
                 .is_err()
             {
                 continue;
             }
-            let out_pose = match fade_from_handle {
-                None => {
-                    // Additive game layer on the target sample, before world
-                    // composition. No component on the entity → untouched.
-                    if let Some(over) = overrides {
-                        apply_pose_overrides(
-                            &mut runtime.pose_target,
-                            joints,
-                            &over[i],
-                            runtime.skeleton.caller_to_ozz(),
-                        );
-                    }
-                    &runtime.pose_target
+
+            // Sample the active upper layers into their scratch poses (the
+            // bound clips are the skeleton-reordered variants). A layer whose
+            // sample fails drops out at blend time, degrading to the base.
+            for upper in uppers[..upper_count].iter_mut() {
+                if upper.weight <= 0.0 {
+                    continue;
                 }
-                Some(from_handle) => {
+                let Some(upper_clip) = anim.clips.get(bound_uppers[upper.index]) else {
+                    upper.weight = 0.0;
+                    continue;
+                };
+                if runtime
+                    .sampler
+                    .sample_into(
+                        upper.slot,
+                        &upper_clip.animation,
+                        upper.ratio,
+                        &mut runtime.pose_layers[upper.index],
+                    )
+                    .is_err()
+                {
+                    upper.weight = 0.0;
+                }
+            }
+
+            let out_pose: &Pose = if fade_from_handle.is_none() && upper_count == 0 {
+                // Single-layer path — the pose every pre-layer scene gets:
+                // the target sample, untouched, plus the additive game layer.
+                // No component on the entity → untouched.
+                if let Some(over) = overrides {
+                    apply_pose_overrides(
+                        &mut runtime.pose_target,
+                        joints,
+                        &over[i],
+                        runtime.skeleton.caller_to_ozz(),
+                    );
+                }
+                &runtime.pose_target
+            } else {
+                // Flat blend stage: the base (target ± fade-from) plus the
+                // active upper layers, one ozz job. The job normalizes per
+                // joint, and the fade pair's weights sum to 1, so this equals
+                // fading the base first and blending the layers on top.
+                let stride = runtime.skeleton.num_soa_joints() * 4;
+                // Layer masks name caller-order joints (the order the game
+                // uses for `PoseOverride` bones and the mesh's `JOINTS_0`);
+                // ozz's joint-weight lanes are in ozz order, so the bits
+                // scatter through the caller→ozz remap.
+                let caller_to_ozz = runtime.skeleton.caller_to_ozz();
+                for upper in &uppers[..upper_count] {
+                    if upper.weight <= 0.0 || upper.full_body {
+                        continue;
+                    }
+                    let mask = &player.upper[upper.index].joints;
+                    let weights = &mut runtime.layer_weights
+                        [upper.index * stride..(upper.index + 1) * stride];
+                    weights[..joints].fill(0.0);
+                    for (caller, &ozz) in caller_to_ozz.iter().enumerate().take(joints) {
+                        weights[ozz as usize] =
+                            ((mask[caller / 64] >> (caller % 64)) & 1) as u8 as f32;
+                    }
+                }
+                // Fixed stage: [target, fade-from, upper0..2]. Unused tail
+                // slots keep weight 0, which the job skips.
+                let fade_weight = if fade_from_handle.is_some() {
+                    player.fade_weight
+                } else {
+                    1.0
+                };
+                let mut stage = [BlendLayer {
+                    pose: &runtime.pose_target,
+                    weight: 0.0,
+                    joints: None,
+                }; 2 + ANIM_UPPER_LAYERS];
+                stage[0] = BlendLayer {
+                    pose: &runtime.pose_target,
+                    weight: fade_weight,
+                    joints: None,
+                };
+                let mut stage_len = 1usize;
+                if let Some(from_handle) = fade_from_handle {
                     let from_ratio = clip_ratio(
                         player.fade_from_time,
                         anim.clips
@@ -787,29 +970,47 @@ pub fn run_animation_system(
                     {
                         continue;
                     }
-                    let weight = player.fade_weight;
-                    if blend(
-                        &runtime.skeleton,
-                        &[
-                            (&runtime.pose_target, weight),
-                            (&runtime.pose_from, 1.0 - weight),
-                        ],
-                        &mut runtime.pose_out,
-                    )
-                    .is_err()
-                    {
-                        continue;
-                    }
-                    if let Some(over) = overrides {
-                        apply_pose_overrides(
-                            &mut runtime.pose_out,
-                            joints,
-                            &over[i],
-                            runtime.skeleton.caller_to_ozz(),
-                        );
-                    }
-                    &runtime.pose_out
+                    stage[stage_len] = BlendLayer {
+                        pose: &runtime.pose_from,
+                        weight: 1.0 - fade_weight,
+                        joints: None,
+                    };
+                    stage_len += 1;
                 }
+                for upper in &uppers[..upper_count] {
+                    let joints_weights = if upper.full_body {
+                        None
+                    } else {
+                        Some(
+                            &runtime.layer_weights
+                                [upper.index * stride..(upper.index + 1) * stride],
+                        )
+                    };
+                    stage[stage_len] = BlendLayer {
+                        pose: &runtime.pose_layers[upper.index],
+                        weight: upper.weight,
+                        joints: joints_weights,
+                    };
+                    stage_len += 1;
+                }
+                if blend(
+                    &runtime.skeleton,
+                    &stage[..stage_len],
+                    &mut runtime.pose_out,
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                if let Some(over) = overrides {
+                    apply_pose_overrides(
+                        &mut runtime.pose_out,
+                        joints,
+                        &over[i],
+                        runtime.skeleton.caller_to_ozz(),
+                    );
+                }
+                &runtime.pose_out
             };
             if runtime.models.len() != joints {
                 runtime.models.resize(joints, Mat4::ZERO);
@@ -1182,6 +1383,372 @@ mod tests {
         );
     }
 
+    // ── upper blend layers ──
+
+    /// Layer parity + the 50/50 contract: a player with one full-body upper
+    /// layer at weight 1 blends its clip into the base at equal shares, and
+    /// an all-off layer set reproduces the single-layer palette exactly.
+    #[test]
+    fn upper_layer_blends_over_the_base_at_equal_weight() {
+        let mut anim = AnimationResources::new();
+        let skeleton = anim.skeleton_load(&data("fox_skeleton.ozz"));
+        let walk = anim.animation_load(&data("fox_walk.ozz"));
+        let run = anim.animation_load(&data("fox_run.ozz"));
+        let joints = anim.skeletons.get(skeleton).unwrap().skeleton.num_joints();
+        let binds = anim.bind_set(vec![Mat4::IDENTITY; joints]);
+
+        let mut world = World::new();
+        let player_id = world.component_init::<AnimationPlayer>();
+        let skinned_id = world.component_init::<SkinnedMesh3D>();
+        let mut bones = BoneBufferPool::new();
+        let mut spawn = |with_layer: bool| {
+            let bone_buffer = bones.alloc(joints);
+            let entity = world.spawn();
+            let mut player = AnimationPlayer::new(skeleton, binds, &[walk, run]);
+            player.time = 0.35;
+            if with_layer {
+                player.upper[0].clip = 1; // run
+                player.upper[0].weight = 1.0;
+                player.upper[0].time = 0.0;
+            }
+            world.set(entity, player_id, player);
+            world.set(
+                entity,
+                skinned_id,
+                SkinnedMesh3D {
+                    bone_buffer: bone_buffer.0,
+                    ..SkinnedMesh3D::default()
+                },
+            );
+            bone_buffer
+        };
+        let plain = spawn(false);
+        let layered = spawn(true);
+
+        // Expected: the walk pose and the run pose at equal weight — the same
+        // flat job the system runs (weights 1/1 normalize to 50/50), so the
+        // only acceptable deviation is ozz's reciprocal-estimate rounding.
+        // The layer-free expectation is the pure walk pose: the parity half
+        // of the contract.
+        let (pure_walk, walk_run_average): (Vec<Mat4>, Vec<Mat4>) = {
+            let runtime = anim.skeletons.get_mut(skeleton).unwrap();
+            let walk_clip = &anim.clips.get(walk).unwrap().animation;
+            let run_clip = &anim.clips.get(run).unwrap().animation;
+            runtime
+                .sampler
+                .sample_into(
+                    0,
+                    walk_clip,
+                    clip_ratio(0.35, walk_clip.duration(), AnimLoopMode::Loop),
+                    &mut runtime.pose_target,
+                )
+                .expect("sample walk");
+            runtime.models.resize(joints, Mat4::ZERO);
+            local_to_model(&runtime.skeleton, &runtime.pose_target, &mut runtime.models)
+                .expect("local_to_model");
+            let identity_binds = vec![Mat4::IDENTITY; joints];
+            let mut walk_palette = vec![Mat4::ZERO; joints];
+            compose_palette(&runtime.models, &identity_binds, &mut walk_palette);
+            runtime
+                .sampler
+                .sample_into(1, run_clip, 0.0, &mut runtime.pose_layers[0])
+                .expect("sample run");
+            blend(
+                &runtime.skeleton,
+                &[
+                    BlendLayer::new(&runtime.pose_target, 0.5),
+                    BlendLayer::new(&runtime.pose_layers[0], 0.5),
+                ],
+                &mut runtime.pose_out,
+            )
+            .expect("blend");
+            local_to_model(&runtime.skeleton, &runtime.pose_out, &mut runtime.models)
+                .expect("local_to_model");
+            let mut average_palette = vec![Mat4::ZERO; joints];
+            compose_palette(&runtime.models, &identity_binds, &mut average_palette);
+            (walk_palette, average_palette)
+        };
+
+        let mut state = AnimationSystemState::default();
+        run_animation_system(&mut world, &mut anim, &mut bones, &mut state, 0.016);
+
+        assert_eq!(
+            bones.matrices(plain).unwrap(),
+            &pure_walk[..],
+            "a player with every layer off must reproduce the single-layer palette exactly"
+        );
+        let layered_palette = bones.matrices(layered).unwrap();
+        assert_ne!(
+            layered_palette,
+            &pure_walk[..],
+            "the run layer must actually move the pose off the pure walk"
+        );
+        for (j, (got, want)) in layered_palette.iter().zip(&walk_run_average).enumerate() {
+            assert!(
+                got.abs_diff_eq(*want, 1e-4),
+                "joint {j}: layered palette must be the walk/run average: {got} vs {want}"
+            );
+        }
+    }
+
+    /// A masked layer influences only its masked joints: masked palette
+    /// entries move off the base pose, every other entry stays the base
+    /// pose. Mask joints 3, 7 and 20 to span three different SoA elements.
+    #[test]
+    fn layer_mask_influences_only_masked_joints() {
+        let mut anim = AnimationResources::new();
+        let skeleton = anim.skeleton_load(&data("fox_skeleton.ozz"));
+        let walk = anim.animation_load(&data("fox_walk.ozz"));
+        let run = anim.animation_load(&data("fox_run.ozz"));
+        let joints = anim.skeletons.get(skeleton).unwrap().skeleton.num_joints();
+        let binds = anim.bind_set(vec![Mat4::IDENTITY; joints]);
+
+        const MASKED: [usize; 3] = [3, 7, 20];
+        let mut world = World::new();
+        let player_id = world.component_init::<AnimationPlayer>();
+        let skinned_id = world.component_init::<SkinnedMesh3D>();
+        let mut bones = BoneBufferPool::new();
+        let mut spawn = |with_layer: bool| {
+            let bone_buffer = bones.alloc(joints);
+            let entity = world.spawn();
+            let mut player = AnimationPlayer::new(skeleton, binds, &[walk, run]);
+            player.time = 0.35;
+            if with_layer {
+                player.upper[0].clip = 1;
+                player.upper[0].weight = 1.0;
+                player.upper[0].time = 0.0;
+                for joint in 0..joints {
+                    player.upper[0].set_joint(joint, MASKED.contains(&joint));
+                }
+            }
+            world.set(entity, player_id, player);
+            world.set(
+                entity,
+                skinned_id,
+                SkinnedMesh3D {
+                    bone_buffer: bone_buffer.0,
+                    ..SkinnedMesh3D::default()
+                },
+            );
+            bone_buffer
+        };
+        let plain = spawn(false);
+        let masked = spawn(true);
+
+        let mut state = AnimationSystemState::default();
+        run_animation_system(&mut world, &mut anim, &mut bones, &mut state, 0.016);
+
+        // The palette is model-space: masking a joint also moves its
+        // descendants (their local poses are untouched, but they hang off a
+        // blended parent). The contract is therefore: masked joints and their
+        // subtrees follow the layer, every other joint stays exactly on the
+        // base pose.
+        let parents = anim
+            .skeletons
+            .get(skeleton)
+            .unwrap()
+            .skeleton
+            .joint_parents();
+        let mut affected = [false; 256];
+        for &j in &MASKED {
+            affected[j] = true;
+        }
+        for j in 0..joints {
+            // A topological parent index is always below its child's.
+            if !affected[j] {
+                let parent = parents[j];
+                if parent >= 0 {
+                    affected[j] = affected[parent as usize];
+                }
+            }
+        }
+        let plain_palette = bones.matrices(plain).unwrap().to_vec();
+        let masked_palette = bones.matrices(masked).unwrap();
+        assert_eq!(masked_palette.len(), joints);
+        // The blend job renormalizes every joint (ozz's estimated reciprocal
+        // introduces ~1e-7 relative noise that the hierarchy amplifies), so
+        // "stays on the base pose" is checked at 1e-3 — a real mask leak
+        // moves a pose by 0.1+ units, orders of magnitude past the noise.
+        for (j, (got, base)) in masked_palette.iter().zip(&plain_palette).enumerate() {
+            if affected[j] {
+                assert!(
+                    !got.abs_diff_eq(*base, 1e-5),
+                    "joint {j} under the mask must follow the layer"
+                );
+            } else {
+                assert!(
+                    got.abs_diff_eq(*base, 1e-3),
+                    "unmasked joint {j} must stay on the base pose: {got} vs {base}"
+                );
+            }
+        }
+    }
+
+    /// The per-layer rate is the generic gaitsequence input: it scales that
+    /// layer's clock only; the base clock and other layers are untouched.
+    #[test]
+    fn layer_rate_scales_the_layer_clock_alone() {
+        let mut anim = AnimationResources::new();
+        let skeleton = anim.skeleton_load(&data("fox_skeleton.ozz"));
+        let walk = anim.animation_load(&data("fox_walk.ozz"));
+        let run = anim.animation_load(&data("fox_run.ozz"));
+        let joints = anim.skeletons.get(skeleton).unwrap().skeleton.num_joints();
+        let binds = anim.bind_set(vec![Mat4::IDENTITY; joints]);
+
+        let mut world = World::new();
+        let player_id = world.component_init::<AnimationPlayer>();
+        let skinned_id = world.component_init::<SkinnedMesh3D>();
+        let mut bones = BoneBufferPool::new();
+        let bone_buffer = bones.alloc(joints);
+        let entity = world.spawn();
+        let mut player = AnimationPlayer::new(skeleton, binds, &[walk, run]);
+        player.playing = 1;
+        player.upper[0].clip = 1;
+        player.upper[0].weight = 1.0;
+        player.upper[0].rate = 2.0; // gait at double speed
+        player.upper[1].clip = 1;
+        player.upper[1].weight = 1.0;
+        player.upper[1].rate = 0.5;
+        world.set(entity, player_id, player);
+        world.set(
+            entity,
+            skinned_id,
+            SkinnedMesh3D {
+                bone_buffer: bone_buffer.0,
+                ..SkinnedMesh3D::default()
+            },
+        );
+
+        let dt = 0.016;
+        let mut state = AnimationSystemState::default();
+        run_animation_system(&mut world, &mut anim, &mut bones, &mut state, dt);
+        let after: AnimationPlayer = world.get(entity, player_id).unwrap();
+        assert!(
+            (after.time - dt).abs() < 1e-5,
+            "base clock advances at its own speed: {}",
+            after.time
+        );
+        assert!(
+            (after.upper[0].time - 2.0 * dt).abs() < 1e-5,
+            "rate 2.0 advances the layer twice per dt: {}",
+            after.upper[0].time
+        );
+        assert!(
+            (after.upper[1].time - 0.5 * dt).abs() < 1e-5,
+            "rate 0.5 advances the layer half per dt: {}",
+            after.upper[1].time
+        );
+    }
+
+    /// Crossfade and upper layers compose: a fading base plus a full-body
+    /// layer must equal the flat blend [target·w, from·(1−w), layer], not
+    /// lose either motion.
+    #[test]
+    fn fade_composes_with_an_active_upper_layer() {
+        let mut anim = AnimationResources::new();
+        let skeleton = anim.skeleton_load(&data("fox_skeleton.ozz"));
+        let walk = anim.animation_load(&data("fox_walk.ozz"));
+        let run = anim.animation_load(&data("fox_run.ozz"));
+        let joints = anim.skeletons.get(skeleton).unwrap().skeleton.num_joints();
+        let binds = anim.bind_set(vec![Mat4::IDENTITY; joints]);
+
+        let mut world = World::new();
+        let player_id = world.component_init::<AnimationPlayer>();
+        let skinned_id = world.component_init::<SkinnedMesh3D>();
+        let mut bones = BoneBufferPool::new();
+        let bone_buffer = bones.alloc(joints);
+        let entity = world.spawn();
+        let mut player = AnimationPlayer::new(skeleton, binds, &[walk, run]);
+        player.clip = 1; // run, incoming
+        player.time = 0.0;
+        player.playing = 1;
+        player.fade_from_clip = 0; // walk, outgoing
+        player.fade_from_time = 0.30;
+        player.fade_duration = 0.3;
+        player.upper[0].clip = 0; // walk again, layered on top at full weight
+        player.upper[0].weight = 1.0;
+        player.upper[0].time = 0.5;
+        world.set(entity, player_id, player);
+        world.set(
+            entity,
+            skinned_id,
+            SkinnedMesh3D {
+                bone_buffer: bone_buffer.0,
+                ..SkinnedMesh3D::default()
+            },
+        );
+
+        // Expected palette: the flat stage the system runs — the fade pair at
+        // their ramp weights plus the walk layer, normalized per joint.
+        let expected: Vec<Mat4> = {
+            let runtime = anim.skeletons.get_mut(skeleton).unwrap();
+            let walk_clip = &anim.clips.get(walk).unwrap().animation;
+            let run_clip = &anim.clips.get(run).unwrap().animation;
+            let dt = 0.04;
+            let fade_weight = dt / 0.3;
+            runtime
+                .sampler
+                .sample_into(
+                    1,
+                    run_clip,
+                    clip_ratio(dt, run_clip.duration(), AnimLoopMode::Loop),
+                    &mut runtime.pose_target,
+                )
+                .expect("sample run");
+            runtime
+                .sampler
+                .sample_into(
+                    0,
+                    walk_clip,
+                    clip_ratio(0.30 + dt, walk_clip.duration(), AnimLoopMode::Loop),
+                    &mut runtime.pose_from,
+                )
+                .expect("sample walk (fade-from)");
+            runtime
+                .sampler
+                .sample_into(
+                    0,
+                    walk_clip,
+                    clip_ratio(0.5 + dt, walk_clip.duration(), AnimLoopMode::Loop),
+                    &mut runtime.pose_layers[0],
+                )
+                .expect("sample walk (layer)");
+            blend(
+                &runtime.skeleton,
+                &[
+                    BlendLayer::new(&runtime.pose_target, fade_weight),
+                    BlendLayer::new(&runtime.pose_from, 1.0 - fade_weight),
+                    BlendLayer::new(&runtime.pose_layers[0], 1.0),
+                ],
+                &mut runtime.pose_out,
+            )
+            .expect("blend");
+            runtime.models.resize(joints, Mat4::ZERO);
+            local_to_model(&runtime.skeleton, &runtime.pose_out, &mut runtime.models)
+                .expect("local_to_model");
+            let identity_binds = vec![Mat4::IDENTITY; joints];
+            let mut palette = vec![Mat4::ZERO; joints];
+            compose_palette(&runtime.models, &identity_binds, &mut palette);
+            palette
+        };
+
+        let mut state = AnimationSystemState::default();
+        run_animation_system(&mut world, &mut anim, &mut bones, &mut state, 0.04);
+        let mid: AnimationPlayer = world.get(entity, player_id).unwrap();
+        assert!((mid.fade_weight - 0.04 / 0.3).abs() < 1e-6, "fade ran");
+        assert!(
+            (mid.upper[0].time - (0.5 + 0.04)).abs() < 1e-5,
+            "the layer clock advanced alongside the fade"
+        );
+        let palette = bones.matrices(bone_buffer).unwrap();
+        for (j, (got, want)) in palette.iter().zip(&expected).enumerate() {
+            assert!(
+                got.abs_diff_eq(*want, 1e-4),
+                "joint {j}: fade + layer must compose: {got} vs {want}"
+            );
+        }
+    }
+
     // ── additive pose overrides ──
 
     /// A fresh pose buffer is all-zero (rotation w = 0, not a unit
@@ -1346,7 +1913,8 @@ mod tests {
             "the override layer must not produce NaN bones"
         );
         assert_ne!(
-            over_palette, &plain_palette[..],
+            over_palette,
+            &plain_palette[..],
             "a 90° root override must change the pose"
         );
     }
@@ -1456,6 +2024,118 @@ mod tests {
         }
     }
 
+    /// Layer masks name caller-order joints, and ozz's joint-weight lanes are
+    /// in ozz order — on a skeleton whose caller order is not ozz's DFS
+    /// preorder the mask must still land on the right joints (the tangle
+    /// regression for the mask path). Caller joint 2 sits at ozz position 4;
+    /// a layer masked to caller joints {2} moves only caller joints {2, 5}
+    /// (5 hangs under 2) in the caller-ordered palette, and at half weight
+    /// against the full-weight base (1:1 normalize to 50/50).
+    #[test]
+    fn layer_mask_follows_caller_joint_order_on_non_preorder_skeletons() {
+        // Same file-order rig as `system_keeps_caller_joint_order_for_non_preorder_skeletons`:
+        // caller 2 → ozz 4, caller 3 → ozz 2, caller 4 → ozz 3.
+        let parents: Vec<i16> = vec![-1, 0, 0, 1, 3, 2];
+        let rest_soa = {
+            let mut soa = vec![0.0f32; 2 * 40];
+            for e in 0..2 {
+                for lane in 0..4 {
+                    soa[e * 40 + 24 + lane] = 1.0; // rotation w
+                    soa[e * 40 + 28 + lane] = 1.0; // scale x
+                    soa[e * 40 + 32 + lane] = 1.0; // scale y
+                    soa[e * 40 + 36 + lane] = 1.0; // scale z
+                }
+            }
+            soa
+        };
+        let mut anim = AnimationResources::new();
+        let skeleton = anim.skeleton_build(&parents, &rest_soa, None);
+        assert_ne!(skeleton, 0);
+
+        // Base clip: every track a constant identity local.
+        // Layer clip: caller joint 2's track rotates by 0.3 rad — a pose the
+        // layer only injects where its mask lets it.
+        let mut clip_handles = [0u32; 2];
+        for (k, handle) in clip_handles.iter_mut().enumerate() {
+            let mut keys = Vec::new();
+            for track in 0..6i32 {
+                let angle: f32 = if track == 2 && k == 1 { 0.3 } else { 0.0 };
+                keys.extend_from_slice(&[
+                    f32::from_bits(track as u32),
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    (angle * 0.5).sin(),
+                    (angle * 0.5).cos(),
+                    1.0,
+                    1.0,
+                    1.0,
+                ]);
+            }
+            *handle = anim.animation_build(1.0, 6, &keys);
+            assert_ne!(*handle, 0);
+        }
+        let binds = anim.bind_set(vec![Mat4::IDENTITY; 6]);
+        assert_ne!(binds, 0);
+
+        let mut world = World::new();
+        let player_id = world.component_init::<AnimationPlayer>();
+        let skinned_id = world.component_init::<SkinnedMesh3D>();
+        let mut bones = BoneBufferPool::new();
+        let mut spawn = |with_layer: bool| {
+            let bone_buffer = bones.alloc(6);
+            let entity = world.spawn();
+            let mut player = AnimationPlayer::new(skeleton, binds, &clip_handles);
+            if with_layer {
+                player.upper[0].clip = 1;
+                player.upper[0].weight = 1.0;
+                player.upper[0].time = 0.0;
+                for joint in 0..6 {
+                    player.upper[0].set_joint(joint, joint == 2);
+                }
+            }
+            world.set(entity, player_id, player);
+            world.set(
+                entity,
+                skinned_id,
+                SkinnedMesh3D {
+                    bone_buffer: bone_buffer.0,
+                    ..SkinnedMesh3D::default()
+                },
+            );
+            bone_buffer
+        };
+        let plain = spawn(false);
+        let masked = spawn(true);
+
+        let mut state = AnimationSystemState::default();
+        run_animation_system(&mut world, &mut anim, &mut bones, &mut state, 0.016);
+
+        // Caller-order palette: entries 2 (masked) and 5 (its child) at the
+        // half-weight blend (base 1.0 vs layer 1.0 → half the 0.3 rad), every
+        // other entry still identity. Without the caller→ozz mask remap, ozz
+        // position 2 (= caller 3) would rotate instead and entry 2 would
+        // stay identity.
+        let rotated = Mat4::from_rotation_z(0.15);
+        let identity = Mat4::IDENTITY;
+        let expected = [identity, identity, rotated, identity, identity, rotated];
+        let palette = bones.matrices(masked).unwrap();
+        for (i, (got, want)) in palette.iter().zip(expected).enumerate() {
+            assert!(
+                got.abs_diff_eq(want, 5e-3),
+                "palette[{i}] must follow the caller-order mask: got {got:?}, want {want:?}"
+            );
+        }
+        assert_ne!(
+            bones.matrices(plain).unwrap(),
+            palette,
+            "the masked layer must move the masked joint"
+        );
+    }
+
     /// The studio shape end to end: a 40-joint chain built from raw data
     /// (the `v1:anim:skeleton_build` / `animation_build` path), 99 clips, and
     /// the active clip at sampler slot 37 — past the old 8-slot cap. The
@@ -1496,7 +2176,7 @@ mod tests {
                 let angle = if track == 0 { k as f32 * 0.01 } else { 0.0 };
                 keys.extend_from_slice(&[
                     f32::from_bits(track as u32), // track, read back as i32
-                    0.0, // time
+                    0.0,                          // time
                     0.0,
                     0.0,
                     0.0, // translation

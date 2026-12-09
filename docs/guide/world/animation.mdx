@@ -163,7 +163,7 @@ These layouts cross the FFI, and the animation system consumes them directly:
 
 ### Blending
 
-`blend(&skeleton, &[(pose, weight), …], &mut out)` blends any number of sampled poses in one ozz pass. Weights are normalized inside ozz: a layer with weight `0` is skipped, a layer at weight `1` with all others at `0` reproduces that clip exactly, and joints whose accumulated weight falls below the blend threshold (`0.1`) fall back to the skeleton rest pose — useful for fading a clip out to the bind pose.
+`blend(&skeleton, &[BlendLayer::new(&pose, weight), …], &mut out)` blends any number of sampled poses in one ozz pass. Each `BlendLayer` may carry per-joint weights (`joints: Some(&lanes)` — one `f32` per joint, joint `j` at index `j`) instead of influencing the whole body. Weights are normalized inside ozz: a layer with weight `0` is skipped, a layer at weight `1` with all others at `0` reproduces that clip exactly, and joints whose accumulated weight falls below the blend threshold (`0.1`) fall back to the skeleton rest pose — useful for fading a clip out to the bind pose.
 
 ### Resource pools and handles
 
@@ -179,7 +179,7 @@ Handles are opaque `u32`s: generation in the high 16 bits, slot index in the low
 |---|---|
 | `skeleton: u32` | Skeleton resource handle (`0` = none) |
 | `bind_pose: u32` | Inverse-bind palette handle, one matrix per joint in glTF joint-list order |
-| `clips: [u32; 8]`, `clip_count: u8` | Clip handles; a player holds at most `ANIM_MAX_CLIPS = 8` |
+| `clips: [u32; 255]`, `clip_count: u8` | Clip handles; a player holds at most `ANIM_MAX_CLIPS = 255` |
 | `clip: u8` | Active clip index into `clips` |
 | `fade_from_clip: u8`, `fade_from_time: f32` | The clip a crossfade blends away from, and its clock |
 | `fade_weight: f32`, `fade_duration: f32` | Blend weight of the target clip and the fade length in seconds; a fade runs while `fade_duration > 0` |
@@ -187,8 +187,47 @@ Handles are opaque `u32`s: generation in the high 16 bits, slot index in the low
 | `speed: f32` | Playback rate multiplier (`1` = authored, `0` = frozen pose) |
 | `loop_mode: u8` | `AnimLoopMode`: `0` = Loop, `1` = Once (stops at the end), `2` = PingPong |
 | `playing: u8` | `1` = the clock advances; `0` = hold |
+| `upper: [AnimLayer; 3]` | Blend layers above the base — the next section |
 
 The defaults describe an inactive player: no resources, not playing. The system skips a player without resources entirely, so attaching the component never disturbs the bind pose until the game starts playback.
+
+## Layers: blending several clips
+
+One clip per entity covers idle and walk cycles, but "run + aim", "walk + look" or a gait that speeds up with distance need several clips at once. `AnimationPlayer` carries `upper: [AnimLayer; 3]` — three blend layers above the base layer (the player's own `clip` / `time` / `speed` fields). This is the generic mechanism behind what older engines special-case as a `gaitsequence`: nothing player-specific lives in the engine, any skinned entity can layer clips.
+
+An `AnimLayer` is plain data, like the rest of the player:
+
+| Field | Meaning |
+|---|---|
+| `clip: u8` | Clip index into `clips`; `>= clip_count` = inactive |
+| `weight: f32` | Influence; `0` = layer off, the layer's cost is nothing |
+| `rate: f32` | Playback rate multiplier — the gait input: `rate = ground_speed / stride_length` keeps feet planted at any speed |
+| `loop_mode: u8` | The layer's own `AnimLoopMode` — a gait cycles `Loop`, an aim pose `Once` (holds its last frame) |
+| `time: f32` | The layer's clock, advanced by the engine while the player plays; readable for foot-contact-style cues, writable to seek |
+| `joints: [u64; 4]` | Per-joint influence, bit `j` = caller joint `j` (the `JOINTS_0` / `PoseOverride` order); all-ones = the whole body |
+
+The engine samples each active layer's clip on its own clock and blends it over the base in one pass. Weights normalize per joint: a masked joint shows `lerp(base, layer, weight / (1 + weight))`, and joints outside the mask keep the base pose exactly. A locomotion base with a `weight = 1` aim layer masked to the spine chain plays the aim pose at half influence on those joints; raise the weight to bias further toward the layer. A layer whose clip index or handle is invalid is skipped with the shared warning, and the base keeps the entity posed.
+
+Worked example — aim over locomotion, written from game code:
+
+```rust
+// Base: the walk/run clip selection the player already drives.
+player.upper[0].clip = aim_clip_index;
+player.upper[0].weight = aim_strength; // 0..1, fades the layer in and out
+player.upper[0].loop_mode = AnimLoopMode::Once as u8;
+for joint in 0..joint_count {
+    player.upper[0].set_joint(joint, spine_start <= joint && joint <= head);
+}
+// Distance-driven gait: the layer clip plays at ground speed.
+player.upper[1].clip = gait_clip_index;
+player.upper[1].weight = if moving { 1.0 } else { 0.0 };
+player.upper[1].rate = ground_speed / stride_length;
+api.client_world.set(entity, player_id, player);
+```
+
+Layers compose with everything else on the player. A running crossfade blends the base against its outgoing clip inside the same pass, and the additive `PoseOverride` layer applies after the blend, before world composition — an aim layer and a head-look override stack.
+
+The cost is per active layer: an entity with every layer off takes the single-layer path unchanged (no extra sampling jobs, no blend job); each active layer adds one clip sample plus its share of one blend job per frame. Layer poses and joint-weight lanes are allocated once per skeleton at load, so steady state stays allocation-free.
 
 ## The playback system
 
@@ -198,7 +237,7 @@ For each entity that has both `AnimationPlayer` and `SkinnedMesh3D`, one pass:
 
 1. Advance the clock by `dt × speed`, wrapped per loop mode. `Once` stops at the end.
 2. Advance a running crossfade: the outgoing clip's clock moves on, and the target's weight ramps linearly to `1` over `fade_duration`; a finished fade clears itself.
-3. Sample the target clip — and the outgoing clip while fading — through the skeleton's sampler slots, then blend the two poses by the fade weight.
+3. Sample the target clip — and the outgoing clip while fading — through the skeleton's sampler slots. Active `upper` layers advance their own clocks, sample their clips and blend over the base in the same pass; with every layer off the entity keeps the single-layer path.
 4. Apply the entity's additive layer (`PoseOverride`, if the component is present) to the sampled local rotations.
 5. Compute model matrices, compose the palette (`pose(j) × inverse_bind(j)`) and write it into the entity's bone buffer.
 
@@ -209,6 +248,7 @@ Steady state performs no heap allocation: every buffer the system touches is all
 | Warning | Meaning |
 |---|---|
 | `clip index out of range` | `clip` is not below `clip_count` |
+| `upper layer …; layer skipped` | An active upper layer's clip index is out of range, its handle is stale, or its clip cannot rebind to the skeleton — the layer drops out and the base keeps playing |
 | `stale clip handle` / `stale skeleton handle` / `stale bind-pose handle` | A freed resource, or none |
 | `bone palette size differs from the skeleton joint count` | The `SkinnedMesh3D` palette was allocated for another skeleton |
 | `bind-pose count differs from the skeleton joint count` | The inverse-bind palette does not match the skeleton |
@@ -293,7 +333,7 @@ anim fade walk 0.3          # crossfade to walk over 0.3 s
 - IK jobs (`IKTwoBoneJob`, `IKAimJob`) — compiled in, not wrapped.
 - Float, `f2`, `f3` and `f4` tracks and trigger events.
 - Root motion extraction (an offline feature).
-- Additive layers and a playback state machine. The fade-from clip shares the player's loop mode and speed.
+- Additive clip layers — per-bone additive offsets stay with the `PoseOverride` game layer (an `AnimLayer` blends normally, not additively). Also still open: a playback state machine. The fade-from clip shares the player's loop mode and speed.
 - Multi-skin files load the skeleton archive once per skin: correct, but wasteful. The Fox has one skin.
 - Joint-name lookup is `Vec<&str>` per call in the runtime crate; `clip_find` covers clip names only.
 - Skinned transparent materials, and culling bounds that follow the pose.

@@ -154,7 +154,8 @@ pub fn gamelib_abi_fingerprint() -> u64 {
     abi_type!(
         &mut hash,
         "AnimationPlayer",
-        common::components::AnimationPlayer
+        common::components::AnimationPlayer,
+        [skeleton, clips, clip, time, speed, upper]
     );
     abi_type!(
         &mut hash,
@@ -166,7 +167,11 @@ pub fn gamelib_abi_fingerprint() -> u64 {
         "NetReplicatedComponent",
         common::components::NetReplicatedComponent
     );
-    abi_type!(&mut hash, "PendingAlbedoAtlas", common::components::PendingAlbedoAtlas);
+    abi_type!(
+        &mut hash,
+        "PendingAlbedoAtlas",
+        common::components::PendingAlbedoAtlas
+    );
     abi_type!(&mut hash, "AnimParams", common::components::AnimParams);
     abi_type!(&mut hash, "PoseOverride", common::components::PoseOverride);
 
@@ -291,5 +296,37 @@ pub fn check_gamelib_abi(side: &str, dll_fingerprint: u64) -> Result<(), String>
              the DLL was built against a different engine layout; rebuild the game DLLs \
              (cargo build -p <game>-client -p <game>-server) and reinstall them into the gamedir"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mix_type;
+    use deerpunk_engine_common::components::AnimationPlayer;
+
+    /// The layered `AnimationPlayer` must be fingerprinted by its field
+    /// layout, not only its size: hashing the same size/align without the
+    /// layer-field offsets (the pre-layer shape a gamelib DLL could still
+    /// compile) must yield a different hash, so such a DLL is refused at
+    /// load instead of corrupting the host's component columns.
+    #[test]
+    fn animation_player_fingerprint_tracks_layer_layout() {
+        let size = std::mem::size_of::<AnimationPlayer>();
+        let align = std::mem::align_of::<AnimationPlayer>();
+        let mut layered = 0u64;
+        mix_type(
+            &mut layered,
+            "AnimationPlayer",
+            size,
+            align,
+            &[
+                std::mem::offset_of!(AnimationPlayer, clip),
+                std::mem::offset_of!(AnimationPlayer, time),
+                std::mem::offset_of!(AnimationPlayer, upper),
+            ],
+        );
+        let mut prefix_only = 0u64;
+        mix_type(&mut prefix_only, "AnimationPlayer", size, align, &[]);
+        assert_ne!(layered, prefix_only);
     }
 }

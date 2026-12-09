@@ -99,7 +99,7 @@ impl MeshGpuLifecycle {
         entity: EntityId,
     ) -> (u64, u32) {
         let _ = skinned; // the marker carries no mesh — geometry decides
-        // `MultiMesh3D` wins when both geometry components are present.
+                         // `MultiMesh3D` wins when both geometry components are present.
         if world.has(entity, multi_mesh) {
             let ptr = world.get_raw(entity, multi_mesh);
             if ptr.is_null() {
@@ -228,7 +228,14 @@ impl MeshGpuLifecycle {
         }
         let mesh3d = self.mesh3d_id(world);
         let skinned = self.skinned_id(world);
-        let (id, _) = Self::gpu_ids_for_entity(meshes, world, mesh3d, skinned, self.multi_mesh_id(world), entity);
+        let (id, _) = Self::gpu_ids_for_entity(
+            meshes,
+            world,
+            mesh3d,
+            skinned,
+            self.multi_mesh_id(world),
+            entity,
+        );
         if id != 0 {
             renderer.mesh_release(id);
         }

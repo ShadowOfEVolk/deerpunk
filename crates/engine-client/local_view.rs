@@ -3,7 +3,7 @@
 use deerpunk_engine_common::components::{CameraComponent, TransformComponent};
 use deerpunk_engine_common::physics::CHAR_EYE_HEIGHT;
 use deerpunk_engine_common::world::World;
-use glam::{Quat, Vec3};
+use glam::Vec3;
 
 use crate::camera_util::ensure_child_world_camera;
 use crate::client_engine::LocalViewStamp;
@@ -17,14 +17,12 @@ pub fn stamp_view_on_entity(client_world: &World, pawn: u64, stamp: LocalViewSta
     let cam_ent = ensure_child_world_camera(client_world, pawn, eye);
     let tid = client_world.component_init::<TransformComponent>();
     let cid = client_world.component_init::<CameraComponent>();
-    let pitch = stamp.pitch.clamp(-1.5, 1.5);
-    let local_rot = Quat::from_rotation_x(pitch) * Quat::from_rotation_y(stamp.roll);
     client_world.set(
         cam_ent,
         tid,
         TransformComponent {
             position: Vec3::new(0.0, 0.0, eye),
-            rotation: local_rot,
+            rotation: stamp.local_rotation,
             scale: Vec3::ONE,
         },
     );
@@ -36,7 +34,7 @@ pub fn stamp_view_on_entity(client_world: &World, pawn: u64, stamp: LocalViewSta
                 .get::<TransformComponent>(pawn, tid)
                 .map(|t| t.position)
                 .unwrap_or(Vec3::ZERO),
-            rotation: Quat::from_rotation_z(-stamp.yaw),
+            rotation: stamp.body_rotation,
             scale: client_world
                 .get::<TransformComponent>(pawn, tid)
                 .map(|t| t.scale)

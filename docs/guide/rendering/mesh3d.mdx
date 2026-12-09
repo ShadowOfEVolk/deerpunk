@@ -91,7 +91,7 @@ Typical uses: a BSP world with one group per (leaf, texture) and the PVS row as 
 
 `0` means "no palette yet": the entity is not drawable, and a skinned multimesh entity stays out of the scene until the palette exists — the slot re-inserts as skinned when `SkinnedMesh3D` is set. The family packed into the slot is `FAMILY_SKINNED | palette`, which keys both the skinned vertex pipeline and the palette bind; the group's material shader must be a skinned-vertex-layout shader matching the mesh's stride (`SKINNED_MESH_VERTEX_SIZE` 64 B).
 
-What fills the palette every frame — `AnimationPlayer` (up to `ANIM_MAX_CLIPS` 255 clips), the playback system, and the additive layer (`PoseOverride` + `AnimParams`) — is the [Skinning and animation](../world/animation.mdx) page. Loading skeletons/clips is `v1:anim:*` (`skeleton_load`, `animation_load`, `clip_find`, …).
+What fills the palette every frame — `AnimationPlayer` (up to `ANIM_MAX_CLIPS` 255 clips), the playback system, and the additive layer (`PoseOverride` + `AnimParams`) — is the [Skinning and animation](../world/animation.mdx) page. Loading skeletons/clips is `v1:anim:*` (`skeleton_load`, `animation_load`, `clip_find`, …). One player can also blend several clips per entity — a locomotion base plus masked aim/gait layers — via `AnimationPlayer::upper`; see [Layers: blending several clips](../world/animation.mdx#layers-blending-several-clips).
 
 ## Adding your own models
 

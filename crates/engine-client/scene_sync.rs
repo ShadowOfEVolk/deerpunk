@@ -32,7 +32,9 @@ use deerpunk_engine_common::components::mesh3d::Mesh3D;
 use deerpunk_engine_common::components::multi_mesh_3d::MultiMesh3D;
 use deerpunk_engine_common::components::terrain_splat::TerrainSplatMaterial;
 use deerpunk_engine_common::components::SkinnedMesh3D;
-use deerpunk_engine_common::components::{MeshDrawHidden, WorldTransformComponent, RENDER_LAYER_DEFAULT_DRAW};
+use deerpunk_engine_common::components::{
+    MeshDrawHidden, WorldTransformComponent, RENDER_LAYER_DEFAULT_DRAW,
+};
 use deerpunk_engine_common::material::DrawMaterial;
 use deerpunk_engine_common::material::{MaterialHandle, MeshUniformAux, ShaderId};
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -360,8 +362,13 @@ impl SceneSync {
         resolve_ms: &mut f32,
     ) -> (u32, ShaderId) {
         let t0 = std::time::Instant::now();
-        let row =
-            material_store.resolve_gpu_tracked(handle, material_allocator, device, queue, Some(stats));
+        let row = material_store.resolve_gpu_tracked(
+            handle,
+            material_allocator,
+            device,
+            queue,
+            Some(stats),
+        );
         *resolve_ms += t0.elapsed().as_secs_f32() * 1000.0;
         let shader_id = material_store.get(handle).map(|e| e.shader).unwrap_or(0);
         (row, shader_id)
@@ -373,7 +380,11 @@ impl SceneSync {
     pub(crate) fn multimesh_slot_info(
         &self,
         entity: EntityId,
-    ) -> Option<(SceneSlot, *const deerpunk_engine_common::components::MeshGroup, u32)> {
+    ) -> Option<(
+        SceneSlot,
+        *const deerpunk_engine_common::components::MeshGroup,
+        u32,
+    )> {
         let synced = self.multimesh.get(&entity)?;
         Some((synced.slot, synced.groups_ptr, synced.groups_count))
     }
@@ -497,7 +508,8 @@ impl SceneSync {
                         wt.position,
                     )
                     .to_cols_array_2d();
-                    let uniform_aux = resolve_uniform_aux(aux_col.and_then(|c| c.get(i)).copied(), dm);
+                    let uniform_aux =
+                        resolve_uniform_aux(aux_col.and_then(|c| c.get(i)).copied(), dm);
                     let draw_layers = m.layer_mask;
                     let hidden = world.has(ent, self.mesh_draw_hidden_id);
                     let transparent = shaders
@@ -675,7 +687,8 @@ impl SceneSync {
                 };
                 let mesh3ds = unsafe {
                     std::slice::from_raw_parts(
-                        batch.columns[2] as *const deerpunk_engine_common::components::mesh3d::Mesh3D,
+                        batch.columns[2]
+                            as *const deerpunk_engine_common::components::mesh3d::Mesh3D,
                         batch.count,
                     )
                 };
@@ -1018,10 +1031,7 @@ impl SceneSync {
                     )
                 };
                 let renderers = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.columns[1] as *const MultiMesh3D,
-                        batch.count,
-                    )
+                    std::slice::from_raw_parts(batch.columns[1] as *const MultiMesh3D, batch.count)
                 };
                 // Optional `?MeshUniformAux` / `?SkinnedMesh3D` terms: the
                 // column pointer is null for tables without the component.
@@ -1051,9 +1061,7 @@ impl SceneSync {
                         wt.position,
                     )
                     .to_cols_array_2d();
-                    let aux = aux_col
-                        .and_then(|c| c.get(i))
-                        .map_or(0, |a| a.value);
+                    let aux = aux_col.and_then(|c| c.get(i)).map_or(0, |a| a.value);
                     // A `SkinnedMesh3D` on the entity carries its bone
                     // palette: the multimesh slot draws through the skinned
                     // vertex path (the cull plan keys each draw on its
@@ -1454,12 +1462,7 @@ mod tests {
         cracked.set_crack_stage(4);
         assert_eq!(resolve_uniform_aux(None, &cracked), 4);
         assert_eq!(
-            resolve_uniform_aux(
-                Some(MeshUniformAux {
-                    value: 0x1234_5678
-                }),
-                &cracked
-            ),
+            resolve_uniform_aux(Some(MeshUniformAux { value: 0x1234_5678 }), &cracked),
             0x1234_5678
         );
     }

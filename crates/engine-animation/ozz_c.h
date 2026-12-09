@@ -135,8 +135,13 @@ int32_t ozc_local_to_model(const ozc_skeleton* skeleton, const float* local_soa,
 // Weights are normalized inside ozz; layers with weight <= 0 are skipped, and
 // joints whose accumulated weight falls below the blend threshold fall back to
 // the skeleton rest pose. `layers_soa` is an array of `layer_count` pointers,
-// each to `soa_count` SoA elements. `soa_count` must match the skeleton.
-int32_t ozc_blend(const ozc_skeleton* skeleton, const float* const* layers_soa, const float* weights,
+// each to `soa_count` SoA elements. `joint_weights` is either null (every
+// layer blends at weight 1 on every joint) or an array of `layer_count`
+// pointers, each to `soa_count` SimdFloat4 SoA weight lanes (4 joints per
+// element; null entries mean "all joints" for that layer). `soa_count` must
+// match the skeleton.
+int32_t ozc_blend(const ozc_skeleton* skeleton, const float* const* layers_soa,
+                  const float* const* joint_weights, const float* weights,
                   int32_t layer_count, int32_t soa_count, float* out);
 
 #ifdef __cplusplus

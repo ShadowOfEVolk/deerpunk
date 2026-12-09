@@ -18,9 +18,7 @@ use deerpunk_engine_ffi::audio_provider::{
 };
 use serde_json::Value;
 
-use crate::audio::{
-    AttachedSounds, AudioBackend, AudioEventInfo, AudioInitContext, AudioListener,
-};
+use crate::audio::{AttachedSounds, AudioBackend, AudioEventInfo, AudioInitContext, AudioListener};
 use crate::audio_output::{AudioOutputHandle, MixFn};
 
 /// Stack room for named params before they spill into a heap scratch vector.
@@ -35,11 +33,7 @@ unsafe impl Send for SendCtx {}
 /// Runs one provider `mix` call (helper so the mixer closure captures the
 /// whole [`SendCtx`], not its raw-pointer field).
 fn mix_block(mix: AudioProviderMixFn, ctx: SendCtx, block: &mut [[f32; 2]]) {
-    mix(
-        ctx.0,
-        block.as_mut_ptr() as *mut f32,
-        block.len() as u32,
-    );
+    mix(ctx.0, block.as_mut_ptr() as *mut f32, block.len() as u32);
 }
 
 const NULL_PARAM: AudioProviderParam = AudioProviderParam {
@@ -265,10 +259,7 @@ impl AudioBackend for GamelibAudio {
                                 .unwrap_or_default()
                                 .to_owned(),
                             is_3d: e.get("is_3d").and_then(Value::as_bool).unwrap_or(false),
-                            oneshot: e
-                                .get("oneshot")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            oneshot: e.get("oneshot").and_then(Value::as_bool).unwrap_or(false),
                             params: e
                                 .get("params")
                                 .and_then(Value::as_array)
@@ -439,14 +430,15 @@ mod tests {
     }
 
     extern "C" fn fake_world_scene(c: *mut c_void, mesh: *const c_void) -> u8 {
-        record(format!("scene ctx={:#x} mesh={:?}", c as usize, mesh as usize));
+        record(format!(
+            "scene ctx={:#x} mesh={:?}",
+            c as usize, mesh as usize
+        ));
         1
     }
 
     extern "C" fn fake_mix(c: *mut c_void, out: *mut f32, frames: u32) {
-        let samples = unsafe {
-            std::slice::from_raw_parts_mut(out, frames as usize * 2)
-        };
+        let samples = unsafe { std::slice::from_raw_parts_mut(out, frames as usize * 2) };
         for s in samples {
             *s += 0.25;
         }
@@ -519,7 +511,13 @@ mod tests {
         calls_clear();
         let (mut backend, _output) = backend(fake_provider());
         let assets = ResourceManager::new();
-        backend.play_event_3d(&assets, "sfx/explode", [1.0, 2.0, 3.0], 0.8, &[("surface", 2.0)]);
+        backend.play_event_3d(
+            &assets,
+            "sfx/explode",
+            [1.0, 2.0, 3.0],
+            0.8,
+            &[("surface", 2.0)],
+        );
         assert_eq!(
             calls().last().unwrap(),
             "play3d ctx=0x11 event=sfx/explode origin=[1.0, 2.0, 3.0] vol=0.8 params=[(\"surface\", 2.0)]"
@@ -584,7 +582,12 @@ mod tests {
         };
         backend.set_world_scene(&mesh);
         let log = calls();
-        assert!(log.contains(&"start ctx=0x11 key=42 event=sfx/loop origin=[1.0, 1.0, 1.0] vol=1".to_owned()), "{log:?}");
+        assert!(
+            log.contains(
+                &"start ctx=0x11 key=42 event=sfx/loop origin=[1.0, 1.0, 1.0] vol=1".to_owned()
+            ),
+            "{log:?}"
+        );
         assert!(log.contains(&"key ctx=0x11 key=42".to_owned()));
         assert!(log.contains(&"instance ctx=0x11 id=9".to_owned()));
         let scene = log.iter().find(|c| c.starts_with("scene")).unwrap();
@@ -604,7 +607,10 @@ mod tests {
         assert!(output.test_mixer_attached());
         calls_clear();
         backend.shutdown();
-        assert!(!output.test_mixer_attached(), "mixer must detach before shutdown");
+        assert!(
+            !output.test_mixer_attached(),
+            "mixer must detach before shutdown"
+        );
         assert_eq!(calls().last().unwrap(), "shutdown ctx=0x11");
     }
 

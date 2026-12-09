@@ -237,11 +237,7 @@ fn dump_phys_body_handle(
     }))
 }
 
-fn dump_multi_mesh_3d(
-    world: &World,
-    entity: EntityId,
-    comp: ComponentId,
-) -> Result<Value, String> {
+fn dump_multi_mesh_3d(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
     let ptr = world.get_raw(entity, comp);
     if ptr.is_null() {
         return Err("MultiMesh3D missing".into());
@@ -262,7 +258,11 @@ fn dump_multi_mesh_3d(
             break;
         }
         let bits = 64u64.min(groups - base);
-        let mask = if bits == 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
         visible += (w & mask).count_ones() as u64;
     }
     Ok(json!({

@@ -115,6 +115,7 @@ extern "C" {
     fn ozc_blend(
         skeleton: *const ozc_skeleton,
         layers_soa: *const *const f32,
+        joint_weights: *const *const f32,
         weights: *const f32,
         layer_count: i32,
         soa_count: i32,
@@ -429,42 +430,59 @@ pub(crate) fn local_to_model(
     check(code)
 }
 
-/// Blends pose/weight layers into `out`. Up to 8 layers are staged on the
-/// stack, matching the C-side scratch bound.
+/// Blends pose/weight/joint-weight layers into `out`. Up to 8 layers are
+/// staged on the stack, matching the C-side scratch bound.
 pub(crate) fn blend(
     skeleton: NonNull<ozc_skeleton>,
-    layers: &[(&crate::pose::Pose, f32)],
+    layers: &[crate::pose::BlendLayer<'_>],
     soa_count: usize,
     out: &mut [f32],
 ) -> Result<(), AnimationError> {
     let mut pose_ptrs = [std::ptr::null::<f32>(); 8];
+    let mut joint_ptrs = [std::ptr::null::<f32>(); 8];
     let mut weights = [0f32; 8];
-    let (pose_ptr, weight_ptr) = if layers.len() <= pose_ptrs.len() {
-        for (slot, (pose, weight)) in layers.iter().enumerate() {
-            pose_ptrs[slot] = pose.as_f32().as_ptr();
-            weights[slot] = *weight;
+    if layers.len() <= pose_ptrs.len() {
+        for (slot, layer) in layers.iter().enumerate() {
+            pose_ptrs[slot] = layer.pose.as_f32().as_ptr();
+            joint_ptrs[slot] = layer.joints.map_or(std::ptr::null(), |s| s.as_ptr());
+            weights[slot] = layer.weight;
         }
-        (pose_ptrs.as_ptr(), weights.as_ptr())
+        // SAFETY: every pose pointer is a 16-byte aligned buffer with `soa_count`
+        // elements (guaranteed by `Pose`); `out` likewise; handles are live.
+        let code = unsafe {
+            ozc_blend(
+                skeleton.as_ptr(),
+                pose_ptrs.as_ptr(),
+                joint_ptrs.as_ptr(),
+                weights.as_ptr(),
+                layers.len() as i32,
+                soa_count as i32,
+                out.as_mut_ptr(),
+            )
+        };
+        check(code)
     } else {
         let mut pose_vec = Vec::with_capacity(layers.len());
+        let mut joint_vec = Vec::with_capacity(layers.len());
         let mut weight_vec = Vec::with_capacity(layers.len());
-        for (pose, weight) in layers {
-            pose_vec.push(pose.as_f32().as_ptr());
-            weight_vec.push(*weight);
+        for layer in layers {
+            pose_vec.push(layer.pose.as_f32().as_ptr());
+            joint_vec.push(layer.joints.map_or(std::ptr::null(), |s| s.as_ptr()));
+            weight_vec.push(layer.weight);
         }
-        (pose_vec.as_ptr(), weight_vec.as_ptr())
-    };
-    // SAFETY: every pose pointer is a 16-byte aligned buffer with `soa_count`
-    // elements (guaranteed by `Pose`); `out` likewise; handles are live.
-    let code = unsafe {
-        ozc_blend(
-            skeleton.as_ptr(),
-            pose_ptr,
-            weight_ptr,
-            layers.len() as i32,
-            soa_count as i32,
-            out.as_mut_ptr(),
-        )
-    };
-    check(code)
+        // SAFETY: same buffer contract as the stack path; the pointer arrays
+        // live until the call returns.
+        let code = unsafe {
+            ozc_blend(
+                skeleton.as_ptr(),
+                pose_vec.as_ptr(),
+                joint_vec.as_ptr(),
+                weight_vec.as_ptr(),
+                layers.len() as i32,
+                soa_count as i32,
+                out.as_mut_ptr(),
+            )
+        };
+        check(code)
+    }
 }
