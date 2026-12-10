@@ -1330,24 +1330,26 @@ impl ServerThreadCtx {
     ) -> usize {
         let _ = exclude;
         let qid = self.engine.world.query_prepare_ids(require);
-        let mut ids = Vec::new();
-        if let Some(batches) = self.engine.world.query_batches(qid) {
-            for batch in batches {
-                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                ids.extend_from_slice(entities);
+        let mut written = 0usize;
+        // Stream directly into the caller's buffer: no intermediate allocation.
+        if !out.is_null() {
+            if let Some(batches) = self.engine.world.query_batches(qid) {
+                'batches: for batch in batches {
+                    let entities =
+                        unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                    for &e in entities {
+                        if written >= max {
+                            break 'batches;
+                        }
+                        unsafe {
+                            *out.add(written) = e;
+                        }
+                        written += 1;
+                    }
+                }
             }
         }
         self.engine.world.query_release(qid);
-        let mut written = 0usize;
-        for &e in &ids {
-            if written >= max || out.is_null() {
-                break;
-            }
-            unsafe {
-                *out.add(written) = e;
-            }
-            written += 1;
-        }
         written
     }
 

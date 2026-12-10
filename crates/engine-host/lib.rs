@@ -149,6 +149,22 @@ extern "C" fn host_frame_ui_trampoline(ctx: *mut std::ffi::c_void) {
     host.flush_screen_sprites();
 }
 
+// wgpu instance switches, applied once when the client engine is built. They
+// are declared here (not by the renderer) because the renderer is constructed
+// after the startup configs, when they must already be readable.
+deerpunk_engine_common::cvar_def!(
+    "r_wgpu_hal_labels",
+    "1",
+    "wgpu HAL pass labels (0 = DISCARD_HAL_LABELS: no Metal/Vulkan pass labels; saves a per-pass allocation but loses names in GPU debuggers). Startup only — the wgpu instance is created once.",
+    deerpunk_engine_common::cvar_def::RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_wgpu_indirect_validation",
+    if cfg!(target_os = "windows") { "1" } else { "0" },
+    "wgpu indirect-draw validation pass (default 1 on Windows, 0 elsewhere). Startup only — the wgpu instance is created once; WGPU_VALIDATION_INDIRECT_CALL overrides it.",
+    deerpunk_engine_common::cvar_def::RENDERINFO
+);
+
 // ── Host ─────────────────────────────────────────────────────
 //
 // Foundation: cvar/cmd/fs/resources/mesh_registry/inspector/time — all on
@@ -166,9 +182,12 @@ pub struct Host {
     /// [`server_ctx::ServerThreadCtx`] facade. No second Host exists.
     #[cfg(feature = "client")]
     pub client_engine: Option<ClientEngine>,
+    /// Resolved client gamelib path, loaded by [`Self::start_client`] once the
+    /// client engine exists (after the startup configs).
+    client_dll_path: Option<String>,
     /// Client-side physics backend (query-only: static map colliders +
     /// capsule/ray casts for client prediction). Null until
-    /// [`client_physics::attach_client_physics`] runs in [`Self::initialize`].
+    /// [`client_physics::attach_client_physics`] runs in `Self::start_client`.
     pub(crate) client_physics: Box<dyn PhysicsBackend>,
     /// Set once the client backend is attached; its world observers hold a
     /// raw `ctx` into the backend, so attaching twice would dangle them.
@@ -333,15 +352,14 @@ impl Host {
         // Unconditional: release builds without `--features puffin` log
         // their absent recorder here; the gate lives in the renderer.
         deerpunk_engine_renderer::profile_ensure_started();
-        #[cfg(feature = "client")]
-        let client_engine = Some(ClientEngine::new(&resources));
         // Set by the `--headless` CLI flag (see `main.rs`): hidden window,
         // frames only via the inspector's `frame.step`.
         let headless = std::env::var_os("DEERPUNK_HEADLESS").is_some();
         let loopback = Arc::new(NetLoopback::new());
         Self {
             #[cfg(feature = "client")]
-            client_engine,
+            client_engine: None,
+            client_dll_path: None,
             client_physics: Box::new(NullPhysics),
             client_physics_attached: false,
             loopback,
@@ -391,11 +409,23 @@ impl Host {
         log::error!("[host] load_server_dll: no server thread");
     }
 
-    /// Main-thread half of the server gamelib startup: exec `{gamename}.rc`
-    /// and start the inspector WS (after `server_init` registered cvars/ums).
+    /// Main-thread half of the server gamelib startup: exec `{gamename}.rc`,
+    /// build the client engine, run the deferred `stuffcmds`, then start the
+    /// inspector WS (after `server_init` registered cvars/ums).
     pub(crate) fn finish_server_dll_startup(&mut self) {
         self.game_configs_executed = true;
+        // Configs run first so the client engine's `r_wgpu_*` startup cvars are
+        // final; `stuffcmds` (`+map …`) needs the client gamelib's commands, so
+        // it is held until the client engine has loaded it.
+        #[cfg(feature = "client")]
+        self.cmd.set_defer_stuffcmds(true);
         self.exec_game_rc();
+        #[cfg(feature = "client")]
+        {
+            self.cmd.set_defer_stuffcmds(false);
+            self.start_client();
+            self.cmd.exec_stuffcmds();
+        }
         self.start_inspector();
     }
 
@@ -488,36 +518,11 @@ impl Host {
             .set_or_create("gamename", &self.gameinfo.gamefolder);
         self.cvar
             .set_or_create("gamedir", &gamedir.as_ref().to_string_lossy());
-        #[cfg(feature = "client")]
-        if let Some(client) = self.client_engine.as_mut() {
-            let title = self.gameinfo.window_title().to_string();
-            let icon = self.gameinfo.icon_path(gamedir.as_ref());
-            client.apply_window_identity(&title, icon.as_deref());
-        }
-        // Configs + stuffcmds live in `{gamename}.rc`, exec'd after gamelibs.
-        self.register_internal_components();
-
-        // UI runtime before gamelib so `v1:ui:*` works from server_init.
-        #[cfg(feature = "client")]
-        {
-            let gamedir_ui = self.fs.resolve_ui_dir();
-            if let Some(client) = self.client_engine.as_mut() {
-                client.init_ui(gamedir_ui);
-            }
-            let gamedir = gamedir.as_ref().to_path_buf();
-            if let Some(client) = self.client_engine.as_mut() {
-                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
-                // Engine particle effects: `<gamedir>/particles/*.json`.
-                client.init_particles_catalog(&gamedir);
-            }
-            self.rebind_cmd_refs();
-        }
-
-        // Client physics backend before any gamelib DLL loads: the DLL's
-        // first `v1:physics:*` calls and its `PhysCollider` component
-        // registration need the observers attached to the client world.
-        #[cfg(feature = "client")]
-        client_physics::attach_client_physics(self);
+        // The client engine (window + wgpu instance + renderer) and the
+        // client-side runtime that needs it (window identity, UI, audio,
+        // particles, physics, the client gamelib) are built by
+        // [`Self::start_client`] after the startup configs run, so the
+        // `r_wgpu_*` startup cvars are final.
 
         // Sim thread owns the server engine behind the facade; this Host
         // shares loopback/cvar and mirrors enabled state + inspector data.
@@ -538,6 +543,84 @@ impl Host {
         stdin_cmd::start();
 
         log::info!("Engine initialized");
+    }
+
+    /// Resolved client gamelib path; `Self::start_client` loads it.
+    pub fn set_client_dll_path(&mut self, path: String) {
+        self.client_dll_path = Some(path);
+    }
+
+    /// Build the client engine and its runtime. Runs after the startup configs
+    /// (the `r_wgpu_*` startup cvars must be final) and before `stuffcmds`, so
+    /// `+map` finds the client gamelib's commands.
+    #[cfg(feature = "client")]
+    fn start_client(&mut self) {
+        if self.client_engine.is_some() {
+            return;
+        }
+        let startup = deerpunk_engine_client::client_engine::RendererStartup {
+            hal_labels: self.cvar.get_bool_or("r_wgpu_hal_labels", true),
+            indirect_validation: self
+                .cvar
+                .get_bool_or("r_wgpu_indirect_validation", cfg!(target_os = "windows")),
+        };
+        self.client_engine = Some(ClientEngine::new(&self.resources, startup));
+
+        let gamedir = self.fs.gamedir().to_path_buf();
+        let title = self.gameinfo.window_title().to_string();
+        let icon = self.gameinfo.icon_path(&gamedir);
+        {
+            let client = self.client_engine.as_mut().unwrap();
+            client.apply_window_identity(&title, icon.as_deref());
+        }
+        self.register_internal_components();
+
+        // UI runtime before gamelib so `v1:ui:*` works from server_init.
+        let gamedir_ui = self.fs.resolve_ui_dir();
+        {
+            let client = self.client_engine.as_mut().unwrap();
+            client.init_ui(gamedir_ui);
+            client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+            // Engine particle effects: `<gamedir>/particles/*.json`.
+            client.init_particles_catalog(&gamedir);
+        }
+        self.rebind_cmd_refs();
+
+        // Client physics backend before any gamelib DLL loads: the DLL's
+        // first `v1:physics:*` calls and its `PhysCollider` component
+        // registration need the observers attached to the client world.
+        client_physics::attach_client_physics(self);
+
+        if let Some(path) = self.client_dll_path.take() {
+            self.load_client_dll(&path);
+        }
+    }
+
+    /// The client engine is built by `Self::finish_server_dll_startup` once
+    /// the server gamelib has started and the startup configs have run, so the
+    /// frame loop cannot begin before that handshake. A server gamelib that
+    /// never starts still leaves the client built here (as the old eager
+    /// construction did), minus the configs it could not read.
+    pub fn wait_client_ready(&mut self) {
+        #[cfg(feature = "client")]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while self.client_engine.is_none() {
+                self.rebind_cmd_refs();
+                self.drain_server_to_host();
+                if self.client_engine.is_some() {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    log::warn!(
+                        "[host] server gamelib start not seen; building the client engine without configs"
+                    );
+                    self.start_client();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
     }
 
     /// `--inspector-port` / `--inspector-host` from the command line (either

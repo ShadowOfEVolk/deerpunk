@@ -19,9 +19,9 @@
 //!   (see `ecs_sync.rs`; `attach_ecs` still registers them, harmlessly
 //!   unmatched).
 //!
-//! Lifecycle: attached in [`Host::initialize`] (the client engine is created
-//! in `Host::new`, but the backend must observe a world whose address is
-//! final — the Host has been placed by then), shut down in `Host::shutdown`.
+//! Lifecycle: attached once the client engine exists (`Host::start_client`,
+//! after the Host has been placed so the world's address is final), shut
+//! down in `Host::shutdown`.
 //! Attaching twice would leave the first backend's observer `ctx` dangling,
 //! so it is guarded and irreversible for the lifetime of the Host.
 //! Mirrors the server setup in `ServerEngine::initialize`.

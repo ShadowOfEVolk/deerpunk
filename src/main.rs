@@ -175,9 +175,9 @@ fn main() {
         }
     }
 
-    // `--headless`: read by `App::new` (hidden SDL window) and `Host::new`
-    // (starts paused; frames run while the console has work or on the
-    // inspector's `frame.step`).
+    // `--headless`: read by the client engine's `App::new` (hidden SDL window,
+    // created after the configs) and `Host::new` (starts paused; frames run
+    // while the console has work or on the inspector's `frame.step`).
     if cli.headless {
         std::env::set_var("DEERPUNK_HEADLESS", "1");
         log::info!("headless: window hidden; frames run while the console has work");
@@ -198,11 +198,17 @@ fn main() {
 
     let client_dll = resolve_client_dll(cli.cllib.as_deref(), &cwd, &gamedir, &engine_root);
     log::info!("CLIENT_DLL={}", client_dll.display());
-    host.load_client_dll(&client_dll.to_string_lossy());
+    // Loaded by the host once the client engine exists, i.e. after the startup
+    // configs have fixed the `r_wgpu_*` instance flags.
+    host.set_client_dll_path(client_dll.to_string_lossy().into_owned());
 
     let server_dll = resolve_server_dll(cli.svlib.as_deref(), &cwd, &gamedir, &engine_root);
     log::info!("SERVER_DLL={}", server_dll.display());
     host.load_server_dll(&server_dll.to_string_lossy());
+
+    // The startup configs run during the server gamelib handshake; the client
+    // engine is built right after them.
+    host.wait_client_ready();
 
     host.run();
 

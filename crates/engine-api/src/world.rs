@@ -199,20 +199,40 @@ impl WorldApiResolved {
         (self.clear_fn)(self.ctx);
     }
 
-    pub fn query(&self, require: &[ComponentId], exclude: &[ComponentId]) -> Vec<EntityId> {
-        let max = 4096;
-        let mut buf = vec![0u64; max];
-        let count = (self.query_fn)(
+    /// Like [`query`](Self::query), but into a caller-owned buffer: clears `out`,
+    /// writes the matching entities, and only reallocates when `out` has less than
+    /// the 4096-entity clamp capacity. Returns how many entities were written.
+    pub fn query_into(
+        &self,
+        require: &[ComponentId],
+        exclude: &[ComponentId],
+        out: &mut Vec<EntityId>,
+    ) -> usize {
+        // Same 4096-entity clamp as `query`; a buffer of that capacity never grows again.
+        const MAX: usize = 4096;
+        out.clear();
+        if out.capacity() < MAX {
+            out.reserve(MAX);
+        }
+        let written = (self.query_fn)(
             self.ctx,
             require.as_ptr(),
             require.len(),
             exclude.as_ptr(),
             exclude.len(),
-            buf.as_mut_ptr(),
-            max,
+            out.as_mut_ptr(),
+            MAX,
         );
-        buf.truncate(count);
-        buf
+        // `query_fn` wrote `written` initialized `u64`s into the spare capacity.
+        unsafe { out.set_len(written) };
+        written
+    }
+
+    pub fn query(&self, require: &[ComponentId], exclude: &[ComponentId]) -> Vec<EntityId> {
+        let mut v = Vec::new();
+        let n = self.query_into(require, exclude, &mut v);
+        v.truncate(n);
+        v
     }
 
     pub fn query_count(&self, require: &[ComponentId], exclude: &[ComponentId]) -> usize {
@@ -337,5 +357,113 @@ impl WorldApiResolved {
         } else {
             Ok(id)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fake host world backing `ctx` for the query binding.
+    struct FakeWorld {
+        entities: Vec<u64>,
+    }
+
+    extern "C" fn noop() {}
+
+    extern "C" fn fake_query(
+        ctx: *mut u8,
+        _require: *const u64,
+        _require_len: usize,
+        exclude: *const u64,
+        exclude_len: usize,
+        out: *mut u64,
+        max: usize,
+    ) -> usize {
+        let world = unsafe { &*(ctx as *const FakeWorld) };
+        let exclude = if exclude.is_null() {
+            &[][..]
+        } else {
+            unsafe { std::slice::from_raw_parts(exclude, exclude_len) }
+        };
+        if out.is_null() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for &entity in &world.entities {
+            if written >= max {
+                break;
+            }
+            if exclude.contains(&entity) {
+                continue;
+            }
+            unsafe { *out.add(written) = entity };
+            written += 1;
+        }
+        written
+    }
+
+    extern "C" fn resolve(name: *const u8, len: usize) -> *const () {
+        let name = unsafe { std::slice::from_raw_parts(name, len) };
+        if name == b"v1:world:query" {
+            fake_query as *const ()
+        } else {
+            noop as *const ()
+        }
+    }
+
+    fn api(world: &mut FakeWorld) -> WorldApiResolved {
+        WorldApiResolved::new(world as *mut FakeWorld as *mut u8, resolve)
+    }
+
+    #[test]
+    fn query_into_matches_query() {
+        let mut world = FakeWorld {
+            entities: (0..10u64).map(|i| i * 2 + 1).collect(),
+        };
+        let api = api(&mut world);
+        let combos: [(&[u64], &[u64]); 4] = [
+            (&[], &[]),
+            (&[1, 2], &[]),
+            (&[], &[3, 5, 7]),
+            (&[1], &[3, 9]),
+        ];
+        for (require, exclude) in combos {
+            let mut out = Vec::new();
+            let n = api.query_into(require, exclude, &mut out);
+            assert_eq!(n, out.len());
+            assert_eq!(out, api.query(require, exclude));
+        }
+    }
+
+    #[test]
+    fn query_into_does_not_reallocate_a_warm_buffer() {
+        let mut world = FakeWorld {
+            entities: (1..=5).collect(),
+        };
+        let api = api(&mut world);
+        let mut out = Vec::new();
+        assert_eq!(api.query_into(&[], &[], &mut out), 5);
+        let cap = out.capacity();
+        assert_eq!(cap, 4096, "cold buffer grows to the clamp once");
+        for _ in 0..3 {
+            assert_eq!(api.query_into(&[], &[], &mut out), 5);
+            assert_eq!(out.capacity(), cap);
+        }
+    }
+
+    #[test]
+    fn query_into_truncates_at_the_clamp() {
+        let mut world = FakeWorld {
+            entities: (0..5000u64).collect(),
+        };
+        let api = api(&mut world);
+        let mut out = Vec::new();
+        let n = api.query_into(&[], &[], &mut out);
+        assert_eq!(n, 4096);
+        assert_eq!(out.len(), 4096);
+        assert_eq!(out[0], 0);
+        assert_eq!(out[4095], 4095);
+        assert_eq!(api.query(&[], &[]).len(), 4096);
     }
 }

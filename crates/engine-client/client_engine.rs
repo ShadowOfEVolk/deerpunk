@@ -132,6 +132,19 @@ struct UiLatch {
     clicks: Vec<bool>,
 }
 
+/// Startup-only wgpu instance switches, read from the host's startup cvars
+/// before the client engine exists. The instance is created once, so a cvar
+/// change after startup never reaches it.
+#[derive(Clone, Copy, Debug)]
+pub struct RendererStartup {
+    /// `false` sets `DISCARD_HAL_LABELS`: no Metal/Vulkan pass labels (saves
+    /// the per-pass allocations, loses names in GPU debuggers).
+    pub hal_labels: bool,
+    /// `false` clears `VALIDATION_INDIRECT_CALL` (the CPU-built validation
+    /// compute pass wgpu rebuilds for every indirect draw).
+    pub indirect_validation: bool,
+}
+
 pub struct ClientEngine {
     pub(crate) app: App,
     renderer: Renderer,
@@ -258,22 +271,37 @@ impl ClientEngine {
         self.dll.as_ref().and_then(|dll| dll.gamelib_heap_stats())
     }
 
-    pub fn new(resources: &ResourceManager) -> Self {
+    pub fn new(resources: &ResourceManager, startup: RendererStartup) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
         // wgpu enables `VALIDATION_INDIRECT_CALL` by default, also in release:
         // every pass with indirect draws then gets a CPU-built validation
         // compute pass (staging buffer, bind groups, barriers) rebuilt each
         // frame. Metal and Vulkan execute this engine's own cull's indirect
-        // args natively, so drop it there; D3D12 emulates `first_instance`
-        // through that pass, so keep it on Windows. `WGPU_VALIDATION_INDIRECT_CALL=1`
-        // re-enables it everywhere.
+        // args natively, so `r_wgpu_indirect_validation` defaults to off
+        // outside Windows; D3D12 emulates `first_instance` through that pass,
+        // so it defaults on there. `WGPU_VALIDATION_INDIRECT_CALL` and
+        // `WGPU_DISCARD_HAL_LABELS` (through `with_env`) still override both.
         let mut instance_flags = wgpu::InstanceFlags::default();
-        if !cfg!(target_os = "windows") {
-            instance_flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, false);
-        }
+        instance_flags.set(
+            wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
+            startup.indirect_validation,
+        );
+        instance_flags.set(
+            wgpu::InstanceFlags::DISCARD_HAL_LABELS,
+            !startup.hal_labels,
+        );
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_desc.flags = instance_flags.with_env();
+        log::info!(
+            "[render] wgpu instance flags: hal_labels={} indirect_validation={}",
+            !instance_desc
+                .flags
+                .contains(wgpu::InstanceFlags::DISCARD_HAL_LABELS),
+            instance_desc
+                .flags
+                .contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
+        );
         let instance = wgpu::Instance::new(instance_desc);
         let surface = app.create_wgpu_surface(&instance);
 

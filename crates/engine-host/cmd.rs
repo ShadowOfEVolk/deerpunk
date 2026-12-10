@@ -161,6 +161,9 @@ pub struct CmdSystem {
     /// Process argv (`+map foo` …), consumed once by `stuffcmds`.
     cmdline: Vec<String>,
     stuffcmds_done: Cell<bool>,
+    /// Hold `stuffcmds` until cleared: the host defers it past the client
+    /// engine build so `+map` finds the client gamelib's commands.
+    defer_stuffcmds: Cell<bool>,
     /// Set by built-in `quit` (main loop polls [`Self::quit_requested`]).
     quit_requested: AtomicBool,
     /// Exit code stored by `quit [code]` (0 without an argument); `Host`
@@ -196,6 +199,7 @@ impl CmdSystem {
             exec_depth: Cell::new(0),
             cmdline: Vec::new(),
             stuffcmds_done: Cell::new(false),
+            defer_stuffcmds: Cell::new(false),
             quit_requested: AtomicBool::new(false),
             quit_exit_code: AtomicU8::new(0),
             #[cfg(feature = "client")]
@@ -463,7 +467,17 @@ impl CmdSystem {
         }
     }
 
+    /// Hold or release `stuffcmds`. While held a `stuffcmds` statement is a
+    /// no-op and the argv stays queued (the host defers it past the client
+    /// engine build so `+map` finds the client gamelib's commands).
+    pub fn set_defer_stuffcmds(&self, defer: bool) {
+        self.defer_stuffcmds.set(defer);
+    }
+
     pub fn exec_stuffcmds(&self) {
+        if self.defer_stuffcmds.get() {
+            return;
+        }
         if self.stuffcmds_done.get() {
             return;
         }
@@ -1347,6 +1361,23 @@ mod tests {
         // Returns instead of recursing until the stack overflows.
         cmd.process_buffer();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_stuffcmds_runs_its_argv_after_release() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut cmd = test_cmd();
+        register_mark(&mut cmd, &log);
+        cmd.register_stuffcmds_command();
+        cmd.set_cmdline(vec!["+mark".into(), "after".into()]);
+        // Held: a `stuffcmds` statement must not consume the argv.
+        cmd.set_defer_stuffcmds(true);
+        cmd.execute_command("stuffcmds");
+        assert!(log.lock().unwrap().is_empty());
+        // Released: the argv still runs (the client gamelib has registered `mark`).
+        cmd.set_defer_stuffcmds(false);
+        cmd.exec_stuffcmds();
+        assert_eq!(*log.lock().unwrap(), vec!["after"]);
     }
 
     #[test]
