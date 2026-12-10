@@ -708,12 +708,14 @@ dependencies = [
  "image",
  "inventory",
  "json_comments",
+ "libc",
  "log",
  "rand 0.8.5",
  "rapier3d",
  "serde",
  "serde_json",
  "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

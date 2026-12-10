@@ -127,6 +127,10 @@ mod tests {
     // this crate's own tests.
     use crate as deerpunk_engine_sdk;
     use crate::game_component;
+    use deerpunk_engine_common::layout_meta::{
+        ComponentRole, FieldFlags, LayoutDescribe, WireKind,
+    };
+    use std::mem::offset_of;
 
     #[game_component]
     struct DummyComponent;
@@ -141,5 +145,108 @@ mod tests {
             "slot() must return the same static on every call"
         );
         assert!(a.get().is_none(), "no engine in tests: slot stays empty");
+    }
+
+    // Bare `layout`: the macro describes the struct from its own fields.
+    #[game_component(both, prefab, layout, name = "Dummy")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Dummy {
+        #[layout(replicate(cold), save)]
+        count: u32,
+        /// Brightness in 0..1.
+        #[layout(no_inspect)]
+        glow: f32,
+        #[layout(replicate(hot))]
+        tag: [u8; 4],
+        pos: [f32; 3],
+        #[layout(skip)]
+        _pad: u8,
+    }
+
+    impl deerpunk_engine_sdk::PrefabFromValue for Dummy {
+        fn from_prefab_value(_value: &Value) -> Self {
+            Self {
+                count: 0,
+                glow: 0.0,
+                tag: [0; 4],
+                pos: [0.0; 3],
+                _pad: 0,
+            }
+        }
+    }
+
+    #[test]
+    fn bare_layout_describes_the_struct_fields() {
+        let meta = <Dummy as LayoutDescribe>::layout_meta();
+        assert_eq!(meta.name, "Dummy");
+        assert_eq!(meta.size as usize, size_of::<Dummy>());
+        assert_eq!(meta.align as usize, align_of::<Dummy>());
+        assert_eq!(meta.role, ComponentRole::Replicated);
+        assert_eq!(meta.fields.len(), 4);
+
+        let count = &meta.fields[0];
+        assert_eq!(count.id, 0);
+        assert_eq!(count.name, "count");
+        assert_eq!(count.offset as usize, offset_of!(Dummy, count));
+        assert_eq!(count.size as usize, size_of::<u32>());
+        assert_eq!(count.align as usize, align_of::<u32>());
+        assert_eq!(count.wire, WireKind::U32);
+        assert_eq!(count.flags, FieldFlags::REPLICATE_COLD | FieldFlags::SAVE);
+        assert_eq!(count.doc, None);
+
+        let glow = &meta.fields[1];
+        assert_eq!(glow.id, 1);
+        assert_eq!(glow.name, "glow");
+        assert_eq!(glow.offset as usize, offset_of!(Dummy, glow));
+        assert_eq!(glow.size as usize, size_of::<f32>());
+        assert_eq!(glow.align as usize, align_of::<f32>());
+        assert_eq!(glow.wire, WireKind::F32);
+        assert_eq!(glow.flags, FieldFlags::NO_INSPECT);
+        assert_eq!(glow.doc.as_deref(), Some("Brightness in 0..1."));
+
+        let tag = &meta.fields[2];
+        assert_eq!(tag.id, 2);
+        assert_eq!(tag.name, "tag");
+        assert_eq!(tag.offset as usize, offset_of!(Dummy, tag));
+        assert_eq!(tag.size as usize, size_of::<[u8; 4]>());
+        assert_eq!(tag.align as usize, align_of::<[u8; 4]>());
+        assert_eq!(tag.wire, WireKind::Bytes);
+        assert_eq!(tag.flags, FieldFlags::REPLICATE_HOT);
+        assert_eq!(tag.doc, None);
+
+        let pos = &meta.fields[3];
+        assert_eq!(pos.id, 3);
+        assert_eq!(pos.name, "pos");
+        assert_eq!(pos.offset as usize, offset_of!(Dummy, pos));
+        assert_eq!(pos.size as usize, size_of::<[f32; 3]>());
+        assert_eq!(pos.wire, WireKind::Vec3);
+        assert_eq!(pos.flags, FieldFlags::empty());
+
+        assert!(meta.field("_pad").is_none(), "skipped field must be absent");
+    }
+
+    // `inspect` on a heap-owning type: the generated dump fn must borrow the
+    // component instead of copying it.
+    #[game_component(inspect, name = "HeapDummy")]
+    #[derive(deerpunk_engine_sdk::JsonSchema)]
+    struct HeapDummy {
+        tags: Vec<String>,
+    }
+
+    impl deerpunk_engine_sdk::InspectDump for HeapDummy {
+        fn to_inspect_json(&self) -> Value {
+            serde_json::json!({ "tags": self.tags })
+        }
+    }
+
+    #[test]
+    fn inspect_dump_accepts_heap_components() {
+        assert_eq!(
+            <HeapDummy as deerpunk_engine_sdk::InspectDump>::to_inspect_json(&HeapDummy {
+                tags: vec!["a".to_owned()],
+            }),
+            serde_json::json!({ "tags": ["a"] })
+        );
     }
 }

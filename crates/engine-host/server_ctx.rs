@@ -135,6 +135,17 @@ pub(crate) struct ConsoleCommand {
 }
 
 impl ServerThreadCtx {
+    /// The loaded server gamelib DLL's own heap counters, or `None` when no
+    /// DLL is loaded / it predates the `deerpunk_gamelib_heap_stats` export.
+    /// The counters are plain atomics inside the DLL, so this is safe from any
+    /// thread that holds the handle.
+    pub fn gamelib_heap_stats(&self) -> Option<deerpunk_engine_ffi::GamelibHeapStats> {
+        self.engine
+            .dll
+            .as_ref()
+            .and_then(|dll| dll.gamelib_heap_stats())
+    }
+
     /// One-time setup on the sim thread (old `Host::server_initialize`):
     /// loaders, engine init, server-world component registration.
     pub fn setup(&mut self) {
@@ -267,23 +278,24 @@ impl ServerThreadCtx {
     /// borrows, so the DLL re-entering through its stored facade pointer
     /// cannot alias a live Rust `&mut` reference.
     ///
-    /// Stages are puffin zones nested under the per-tick `server.tick` root
-    /// opened by the frame loop ([`crate::server_frame`]): nested closes stay
-    /// in the thread-local profiler stream, so the long phases here do not
-    /// take the global profiler lock — only the per-tick root merges. The
+    /// Stages are puffin zones under the per-frame `server.frame` root opened
+    /// by the frame loop ([`crate::server_frame`]): nested closes stay in the
+    /// thread-local profiler stream, so the long phases here do not take the
+    /// global profiler lock — only the per-frame root merges. `server.world`
+    /// groups the whole world step (game systems + engine systems). The
     /// schedule keeps its `system_profiler::scope("gamelib.schedule")` (same
     /// name as ever): it feeds the host-collector systems rows the inspector
     /// serves, on top of being a puffin zone.
     pub fn tick_sim(&mut self, dt: f32) -> bool {
         {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.net");
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.net");
             self.drain_loopback_client_packets();
             self.tick_net_server(dt);
         }
         // Publish server-world inspector snapshots when the main-thread poll
         // asked for them (same per-tick cadence the old poll had).
         {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.inspector");
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.inspector");
             self.pump_server_inspector();
         }
         self.enabled_flag
@@ -294,17 +306,17 @@ impl ServerThreadCtx {
         self.engine.sim_time_secs += dt as f64;
         self.sync_physics_units();
         {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.gamelib");
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.gamelib");
             if let Some(dll) = self.engine.dll.as_ref() {
                 unsafe {
                     dll.frame(dt);
                 }
             }
         }
-        let _g = system_profiler::scope("gamelib.schedule");
-        self.gamelib_schedule.run(dt);
         {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.tick.engine");
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.world");
+            let _g = system_profiler::scope("gamelib.schedule");
+            self.gamelib_schedule.run(dt);
             let _ = self.engine.frame(dt);
         }
         // `phys_speeds` feed: publish only while the cvar is on — the body
@@ -433,7 +445,7 @@ impl ServerThreadCtx {
         self.cvar.get_bool_or("net_lan_advertise", false)
     }
 
-    /// Overload warning shared by per-tick and catch-up checks (5s throttle,
+    /// Overload warning shared by the tick scheduler's checks (5s throttle,
     /// old server-thread loop behavior).
     pub fn warn_throttled(&mut self) -> bool {
         let now = Instant::now();
@@ -980,6 +992,39 @@ impl ServerThreadCtx {
             };
             self.inspect_share.publish_detail(seq, value);
         }
+        // `memlist` feed: engine heap + server world + game-dll stats, at most
+        // once per second of wall time (unconditional — no request flag).
+        if self.inspect_share.mem_publish_due(Instant::now()) {
+            let ecs = self.engine.world.memory_usage();
+            let game = self.gamelib_heap_stats();
+            let value = serde_json::json!({
+                "ecs": {
+                    "bytes": ecs.bytes,
+                    "entities": ecs.entities,
+                    "components": ecs.components,
+                },
+                "game": game.map(|g| serde_json::json!({
+                    "live_bytes": g.live_bytes,
+                    "peak_bytes": g.peak_bytes,
+                    "allocs": g.allocs,
+                })),
+            });
+            self.inspect_share.publish_mem(value);
+        }
+    }
+
+    /// Publish one server performance window for the `facts` `server` entity
+    /// (`perf` component). Called by the frame loop when a window closes.
+    pub(crate) fn publish_perf(&self, report: crate::server_frame::PerfReport) {
+        self.inspect_share.publish_perf(serde_json::json!({
+            "tickrate": report.tickrate,
+            "tps": report.tps,
+            "ticks_total": report.ticks_total,
+            "tick_ms_last": report.tick_ms_last,
+            "tick_ms_avg": report.tick_ms_avg,
+            "tick_ms_max": report.tick_ms_max,
+            "skipped_ticks": report.skipped_ticks,
+        }));
     }
 
     /// Players snapshot (`players.list` shape; `client` was always `false` on

@@ -19,8 +19,11 @@ use proc_macro::TokenStream;
 /// - Default: `api.world.register_component(...)`.
 /// - `client`: `api.client_world.register_component(...)`.
 /// - `name = "..."`: override ECS type name (default: struct ident).
+/// - `layout`: describe this struct from its own `#[layout(...)]` fields — generates the
+///   `LayoutDescribe` impl. `layout = T` takes a hand-written `T: LayoutDescribe` instead.
 /// - `prefab`: generate CBOR prefab applier + `component_register` (no inspect).
-/// - `inspect`: `InspectDump` + JSON Schema from `#[derive(JsonSchema)]` (or `schema = …` override).
+/// - `inspect`: override the layout-driven inspect view with `InspectDump` + JSON Schema
+///   from `#[derive(JsonSchema)]` (or `schema = …` override).
 #[proc_macro_attribute]
 pub fn game_component(attr: TokenStream, item: TokenStream) -> TokenStream {
     match game_component::expand(attr.into(), item.into()) {

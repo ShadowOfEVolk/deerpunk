@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use deerpunk_engine_common::components::{NetworkEntity, TransformComponent};
 use deerpunk_engine_common::property::PropertyId;
-use deerpunk_engine_common::world::{EntityId, QueryId, World};
+use deerpunk_engine_common::world::{ComponentId, EntityId, QueryId, World};
 
 /// Maximum lerp-able fields captured in one snapshot.
 pub const MAX_INTERP_FIELDS: usize = 8;
@@ -317,6 +317,56 @@ pub fn component_mut(world: &World, entity: EntityId) -> Option<&mut NetworkInte
     // SAFETY: `ptr` points at the entity's `NetworkInterp` in its archetype
     // table; no component is added/removed for the rest of this borrow.
     Some(unsafe { &mut *ptr })
+}
+
+/// Inspector dump for [`NetworkInterp`]: the ring cursor plus each slot's
+/// timestamp, entry count and captured `(PropertyId, value)` pairs.
+fn dump_network_interp(
+    world: &World,
+    entity: EntityId,
+    comp: ComponentId,
+) -> Result<serde_json::Value, String> {
+    let s = world
+        .get::<NetworkInterp>(entity, comp)
+        .ok_or("NetworkInterp missing")?;
+    let snaps: Vec<serde_json::Value> = s
+        .snaps
+        .iter()
+        .map(|snap| {
+            let vals: Vec<serde_json::Value> = snap.vals[..snap.count as usize]
+                .iter()
+                .map(|(id, v)| {
+                    let value = match v {
+                        InterpVal::V3(a) => serde_json::json!([a[0], a[1], a[2]]),
+                        InterpVal::Q(q) => serde_json::json!([q[0], q[1], q[2], q[3]]),
+                        InterpVal::F32(x) => serde_json::json!(x),
+                    };
+                    serde_json::json!({ "id": id, "value": value })
+                })
+                .collect();
+            serde_json::json!({ "t": snap.t, "count": snap.count, "vals": vals })
+        })
+        .collect();
+    Ok(serde_json::json!({ "head": s.head, "len": s.len, "snaps": snaps }))
+}
+
+/// Register the inspector dump for [`NetworkInterp`]. The type lives in this
+/// crate (engine-common cannot name it), so its inspection is registered here
+/// rather than in `register_engine_component_inspect`.
+pub fn register_network_interp_inspect(world: &World) {
+    let id = world.component_init::<NetworkInterp>();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "head": { "type": "integer" },
+            "len": { "type": "integer" },
+            "snaps": { "type": "array" },
+        }
+    });
+    if let Err(e) = world.register_native_inspect("NetworkInterp", id, schema, dump_network_interp)
+    {
+        log::warn!("[inspect] register NetworkInterp: {e}");
+    }
 }
 
 /// Sample every interpolated entity and write the blended pose into

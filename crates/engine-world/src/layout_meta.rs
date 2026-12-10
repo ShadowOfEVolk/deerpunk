@@ -64,6 +64,9 @@ bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct FieldFlags: u8 {
         const PREFAB = 1 << 0;
+        /// No effect since inspect became the default: every field of a layout
+        /// is inspectable unless it carries [`FieldFlags::NO_INSPECT`]. Kept so
+        /// existing layouts keep compiling and decoding.
         const INSPECT = 1 << 1;
         const REPLICATE_HOT = 1 << 2;
         const REPLICATE_COLD = 1 << 3;
@@ -74,6 +77,8 @@ bitflags::bitflags! {
         /// Client renders this hot field via snapshot interpolation
         /// (net apply captures snapshots; a sampling system lerps into the component).
         const INTERPOLATE = 1 << 6;
+        /// Hide this field from the inspector (opt-out; inspect is the default).
+        const NO_INSPECT = 1 << 7;
     }
 }
 
@@ -377,7 +382,12 @@ pub fn layout_to_json_schema(meta: &LayoutMeta) -> Value {
     let mut props = Map::new();
     let mut required = Vec::new();
     for f in &meta.fields {
-        if !f.flags.contains(FieldFlags::INSPECT) && !f.flags.contains(FieldFlags::PREFAB) {
+        // Inspect is on by default; `NO_INSPECT` opts out. `Void`/`Indirect`
+        // cannot be read by offset, so they carry no inspector value.
+        if f.flags.contains(FieldFlags::NO_INSPECT) {
+            continue;
+        }
+        if matches!(f.wire, WireKind::Void | WireKind::Indirect) {
             continue;
         }
         props.insert(f.name.clone(), wire_to_json_schema(f));
@@ -441,4 +451,63 @@ fn wire_to_json_schema(f: &FieldMeta) -> Value {
 /// Gamelib/engine provides one [`LayoutMeta`] per `#[repr(C)]` component type.
 pub trait LayoutDescribe: 'static {
     fn layout_meta() -> LayoutMeta;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(name: &str, wire: WireKind, flags: FieldFlags) -> FieldMeta {
+        FieldMeta {
+            id: 0,
+            name: name.into(),
+            offset: 0,
+            size: 4,
+            align: 4,
+            wire,
+            flags,
+            doc: None,
+        }
+    }
+
+    /// Inspect is on by default: a flagless field is a schema property, a
+    /// `NO_INSPECT` field and unreadable wire kinds are not.
+    #[test]
+    fn json_schema_defaults_inspect_on_and_hides_no_inspect() {
+        let meta = LayoutMeta {
+            name: "TestComponent".into(),
+            size: 16,
+            align: 4,
+            role: ComponentRole::Replicated,
+            fields: vec![
+                field("plain", WireKind::U32, FieldFlags::empty()),
+                field("hidden", WireKind::U32, FieldFlags::NO_INSPECT),
+                field("handle", WireKind::Indirect, FieldFlags::empty()),
+            ],
+        };
+        let schema = layout_to_json_schema(&meta);
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("plain"));
+        assert!(!props.contains_key("hidden"));
+        assert!(!props.contains_key("handle"));
+    }
+
+    /// `NO_INSPECT` (and the other flags) survive a DPK1 encode/decode round-trip.
+    #[test]
+    fn no_inspect_flag_survives_round_trip() {
+        let meta = LayoutMeta {
+            name: "TestComponent".into(),
+            size: 4,
+            align: 4,
+            role: ComponentRole::Replicated,
+            fields: vec![field(
+                "secret",
+                WireKind::U32,
+                FieldFlags::NO_INSPECT | FieldFlags::REPLICATE_COLD,
+            )],
+        };
+        let decoded = decode(&encode(&meta)).expect("decode");
+        assert_eq!(decoded, meta);
+        assert!(decoded.fields[0].flags.contains(FieldFlags::NO_INSPECT));
+    }
 }

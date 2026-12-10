@@ -131,6 +131,109 @@ pub fn mesh3d_layout() -> LayoutMeta {
     }
 }
 
+/// The static map collider (`deerpunk_physics::abi::Collider`, flecs name
+/// `"PhysCollider"`).
+///
+/// The layout exists for the inspector only: every field is inspectable and
+/// carries no channel flags, so replication, prefab, save and interpolation are
+/// untouched. The shape geometry lives behind the `parts` arena handle, so the
+/// layout exposes the handle, not the shapes.
+pub fn phys_collider_layout() -> LayoutMeta {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use crate::physics::PhysCollider;
+
+    LayoutMeta {
+        name: "PhysCollider".into(),
+        size: size_of::<PhysCollider>() as u32,
+        align: align_of::<PhysCollider>() as u32,
+        // Matches `engine_default_component_role("PhysCollider")`: server sim.
+        role: ComponentRole::ServerOnly,
+        fields: vec![
+            FieldMeta {
+                id: 0,
+                name: "body_type".into(),
+                offset: offset_of!(PhysCollider, body_type) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::empty(),
+                doc: Some("0 = static, 1 = dynamic, 2 = kinematic".into()),
+            },
+            FieldMeta {
+                id: 1,
+                name: "category_bits".into(),
+                offset: offset_of!(PhysCollider, category_bits) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::empty(),
+                doc: None,
+            },
+            FieldMeta {
+                id: 2,
+                name: "mask_bits".into(),
+                offset: offset_of!(PhysCollider, mask_bits) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::empty(),
+                doc: None,
+            },
+            FieldMeta {
+                id: 3,
+                name: "friction".into(),
+                offset: offset_of!(PhysCollider, friction) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::F32,
+                flags: FieldFlags::empty(),
+                doc: None,
+            },
+            FieldMeta {
+                id: 4,
+                name: "restitution".into(),
+                offset: offset_of!(PhysCollider, restitution) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::F32,
+                flags: FieldFlags::empty(),
+                doc: None,
+            },
+            FieldMeta {
+                id: 5,
+                name: "density".into(),
+                offset: offset_of!(PhysCollider, density) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::F32,
+                flags: FieldFlags::empty(),
+                doc: None,
+            },
+            FieldMeta {
+                id: 6,
+                name: "flags".into(),
+                offset: offset_of!(PhysCollider, flags) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::empty(),
+                doc: Some("Bit 0 = sensor".into()),
+            },
+            FieldMeta {
+                id: 7,
+                name: "parts".into(),
+                offset: offset_of!(PhysCollider, parts) as u32,
+                size: 4,
+                align: 4,
+                wire: WireKind::U32,
+                flags: FieldFlags::empty(),
+                doc: Some("Parts-list arena handle (0 = no geometry)".into()),
+            },
+        ],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +277,42 @@ mod tests {
         for f in [vel, grounded] {
             assert!(f.flags.contains(FieldFlags::REPLICATE_HOT));
             assert!(!f.flags.contains(FieldFlags::INTERPOLATE));
+        }
+    }
+
+    #[test]
+    fn phys_collider_layout_offsets_and_empty_flags() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        use crate::physics::PhysCollider;
+
+        let meta = phys_collider_layout();
+        assert_eq!(meta.name, "PhysCollider");
+        assert_eq!(meta.size as usize, size_of::<PhysCollider>());
+        assert_eq!(meta.align as usize, align_of::<PhysCollider>());
+        assert_eq!(meta.role, ComponentRole::ServerOnly);
+        assert_eq!(meta.fields.len(), 8);
+
+        let checks: [(&str, u32); 8] = [
+            ("body_type", offset_of!(PhysCollider, body_type) as u32),
+            (
+                "category_bits",
+                offset_of!(PhysCollider, category_bits) as u32,
+            ),
+            ("mask_bits", offset_of!(PhysCollider, mask_bits) as u32),
+            ("friction", offset_of!(PhysCollider, friction) as u32),
+            ("restitution", offset_of!(PhysCollider, restitution) as u32),
+            ("density", offset_of!(PhysCollider, density) as u32),
+            ("flags", offset_of!(PhysCollider, flags) as u32),
+            ("parts", offset_of!(PhysCollider, parts) as u32),
+        ];
+        for (name, offset) in checks {
+            let f = meta.field(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(f.offset, offset, "{name} offset");
+            assert_eq!(f.size, 4, "{name} size");
+            assert_eq!(f.align, 4, "{name} align");
+            // Inspector-only: no replication, prefab, save or interpolation flag.
+            assert_eq!(f.flags, FieldFlags::empty(), "{name} flags");
         }
     }
 

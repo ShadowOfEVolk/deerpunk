@@ -1,10 +1,16 @@
 //! Apply prefab JSON to ECS components using registered [`LayoutMeta`] (no gamelib FFI).
+//!
+//! This is the engine's fallback prefab applier: a registered gamelib FFI
+//! applier runs first and, when it accepts the value, the layout path is not
+//! reached. Only an applier that returns a non-zero code defers here.
 
 use serde_json::Value;
 
 use crate::layout_meta::{FieldMeta, LayoutMeta, WireKind};
 use crate::world::{ComponentId, EntityId, World};
 
+/// Write the JSON object's fields into the component by name from its layout.
+/// Called as the fallback when a gamelib prefab applier rejects the value.
 pub fn try_apply_prefab_json(
     world: &World,
     entity: EntityId,

@@ -120,6 +120,19 @@ struct ResourceManagerInner {
     fallback_mesh: Option<Mesh>,
 }
 
+/// Allocations made while a loader runs are attributed to this scope when the
+/// binary installs one (see [`set_load_scope_hook`]). The guard is a
+/// `Box<dyn Any>` because this crate must not depend on `engine-common`, which
+/// owns the domain counters and depends on this crate.
+type LoadScope = fn() -> Box<dyn std::any::Any>;
+static LOAD_SCOPE: std::sync::OnceLock<LoadScope> = std::sync::OnceLock::new();
+
+/// Install the asset domain scope (called once by the engine binary). Unset, a
+/// loader call simply runs untagged.
+pub fn set_load_scope_hook(hook: LoadScope) {
+    let _ = LOAD_SCOPE.set(hook);
+}
+
 /// Asset cache + loader registry. All mutation is interior (`RefCell`); use `&self` for [`load`].
 pub struct ResourceManager {
     inner: RefCell<ResourceManagerInner>,
@@ -257,7 +270,11 @@ impl ResourceManager {
             (id, state, loader, path, query, fallback_mesh)
         };
 
+        // Attribute allocations the loader makes to the asset domain (no-op
+        // when the binary did not install a scope).
+        let load_scope = LOAD_SCOPE.get().map(|hook| hook());
         let load_result = loader.as_ref().map(|l| l.load(&path, &query));
+        drop(load_scope);
 
         let (type_name, size) = match load_result {
             None => {
@@ -424,6 +441,15 @@ impl ResourceManager {
             .collect();
         out.sort_by_key(|a| a.id.0);
         out
+    }
+
+    /// Total bytes and asset count of the cache: the sum of the per-asset
+    /// sizes plus how many entries there are. Cheaper than [`Self::list_assets`]
+    /// for callers that only want the totals (`memlist`).
+    pub fn memory_usage(&self) -> (u64, u64) {
+        let inner = self.inner.borrow();
+        let bytes = inner.assets.values().map(|r| r.size).sum();
+        (bytes, inner.assets.len() as u64)
     }
 
     fn resolve_loader_id_inner(

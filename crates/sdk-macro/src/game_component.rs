@@ -1,8 +1,8 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, ToTokens};
 use syn::{
-    parse::Parse, parse::ParseStream, punctuated::Punctuated, Data, DeriveInput, Expr, Lit, Meta,
-    Token, Type,
+    parse::Parse, parse::ParseStream, punctuated::Punctuated, spanned::Spanned, Data, DeriveInput,
+    Expr, Fields, Lit, Meta, Token, Type,
 };
 
 struct Attrs {
@@ -13,6 +13,8 @@ struct Attrs {
     inspect: bool,
     schema: Option<Expr>,
     layout: Option<Type>,
+    /// Bare `layout`: describe this struct from its own fields.
+    bare_layout: bool,
 }
 
 impl Parse for Attrs {
@@ -24,6 +26,7 @@ impl Parse for Attrs {
         let mut inspect = false;
         let mut schema = None;
         let mut layout = None;
+        let mut bare_layout = false;
         let metas = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
         for meta in metas {
             match meta {
@@ -31,6 +34,7 @@ impl Parse for Attrs {
                 Meta::Path(p) if p.is_ident("both") => both = true,
                 Meta::Path(p) if p.is_ident("prefab") => prefab = true,
                 Meta::Path(p) if p.is_ident("inspect") => inspect = true,
+                Meta::Path(p) if p.is_ident("layout") => bare_layout = true,
                 Meta::NameValue(nv) if nv.path.is_ident("name") => {
                     let Expr::Lit(expr_lit) = nv.value else {
                         return Err(syn::Error::new_spanned(
@@ -66,6 +70,12 @@ impl Parse for Attrs {
                 "use either `client` or `both`, not both",
             ));
         }
+        if bare_layout && layout.is_some() {
+            return Err(syn::Error::new(
+                input.span(),
+                "use either bare `layout` (describe this struct) or `layout = T` (describer type), not both",
+            ));
+        }
         Ok(Attrs {
             client,
             both,
@@ -74,6 +84,7 @@ impl Parse for Attrs {
             inspect,
             schema,
             layout,
+            bare_layout,
         })
     }
 }
@@ -97,12 +108,341 @@ fn inventory_submit(ident: &syn::Ident, name: &str, both: bool, client: bool) ->
     }
 }
 
+/// One field's parsed `#[layout(...)]` items.
+#[derive(Default)]
+struct FieldAttrs {
+    skip: bool,
+    flags: Vec<syn::Ident>,
+    wire: Option<syn::Ident>,
+    doc: Option<String>,
+}
+
+/// Parse every `#[layout(...)]` on one field. Unknown items are compile errors
+/// so a typo cannot silently drop a flag, size, or wire kind.
+fn field_attrs(field: &syn::Field) -> syn::Result<FieldAttrs> {
+    let mut out = FieldAttrs::default();
+    for attr in &field.attrs {
+        if !attr.path().is_ident("layout") {
+            continue;
+        }
+        let metas = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+        for meta in &metas {
+            match meta {
+                Meta::Path(path) => {
+                    let Some(ident) = path.get_ident() else {
+                        return Err(syn::Error::new_spanned(
+                            path,
+                            "unsupported #[layout(...)] item",
+                        ));
+                    };
+                    let variant = match ident.to_string().as_str() {
+                        "skip" => {
+                            out.skip = true;
+                            continue;
+                        }
+                        "prefab" => "PREFAB",
+                        "interpolate" => "INTERPOLATE",
+                        "save" => "SAVE",
+                        "script" => "SCRIPT",
+                        "no_inspect" => "NO_INSPECT",
+                        other => {
+                            return Err(syn::Error::new_spanned(
+                                ident,
+                                format!(
+                                    "unknown #[layout(...)] item `{other}` (expected prefab, \
+                                     replicate(cold|hot), interpolate, save, script, no_inspect, \
+                                     wire = ..., doc = ...)"
+                                ),
+                            ))
+                        }
+                    };
+                    out.flags.push(syn::Ident::new(variant, ident.span()));
+                }
+                Meta::List(list) if list.path.is_ident("replicate") => {
+                    let arg = list.parse_args::<syn::Ident>()?;
+                    let variant = match arg.to_string().as_str() {
+                        "cold" => "REPLICATE_COLD",
+                        "hot" => "REPLICATE_HOT",
+                        other => {
+                            return Err(syn::Error::new_spanned(
+                                &arg,
+                                format!("replicate expects `cold` or `hot`, got `{other}`"),
+                            ))
+                        }
+                    };
+                    out.flags.push(syn::Ident::new(variant, arg.span()));
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("wire") => {
+                    let Expr::Path(path) = &nv.value else {
+                        return Err(syn::Error::new_spanned(
+                            &nv.value,
+                            "wire expects a WireKind variant, e.g. `wire = WireKind::Indirect`",
+                        ));
+                    };
+                    let Some(segment) = path.path.segments.last() else {
+                        return Err(syn::Error::new_spanned(
+                            &nv.value,
+                            "wire expects a WireKind variant",
+                        ));
+                    };
+                    out.wire = Some(segment.ident.clone());
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("doc") => {
+                    let Expr::Lit(lit) = &nv.value else {
+                        return Err(syn::Error::new_spanned(
+                            &nv.value,
+                            "doc expects a string literal",
+                        ));
+                    };
+                    let Lit::Str(s) = &lit.lit else {
+                        return Err(syn::Error::new_spanned(
+                            &nv.value,
+                            "doc expects a string literal",
+                        ));
+                    };
+                    out.doc = Some(s.value());
+                }
+                other => {
+                    return Err(syn::Error::new_spanned(
+                        other,
+                        "unsupported #[layout(...)] item",
+                    ))
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `///` lines joined with a newline, each trimmed; `None` when there is no doc.
+fn doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
+    let lines: Vec<String> = attrs
+        .iter()
+        .filter(|attr| attr.path().is_ident("doc"))
+        .filter_map(|attr| match &attr.meta {
+            Meta::NameValue(nv) => match &nv.value {
+                Expr::Lit(lit) => match &lit.lit {
+                    Lit::Str(s) => Some(s.value().trim().to_owned()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn is_u8(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path)
+        if path.qself.is_none()
+            && path.path.segments.last().is_some_and(|s| s.ident == "u8" && s.arguments.is_empty()))
+}
+
+/// `WireKind` for a Rust field type, by last path segment / array shape.
+/// `None` means the macro cannot guess and the caller must ask for `wire = ...`.
+fn wire_for_type(ty: &Type) -> Option<syn::Ident> {
+    if let Type::Array(array) = ty {
+        if is_u8(&array.elem) {
+            return Some(syn::Ident::new("Bytes", array.span()));
+        }
+        // `[f32; 3]` / `[f32; 4]`: the plain-array spellings of `Vec3` / `Quat`.
+        let elem_is_f32 = matches!(&*array.elem,
+            Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "f32"));
+        let len = match &array.len {
+            Expr::Lit(lit) => match &lit.lit {
+                Lit::Int(int) => int.base10_parse::<u8>().ok(),
+                _ => None,
+            },
+            _ => None,
+        };
+        if elem_is_f32 {
+            if let Some(len) = len {
+                let variant = match len {
+                    3 => "Vec3",
+                    4 => "Quat",
+                    _ => return None,
+                };
+                return Some(syn::Ident::new(variant, array.span()));
+            }
+        }
+    }
+    if let Type::Path(path) = ty {
+        if path.qself.is_none() {
+            if let Some(segment) = path.path.segments.last() {
+                let variant = match segment.ident.to_string().as_str() {
+                    "bool" => "Bool",
+                    "u8" => "U8",
+                    "u16" => "U16",
+                    "u32" => "U32",
+                    "u64" => "U64",
+                    "i32" => "I32",
+                    "f32" => "F32",
+                    "Vec3" => "Vec3",
+                    "Quat" => "Quat",
+                    _ => return None,
+                };
+                return Some(syn::Ident::new(variant, segment.ident.span()));
+            }
+        }
+    }
+    None
+}
+
+fn has_repr_c(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("repr") {
+            return false;
+        }
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("C") {
+                found = true;
+            }
+            Ok(())
+        });
+        found
+    })
+}
+
+/// Does any field carry the `#[layout(...)]` helper attribute?
+fn has_field_layout_attrs(input: &DeriveInput) -> bool {
+    if let Data::Struct(data) = &input.data {
+        if let Fields::Named(named) = &data.fields {
+            return named.named.iter().any(|field| {
+                field
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("layout"))
+            });
+        }
+    }
+    false
+}
+
+/// Drop the `#[layout(...)]` helper attributes before re-emitting the struct.
+fn strip_field_layout_attrs(input: &mut DeriveInput) {
+    if let Data::Struct(data) = &mut input.data {
+        if let Fields::Named(named) = &mut data.fields {
+            for field in &mut named.named {
+                field.attrs.retain(|attr| !attr.path().is_ident("layout"));
+            }
+        }
+    }
+}
+
+/// The `LayoutDescribe` impl generated by the bare `layout` form: `name` and
+/// `role` come from the macro's args, fields from the struct.
+fn describe_impl(
+    input: &DeriveInput,
+    name: &str,
+    both: bool,
+    client: bool,
+) -> syn::Result<TokenStream> {
+    let ident = &input.ident;
+    let Data::Struct(data) = &input.data else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "bare `layout` requires a struct with named fields",
+        ));
+    };
+    let Fields::Named(named) = &data.fields else {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "bare `layout` requires a struct with named fields (not a tuple or unit struct)",
+        ));
+    };
+    if !has_repr_c(&input.attrs) {
+        return Err(syn::Error::new_spanned(
+            ident,
+            "bare `layout` requires #[repr(C)] so the field offsets are stable",
+        ));
+    }
+    let role = if both {
+        quote! { deerpunk_engine_common::layout_meta::ComponentRole::Replicated }
+    } else if client {
+        quote! { deerpunk_engine_common::layout_meta::ComponentRole::ClientOnly }
+    } else {
+        quote! { deerpunk_engine_common::layout_meta::ComponentRole::ServerOnly }
+    };
+
+    let mut fields = Vec::new();
+    let mut index: u16 = 0;
+    for field in &named.named {
+        let parsed = field_attrs(field)?;
+        if parsed.skip {
+            continue;
+        }
+        let field_ident = field.ident.as_ref().expect("named field has an ident");
+        let ty = &field.ty;
+        let field_name = field_ident.to_string();
+        let wire = match parsed.wire {
+            Some(variant) => {
+                quote! { deerpunk_engine_common::layout_meta::WireKind::#variant }
+            }
+            None => wire_for_type(ty)
+                .map(|variant| {
+                    quote! { deerpunk_engine_common::layout_meta::WireKind::#variant }
+                })
+                .ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        field,
+                        format!(
+                            "bare `layout` cannot map `{}` to a WireKind; add \
+                             #[layout(wire = WireKind::...)] or #[layout(skip)]",
+                            ty.to_token_stream()
+                        ),
+                    )
+                })?,
+        };
+        let flags = if parsed.flags.is_empty() {
+            quote! { deerpunk_engine_common::layout_meta::FieldFlags::empty() }
+        } else {
+            let variants = parsed.flags.iter().map(|variant| {
+                quote! { deerpunk_engine_common::layout_meta::FieldFlags::#variant }
+            });
+            quote! { #(#variants)|* }
+        };
+        let doc = match parsed.doc.or_else(|| doc_comment(&field.attrs)) {
+            Some(doc) => quote! { ::core::option::Option::Some(#doc.to_owned()) },
+            None => quote! { ::core::option::Option::None },
+        };
+        let id = index;
+        fields.push(quote! {
+            deerpunk_engine_common::layout_meta::FieldMeta {
+                id: #id,
+                name: #field_name.to_owned(),
+                offset: ::core::mem::offset_of!(#ident, #field_ident) as u32,
+                size: ::core::mem::size_of::<#ty>() as u32,
+                align: ::core::mem::align_of::<#ty>() as u32,
+                wire: #wire,
+                flags: #flags,
+                doc: #doc,
+            }
+        });
+        index += 1;
+    }
+
+    Ok(quote! {
+        impl deerpunk_engine_common::layout_meta::LayoutDescribe for #ident {
+            fn layout_meta() -> deerpunk_engine_common::layout_meta::LayoutMeta {
+                deerpunk_engine_common::layout_meta::LayoutMeta {
+                    name: #name.to_owned(),
+                    size: ::core::mem::size_of::<#ident>() as u32,
+                    align: ::core::mem::align_of::<#ident>() as u32,
+                    role: #role,
+                    fields: ::std::vec![#(#fields),*],
+                }
+            }
+        }
+    })
+}
+
 pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let attrs: Attrs = syn::parse2(attr)?;
     let input: DeriveInput = syn::parse2(item)?;
     let ident = &input.ident;
     let name = attrs.name.unwrap_or_else(|| ident.to_string());
-
     let both = attrs.both;
     let client = attrs.client;
     let inv = inventory_submit(ident, &name, both, client);
@@ -123,11 +463,25 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         ));
     }
 
-    let has_layout = attrs.layout.is_some();
+    if has_field_layout_attrs(&input) && !attrs.bare_layout {
+        return Err(syn::Error::new_spanned(
+            &input.ident,
+            "field #[layout(...)] attributes require the bare `layout` argument: use #[game_component(..., layout)]",
+        ));
+    }
+    let layout_impl = if attrs.bare_layout {
+        describe_impl(&input, &name, both, client)?
+    } else {
+        quote! {}
+    };
+    let mut cleaned = input.clone();
+    strip_field_layout_attrs(&mut cleaned);
+
+    let has_layout = attrs.layout.is_some() || attrs.bare_layout;
     let layout = attrs
         .layout
         .map(|t| quote! { #t })
-        .unwrap_or_else(|| quote! { Self });
+        .unwrap_or_else(|| quote! { #ident });
 
     let size_align = quote! {
         let __size = ::core::mem::size_of::<#layout>();
@@ -189,9 +543,10 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
 
     let json_trait = quote! { deerpunk_engine_sdk::InspectDump };
 
-    if !prefab && !inspect {
+    if !prefab && !inspect && !has_layout {
         return Ok(quote! {
-            #input
+            #cleaned
+            #layout_impl
 
             impl #ident {
                 pub const COMPONENT_NAME: &'static str = #name;
@@ -272,22 +627,23 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     return -1;
                 };
                 let _ = user;
-                let component = if #both {
-                    match deerpunk_engine_sdk::prefab::get_component_copy::<Self>(
-                        api,
-                        entity,
-                        component_id,
-                    ) {
-                        Some(v) => v,
+                // By reference: heap-owning components (`Vec`, `HashMap`) are not `Copy`.
+                let ptr: *const ::std::ffi::c_void = if #both {
+                    match deerpunk_engine_sdk::prefab::component_ptr(api, entity, component_id) {
+                        Some(p) => p,
                         None => return -1,
                     }
                 } else {
-                    match #world_api.get::<Self>(entity, component_id) {
-                        Some(v) => v,
+                    match #world_api.get_raw(entity, component_id) {
+                        Some(p) => p,
                         None => return -1,
                     }
                 };
-                let json = <Self as #json_trait>::to_inspect_json(&component);
+                if ptr.is_null() {
+                    return -1;
+                }
+                let component: &Self = unsafe { &*(ptr as *const Self) };
+                let json = <Self as #json_trait>::to_inspect_json(component);
                 let cbor = match deerpunk_engine_sdk::prefab::value_to_cbor(&json) {
                     Ok(b) => b,
                     Err(_) => return -1,
@@ -383,6 +739,9 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 static __LAYOUT_META: ::std::sync::LazyLock<Vec<u8>> = ::std::sync::LazyLock::new(|| {
                     let mut meta = <#layout as deerpunk_engine_common::layout_meta::LayoutDescribe>::layout_meta();
                     meta.role = #component_role;
+                    // The ECS name can override the describer's own name
+                    // (`name = "..."`), so property paths match the registered type.
+                    meta.name = #ident::COMPONENT_NAME.to_owned();
                     deerpunk_engine_common::layout_meta::encode(&meta)
                 });
             },
@@ -470,7 +829,8 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     };
 
     Ok(quote! {
-        #input
+        #cleaned
+        #layout_impl
 
         impl #ident {
             pub const COMPONENT_NAME: &'static str = #name;

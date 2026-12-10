@@ -7,6 +7,7 @@ pub mod cvar_def;
 pub mod input;
 pub mod layout_meta;
 pub mod logger;
+pub mod mem;
 pub mod network;
 pub mod prefab;
 pub mod prefab_layout_apply;
@@ -21,6 +22,7 @@ pub mod world;
 
 pub mod coord;
 pub mod data_model_op;
+pub mod deadline;
 pub mod events;
 pub mod frame;
 pub mod loader_queue;
@@ -34,6 +36,8 @@ pub mod sound_event;
 pub mod transform;
 pub mod transform_hierarchy;
 pub mod ui_draw;
+
+pub use deadline::{sleep_until, Ticker};
 
 pub use components::{
     CameraComponent, MeshRenderer, MeshTexture, NetReplicatedComponent, NetworkEntity,

@@ -36,16 +36,17 @@ pub fn set_component_copy<T: Copy>(
     }
 }
 
-/// Read a component for inspect dump when the type is registered on both worlds.
+/// Borrow a component for the inspect dump when the type is registered on
+/// both worlds. By reference: heap-owning types are not `Copy`.
 #[inline]
-pub fn get_component_copy<T: Copy>(
+pub fn component_ptr(
     api: &EngineApi,
     entity: EntityId,
     component_id: ComponentId,
-) -> Option<T> {
+) -> Option<*const std::ffi::c_void> {
     if api.client_world.is_alive(entity) {
-        api.client_world.get(entity, component_id)
+        api.client_world.get_raw(entity, component_id)
     } else {
-        api.world.get(entity, component_id)
+        api.world.get_raw(entity, component_id)
     }
 }

@@ -251,6 +251,13 @@ pub struct ClientEngine {
 }
 
 impl ClientEngine {
+    /// The loaded client gamelib DLL's own heap counters (the engine allocator
+    /// cannot see them), or `None` when no DLL is loaded / it predates the
+    /// `deerpunk_gamelib_heap_stats` export.
+    pub fn gamelib_heap_stats(&self) -> Option<deerpunk_engine_ffi::GamelibHeapStats> {
+        self.dll.as_ref().and_then(|dll| dll.gamelib_heap_stats())
+    }
+
     pub fn new(resources: &ResourceManager) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
@@ -271,7 +278,7 @@ impl ClientEngine {
         let mesh_lifecycle = MeshGpuLifecycle::new();
         let bone_buffers = BoneBufferPool::new();
 
-        Self {
+        let engine = Self {
             app,
             renderer,
             world: World::new(),
@@ -338,7 +345,9 @@ impl ClientEngine {
             pipelined_submit: None,
             surface_retry_at: std::time::Instant::now(),
             render_pipeline_mode: 0,
-        }
+        };
+        crate::network::interp::register_network_interp_inspect(&engine.world);
+        engine
     }
 
     /// Gamelib Nuklear widgets (host GPU). Skipped for legacy client DLLs that rasterize in-process.
@@ -2076,30 +2085,36 @@ impl ClientEngine {
         let (w, h) = self.app.framebuffer_size();
         let ui_start = std::time::Instant::now();
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.rmlui");
-        if !self.draw_ui {
-            self.ui_has_frame = false;
-            self.renderer.set_ui_frame(None);
-        } else if self.ui.is_some() {
-            if self.ui_controller.any_visible() {
-                self.latch_ui_input(wheel);
-                if self.ui_due(delta_time) {
-                    self.flush_ui(w, h);
-                }
-            } else {
+        {
+            // RmlUi update/process is CPU UI work; the GPU pass later in this
+            // frame stays under the host `Render` scope.
+            let _ui =
+                deerpunk_engine_common::mem::domain_scope(deerpunk_engine_common::mem::Domain::Ui);
+            if !self.draw_ui {
                 self.ui_has_frame = false;
                 self.renderer.set_ui_frame(None);
+            } else if self.ui.is_some() {
+                if self.ui_controller.any_visible() {
+                    self.latch_ui_input(wheel);
+                    if self.ui_due(delta_time) {
+                        self.flush_ui(w, h);
+                    }
+                } else {
+                    self.ui_has_frame = false;
+                    self.renderer.set_ui_frame(None);
+                }
+            } else {
+                static WARN_NO_UI: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !WARN_NO_UI.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("[client] ui runtime is None — init_ui failed?");
+                }
             }
-        } else {
-            static WARN_NO_UI: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARN_NO_UI.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::warn!("[client] ui runtime is None — init_ui failed?");
-            }
+            // Offscreen surfaces: dirty-only frames on their own RmlUi cycle —
+            // pumped every render frame, independent of the `r_ui_fps` throttle.
+            self.pump_ui_surfaces();
+            self.input.end_frame_input();
         }
-        // Offscreen surfaces: dirty-only frames on their own RmlUi cycle —
-        // pumped every render frame, independent of the `r_ui_fps` throttle.
-        self.pump_ui_surfaces();
-        self.input.end_frame_input();
         deerpunk_engine_renderer::gamelib_profile::zone_end();
         let ui_ms = ui_start.elapsed().as_secs_f32() * 1000.0;
 

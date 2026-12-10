@@ -21,7 +21,8 @@ impl PropertyChannel {
     pub fn allowed(self, flags: FieldFlags) -> bool {
         match self {
             Self::Prefab => flags.contains(FieldFlags::PREFAB),
-            Self::Inspect => flags.contains(FieldFlags::INSPECT),
+            // Inspect is on by default: only `NO_INSPECT` opts a field out.
+            Self::Inspect => !flags.contains(FieldFlags::NO_INSPECT),
             Self::ReplicateHot => flags.contains(FieldFlags::REPLICATE_HOT),
             Self::ReplicateCold => flags.contains(FieldFlags::REPLICATE_COLD),
             Self::Save => flags.contains(FieldFlags::SAVE),

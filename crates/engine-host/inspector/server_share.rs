@@ -10,8 +10,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+/// How often the sim thread republishes the `mem` snapshot (wall clock, not
+/// ticks): `memlist` is a human diagnostic, so per-second is plenty.
+const MEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
 struct Snapshot {
     gen: u64,
@@ -42,6 +47,14 @@ pub struct ServerInspectShare {
     players: Mutex<Option<Snapshot>>,
     /// Final `signals.list` reply payload (full snapshot; no delta ring).
     signals: Mutex<Option<Snapshot>>,
+    /// `memlist` feed: engine heap + server world + game-dll stats. Published
+    /// unconditionally (no request flag) at most once per second of wall time.
+    mem: Mutex<Option<Snapshot>>,
+    /// Wall-clock throttle for [`Self::mem_publish_due`] (sim thread only).
+    mem_last: Mutex<Option<Instant>>,
+    /// `perf` feed: server tick/tps window reports published by the sim
+    /// thread (unconditional — no request flag; one publish per window).
+    perf: Mutex<Option<Snapshot>>,
     /// Final `{col}.list` reply payloads (already diffed for the request's
     /// `since` on the sim thread), keyed like the snapshots above.
     entities_list: Mutex<Option<Snapshot>>,
@@ -161,6 +174,26 @@ impl ServerInspectShare {
             .map(|s| (s.gen, Arc::clone(&s.value)))
     }
 
+    /// Last `mem` snapshot published by the sim thread (`None` until the first
+    /// one lands, which the reader must show as `n/a`).
+    pub fn mem_snapshot(&self) -> Option<(u64, Arc<Value>)> {
+        self.mem
+            .lock()
+            .expect("mem snapshot")
+            .as_ref()
+            .map(|s| (s.gen, Arc::clone(&s.value)))
+    }
+
+    /// Last `perf` window report published by the sim thread (`None` until
+    /// the first window closes).
+    pub fn perf_snapshot(&self) -> Option<(u64, Arc<Value>)> {
+        self.perf
+            .lock()
+            .expect("perf snapshot")
+            .as_ref()
+            .map(|s| (s.gen, Arc::clone(&s.value)))
+    }
+
     /// Completed detail payload for a request seq (consumed once).
     pub fn poll_detail(&self, seq: u64) -> Option<Value> {
         self.details.lock().expect("details").remove(&seq)
@@ -217,6 +250,38 @@ impl ServerInspectShare {
     pub(crate) fn publish_detail(&self, seq: u64, value: Value) {
         self.details.lock().expect("details").insert(seq, value);
     }
+
+    /// True when the `mem` snapshot is due, and records `now` as the last
+    /// publish time. At most once per [`MEM_PUBLISH_INTERVAL`] of wall time.
+    pub(crate) fn mem_publish_due(&self, now: Instant) -> bool {
+        let mut last = self.mem_last.lock().expect("mem throttle");
+        let due = match *last {
+            None => true,
+            Some(prev) => now.duration_since(prev) >= MEM_PUBLISH_INTERVAL,
+        };
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
+    /// Publish the `memlist` feed (engine heap + server world + game dll).
+    pub(crate) fn publish_mem(&self, value: Value) {
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.mem.lock().expect("mem snapshot") = Some(Snapshot {
+            gen,
+            value: Arc::new(value),
+        });
+    }
+
+    /// Publish one server performance window for the `facts` `server` entity.
+    pub(crate) fn publish_perf(&self, value: Value) {
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.perf.lock().expect("perf snapshot") = Some(Snapshot {
+            gen,
+            value: Arc::new(value),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -264,6 +329,35 @@ mod tests {
         let (gen, value) = share.signals_list_reply().expect("published");
         assert!(gen > wait_gen, "publish must land after the queued request");
         assert_eq!(value.get("count").and_then(|v| v.as_i64()), Some(0));
+    }
+
+    #[test]
+    fn mem_publish_is_throttled_to_one_per_second() {
+        let share = ServerInspectShare::new();
+        let t0 = Instant::now();
+        assert!(share.mem_publish_due(t0), "first publish is always due");
+        assert!(
+            !share.mem_publish_due(t0 + Duration::from_millis(999)),
+            "inside the window"
+        );
+        assert!(
+            share.mem_publish_due(t0 + Duration::from_millis(1000)),
+            "window elapsed"
+        );
+        assert!(share.mem_snapshot().is_none(), "nothing published yet");
+        share.publish_mem(json!({ "ecs": null }));
+        assert!(share.mem_snapshot().is_some(), "published");
+    }
+
+    #[test]
+    fn perf_roundtrip_publishes_a_window() {
+        let share = ServerInspectShare::new();
+        assert!(share.perf_snapshot().is_none(), "nothing published yet");
+        let wait_gen = share.gen_now();
+        share.publish_perf(json!({ "tps": 20.0 }));
+        let (gen, value) = share.perf_snapshot().expect("published");
+        assert!(gen > wait_gen, "publish must bump the generation");
+        assert_eq!(value.get("tps").and_then(|v| v.as_f64()), Some(20.0));
     }
 
     #[test]

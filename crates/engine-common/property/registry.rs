@@ -105,14 +105,19 @@ impl PropertyRegistry {
     /// DPK1 replication + all other layout-backed properties (save, prefab, …).
     pub fn register_layout(&mut self, component_id: ComponentId, layout: &LayoutMeta) {
         for field in &layout.fields {
-            if !field.flags.intersects(
-                FieldFlags::PREFAB
-                    | FieldFlags::INSPECT
-                    | FieldFlags::REPLICATE_HOT
-                    | FieldFlags::REPLICATE_COLD
-                    | FieldFlags::SAVE
-                    | FieldFlags::SCRIPT,
-            ) {
+            // Inspect is on by default, so every field is registered unless it
+            // is `NO_INSPECT` with no other channel flag (a hidden-but-replicated
+            // or -saved field must stay registered).
+            if field.flags.contains(FieldFlags::NO_INSPECT)
+                && !field.flags.intersects(
+                    FieldFlags::PREFAB
+                        | FieldFlags::INSPECT
+                        | FieldFlags::REPLICATE_HOT
+                        | FieldFlags::REPLICATE_COLD
+                        | FieldFlags::SAVE
+                        | FieldFlags::SCRIPT,
+                )
+            {
                 continue;
             }
             let path = format!("{}.{}", layout.name, field.name);
@@ -248,6 +253,20 @@ pub fn register_engine_layout_properties(world: &World) {
     let layout = character_controller_layout();
     let _ = world.layout_registry().register(cc_id, layout.clone());
     sync_properties_from_layout(cc_id, &layout);
+
+    // PhysCollider (static map collider) is registered by the physics backend
+    // under the flecs name "PhysCollider", not via `component_init`, so resolve
+    // it by name. On the client world this setup runs before
+    // `attach_client_physics` and the lookup misses; fall back to the same
+    // placeholder id `PropertyRegistry::new` uses — the inspector only reads the
+    // layout by name and re-resolves the component id at query time
+    // (`layout_field_values`), so the placeholder reaches no reader. Properties
+    // are not synced: the layout is for the inspector, and a property
+    // descriptor would bake the (possibly placeholder) id into its storage.
+    let phys_id = world.component_lookup("PhysCollider").unwrap_or(0);
+    let _ = world
+        .layout_registry()
+        .register(phys_id, crate::layout_meta::phys_collider_layout());
 }
 
 use crate::material::DrawMaterial;
@@ -279,6 +298,44 @@ mod tests {
             assert!(flags.contains(FieldFlags::REPLICATE_HOT));
             assert!(!flags.contains(FieldFlags::INTERPOLATE));
         }
+    }
+
+    /// `NO_INSPECT` with a replication flag stays registered (replication and
+    /// save read it); a pure `NO_INSPECT` field is skipped.
+    #[test]
+    fn register_layout_keeps_hidden_replicated_fields() {
+        let meta = LayoutMeta {
+            name: "HiddenProbe".into(),
+            size: 8,
+            align: 4,
+            role: crate::layout_meta::ComponentRole::Replicated,
+            fields: vec![
+                FieldMeta {
+                    id: 0,
+                    name: "hidden".into(),
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::NO_INSPECT,
+                    doc: None,
+                },
+                FieldMeta {
+                    id: 1,
+                    name: "cold".into(),
+                    offset: 4,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::NO_INSPECT | FieldFlags::REPLICATE_COLD,
+                    doc: None,
+                },
+            ],
+        };
+        let mut reg = PropertyRegistry::new();
+        reg.register_layout(0, &meta);
+        assert!(reg.resolve_path("HiddenProbe.hidden").is_none());
+        assert!(reg.resolve_path("HiddenProbe.cold").is_some());
     }
 
     /// Wire roundtrip for the CharacterController hot values; decode resolves

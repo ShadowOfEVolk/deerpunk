@@ -6,6 +6,7 @@
 pub mod component;
 pub mod engine;
 pub mod gamelib_logger;
+pub mod heap;
 pub mod inspect;
 pub mod prefab;
 pub mod registry;

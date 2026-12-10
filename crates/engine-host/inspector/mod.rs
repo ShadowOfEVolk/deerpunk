@@ -65,7 +65,7 @@ pub(crate) struct ClientEntityRow {
 pub struct InspectorRpcCtx<'a> {
     pub resources: &'a ResourceManager,
     pub time_secs: f32,
-    /// Cvar table (`r_*` / `cl_render*` facts read it on demand).
+    /// Cvar table (the `cvars` collection reads it on demand).
     pub cvar: &'a crate::cvar::CvarSystem,
     #[cfg(feature = "client")]
     pub client_engine: Option<&'a ClientEngine>,
@@ -212,7 +212,15 @@ impl Inspector {
         let mut extra_collections = Vec::new();
         extra_collections.push(proto::CollectionDescriptor {
             id: "facts".into(),
-            label: "Renderer facts".into(),
+            label: "Facts".into(),
+            group: proto::CollectionGroup::Runtime,
+            modes: vec![proto::CollectionMode::List, proto::CollectionMode::Get],
+            id_field: "index".into(),
+            nested_in: None,
+        });
+        extra_collections.push(proto::CollectionDescriptor {
+            id: "cvars".into(),
+            label: "Cvars".into(),
             group: proto::CollectionGroup::Runtime,
             modes: vec![proto::CollectionMode::List],
             id_field: "name".into(),
@@ -1156,6 +1164,20 @@ fn collection_list(col_id: &str, ctx: &InspectorRpcCtx<'_>) -> Value {
             }
         }
         "facts" => facts::facts_collection(ctx),
+        "cvars" => {
+            // All cvars, values verbatim strings, already sorted by name.
+            let items: Vec<Value> = ctx
+                .cvar
+                .dump()
+                .into_iter()
+                .map(|(name, value)| json!({ "name": name, "value": value }))
+                .collect();
+            json!({
+                "time": time,
+                "count": items.len(),
+                "items": items,
+            })
+        }
         "audio_events" => {
             let events_raw = audio_events(ctx);
             let events: Vec<Value> = events_raw
@@ -1267,6 +1289,10 @@ fn collection_get(col_id: &str, id: &Value, params: &Value, ctx: &InspectorRpcCt
                 }),
             )
         }
+        "facts" => match facts::facts_get(ctx, index) {
+            Some(value) => proto::ok(id, value),
+            None => proto::err(id, proto::ERR_ENTITY_NOT_FOUND, "fact entity not found"),
+        },
         "methoddb" => {
             let entries = crate::engine_api::engine_api::MethodDB::inventory_entries();
             let Some(m) = entries.get(index as usize) else {

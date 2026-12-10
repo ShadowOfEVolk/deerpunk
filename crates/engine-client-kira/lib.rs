@@ -80,6 +80,9 @@ impl SfxWarmWorker {
         let join = thread::Builder::new()
             .name("kira-sfx-warm".into())
             .spawn(move || {
+                deerpunk_engine_common::mem::set_thread_domain(
+                    deerpunk_engine_common::mem::Domain::Audio,
+                );
                 while let Ok((uri, path)) = job_rx.recv() {
                     let decoded = StaticSoundData::from_file(&path);
                     if result_tx.send((uri, decoded)).is_err() {

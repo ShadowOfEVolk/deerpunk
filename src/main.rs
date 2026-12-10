@@ -106,7 +106,24 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
     (launch, problems)
 }
 
+/// Always-on per-domain allocation accounting (see `deerpunk_engine_common::mem`).
+#[global_allocator]
+static ALLOC: deerpunk_engine_common::mem::CountingAllocator =
+    deerpunk_engine_common::mem::CountingAllocator;
+
 fn main() {
+    // Everything on this thread before the server/audio threads spawn belongs to
+    // the client domain.
+    deerpunk_engine_common::mem::set_thread_domain(deerpunk_engine_common::mem::Domain::Client);
+    // Tag allocations the resource loaders make as assets. Installed here
+    // because `engine-resource` sits below `engine-common` and cannot reach
+    // `mem` directly.
+    deerpunk_engine_common::resource::set_load_scope_hook(|| -> Box<dyn std::any::Any> {
+        Box::new(deerpunk_engine_common::mem::domain_scope(
+            deerpunk_engine_common::mem::Domain::Assets,
+        ))
+    });
+
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let (cli, arg_problems) = parse_args(&argv);
     let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

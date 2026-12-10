@@ -4,12 +4,14 @@ use serde_json::{json, Value};
 
 use crate::component_inspect::NativeInspectDumpFn;
 use crate::components::{
-    CameraComponent, EntityName, LuaScript, Mesh3D, MultiMesh3D, NetworkEntity, PointLight,
-    PrefabId, SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
+    CameraComponent, EntityName, LuaScript, Mesh3D, MultiMesh3D, NetworkBaseline, NetworkEntity,
+    PointLight, PrefabId, SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
     MULTIMESH_INLINE_MASK_WORDS,
 };
 use crate::material::DrawMaterial;
-use crate::physics::{CharacterController, Collider, PhysBodyHandle, RigidBody, Velocity};
+use crate::physics::{
+    ArenaColliders, CharacterController, Collider, PhysBodyHandle, RigidBody, Velocity,
+};
 use crate::world::{ComponentId, EntityId, World};
 
 fn reg(
@@ -125,6 +127,33 @@ fn dump_network_entity(
     Ok(obj)
 }
 
+fn dump_network_baseline(
+    world: &World,
+    entity: EntityId,
+    comp: ComponentId,
+) -> Result<Value, String> {
+    let b = world
+        .get::<NetworkBaseline>(entity, comp)
+        .ok_or("NetworkBaseline missing")?;
+    let count = (b.count as usize).min(b.entries.len());
+    let entries: Vec<Value> = b.entries[..count]
+        .iter()
+        .map(|e| {
+            json!({
+                "path": e.path,
+                "kind": e.kind,
+                "vec": e.vec,
+                "num": e.num,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "generation": b.generation,
+        "count": b.count,
+        "entries": entries,
+    }))
+}
+
 fn dump_mesh3d(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
     let m = world.get::<Mesh3D>(entity, comp).ok_or("Mesh3D missing")?;
     Ok(json!({
@@ -210,6 +239,32 @@ fn dump_collider(world: &World, entity: EntityId, comp: ComponentId) -> Result<V
         "density": c.density,
         "sensor": c.sensor != 0,
     }))
+}
+
+fn dump_arena_colliders(
+    world: &World,
+    entity: EntityId,
+    comp: ComponentId,
+) -> Result<Value, String> {
+    let a = world
+        .get::<ArenaColliders>(entity, comp)
+        .ok_or("ArenaColliders missing")?;
+    let count = (a.count as usize).min(a.entries.len());
+    let entries: Vec<Value> = a.entries[..count]
+        .iter()
+        .map(|e| {
+            json!({
+                "parts": e.parts,
+                "category_bits": e.category_bits,
+                "mask_bits": e.mask_bits,
+                "friction": e.friction,
+                "restitution": e.restitution,
+                "mass": e.mass,
+                "contact_skin": e.contact_skin,
+            })
+        })
+        .collect();
+    Ok(json!({ "count": a.count, "entries": entries }))
 }
 
 fn dump_velocity(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
@@ -467,6 +522,37 @@ pub fn register_engine_component_inspect(world: &World) {
         id,
         json!({ "type": "object" }),
         dump_network_entity,
+    );
+
+    let id = world.component_init::<ArenaColliders>();
+    reg(
+        world,
+        "ArenaColliders",
+        id,
+        json!({
+            "type": "object",
+            "properties": {
+                "count": { "type": "integer" },
+                "entries": { "type": "array" },
+            }
+        }),
+        dump_arena_colliders,
+    );
+
+    let id = world.component_init::<NetworkBaseline>();
+    reg(
+        world,
+        "NetworkBaseline",
+        id,
+        json!({
+            "type": "object",
+            "properties": {
+                "generation": { "type": "integer" },
+                "count": { "type": "integer" },
+                "entries": { "type": "array" },
+            }
+        }),
+        dump_network_baseline,
     );
 
     let id = world.component_init::<PrefabId>();

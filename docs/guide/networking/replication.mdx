@@ -107,29 +107,23 @@ Two declarations must agree: what a field *is* (the component layout) and how it
 
 ```rust
 // a game, crates/shared-game/src/item_drop.rs
-#[game_component(both, prefab, layout = ItemDropComponent)]
-pub struct ItemDropComponent { pub item_id: u16, pub count: u8, pub _pad: u8 }
-
-impl LayoutDescribe for ItemDropComponent {
-    fn layout_meta() -> LayoutMeta {
-        LayoutMeta {
-            name: "ItemDropComponent".into(),
-            role: ComponentRole::Replicated,
-            fields: vec![
-                FieldMeta { name: "item_id".into(), wire: WireKind::U16,
-                            flags: FieldFlags::REPLICATE_COLD, .. },
-                FieldMeta { name: "count".into(), wire: WireKind::U8,
-                            flags: FieldFlags::REPLICATE_COLD, .. },
-            ],
-        }
-    }
+#[game_component(both, prefab, layout)]
+#[repr(C)]
+pub struct ItemDropComponent {
+    #[layout(replicate(cold), save)]
+    pub item_id: u16,
+    #[layout(replicate(cold), save)]
+    pub count: u8,
+    #[layout(skip)]
+    pub _pad: u8,
 }
 ```
 
-`ComponentRole::Replicated` means the component type is instantiated on the client at
-spawn. `ServerOnly` (the default for unregistered gamelib types) and `ClientOnly` types
-are filtered out of the spawn allow-list. The engine builtins are already marked:
-`TransformComponent.position` and `.rotation` are hot and interpolated, `.scale` is cold.
+`both` stamps `ComponentRole::Replicated`, which means the component type is instantiated
+on the client at spawn. `ServerOnly` (the default for unregistered gamelib types) and
+`ClientOnly` types are filtered out of the spawn allow-list. The engine builtins are already
+marked: `TransformComponent.position` and `.rotation` are hot and interpolated, `.scale` is
+cold.
 
 The prefab then lists which registered fields go on the wire:
 

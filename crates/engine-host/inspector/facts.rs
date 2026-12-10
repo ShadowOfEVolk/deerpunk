@@ -1,36 +1,32 @@
-//! `facts` collection — renderer state as flat `{name, group, value}` rows,
-//! computed on demand on the main thread when listed (no per-frame cost, no
-//! history). Groups: `frame` (profiler window summary), `surface`, `scene`,
-//! `render` (last `RenderFrameProfile`), `memory` (VRAM buckets), `gpu`
-//! (adapter), `cvars` (`r_*` / `cl_render*`, values verbatim strings).
+//! `facts` collection — engine/runtime state exposed as entities whose
+//! components carry the values, computed on demand on the main thread when
+//! read (no per-frame cost, no history).
+//!
+//! Entity [`RENDERER`] reads the client renderer and the profiler window:
+//! `frame`, `surface`, `scene`, `memory`, `gpu`, `render` (last
+//! `RenderFrameProfile`). Entity [`SERVER`] carries `perf`, published by the
+//! sim thread through [`super::ServerInspectShare`] and `null`-valued until
+//! the first window closes. Cvars live in their own `cvars` collection.
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use deerpunk_inspector_protocol as proto;
 use serde_json::{json, Value};
 
 use super::InspectorRpcCtx;
 
-/// Value of one fact row: number or string.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum FactValue {
-    Num(f64),
-    Str(String),
-}
+/// Index of the renderer entity in `facts.list` / `facts.get`.
+pub(crate) const RENDERER: u64 = 0;
+/// Index of the server-performance entity in `facts.list` / `facts.get`.
+pub(crate) const SERVER: u64 = 1;
 
-/// One `facts.list` row. `name` is unique and sorted (the id field).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FactRow {
-    pub name: String,
-    pub group: &'static str,
-    pub value: FactValue,
-}
+/// Monotonic revision for the collection; bumped on every list build (the
+/// snapshot has no cheap change detector, and one refresh per poll is fine).
+static REVISION: AtomicU64 = AtomicU64::new(0);
 
-impl FactRow {
-    fn new(group: &'static str, key: &str, value: FactValue) -> Self {
-        Self {
-            name: format!("{group}.{key}"),
-            group,
-            value,
-        }
-    }
+fn next_revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// `frame.*` — profiler window summary (same numbers as `systems.list`).
@@ -109,169 +105,162 @@ pub(crate) struct FactsSnapshot {
     pub memory: Option<MemoryFacts>,
     pub gpu: Option<GpuFacts>,
     pub render: Option<RenderFacts>,
-    /// `r_*` / `cl_render*` cvars, `(name, value)` sorted by name.
-    pub cvars: Vec<(String, String)>,
+    /// Latest `perf` snapshot published by the sim thread (`None` until the
+    /// first window closes; the `perf` component then holds null fields).
+    pub perf: Option<Value>,
 }
 
-/// True → `0`/`1` number, matching the bool facts contract.
-fn bit(on: bool) -> f64 {
-    if on {
-        1.0
-    } else {
-        0.0
-    }
-}
-
-/// Pure row builder: sorted by `name`, names unique, numbers stay numbers.
-pub(crate) fn build_rows(snap: &FactsSnapshot) -> Vec<FactRow> {
-    let mut rows: Vec<FactRow> = Vec::new();
+/// `renderer` entity components, in list order; a group the renderer did not
+/// report emits no component.
+pub(crate) fn renderer_components(snap: &FactsSnapshot) -> Vec<proto::ComponentSnapshot> {
+    let mut out = Vec::new();
     if let Some(frame) = &snap.frame {
-        for (key, v) in [
-            ("fps_avg", frame.fps_avg),
-            ("frame_ms_avg", frame.frame_ms_avg),
-            ("frame_ms_last", frame.frame_ms_last),
-        ] {
-            rows.push(FactRow::new("frame", key, FactValue::Num(v)));
-        }
+        out.push(proto::component_data(
+            "frame",
+            None,
+            json!({
+                "fps_avg": frame.fps_avg,
+                "frame_ms_avg": frame.frame_ms_avg,
+                "frame_ms_last": frame.frame_ms_last,
+            }),
+        ));
     }
     if let Some(surface) = &snap.surface {
-        rows.push(FactRow::new(
+        let swapchain = surface.swapchain.as_ref();
+        out.push(proto::component_data(
             "surface",
-            "benchmark",
-            FactValue::Num(bit(surface.benchmark)),
-        ));
-        rows.push(FactRow::new(
-            "surface",
-            "format",
-            FactValue::Str(
-                surface
-                    .swapchain
-                    .as_ref()
-                    .map(|sw| sw.format.clone())
-                    .unwrap_or_else(|| "none".into()),
-            ),
-        ));
-        rows.push(FactRow::new(
-            "surface",
-            "height",
-            FactValue::Num(
-                surface
-                    .swapchain
-                    .as_ref()
-                    .map_or(0.0, |sw| f64::from(sw.height)),
-            ),
-        ));
-        rows.push(FactRow::new(
-            "surface",
-            "present_mode",
-            FactValue::Str(surface.present_mode.clone()),
-        ));
-        rows.push(FactRow::new(
-            "surface",
-            "vsync",
-            FactValue::Num(bit(surface.vsync)),
-        ));
-        rows.push(FactRow::new(
-            "surface",
-            "width",
-            FactValue::Num(
-                surface
-                    .swapchain
-                    .as_ref()
-                    .map_or(0.0, |sw| f64::from(sw.width)),
-            ),
+            None,
+            json!({
+                "benchmark": surface.benchmark,
+                "format": swapchain.map_or_else(|| "none".to_string(), |sw| sw.format.clone()),
+                "height": swapchain.map_or(0, |sw| sw.height),
+                "width": swapchain.map_or(0, |sw| sw.width),
+                "present_mode": surface.present_mode,
+                "vsync": surface.vsync,
+            }),
         ));
     }
     if let Some(scene) = &snap.scene {
-        for (key, v) in [
-            ("slots", f64::from(scene.slots)),
-            ("upload_meta_bytes", scene.upload_meta_bytes as f64),
-            ("upload_geo_bytes", scene.upload_geo_bytes as f64),
-            ("persistent_slots", f64::from(scene.persistent_slots)),
-            ("geos", f64::from(scene.geos)),
-            ("meta_capacity", f64::from(scene.meta_capacity)),
-            ("geo_capacity", f64::from(scene.geo_capacity)),
-            ("clear_epoch", scene.clear_epoch as f64),
-        ] {
-            rows.push(FactRow::new("scene", key, FactValue::Num(v)));
-        }
+        out.push(proto::component_data(
+            "scene",
+            None,
+            json!({
+                "slots": scene.slots,
+                "upload_meta_bytes": scene.upload_meta_bytes,
+                "upload_geo_bytes": scene.upload_geo_bytes,
+                "persistent_slots": scene.persistent_slots,
+                "geos": scene.geos,
+                "meta_capacity": scene.meta_capacity,
+                "geo_capacity": scene.geo_capacity,
+                "clear_epoch": scene.clear_epoch,
+            }),
+        ));
     }
     if let Some(memory) = &snap.memory {
-        for (key, v) in [
-            ("mesh", memory.mesh),
-            ("tex", memory.tex),
-            ("mat", memory.mat),
-            ("targets", memory.targets),
-            ("scene", memory.scene),
-        ] {
-            rows.push(FactRow::new("memory", key, FactValue::Num(v as f64)));
-        }
+        out.push(proto::component_data(
+            "memory",
+            None,
+            json!({
+                "mesh": memory.mesh,
+                "tex": memory.tex,
+                "mat": memory.mat,
+                "targets": memory.targets,
+                "scene": memory.scene,
+            }),
+        ));
     }
     if let Some(gpu) = &snap.gpu {
-        rows.push(FactRow::new(
+        out.push(proto::component_data(
             "gpu",
-            "adapter",
-            FactValue::Str(gpu.adapter.clone()),
-        ));
-        rows.push(FactRow::new(
-            "gpu",
-            "multi_draw_indirect",
-            FactValue::Num(bit(gpu.multi_draw_indirect)),
-        ));
-        rows.push(FactRow::new(
-            "gpu",
-            "indirect_first_instance",
-            FactValue::Num(bit(gpu.indirect_first_instance)),
+            None,
+            json!({
+                "adapter": gpu.adapter,
+                "multi_draw_indirect": gpu.multi_draw_indirect,
+                "indirect_first_instance": gpu.indirect_first_instance,
+            }),
         ));
     }
     if let Some(render) = &snap.render {
-        for (key, v) in &render.scalars {
-            rows.push(FactRow::new("render", key, FactValue::Num(*v)));
-        }
-        // Graph nodes: `render.node_<name>_ms`; duplicate node names collapse
-        // to the first entry so names stay unique.
-        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        for (name, ms) in &render.nodes {
-            if !seen.insert(name.as_str()) {
-                continue;
-            }
-            rows.push(FactRow::new(
-                "render",
-                &format!("node_{name}_ms"),
-                FactValue::Num(*ms),
-            ));
-        }
+        out.push(proto::component_data("render", None, render_data(render)));
     }
-    // Cvars: values stay verbatim strings (no number parsing); only
-    // render-relevant names make the cut.
-    for (cvar, value) in &snap.cvars {
-        if cvar.starts_with("r_") || cvar.starts_with("cl_render") {
-            rows.push(FactRow::new("cvars", cvar, FactValue::Str(value.clone())));
-        }
-    }
-    rows.sort_by(|a, b| a.name.cmp(&b.name));
-    rows
+    out
 }
 
-/// One row as JSON: `{name, group, value}` with the value number-or-string.
-fn row_json(row: &FactRow) -> Value {
-    let value = match &row.value {
-        FactValue::Num(n) => json!(n),
-        FactValue::Str(s) => json!(s),
-    };
-    json!({ "name": row.name, "group": row.group, "value": value })
+/// Flat `render` component data: scalar keys unchanged, graph nodes as
+/// `node_<name>_ms` (duplicate node names collapse to the first entry).
+fn render_data(render: &RenderFacts) -> Value {
+    let mut map = serde_json::Map::new();
+    for (key, value) in &render.scalars {
+        map.insert(key.clone(), json!(*value));
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    for (name, ms) in &render.nodes {
+        if !seen.insert(name.as_str()) {
+            continue;
+        }
+        map.insert(format!("node_{name}_ms"), json!(*ms));
+    }
+    Value::Object(map)
 }
 
-/// `facts.list` reply (same envelope as the other list collections).
+/// `perf` component of the `server` entity: the sim thread's latest window
+/// report, or the same fields as `null` before the first snapshot lands.
+pub(crate) fn perf_component(snap: &FactsSnapshot) -> proto::ComponentSnapshot {
+    let data = snap.perf.clone().unwrap_or_else(|| {
+        json!({
+            "tickrate": null,
+            "tps": null,
+            "ticks_total": null,
+            "tick_ms_last": null,
+            "tick_ms_avg": null,
+            "tick_ms_max": null,
+            "skipped_ticks": null,
+        })
+    });
+    proto::component_data("perf", None, data)
+}
+
+/// `facts.list` entity index rows: `{index, name, rev}`.
+pub(crate) fn entity_rows(rev: u64) -> Vec<Value> {
+    vec![
+        json!({ "index": RENDERER, "name": "renderer", "rev": rev }),
+        json!({ "index": SERVER, "name": "server", "rev": rev }),
+    ]
+}
+
+/// `facts.list` reply: a full snapshot in the delta envelope Studio's entity
+/// path parses (`revision` + `full` + the row array).
 pub(crate) fn facts_collection(ctx: &InspectorRpcCtx<'_>) -> Value {
-    let snap = gather(ctx);
-    let rows = build_rows(&snap);
-    let items: Vec<Value> = rows.iter().map(row_json).collect();
+    let rev = next_revision();
+    let entities = entity_rows(rev);
     json!({
         "time": ctx.time_secs,
-        "count": items.len(),
-        "items": items,
+        "count": entities.len(),
+        "revision": rev,
+        "full": true,
+        "entities": entities,
     })
+}
+
+/// `facts.get` reply for one entity index, or `None` for an unknown index.
+pub(crate) fn facts_get(ctx: &InspectorRpcCtx<'_>, index: u64) -> Option<Value> {
+    let snap = gather(ctx);
+    let rev = REVISION.load(Ordering::Relaxed);
+    match index {
+        RENDERER => Some(json!({
+            "index": RENDERER,
+            "name": "renderer",
+            "rev": rev,
+            "components": renderer_components(&snap),
+        })),
+        SERVER => Some(json!({
+            "index": SERVER,
+            "name": "server",
+            "rev": rev,
+            "components": [perf_component(&snap)],
+        })),
+        _ => None,
+    }
 }
 
 /// Read the current state into a plain snapshot (main thread, pure reads).
@@ -289,8 +278,12 @@ pub(crate) fn gather(ctx: &InspectorRpcCtx<'_>) -> FactsSnapshot {
         });
     }
 
-    // `cvars`: full dump (already sorted); the builder keeps `r_*`/`cl_render*`.
-    snap.cvars = ctx.cvar.dump();
+    // `perf`: the sim thread's latest one-second window (`None` until it
+    // publishes the first one).
+    snap.perf = ctx
+        .server
+        .perf_snapshot()
+        .map(|(_, value)| (*value).clone());
 
     #[cfg(feature = "client")]
     if let Some(client) = ctx.client_engine {
@@ -566,111 +559,82 @@ mod tests {
                     ("hud".into(), 0.05),
                 ],
             }),
-            cvars: vec![
-                ("r_fullbright".to_string(), "0".to_string()),
-                ("cl_render_foo".to_string(), "2".to_string()),
-                ("r_vsync".to_string(), "1".to_string()),
-                ("sv_tickrate".to_string(), "20".to_string()), // filtered out
-            ],
+            perf: Some(json!({
+                "tickrate": 20.0,
+                "tps": 20.0,
+                "ticks_total": 42,
+                "tick_ms_last": 0.5,
+                "tick_ms_avg": 0.6,
+                "tick_ms_max": 3.0,
+                "skipped_ticks": 1,
+            })),
         }
     }
 
     #[test]
-    fn rows_are_sorted_unique_and_typed() {
-        let rows = build_rows(&stub_snapshot());
-        assert!(rows.len() > 10);
-
-        // Sorted by name.
-        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        let mut sorted = names.clone();
-        sorted.sort_unstable();
-        assert_eq!(names, sorted, "rows must be sorted by name");
-
-        // Names unique.
-        let uniq = std::collections::HashSet::<&str>::from_iter(names.iter().copied());
-        assert_eq!(uniq.len(), names.len(), "fact names must be unique");
-
-        // Numbers stay numbers, strings stay strings.
-        let find = |name: &str| rows.iter().find(|r| r.name == name).unwrap();
-        assert_eq!(find("frame.fps_avg").value, FactValue::Num(144.0));
-        assert_eq!(find("scene.clear_epoch").value, FactValue::Num(2.0));
-        assert_eq!(
-            find("surface.present_mode").value,
-            FactValue::Str("fifo".into())
-        );
-        assert_eq!(find("surface.vsync").value, FactValue::Num(1.0));
-        assert_eq!(find("gpu.multi_draw_indirect").value, FactValue::Num(1.0));
-
-        // Graph node duplicates collapse; node names follow the node_<name>_ms form.
-        let node_names: Vec<&str> = names
+    fn renderer_components_carry_every_group_in_order() {
+        let json = serde_json::to_value(renderer_components(&stub_snapshot())).unwrap();
+        let slugs: Vec<&str> = json
+            .as_array()
+            .unwrap()
             .iter()
-            .copied()
-            .filter(|n| n.starts_with("render.node_"))
+            .map(|c| c["slug"].as_str().unwrap())
             .collect();
         assert_eq!(
-            node_names,
-            vec!["render.node_hud_ms", "render.node_mesh_ms"]
-        );
-
-        // Cvars: only `r_*` / `cl_render*` survive, as verbatim strings.
-        let cvar_names: Vec<&str> = names
-            .iter()
-            .copied()
-            .filter(|n| n.starts_with("cvars."))
-            .collect();
-        assert_eq!(
-            cvar_names,
-            vec!["cvars.cl_render_foo", "cvars.r_fullbright", "cvars.r_vsync"],
-            "non-render cvars must be filtered out"
-        );
-        assert_eq!(
-            find("cvars.cl_render_foo").value,
-            FactValue::Str("2".into()),
-            "cvar values must stay verbatim strings, not parsed numbers"
+            slugs,
+            ["frame", "surface", "scene", "memory", "gpu", "render"]
         );
     }
 
     #[test]
-    fn absent_groups_emit_no_rows() {
-        let rows = build_rows(&FactsSnapshot::default());
-        assert!(rows.is_empty());
+    fn component_values_keep_numbers_and_render_keys() {
+        let json = serde_json::to_value(renderer_components(&stub_snapshot())).unwrap();
+        let frame = &json[0]["data"];
+        assert_eq!(frame["fps_avg"], json!(144.0));
+        assert_eq!(frame["frame_ms_last"], json!(7.1));
 
-        let mut snap = FactsSnapshot::default();
-        snap.frame = Some(FrameSummary::default());
-        snap.memory = Some(MemoryFacts::default());
-        let rows = build_rows(&snap);
-        assert_eq!(rows.len(), 8);
-        assert!(rows
-            .iter()
-            .all(|r| r.name.starts_with("frame.") || r.name.starts_with("memory.")));
+        let surface = &json[1]["data"];
+        assert_eq!(surface["width"], json!(1920));
+        assert_eq!(surface["present_mode"], json!("fifo"));
+        assert_eq!(surface["vsync"], json!(true));
+
+        assert_eq!(json[2]["data"]["clear_epoch"], json!(2));
+        assert_eq!(json[3]["data"]["mesh"], json!(1 << 20));
+
+        let gpu = &json[4]["data"];
+        assert_eq!(gpu["adapter"], json!("Apple M3 Max [metal]"));
+        assert_eq!(gpu["multi_draw_indirect"], json!(true));
+
+        let render = &json[5]["data"];
+        assert_eq!(render["extract_ms"], json!(0.25));
+        assert_eq!(render["mesh_draws"], json!(512.0));
+        // Graph nodes stay flat; duplicate names collapse to the first entry.
+        assert_eq!(render["node_mesh_ms"], json!(0.4));
+        assert_eq!(render["node_hud_ms"], json!(0.05));
+        assert!(render.get("group").is_none(), "no flat row envelope");
     }
 
     #[test]
-    fn row_json_keeps_number_and_string_values() {
-        let snap = stub_snapshot();
-        let rows = build_rows(&snap);
-        let items: Vec<Value> = rows.iter().map(row_json).collect();
-        let find = |name: &str| {
-            items
-                .iter()
-                .find(|v| v.get("name").and_then(Value::as_str) == Some(name))
-                .unwrap()
-        };
-        let fps = find("frame.fps_avg");
+    fn entity_rows_are_index_named_and_revisioned() {
+        let rows = entity_rows(7);
         assert_eq!(
-            fps.get("group").and_then(Value::as_str),
-            Some("frame"),
-            "group field must carry the group id"
+            rows,
+            vec![
+                json!({ "index": 0, "name": "renderer", "rev": 7 }),
+                json!({ "index": 1, "name": "server", "rev": 7 }),
+            ]
         );
-        assert!(
-            fps.get("value").is_some_and(Value::is_number),
-            "numeric facts must serialize as JSON numbers"
-        );
-        let mode = find("surface.present_mode");
-        assert_eq!(
-            mode.get("value").and_then(Value::as_str),
-            Some("fifo"),
-            "string facts must serialize as JSON strings"
-        );
+    }
+
+    #[test]
+    fn perf_component_nulls_before_first_snapshot_then_carries_values() {
+        let empty = serde_json::to_value(perf_component(&FactsSnapshot::default())).unwrap();
+        assert_eq!(empty["slug"], json!("perf"));
+        assert!(empty["data"]["tps"].is_null());
+        assert_eq!(empty["data"].as_object().unwrap().len(), 7);
+
+        let filled = serde_json::to_value(perf_component(&stub_snapshot())).unwrap();
+        assert_eq!(filled["data"]["tps"], json!(20.0));
+        assert_eq!(filled["data"]["skipped_ticks"], json!(1));
     }
 }

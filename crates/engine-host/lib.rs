@@ -1,5 +1,6 @@
 #[cfg(feature = "client")]
 use deerpunk_engine_client::client_engine::ClientEngine;
+use deerpunk_engine_common::mem::{domain_scope, Domain as MemDomain};
 use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend};
 pub type Entity = u64;
 
@@ -476,7 +477,7 @@ impl Host {
         #[cfg(feature = "client")]
         demo_console::register_commands(&mut self.cmd);
         #[cfg(feature = "client")]
-        mem_report::register_commands(&mut self.cmd);
+        mem_report::register_commands(&mut self.cmd, self.server_inspector_share.clone());
         #[cfg(feature = "client")]
         screenshot::register_commands(&mut self.cmd);
         #[cfg(feature = "client")]
@@ -1026,6 +1027,7 @@ impl Host {
         // the sim-thread share.
         {
             let _g = system_profiler::scope("client.inspector");
+            let _m = domain_scope(MemDomain::Inspector);
             self.poll_server_inspector();
         }
 
@@ -1040,6 +1042,11 @@ impl Host {
                 }
             }
         }
+
+        // Once per main-thread frame: close the rate window when a second has
+        // elapsed and count this frame for the per-frame averages.
+        deerpunk_engine_common::mem::tick(std::time::Instant::now());
+        deerpunk_engine_common::mem::mark_frame(deerpunk_engine_common::mem::Domain::Client);
     }
 
     /// Drain screen sprites accumulated from `v1:ui:screen_sprite` binds into
@@ -1061,6 +1068,9 @@ impl Host {
         if !deerpunk_engine_renderer::HOST_UI_ENABLED {
             return;
         }
+        // Host Nuklear build/draw-data preparation is CPU UI work; the gamelib
+        // UI above stays under the untagged `Client` label (DLL heap).
+        let _m = domain_scope(MemDomain::Ui);
         let show_fps = self.cvar.get_usize_or("cl_showfps", 0) != 0
             || self.cvar.get_usize_or("r_showfps", 0) != 0;
         let show_pos = self.cvar.get_usize_or("cl_showpos", 0) as i32;
@@ -1922,12 +1932,14 @@ impl Host {
         if render_pipeline >= 1 {
             {
                 let _g = system_profiler::scope("frame.render_wait");
+                let _m = domain_scope(MemDomain::Render);
                 if let Some(client) = self.client_engine.as_mut() {
                     client.pipelined_submit_wait();
                 }
             }
             if let Some(client) = self.client_engine.as_mut() {
                 let _g = system_profiler::scope("frame.render_profile");
+                let _m = domain_scope(MemDomain::Render);
                 let profile = client.renderer().frame_profile();
                 deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
                 system_profiler::ingest_render_profile(profile);
@@ -1936,6 +1948,7 @@ impl Host {
 
         {
             let _g = system_profiler::scope("frame.render_setup");
+            let _m = domain_scope(MemDomain::Render);
             let client = self.client_engine.as_mut().unwrap();
             deerpunk_engine_client::render_sync::apply_renderer_cvars(&self.cvar, client);
             // Cvar-driven shader permutations: refresh the values the
@@ -1997,6 +2010,7 @@ impl Host {
         let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
         let scene = {
             let _g = system_profiler::scope("frame.extract");
+            let _m = domain_scope(MemDomain::Render);
             let extract_start = std::time::Instant::now();
             let client = self.client_engine.as_mut().unwrap();
             let registry = &mut self.mesh_registry;
@@ -2011,11 +2025,13 @@ impl Host {
         };
         if let Some(client) = self.client_engine.as_mut() {
             let _g = system_profiler::scope("frame.prepare");
+            let _m = domain_scope(MemDomain::Render);
             client.world.run_stage("renderer.prepare", dt);
         }
 
         {
             let _g = system_profiler::scope("frame.debug_draw");
+            let _m = domain_scope(MemDomain::Render);
             if let Some(client) = self.client_engine.as_ref() {
                 let null_phys = deerpunk_engine_common::physics::NullPhysics;
                 let mut draw = deerpunk_engine_client::render_sync::build_debug_draw(
@@ -2035,6 +2051,7 @@ impl Host {
         let host_ptr = self as *mut Self as *mut std::ffi::c_void;
         let rendered = {
             let _g = system_profiler::scope("frame.render");
+            let _m = domain_scope(MemDomain::Render);
             let ui_fps = self.cvar.get_f32_or("r_ui_fps", 30.0) as i32;
             self.client_engine.as_mut().unwrap().set_ui_fps(ui_fps);
             self.client_engine.as_mut().unwrap().tick_inner(
@@ -2048,6 +2065,7 @@ impl Host {
         if render_pipeline == 0 {
             if let Some(client) = self.client_engine.as_ref() {
                 let _g = system_profiler::scope("frame.render_profile");
+                let _m = domain_scope(MemDomain::Render);
                 let profile = client.renderer().frame_profile();
                 deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
                 system_profiler::ingest_render_profile(profile);

@@ -244,7 +244,7 @@ impl ServerEngine {
             self.world.simulate(delta_time);
         }
         {
-            let _g = profile::Scope::new("physics.advance");
+            let _g = profile::Scope::new("server.physics");
             self.physics.advance(&self.world, delta_time);
         }
         Ok(())

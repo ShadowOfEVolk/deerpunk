@@ -1,8 +1,10 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
 use std::path::Path;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use flecs_ecs_sys::{self as sys};
 use serde_json::Value;
@@ -10,7 +12,7 @@ use serde_json::Value;
 use crate::component_inspect::{
     schema_cbor, ComponentInspectDumpFn, ComponentInspectRegistry, NativeInspectDumpFn,
 };
-use crate::layout_meta::{decode as decode_layout_meta, LayoutMetaRegistry};
+use crate::layout_meta::{decode as decode_layout_meta, layout_to_json_schema, LayoutMetaRegistry};
 use crate::prefab::value_to_cbor;
 
 pub static SEPARATOR: &CStr = c".";
@@ -281,6 +283,158 @@ struct PreparedQuery {
     detect_changes: bool,
 }
 
+// Live bytes the flecs C library owns on the calling thread.
+//
+// The vendored flecs build is compiled without the stats addon
+// (`ecs_world_stats_get` is absent from `libflecs.a`), so bytes are counted by
+// the OS-API heap wrappers installed in `install_flecs_memory_counters`.
+// Thread-local because a world is owned by one thread and allocates/frees on it.
+thread_local! {
+    static FLECS_LIVE_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Header prepended to every flecs allocation so `free`/`realloc` recover the
+/// byte size (same layout flecs uses under `FLECS_TRACK_OS_ALLOC`).
+const FLECS_HEADER: usize = 16;
+
+struct FlecsDefaultApi {
+    malloc: sys::ecs_os_api_malloc_t,
+    realloc: sys::ecs_os_api_realloc_t,
+    calloc: sys::ecs_os_api_calloc_t,
+    free: sys::ecs_os_api_free_t,
+}
+
+static FLECS_DEFAULTS: OnceLock<FlecsDefaultApi> = OnceLock::new();
+
+fn flecs_add_bytes(n: u64) {
+    let _ = FLECS_LIVE_BYTES.try_with(|c| c.set(c.get().wrapping_add(n)));
+}
+
+fn flecs_sub_bytes(n: u64) {
+    let _ = FLECS_LIVE_BYTES.try_with(|c| c.set(c.get().saturating_sub(n)));
+}
+
+unsafe extern "C-unwind" fn flecs_malloc(size: sys::ecs_size_t) -> *mut c_void {
+    let Some(defaults) = FLECS_DEFAULTS.get() else {
+        return ptr::null_mut();
+    };
+    let Some(malloc) = defaults.malloc else {
+        return ptr::null_mut();
+    };
+    let base = malloc(size + FLECS_HEADER as sys::ecs_size_t) as *mut u8;
+    if base.is_null() {
+        return ptr::null_mut();
+    }
+    *(base as *mut u64) = size as u64;
+    flecs_add_bytes(size as u64);
+    base.add(FLECS_HEADER) as *mut c_void
+}
+
+unsafe extern "C-unwind" fn flecs_calloc(size: sys::ecs_size_t) -> *mut c_void {
+    let Some(defaults) = FLECS_DEFAULTS.get() else {
+        return ptr::null_mut();
+    };
+    let Some(calloc) = defaults.calloc else {
+        return ptr::null_mut();
+    };
+    // `calloc` zeroes the whole block, so the user region (after the header) is
+    // zeroed too; only the size field is written afterwards.
+    let base = calloc(size + FLECS_HEADER as sys::ecs_size_t) as *mut u8;
+    if base.is_null() {
+        return ptr::null_mut();
+    }
+    *(base as *mut u64) = size as u64;
+    flecs_add_bytes(size as u64);
+    base.add(FLECS_HEADER) as *mut c_void
+}
+
+unsafe extern "C-unwind" fn flecs_realloc(ptr_: *mut c_void, size: sys::ecs_size_t) -> *mut c_void {
+    if ptr_.is_null() {
+        return flecs_malloc(size);
+    }
+    let Some(defaults) = FLECS_DEFAULTS.get() else {
+        return ptr::null_mut();
+    };
+    let Some(realloc) = defaults.realloc else {
+        return ptr::null_mut();
+    };
+    let base = (ptr_ as *mut u8).sub(FLECS_HEADER);
+    let old = *(base as *const u64);
+    let new_base = realloc(base as *mut c_void, size + FLECS_HEADER as sys::ecs_size_t);
+    if new_base.is_null() {
+        return new_base;
+    }
+    let new_base = new_base as *mut u8;
+    *(new_base as *mut u64) = size as u64;
+    let new = size.max(0) as u64;
+    if new >= old {
+        flecs_add_bytes(new - old);
+    } else {
+        flecs_sub_bytes(old - new);
+    }
+    new_base.add(FLECS_HEADER) as *mut c_void
+}
+
+unsafe extern "C-unwind" fn flecs_free(ptr_: *mut c_void) {
+    if ptr_.is_null() {
+        return;
+    }
+    let Some(defaults) = FLECS_DEFAULTS.get() else {
+        return;
+    };
+    let Some(free) = defaults.free else {
+        return;
+    };
+    let base = (ptr_ as *mut u8).sub(FLECS_HEADER);
+    let size = *(base as *const u64);
+    flecs_sub_bytes(size);
+    free(base as *mut c_void);
+}
+
+/// Install the flecs OS-API heap wrappers once, before the first world exists.
+///
+/// `ecs_os_set_api_defaults` populates the libc-backed callbacks (this is what
+/// flecs does on its own in `ecs_os_init` anyway); we then replace only the four
+/// heap hooks and leave every other callback untouched.
+fn install_flecs_memory_counters() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        sys::ecs_os_set_api_defaults();
+        let _ = FLECS_DEFAULTS.set(FlecsDefaultApi {
+            malloc: sys::ecs_os_api.malloc_,
+            realloc: sys::ecs_os_api.realloc_,
+            calloc: sys::ecs_os_api.calloc_,
+            free: sys::ecs_os_api.free_,
+        });
+        let mut api = sys::ecs_os_api;
+        api.malloc_ = Some(flecs_malloc);
+        api.realloc_ = Some(flecs_realloc);
+        api.calloc_ = Some(flecs_calloc);
+        api.free_ = Some(flecs_free);
+        sys::ecs_os_set_api(&mut api as *mut _);
+    });
+}
+
+unsafe extern "C-unwind" {
+    /// Bindgen blocklists this function (its doc comments break doctests), but
+    /// the symbol is still exported by the vendored flecs.
+    fn ecs_get_world_info(world: *const sys::ecs_world_t) -> *const sys::ecs_world_info_t;
+}
+
+/// Memory owned by one flecs world.
+///
+/// `bytes` counts live flecs allocations on the world's owning thread.
+/// `entities` counts entities that have at least one component (flecs exposes
+/// no all-entity count without its uncompiled stats addon; component-less
+/// entities are not counted). `components` is the number of registered data
+/// component ids.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldMemory {
+    pub bytes: u64,
+    pub entities: u64,
+    pub components: u64,
+}
+
 pub struct World {
     inner: *mut sys::ecs_world_t,
     queries: Vec<PreparedQuery>,
@@ -318,6 +472,7 @@ impl Default for World {
 
 impl World {
     pub fn new() -> Self {
+        install_flecs_memory_counters();
         let inner = unsafe { sys::ecs_init() };
         unsafe { sys::ecs_log_set_level(5) };
         let mut world = Self {
@@ -346,6 +501,31 @@ impl World {
         world.entity_revs_handle = Arc::into_raw(Arc::clone(&world.entity_revs));
         world.register_entity_revision_observer();
         world
+    }
+
+    /// Bytes the flecs world owns plus its live entity and component counts.
+    ///
+    /// MUST be called on the thread that owns the world: the byte counter is
+    /// thread-local and flecs attribute access is not thread-safe.
+    pub fn memory_usage(&self) -> WorldMemory {
+        let bytes = FLECS_LIVE_BYTES.with(|c| c.get());
+        // `EcsWildcard` (`*`) matches every entity that has any component — all
+        // engine entities do; flecs offers no public all-entity counter without
+        // its (uncompiled) stats addon.
+        let entities = unsafe { sys::ecs_count_id(self.inner, sys::EcsWildcard) }.max(0) as u64;
+        let info = unsafe { ecs_get_world_info(self.inner) };
+        let components = if info.is_null() {
+            0
+        } else {
+            // SAFETY: `ecs_get_world_info` returns a pointer into the live
+            // world, valid while `self` is borrowed.
+            unsafe { (*info).component_id_count.max(0) as u64 }
+        };
+        WorldMemory {
+            bytes,
+            entities,
+            components,
+        }
     }
 
     /// Wildcard observer over every component id (pairs included): each add /
@@ -423,12 +603,23 @@ impl World {
     }
 
     /// Inspector field dump: `(schema, data)` JSON values.
+    ///
+    /// A registered inspect dump (engine-native or gamelib FFI) takes
+    /// precedence. Otherwise the component's [`crate::layout_meta::LayoutMeta`]
+    /// supplies both: the schema from [`layout_to_json_schema`] and the values
+    /// read from this world's storage by field offset.
     pub fn inspect_component_fields(
         &self,
         entity: EntityId,
         component_slug: &str,
     ) -> Option<(Value, Value)> {
-        self.inspect.dump(self, entity, component_slug)
+        if self.inspect.contains(component_slug) {
+            return self.inspect.dump(self, entity, component_slug);
+        }
+        let name = component_slug.rsplit('.').next().unwrap_or(component_slug);
+        let layout = self.layout_meta.get_by_name(name)?;
+        let data = crate::component_inspect::layout_field_values(self, entity, &layout)?;
+        Some((layout_to_json_schema(&layout), data))
     }
 
     pub fn register_native_inspect(
@@ -465,6 +656,11 @@ impl World {
     }
 
     /// Apply a registered gamelib prefab applier. Returns `Ok(true)` if handled.
+    ///
+    /// For an FFI applier the gamelib's function runs first (it owns the
+    /// component's defaults). Only when it returns a non-zero code does the
+    /// engine fall back to [`crate::prefab_layout_apply::try_apply_prefab_json`]
+    /// to write the JSON fields by name from the registered layout.
     pub fn try_prefab_apply_registered(
         &self,
         meshes: &mut deerpunk_engine_resource::MeshRegistry,
@@ -497,16 +693,6 @@ impl World {
                 )?;
             }
             PrefabApplierKind::Ffi { user, apply } => {
-                if crate::prefab_layout_apply::try_apply_prefab_json(
-                    self,
-                    entity,
-                    applier.component_id,
-                    value,
-                )
-                .is_ok()
-                {
-                    return Ok(true);
-                }
                 if !self.has(entity, applier.component_id) && applier.component_size > 0 {
                     let buf = vec![0u8; applier.component_size];
                     self.set_raw(
@@ -525,6 +711,18 @@ impl World {
                     cbor.len(),
                 );
                 if code != 0 {
+                    // The gamelib's applier owns the component's defaults; the
+                    // layout path only serves values that applier rejects.
+                    if crate::prefab_layout_apply::try_apply_prefab_json(
+                        self,
+                        entity,
+                        applier.component_id,
+                        value,
+                    )
+                    .is_ok()
+                    {
+                        return Ok(true);
+                    }
                     return Err(format!("prefab apply '{name}' failed (code={code})"));
                 }
             }
@@ -798,6 +996,18 @@ impl World {
     pub fn has(&self, entity: EntityId, comp: ComponentId) -> bool {
         crate::ecs_validate::assert_component_id(comp, "has");
         unsafe { sys::ecs_has_id(self.inner, entity, comp) }
+    }
+
+    /// Registered storage size (bytes) for a component type in this world, or
+    /// `None` when `comp` is not a registered component type.
+    pub fn component_size(&self, comp: ComponentId) -> Option<usize> {
+        crate::ecs_validate::assert_component_id(comp, "component_size");
+        let ti = unsafe { sys::ecs_get_type_info(self.inner, comp) };
+        if ti.is_null() {
+            return None;
+        }
+        let size = unsafe { (*ti).size };
+        (size > 0).then_some(size as usize)
     }
 
     /// Alive entities with `comp` — no inspector name/type string work (hot paths).
@@ -1969,6 +2179,320 @@ mod stage_tests {
         world.destroy(entity);
         assert_eq!(world.entity_rev(entity), 0, "destroy drops the entry");
     }
+
+    /// Layout-backed inspector snapshot: schema + values read by field offset,
+    /// `NO_INSPECT` skipped.
+    #[test]
+    fn inspect_component_fields_reads_layout_values() {
+        use std::mem::{align_of, offset_of, size_of};
+
+        use crate::layout_meta::{
+            encode, ComponentRole, FieldFlags, FieldMeta, LayoutMeta, WireKind,
+        };
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct InspectProbe {
+            count: u32,
+            speed: f32,
+            label: [u8; 8],
+            hidden: u32,
+        }
+
+        let meta = LayoutMeta {
+            name: "InspectProbe".into(),
+            size: size_of::<InspectProbe>() as u32,
+            align: align_of::<InspectProbe>() as u32,
+            role: ComponentRole::Replicated,
+            fields: vec![
+                FieldMeta {
+                    id: 0,
+                    name: "count".into(),
+                    offset: offset_of!(InspectProbe, count) as u32,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                },
+                FieldMeta {
+                    id: 1,
+                    name: "speed".into(),
+                    offset: offset_of!(InspectProbe, speed) as u32,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::F32,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                },
+                FieldMeta {
+                    id: 2,
+                    name: "label".into(),
+                    offset: offset_of!(InspectProbe, label) as u32,
+                    size: 8,
+                    align: 1,
+                    wire: WireKind::Bytes,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                },
+                FieldMeta {
+                    id: 3,
+                    name: "hidden".into(),
+                    offset: offset_of!(InspectProbe, hidden) as u32,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::NO_INSPECT,
+                    doc: None,
+                },
+            ],
+        };
+
+        let world = World::new();
+        let cid = world.component_init_raw(&ComponentDescriptor {
+            name: "InspectProbe".into(),
+            size: size_of::<InspectProbe>(),
+            align: align_of::<InspectProbe>(),
+            prefab_apply_user: std::ptr::null_mut(),
+            prefab_apply: None,
+            inspect_schema_cbor: Vec::new(),
+            inspect_dump_user: std::ptr::null_mut(),
+            inspect_dump_native: None,
+            inspect_dump_ffi: None,
+            layout_meta: encode(&meta),
+        });
+
+        let entity = world.spawn();
+        world.set(
+            entity,
+            cid,
+            InspectProbe {
+                count: 7,
+                speed: 2.5,
+                label: *b"hi\0\0\0\0\0\0",
+                hidden: 99,
+            },
+        );
+
+        let (schema, data) = world
+            .inspect_component_fields(entity, "InspectProbe")
+            .expect("layout snapshot");
+        assert_eq!(data["count"], 7);
+        assert_eq!(data["speed"], 2.5);
+        assert_eq!(data["label"], "hi");
+        assert!(data.get("hidden").is_none(), "NO_INSPECT field hidden");
+        let props = schema["properties"].as_object().expect("schema properties");
+        assert!(props.contains_key("count"));
+        assert!(!props.contains_key("hidden"));
+
+        // An entity without the component reports no snapshot.
+        let empty = world.spawn();
+        assert!(world
+            .inspect_component_fields(empty, "InspectProbe")
+            .is_none());
+    }
+
+    /// A layout field reaching past the component's registered storage is
+    /// skipped rather than read out of bounds.
+    #[test]
+    fn inspect_component_fields_skips_field_past_component_size() {
+        use std::mem::{align_of, size_of};
+
+        use crate::layout_meta::{
+            encode, ComponentRole, FieldFlags, FieldMeta, LayoutMeta, WireKind,
+        };
+
+        #[derive(Clone, Copy)]
+        struct SizeProbe {
+            value: u32,
+        }
+
+        let meta = LayoutMeta {
+            name: "SizeProbe".into(),
+            size: size_of::<SizeProbe>() as u32,
+            align: align_of::<SizeProbe>() as u32,
+            role: ComponentRole::Replicated,
+            fields: vec![
+                FieldMeta {
+                    id: 0,
+                    name: "ok".into(),
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                },
+                FieldMeta {
+                    id: 1,
+                    name: "past".into(),
+                    offset: 4,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                },
+            ],
+        };
+
+        let world = World::new();
+        let cid = world.component_init_raw(&ComponentDescriptor {
+            name: "SizeProbe".into(),
+            size: size_of::<SizeProbe>(),
+            align: align_of::<SizeProbe>(),
+            prefab_apply_user: std::ptr::null_mut(),
+            prefab_apply: None,
+            inspect_schema_cbor: Vec::new(),
+            inspect_dump_user: std::ptr::null_mut(),
+            inspect_dump_native: None,
+            inspect_dump_ffi: None,
+            layout_meta: encode(&meta),
+        });
+        let entity = world.spawn();
+        world.set(entity, cid, SizeProbe { value: 5 });
+
+        let (_schema, data) = world
+            .inspect_component_fields(entity, "SizeProbe")
+            .expect("layout snapshot");
+        assert_eq!(data["ok"], 5);
+        assert!(data.get("past").is_none(), "field past storage skipped");
+    }
+
+    /// Prefab apply order: a gamelib FFI applier runs first and owns the
+    /// component's defaults; layout reflection only runs when the applier
+    /// rejects the value (non-zero code).
+    #[test]
+    fn prefab_applier_runs_before_layout_reflection() {
+        use std::ffi::c_void;
+        use std::path::Path;
+
+        use deerpunk_engine_resource::{MeshRegistry, ResourceManager};
+        use serde_json::json;
+
+        use crate::layout_meta::{
+            encode, ComponentRole, FieldFlags, FieldMeta, LayoutMeta, WireKind,
+        };
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct OrderProbe {
+            field: u32,
+        }
+
+        fn layout(name: &str) -> LayoutMeta {
+            LayoutMeta {
+                name: name.into(),
+                size: std::mem::size_of::<OrderProbe>() as u32,
+                align: std::mem::align_of::<OrderProbe>() as u32,
+                role: ComponentRole::Replicated,
+                fields: vec![FieldMeta {
+                    id: 0,
+                    name: "field".into(),
+                    offset: 0,
+                    size: 4,
+                    align: 4,
+                    wire: WireKind::U32,
+                    flags: FieldFlags::empty(),
+                    doc: None,
+                }],
+            }
+        }
+
+        extern "C" fn write_seven(
+            user: *mut c_void,
+            entity: EntityId,
+            component_id: ComponentId,
+            _cbor: *const u8,
+            _len: usize,
+        ) -> i32 {
+            let world = unsafe { &*(user as *const World) };
+            let seven: u32 = 7;
+            world.set_raw(
+                entity,
+                component_id,
+                &seven as *const u32 as *const c_void,
+                4,
+            );
+            0
+        }
+
+        extern "C" fn reject(
+            _user: *mut c_void,
+            _entity: EntityId,
+            _component_id: ComponentId,
+            _cbor: *const u8,
+            _len: usize,
+        ) -> i32 {
+            1
+        }
+
+        let world = World::new();
+        let ok_id = world.component_init_raw(&ComponentDescriptor {
+            name: "OrderProbe".into(),
+            size: std::mem::size_of::<OrderProbe>(),
+            align: std::mem::align_of::<OrderProbe>(),
+            prefab_apply_user: &world as *const World as *mut c_void,
+            prefab_apply: Some(write_seven),
+            inspect_schema_cbor: Vec::new(),
+            inspect_dump_user: std::ptr::null_mut(),
+            inspect_dump_native: None,
+            inspect_dump_ffi: None,
+            layout_meta: encode(&layout("OrderProbe")),
+        });
+        let reject_id = world.component_init_raw(&ComponentDescriptor {
+            name: "RejectProbe".into(),
+            size: std::mem::size_of::<OrderProbe>(),
+            align: std::mem::align_of::<OrderProbe>(),
+            prefab_apply_user: std::ptr::null_mut(),
+            prefab_apply: Some(reject),
+            inspect_schema_cbor: Vec::new(),
+            inspect_dump_user: std::ptr::null_mut(),
+            inspect_dump_native: None,
+            inspect_dump_ffi: None,
+            layout_meta: encode(&layout("RejectProbe")),
+        });
+
+        let mut meshes = MeshRegistry::new();
+        let resources = ResourceManager::new();
+        let gamedir = Path::new(".");
+
+        // Applier accepts: its value (7) survives; the layout path never runs.
+        let ok_entity = world.spawn();
+        assert!(world
+            .try_prefab_apply_registered(
+                &mut meshes,
+                gamedir,
+                &resources,
+                ok_entity,
+                "OrderProbe",
+                &json!({ "field": 1 }),
+            )
+            .expect("apply"));
+        assert_eq!(
+            world.get::<u32>(ok_entity, ok_id),
+            Some(7),
+            "applier value kept; layout reflection must not overwrite"
+        );
+
+        // Applier rejects: layout reflection writes the JSON value.
+        let reject_entity = world.spawn();
+        assert!(world
+            .try_prefab_apply_registered(
+                &mut meshes,
+                gamedir,
+                &resources,
+                reject_entity,
+                "RejectProbe",
+                &json!({ "field": 1 }),
+            )
+            .expect("apply"));
+        assert_eq!(
+            world.get::<u32>(reject_entity, reject_id),
+            Some(1),
+            "layout fallback writes the JSON value"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2053,4 +2577,33 @@ mod read_only_tests {
         // A never-existed id is equally absent (no abort, no components).
         assert!(world.get_raw(0xdead_beef, tid).is_null());
     }
+
+
+    /// `memory_usage` reports the flecs heap the world owns and live counts.
+    #[test]
+    fn memory_usage_reports_live_world() {
+        #[derive(Clone, Copy)]
+        struct Probe {
+            value: u32,
+        }
+        let world = World::new();
+        let before = world.memory_usage();
+        assert!(before.bytes > 0, "a live world owns flecs heap");
+        assert!(before.components > 0, "builtin component ids exist");
+
+        let tid = world.component_init::<Probe>();
+        let ent = world.spawn();
+        world.set(ent, tid, Probe { value: 1 });
+        assert_eq!(world.get::<Probe>(ent, tid).unwrap().value, 1);
+        let after = world.memory_usage();
+        assert!(
+            after.entities > before.entities,
+            "a component-bearing entity must be counted: {before:?} -> {after:?}"
+        );
+        assert!(
+            after.components > before.components,
+            "a registered component id must be counted"
+        );
+    }
 }
+

@@ -33,3 +33,16 @@ socket2 = "0.5"
 [build-dependencies]
 cc = "1"
 bindgen = "0.71"
+
+# Absolute-deadline sleeps: the platform timer APIs live in libc on Unix and
+# in the Win32 threading surface on Windows. `deadline.rs` picks one per OS.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

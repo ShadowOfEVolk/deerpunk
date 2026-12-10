@@ -1,6 +1,8 @@
 //! Client gamelib DLL (`client_init` / `client_frame` / …).
 
-pub use deerpunk_engine_ffi::{ClientInitData, ResolverFn, GAMELIB_API_VERSION};
+pub use deerpunk_engine_ffi::{
+    ClientInitData, GamelibHeapStats, GamelibHeapStatsFn, ResolverFn, GAMELIB_API_VERSION,
+};
 
 type ClientInitFn = unsafe extern "C" fn(ClientInitData);
 type ClientFrameFn = unsafe extern "C" fn(f32);
@@ -25,6 +27,9 @@ pub struct ClientDll {
     scene_flushed_fn: Option<ClientSceneFlushedFn>,
     compose_sky_fn: Option<ClientComposeSkyFn>,
     shutdown_fn: ClientShutdownFn,
+    /// `deerpunk_gamelib_heap_stats`: the DLL's own heap counters (the engine
+    /// allocator cannot see them). Absent in DLLs that predate the export.
+    heap_stats_fn: Option<GamelibHeapStatsFn>,
 }
 
 impl ClientDll {
@@ -86,6 +91,19 @@ impl ClientDll {
                 .map(|s| *s)
         };
         let shutdown_fn = unsafe { *lib.get::<ClientShutdownFn>(b"client_shutdown")? };
+        // Optional: an old DLL without the export still loads, just without
+        // its heap in `memlist`.
+        let heap_stats_fn = unsafe {
+            lib.get::<GamelibHeapStatsFn>(b"deerpunk_gamelib_heap_stats")
+                .ok()
+                .map(|s| *s)
+        };
+        if heap_stats_fn.is_none() {
+            log::debug!(
+                "[client] DLL '{path}' has no deerpunk_gamelib_heap_stats export; \
+                 its heap is absent from memlist"
+            );
+        }
         Ok(Self {
             _lib: lib,
             init_fn,
@@ -97,7 +115,14 @@ impl ClientDll {
             scene_flushed_fn,
             compose_sky_fn,
             shutdown_fn,
+            heap_stats_fn,
         })
+    }
+
+    /// This DLL's own heap counters, or `None` for a DLL built without the
+    /// `deerpunk_gamelib_heap_stats` export.
+    pub fn gamelib_heap_stats(&self) -> Option<GamelibHeapStats> {
+        deerpunk_engine_ffi::read_gamelib_heap_stats(self.heap_stats_fn)
     }
 
     pub unsafe fn init(&self, ctx: *mut u8, resolver: ResolverFn) {

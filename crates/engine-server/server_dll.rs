@@ -1,4 +1,6 @@
-pub use deerpunk_engine_ffi::{ResolverFn, ServerInitData, GAMELIB_API_VERSION};
+pub use deerpunk_engine_ffi::{
+    GamelibHeapStats, GamelibHeapStatsFn, ResolverFn, ServerInitData, GAMELIB_API_VERSION,
+};
 // Re-exported from `lib.rs` for gamelib loaders.
 
 type ServerInitFn = unsafe extern "C" fn(ServerInitData);
@@ -19,6 +21,9 @@ pub struct ServerDll {
     player_disconnected_fn: Option<ServerPlayerDisconnectedFn>,
     join_init_fn: Option<ServerJoinInitFn>,
     start_map_fn: Option<ServerStartMapFn>,
+    /// `deerpunk_gamelib_heap_stats`: the DLL's own heap counters (the engine
+    /// allocator cannot see them). Absent in DLLs that predate the export.
+    heap_stats_fn: Option<GamelibHeapStatsFn>,
 }
 
 impl ServerDll {
@@ -70,6 +75,19 @@ impl ServerDll {
                 .ok()
                 .map(|s| *s)
         };
+        // Optional: an old DLL without the export still loads, just without
+        // its heap in `memlist`.
+        let heap_stats_fn = unsafe {
+            lib.get::<GamelibHeapStatsFn>(b"deerpunk_gamelib_heap_stats")
+                .ok()
+                .map(|s| *s)
+        };
+        if heap_stats_fn.is_none() {
+            log::debug!(
+                "[server] DLL '{path}' has no deerpunk_gamelib_heap_stats export; \
+                 its heap is absent from memlist"
+            );
+        }
         Ok(Self {
             _lib: lib,
             init_fn,
@@ -79,7 +97,15 @@ impl ServerDll {
             player_disconnected_fn,
             join_init_fn,
             start_map_fn,
+            heap_stats_fn,
         })
+    }
+
+    /// This DLL's own heap counters (plain atomics inside the DLL, safe to
+    /// read from any thread), or `None` for a DLL built without the
+    /// `deerpunk_gamelib_heap_stats` export.
+    pub fn gamelib_heap_stats(&self) -> Option<GamelibHeapStats> {
+        deerpunk_engine_ffi::read_gamelib_heap_stats(self.heap_stats_fn)
     }
 
     pub unsafe fn init(&self, ctx: *mut u8, resolver: ResolverFn) {

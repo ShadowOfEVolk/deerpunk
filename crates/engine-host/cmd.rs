@@ -233,7 +233,7 @@ impl CmdSystem {
     }
 
     #[cfg(feature = "client")]
-    fn resources(&self) -> Option<&deerpunk_engine_common::resource::ResourceManager> {
+    pub(crate) fn resources(&self) -> Option<&deerpunk_engine_common::resource::ResourceManager> {
         if self.resources.is_null() {
             None
         } else {

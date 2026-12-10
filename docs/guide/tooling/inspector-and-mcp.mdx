@@ -79,11 +79,38 @@ Read-only state is organized in collections. `collections` in the initialize rep
 | `<collection>.list` | `since?` (revision number) | `{time, count, <rowsField>: [rows], revision?}` — or a delta, see below |
 | `<collection>.get` | `index` (the collection's `idField` value) | the full row, entity gets include component snapshots |
 
-The engine registers these collections: `serverentities`, `cliententities`, `prefabs`, `assets`, `systems` (frame profile), `players`, `signals` (the [signal bus](../signals/signals.mdx)), `audio_events` ("Audio Events" — every event the installed audio backend knows, from the kira datapack registry or the gamelib provider's `list_events`), `methoddb`, and `facts`. The `facts` collection answers `list` with flat `{name, group, value}` rows grouped `frame`/`surface`/`scene`/`render`/`memory`/`gpu`/`cvars`, computed on demand on the main thread — the numbers behind [Debugging](../advanced/debugging.mdx).
+The engine registers these collections: `serverentities`, `cliententities`, `prefabs`, `assets`, `systems` (frame profile), `players`, `signals` (the [signal bus](../signals/signals.mdx)), `audio_events` ("Audio Events" — every event the installed audio backend knows, from the kira datapack registry or the gamelib provider's `list_events`), `methoddb`, `facts`, and `cvars`. `cvars.list` returns `{time, count, items: [{name, value}]}` for every cvar, sorted by name with values as verbatim strings. `facts` is entity-shaped (`list` + `get`), computed on demand on the main thread — the numbers behind [Debugging](../advanced/debugging.mdx). Its two entities are index rows: `0` `renderer` carries `frame`/`surface`/`scene`/`memory`/`gpu`/`render` components, and `1` `server` carries `perf` (`tickrate`, `tps`, `ticks_total`, `tick_ms_last`, `tick_ms_avg`, `tick_ms_max`, `skipped_ticks`), published by the sim thread once per second — the fields read `null` until the first window closes.
+
+A `facts.get` for the renderer entity:
+
+```json
+{
+  "components": [
+    {"slug": "frame", "data": {"fps_avg": 144.0, "frame_ms_avg": 6.9, "frame_ms_last": 7.1}},
+    {"slug": "surface", "data": {"benchmark": false, "format": "Bgra8Unorm", "height": 1080, "present_mode": "fifo", "vsync": true, "width": 1920}},
+    {"slug": "scene", "data": {"clear_epoch": 2, "geo_capacity": 1024, "geos": 512, "meta_capacity": 256, "persistent_slots": 128, "slots": 128, "upload_geo_bytes": 4096, "upload_meta_bytes": 20480}},
+    {"slug": "memory", "data": {"mat": 4096, "mesh": 1048576, "scene": 65536, "targets": 16777216, "tex": 2097152}},
+    {"slug": "gpu", "data": {"adapter": "Apple M3 Max [metal]", "indirect_first_instance": true, "multi_draw_indirect": true}},
+    {"slug": "render", "data": {"extract_ms": 0.25, "mesh_draws": 512.0, "node_mesh_ms": 0.4}}
+  ],
+  "index": 0,
+  "name": "renderer",
+  "rev": 3
+}
+```
+
+The `render` component flattens the last `RenderFrameProfile` (every scalar plus `node_<name>_ms`); the other components mirror the renderer getters.
 
 <Aside type="note">
 Entity collections answer from live ECS worlds: `cliententities` synchronously on the main thread, `serverentities` and `players` from snapshots the sim thread publishes (a reply may take one extra poll, capped at 2 s). Both entity collections support deltas: pass the `revision` from a previous list as `since` and the reply becomes `{full: false, added: [], updated: [], removed: [], revision}` — removed rows are bare ids. A stale or unknown `since` silently falls back to a full snapshot. The `signals` collection is served the same deferred way — the sim thread builds the snapshot when the request flag reaches it — and, like the other non-entity collections, ignores `since` and always answers full.
 </Aside>
+
+Component snapshots in an entity row carry the component's DPK1 layout when one is
+registered: the values and the schema both come from that layout, and every field is listed
+unless it is marked `FieldFlags::NO_INSPECT`. A registered dump callback
+(`InspectDump::to_inspect_json`, from `#[game_component(inspect)]`) overrides the layout
+view, for a component with no layout or a custom view. Studio renders the snapshot's `data`
+generically and does not read the `schema`.
 
 ### Control methods
 
@@ -196,4 +223,4 @@ For a stdio client, launch `deerpunk-mcp --stdio --inspector <host:port>` as the
 - [Studio](studio.mdx) — the desktop client for the same protocol.
 - [Headless mode and scripts](headless-and-scripts.mdx) — the no-inspector alternative for one-shot checks.
 - [Console reference](console-reference.mdx) — what `cmd.execute` can run.
-- [Debugging](../advanced/debugging.mdx) — reading the `facts` rows in practice.
+- [Debugging](../advanced/debugging.mdx) — reading the `facts` components in practice.

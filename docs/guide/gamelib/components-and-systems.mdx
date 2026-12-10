@@ -43,18 +43,19 @@ struct WorldDebug { _m: u8 }
 | `both` | Register on both worlds; also sets the DPK1 role to `Replicated`. |
 | `name = "…"` | Override the ECS type name. Default: the struct identifier. |
 | `prefab` | Generate a CBOR prefab applier from `PrefabFromValue` and pass it as `apply_fn`. |
-| `inspect` | Generate an inspect dump from `InspectDump` plus a JSON Schema from `#[derive(JsonSchema)]`. |
+| `layout` *(bare)* | Describe this struct from its own `#[layout(...)]` fields — generates the `LayoutDescribe` impl. |
+| `layout = T` | Take the DPK1 layout from a hand-written `T: LayoutDescribe`. |
+| `inspect` | Override the layout-driven inspect view with an `InspectDump` and a JSON Schema from `#[derive(JsonSchema)]`. |
 | `schema = "…"` | Inline JSON Schema string instead of the derive (used together with `inspect`). |
-| `layout = T` | Take the DPK1 layout from `T: LayoutDescribe` instead of sending none. |
 
 The generated `register` computes `size_of` / `align_of` (of the struct, or of the `layout`
 type when given) and fills a [`ComponentRegisterDesc`](../../../crates/engine-ffi/component.rs):
 
 - `prefab` fills `apply_fn` — the host calls it with the CBOR object from a `.prefab` file;
   without it, prefab fields for the component are ignored.
-- `inspect` fills `inspect_schema_*` (schema CBOR) and `inspect_dump_fn` — the Studio
-  inspector reads them to show and edit the component's fields.
-- the DPK1 blob from `layout` fills `layout_meta_ptr/len` — see the roles below.
+- `inspect` fills `inspect_schema_*` (schema CBOR) and `inspect_dump_fn` — a custom view that
+  overrides the layout-driven inspector (see [Inspect support](#inspect-support)).
+- the DPK1 blob from `layout` (bare or `= T`) fills `layout_meta_ptr/len` — see the roles below.
 
 `both` also generates a separate `register_client`, because the two worlds register
 independently.
@@ -96,19 +97,101 @@ The whole contract between the two worlds is `name`, `size`, `align` and the DPK
   both sides read the same bytes through FFI and replication.
 - `register` sends `size_of::<T>()` and `align_of::<T>()` as written; the host clamps
   `align` to at least 1. Both worlds must see the same pair, or prefab field offsets disagree.
-- The `layout = T` argument takes field metadata from an
-  `impl LayoutDescribe for T` you write: field names, `offset_of!` offsets, sizes, a
-  `WireKind` (`F32`, `Vec3`, `Quat`, …) and flags (`PREFAB`, `REPLICATE_HOT`,
-  `REPLICATE_COLD`, `SAVE`, `INTERPOLATE`, `INSPECT`).
-
-A real example is a game's inventory component (its `shared-game` crate,
-`src/inventory.rs`): `#[game_component(layout =
-InventoryComponent)]` with an `impl LayoutDescribe` that lists every slot field with
-`offset_of!` and `REPLICATE_COLD | SAVE` flags — the same blob drives inspector editing, save
-files and replication field paths.
+- Bare `layout` describes the struct from its own fields (see [Generated layout](#generated-layout));
+  `layout = T` takes the metadata from a hand-written `impl LayoutDescribe for T`.
 
 Without `layout`, the component still registers, but nothing downstream can name its fields:
-prefab field application, inspector editing and net-field replication need the blob.
+prefab field application, inspector editing and net-field replication need the blob. The
+same blob drives inspector editing, save files and replication field paths.
+
+## Generated layout
+
+`#[game_component(…, layout)]` describes the struct from its own fields: the macro generates
+`impl LayoutDescribe for <Struct>` with one `FieldMeta` per field, in declaration order. A
+field is described by default; only `#[layout(skip)]` leaves it out.
+
+```rust
+use deerpunk_engine_sdk::game_component;
+
+#[game_component(both, prefab, layout, name = "LightBulb")]
+#[repr(C)]
+pub struct LightBulb {
+    /// Lightstyle row index (kv `style`).
+    #[layout(replicate(cold), save)]
+    pub style: u32,
+    #[layout(prefab, save, no_inspect)]
+    pub power: f32,
+    #[layout(skip)]
+    pub _pad: u8,
+}
+```
+
+`#[layout(...)]` items (repeatable, comma-separated):
+
+| Item | Effect |
+|---|---|
+| *(none)* | `FieldFlags::empty()`; the field is still inspectable. |
+| `prefab` | `FieldFlags::PREFAB`. |
+| `replicate(cold)` / `replicate(hot)` | `FieldFlags::REPLICATE_COLD` / `FieldFlags::REPLICATE_HOT`. |
+| `interpolate` | `FieldFlags::INTERPOLATE`. |
+| `save` | `FieldFlags::SAVE`. |
+| `script` | `FieldFlags::SCRIPT`. |
+| `no_inspect` | `FieldFlags::NO_INSPECT` — hide the field from the inspector. |
+| `wire = WireKind::…` | Override the `WireKind` inferred from the Rust type. |
+| `doc = "…"` | Override the field's doc comment (what `FieldMeta.doc` holds). |
+| `skip` | Drop the field from the layout entirely. |
+
+The `WireKind` is inferred from the Rust type by its last path segment: `bool` → `Bool`,
+`u8`/`u16`/`u32`/`u64` → `U8`/`U16`/`U32`/`U64`, `i32` → `I32`, `f32` → `F32`, `Vec3` and
+`[f32; 3]` → `Vec3`, `Quat` and `[f32; 4]` → `Quat`, and any `[u8; N]` → `Bytes`. A type the macro cannot map is a
+compile error that names the field and points at `wire = …` or `skip`. `FieldMeta.doc`
+comes from the field's `///` lines (or `doc = "…"`). `name`, `size`, `align` and `role` are
+filled by the macro, so the generated layout always matches the registered ECS type.
+`#[repr(C)]` and named fields are required: tuple, unit and generic structs are compile
+errors.
+
+### Hand-written layouts
+
+`layout = T` takes the metadata from an `impl LayoutDescribe for T` you write — the escape
+hatch for what the bare-layout generation cannot express (`Indirect` heap fields, nested
+types, explicit field ids):
+
+```rust
+use deerpunk_engine_common::layout_meta::{
+    FieldFlags, FieldMeta, LayoutDescribe, LayoutMeta, WireKind,
+};
+
+#[game_component(both, prefab, layout = ItemDropComponent)]
+#[repr(C)]
+pub struct ItemDropComponent { pub item_id: u16, pub count: u8, pub _pad: u8 }
+
+impl LayoutDescribe for ItemDropComponent {
+    fn layout_meta() -> LayoutMeta {
+        LayoutMeta {
+            name: "ItemDropComponent".to_owned(),
+            size: 4,
+            align: 2,
+            role: deerpunk_engine_common::layout_meta::ComponentRole::Replicated,
+            fields: vec![
+                FieldMeta {
+                    id: 0,
+                    name: "item_id".to_owned(),
+                    offset: 0,
+                    size: 2,
+                    align: 2,
+                    wire: WireKind::U16,
+                    flags: FieldFlags::REPLICATE_COLD,
+                    doc: None,
+                },
+                // … one FieldMeta per field the hand-written impl owns.
+            ],
+        }
+    }
+}
+```
+
+`name` and `role` from `layout = T` are overwritten with the macro's ECS name and world
+role, so prefab field paths always match the registered type.
 
 ## Inventory registration
 
@@ -235,12 +318,15 @@ systems on the default pipeline unless the engine grows a server-side stage runn
 
 ## Inspect support
 
-`inspect` gives the Studio inspector everything it needs to show and edit the component:
+A component with a layout is inspectable by default: the inspector takes both the values and
+the schema from the DPK1 layout, so no `inspect` attribute, `InspectDump` impl or
+`JsonSchema` derive is needed. Every field in the layout is visible unless it carries
+`FieldFlags::NO_INSPECT` (`#[layout(no_inspect)]`).
 
-- the JSON Schema (`#[derive(JsonSchema)]` on the struct, or `schema = "…"` inline JSON),
-- the dump callback (`InspectDump::to_inspect_json`, serialized to CBOR and returned through
-  the host's out-buffer),
-- and — with `layout` — the field list that turns edited values back into field paths.
+`inspect` is the **override**: it adds an `InspectDump::to_inspect_json` dump callback
+(serialized to CBOR and returned through the host's out-buffer) and a JSON Schema
+(`#[derive(JsonSchema)]` on the struct, or `schema = "…"` inline JSON). A registered dump
+callback wins over the layout view — for a component without a layout, or a custom view.
 
 `prefab` and `inspect` are independent: a component can apply from prefabs without being
 inspectable, and be inspectable without participating in prefabs.

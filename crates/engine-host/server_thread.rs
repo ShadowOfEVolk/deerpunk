@@ -1,6 +1,6 @@
 //! Dedicated listen/dedicated server simulation thread (fixed tick rate).
 //!
-//! The per-frame stages (commands → fixed ticks → idle sleep) live in
+//! The per-frame stages (commands → wait → fixed tick) live in
 //! [`crate::server_frame`]; this module only spawns the thread and routes
 //! messages.
 //!
@@ -126,6 +126,7 @@ fn server_main(
     cmd_rx: crossbeam_channel::Receiver<ServerThreadCmd>,
     server_to_host: crossbeam_channel::Sender<ServerToMain>,
 ) {
+    deerpunk_engine_common::mem::set_thread_domain(deerpunk_engine_common::mem::Domain::Server);
     log::info!("[server-thread] simulation thread running");
     // Enable `server_systems` (`sv_showsystems`) recording on this thread.
     crate::server_systems::mark_server_thread();
@@ -167,7 +168,7 @@ fn server_main(
     ctx.setup();
 
     // The loop is the staged frame ([`crate::server_frame`]): commands →
-    // fixed ticks → idle sleep, nothing else inline.
+    // wait → fixed tick, nothing else inline.
     let mut frame = ServerFrame::new(ctx, cmd_rx, running);
     while frame.running() {
         frame.tick();
