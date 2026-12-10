@@ -3037,6 +3037,12 @@ impl Renderer {
         // submit. The uniform ring keeps the previous frame's slot alive. Do not
         // `poll(wait_indefinitely)` here — that stalls the GPU for a full frame.
         self.upload_prepped = false;
+        // Bone palettes are pushed by both the shadow and the mesh prepare in
+        // one frame; this marks what the frame already uploaded (see
+        // `ensure_skinned_bone_bind_group`). Without the clear here the surface
+        // path (`encode_compose`) uploads each palette only on its first frame
+        // and every skinned mesh freezes in its bind pose.
+        self.bone_palette_uploaded.clear();
         // Cross-pass artifacts live in `FrameResources`, created fresh below —
         // nothing carries over from the previous frame.
         self.frame_ring_slot = self.frame_ring_slot.wrapping_add(1) % FRAME_RING_SLOTS as u8;
