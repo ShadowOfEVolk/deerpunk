@@ -2,6 +2,9 @@
 crash_world_dump.txt
 /deerpunk
 .semantic-code/index/code_chunks.lance/
+
+# Runtime logs (latest.log is rewritten on every launch)
+/logs/
 .cortexkit/
 .cargo/
 tools/
