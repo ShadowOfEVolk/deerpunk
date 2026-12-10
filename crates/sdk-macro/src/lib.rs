@@ -2,7 +2,6 @@
 
 mod game_component;
 mod game_system;
-mod register_all;
 
 use proc_macro::TokenStream;
 
@@ -63,15 +62,6 @@ pub fn game_component(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn game_system(attr: TokenStream, item: TokenStream) -> TokenStream {
     match game_system::expand(attr.into(), item.into()) {
-        Ok(ts) => ts.into(),
-        Err(e) => e.to_compile_error().into(),
-    }
-}
-
-/// Register multiple `#[game_component]` types: `register_game_components!(api, A, B, C)`.
-#[proc_macro]
-pub fn register_game_components(input: TokenStream) -> TokenStream {
-    match register_all::expand(input.into()) {
         Ok(ts) => ts.into(),
         Err(e) => e.to_compile_error().into(),
     }

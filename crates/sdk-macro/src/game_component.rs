@@ -134,17 +134,51 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
         let __align = ::core::mem::align_of::<#layout>();
     };
 
+    // The inherent `register` fills the slot; inherent wins over the trait
+    // method here, so the trait fn calling `Self::register` is not recursive.
+    let trait_impl = quote! {
+        impl deerpunk_engine_sdk::Component for #ident {
+            const NAME: &'static str = #name;
+
+            fn slot() -> &'static ::std::sync::OnceLock<deerpunk_engine_sdk::ComponentId> {
+                static INDEX: ::std::sync::OnceLock<deerpunk_engine_sdk::ComponentId> =
+                    ::std::sync::OnceLock::new();
+                &INDEX
+            }
+
+            fn register(api: &deerpunk_engine_sdk::EngineApi) -> deerpunk_engine_sdk::ComponentId {
+                Self::register(api)
+            }
+        }
+    };
+
+    let index_fn = quote! {
+        pub fn index() -> deerpunk_engine_sdk::ComponentId {
+            <Self as deerpunk_engine_sdk::Component>::index()
+        }
+    };
+
     let register_simple = quote! {
         #size_align
         let __name = Self::COMPONENT_NAME;
-        if #both {
-            let _ = api.client_world.register_component(__name, __size, __align);
-            api.world.register_component(__name, __size, __align).unwrap_or(0)
+        let __id = if #both {
+            let server_id = api.world.register_component(__name, __size, __align).unwrap_or(0);
+            // Client DLL: `api.world` is a dropped no-op (id 0); fall back to
+            // the world this DLL actually owns.
+            if server_id != 0 {
+                server_id
+            } else {
+                api.client_world.register_component(__name, __size, __align).unwrap_or(0)
+            }
         } else if #client {
             api.client_world.register_component(__name, __size, __align).unwrap_or(0)
         } else {
             api.world.register_component(__name, __size, __align).unwrap_or(0)
+        };
+        if __id != 0 {
+            let _ = <Self as deerpunk_engine_sdk::Component>::slot().set(__id);
         }
+        __id
     };
 
     let world_api = if both || !client {
@@ -165,7 +199,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                 pub fn register(api: &deerpunk_engine_sdk::EngineApi) -> deerpunk_engine_sdk::ComponentId {
                     #register_simple
                 }
+
+                #index_fn
             }
+
+            #trait_impl
 
             #inv
         });
@@ -381,14 +419,24 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             inspect_dump_fn: #dump_fn_ptr,
             #layout_meta_desc
         };
-        if #both {
-            let _client_id = api.client_world.component_register(&desc).unwrap_or(0);
-            api.world.component_register(&desc).unwrap_or(0)
+        let __id = if #both {
+            let server_id = api.world.component_register(&desc).unwrap_or(0);
+            // Client DLL: `api.world` is a dropped no-op (id 0); fall back to
+            // the world this DLL actually owns.
+            if server_id != 0 {
+                server_id
+            } else {
+                api.client_world.component_register(&desc).unwrap_or(0)
+            }
         } else if #client {
             api.client_world.component_register(&desc).unwrap_or(0)
         } else {
             api.world.component_register(&desc).unwrap_or(0)
+        };
+        if __id != 0 {
+            let _ = <Self as deerpunk_engine_sdk::Component>::slot().set(__id);
         }
+        __id
     };
 
     let register_client_fn = if both {
@@ -410,7 +458,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     inspect_dump_fn: #dump_fn_ptr,
                     #layout_meta_desc
                 };
-                api.client_world.component_register(&desc).unwrap_or(0)
+                let __id = api.client_world.component_register(&desc).unwrap_or(0);
+                if __id != 0 {
+                    let _ = <Self as deerpunk_engine_sdk::Component>::slot().set(__id);
+                }
+                __id
             }
         }
     } else {
@@ -432,7 +484,11 @@ pub fn expand(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             }
 
             #register_client_fn
+
+            #index_fn
         }
+
+        #trait_impl
 
         #inv
     })

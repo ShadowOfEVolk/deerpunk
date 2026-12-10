@@ -11,10 +11,10 @@ pub mod prefab;
 pub mod registry;
 pub mod runtime;
 
-pub use component::{ComponentInspect, InspectDump, PrefabFromValue};
+pub use component::{Component, ComponentInspect, InspectDump, PrefabFromValue};
 pub use deerpunk_engine_api as api;
 pub use deerpunk_engine_ffi as ffi;
-pub use deerpunk_sdk_macro::{game_component, game_system, register_game_components};
+pub use deerpunk_sdk_macro::{game_component, game_system};
 pub use registry::{
     register_client_inventory_components, register_inventory_components,
     register_server_inventory_components, GameComponentRegistrar, GameComponentWorlds,

@@ -129,9 +129,33 @@ This is how a shared crate works: a game's `shared-game` crate submits `Inventor
 subset without either listing types twice. You can also call `Component::register(api)`
 directly — the generated function is what both paths use.
 
-The batch macro `register_game_components!(api, Countdown, WorldDebug)` expands to a
-tuple of `::register(api)` calls — a shorthand for direct registration, not an inventory
-path.
+### Component ids
+
+Every component type keeps its ECS id in a type-local static, so gamelib code never stores
+or passes ids around:
+
+```rust
+Health::index()                                     // #[game_component] type
+api.world.get::<Health>(entity, Health::index())
+api.world.query(&[Holdable::index(), Velocity::index()], &[])
+
+use deerpunk_engine_sdk::Component;                 // engine types are foreign: no inherent `index()`
+TransformComponent::index()
+```
+
+`register` fills the static, so the inventory helpers at DLL init leave every
+`#[game_component]` type ready. A `both` type holds the id of the world its DLL owns: the
+static is linked into each gamelib separately, so the server DLL keeps the server-world id
+and the client DLL the client-world id.
+
+Engine-native types (`TransformComponent`, `Velocity`, `Mesh3D`, …) get the same static:
+the SDK lists them in `crates/sdk-common/component.rs`, and their first `index()` looks the
+id up by name (registration by name is idempotent, so it returns the id the engine's own
+registration created).
+
+`index()` panics with the component name when no id can be obtained: a registration the
+host dropped, or a server-only type read from the client gamelib — the client host refuses
+`api.world` registration.
 
 ## `#[game_system]`
 
@@ -227,7 +251,7 @@ inspectable, and be inspectable without participating in prefabs.
 |---|---|
 | `#[game_component]` expansion | [crates/sdk-macro/src/game_component.rs](../../../crates/sdk-macro/src/game_component.rs) |
 | `#[game_system]` expansion | [crates/sdk-macro/src/game_system.rs](../../../crates/sdk-macro/src/game_system.rs) |
-| `register_game_components!` | [crates/sdk-macro/src/register_all.rs](../../../crates/sdk-macro/src/register_all.rs) |
+| `Component` trait and the type-local id slot | [crates/sdk-common/component.rs](../../../crates/sdk-common/component.rs) |
 | Inventory collection and world filters | [crates/sdk-common/registry.rs](../../../crates/sdk-common/registry.rs) |
 | `ComponentRegisterDesc` FFI layout | [crates/engine-ffi/component.rs](../../../crates/engine-ffi/component.rs) |
 | Host-side validation and DPK1 storage | [crates/engine-host/engine_api/components.rs](../../../crates/engine-host/engine_api/components.rs) |
