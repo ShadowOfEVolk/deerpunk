@@ -40,10 +40,10 @@ pub struct ParticlePool {
 }
 
 impl ParticlePool {
-    /// Preallocates `capacity` particle slots.
+    /// Creates an empty pool; storage grows on demand up to `capacity` slots.
     pub fn new(capacity: usize) -> Self {
         Self {
-            particles: Vec::with_capacity(capacity),
+            particles: Vec::new(),
             capacity,
             time: 0.0,
             collider: None,
@@ -79,7 +79,7 @@ impl ParticlePool {
     }
 
     /// Push one particle. Returns `false` when the pool is full: the particle
-    /// is dropped, the capacity is a hard clamp (never reallocates).
+    /// is dropped, the capacity is a hard clamp (never holds more than it).
     pub fn spawn(&mut self, p: Particle) -> bool {
         if self.particles.len() >= self.capacity {
             return false;

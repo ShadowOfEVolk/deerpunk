@@ -8,7 +8,7 @@
 //! - рисует в порядке списка (порядок = z-index), батча по текстуре,
 //! - умеет два выхода: surface окна и offscreen + readback RGBA (headless).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
@@ -555,6 +555,11 @@ pub struct Renderer {
     skinned_mesh_globals_bg_layout: wgpu::BindGroupLayout,
     skinned_mesh_pipeline_layout: wgpu::PipelineLayout,
     bone_gpu_bufs: HashMap<u32, wgpu::Buffer>,
+    /// Bone-palette handles already written this frame. The shadow and the
+    /// mesh prepare both push the frame's palettes with identical data; the
+    /// second push is skipped (`ensure_skinned_bone_bind_group`). Cleared at
+    /// the start of `encode_frame`.
+    bone_palette_uploaded: HashSet<u32>,
     skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_RING_SLOTS]>,
     /// Group 1 of terrain splat pipelines: five layer textures + splat map + sampler.
     terrain_splat_bg_layout: wgpu::BindGroupLayout,
@@ -1903,6 +1908,7 @@ impl Renderer {
             skinned_mesh_globals_bg_layout,
             skinned_mesh_pipeline_layout,
             bone_gpu_bufs: HashMap::new(),
+            bone_palette_uploaded: HashSet::new(),
             skinned_mesh_globals_bgs: HashMap::new(),
             terrain_splat_bg_layout,
             terrain_splat_pipeline_layout,
@@ -3601,6 +3607,10 @@ impl Renderer {
         shaders: &ShaderRegistry,
     ) -> wgpu::CommandEncoder {
         self.upload_prepped = false;
+        // Bone palettes are pushed by both the shadow and the mesh prepare in
+        // one frame; this marks what the frame already uploaded (see
+        // `ensure_skinned_bone_bind_group`).
+        self.bone_palette_uploaded.clear();
         let frame_start = std::time::Instant::now();
         let mut lap = frame_start;
         let mut prof = RenderFrameProfile::default();

@@ -261,7 +261,20 @@ impl ClientEngine {
     pub fn new(resources: &ResourceManager) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
-        let instance = wgpu::Instance::default();
+        // wgpu enables `VALIDATION_INDIRECT_CALL` by default, also in release:
+        // every pass with indirect draws then gets a CPU-built validation
+        // compute pass (staging buffer, bind groups, barriers) rebuilt each
+        // frame. Metal and Vulkan execute this engine's own cull's indirect
+        // args natively, so drop it there; D3D12 emulates `first_instance`
+        // through that pass, so keep it on Windows. `WGPU_VALIDATION_INDIRECT_CALL=1`
+        // re-enables it everywhere.
+        let mut instance_flags = wgpu::InstanceFlags::default();
+        if !cfg!(target_os = "windows") {
+            instance_flags.set(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL, false);
+        }
+        let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.flags = instance_flags.with_env();
+        let instance = wgpu::Instance::new(instance_desc);
         let surface = app.create_wgpu_surface(&instance);
 
         let mut renderer =

@@ -1,8 +1,11 @@
-//! Gamelib heap-accounting ABI.
+//! Gamelib heap-accounting ABI (retained).
 //!
-//! A gamelib is a separate dylib linking its own Rust runtime, so the engine's
-//! counting allocator never sees its heap. Each gamelib instead installs its
-//! own counting allocator and exports its totals for the host's `memlist`.
+//! A gamelib is a separate dylib linking its own Rust runtime. Its allocations
+//! now route through the host's process-wide allocator (`v1:mem`), which counts
+//! them itself, so this export is superseded: the DLL reports zeros and only
+//! keeps the export so the host's loader ABI still resolves it (see
+//! `deerpunk_engine_sdk::heap`). The host no longer reads its numbers for
+//! `memlist`.
 
 /// One gamelib DLL's own heap totals. `version`/`struct_bytes` let the host
 /// tell an incompatible export apart before trusting the fields.

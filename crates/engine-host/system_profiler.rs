@@ -28,6 +28,10 @@ struct ProfilerState {
     period_start: Instant,
     /// Last published window (what `systems.list` returns).
     published: Value,
+    /// A consumer read the window during the current period: only then is the
+    /// next publish built (the window JSON is only ever read back through
+    /// `snapshot_for_inspector`).
+    consumer_seen: bool,
     #[cfg(feature = "client")]
     last_render: Option<RenderFrameProfile>,
 }
@@ -42,6 +46,7 @@ impl ProfilerState {
             frame_wall_last_us: 0,
             period_start: Instant::now(),
             published: empty_snapshot(),
+            consumer_seen: false,
             #[cfg(feature = "client")]
             last_render: None,
         }
@@ -170,9 +175,10 @@ fn round_pct(p: f64) -> f64 {
     (p * 10.0).round() / 10.0
 }
 
-fn build_snapshot(state: &ProfilerState) -> Value {
+/// `summary` block of the window (frame ms + fps): the cheap part a request
+/// refreshes live between publishes.
+fn summary_json(state: &ProfilerState) -> Value {
     let frames = u64::from(state.frame_count.max(1));
-    let period_secs = state.period_start.elapsed().as_secs_f32();
     let frame_wall_avg_us = state.frame_wall_sum_us / frames;
     let frame_ms_avg = (frame_wall_avg_us as f64) / 1000.0;
     let frame_ms_last = (state.frame_wall_last_us as f64) / 1000.0;
@@ -181,6 +187,16 @@ fn build_snapshot(state: &ProfilerState) -> Value {
     } else {
         0.0
     };
+    json!({
+        "frame_ms_last": round_ms(frame_ms_last),
+        "frame_ms_avg": round_ms(frame_ms_avg),
+        "fps_avg": round_ms(fps_avg),
+    })
+}
+
+fn build_snapshot(state: &ProfilerState) -> Value {
+    let frames = u64::from(state.frame_count.max(1));
+    let period_secs = state.period_start.elapsed().as_secs_f32();
 
     let scoped_sum_us: u64 = state.phases.values().map(|p| p.sum_us).sum();
     let unaccounted_sum_us = state.frame_wall_sum_us.saturating_sub(scoped_sum_us);
@@ -274,11 +290,7 @@ fn build_snapshot(state: &ProfilerState) -> Value {
     json!({
         "frame_count": state.frame_count,
         "period_secs": period_secs,
-        "summary": {
-            "frame_ms_last": round_ms(frame_ms_last),
-            "frame_ms_avg": round_ms(frame_ms_avg),
-            "fps_avg": round_ms(fps_avg),
-        },
+        "summary": summary_json(state),
         "count": phases_indexed.len(),
         "phases": phases_indexed,
         "systems": phases_indexed,
@@ -328,7 +340,13 @@ pub fn end_frame() {
         }
 
         if state.period_start.elapsed() >= Duration::from_secs(1) {
-            state.published = build_snapshot(state);
+            // Only build the window JSON while a consumer is reading it: a run
+            // with no inspector attached does no profiler work per second, and
+            // a consumer that reconnects gets a fresh window within one period.
+            if state.consumer_seen {
+                state.published = build_snapshot(state);
+                state.consumer_seen = false;
+            }
             state.phases.clear();
             state.frame_count = 0;
             state.frame_wall_sum_us = 0;
@@ -339,29 +357,31 @@ pub fn end_frame() {
 }
 
 /// Snapshot for `systems.list` (full frame breakdown).
+///
+/// The published window already carries the phases table and the last render
+/// profile (graph nodes included), so a request in the middle of a window only
+/// refreshes the cheap live summary. The full build runs at publish (once a
+/// second) and for the first window — not once per request.
 pub fn snapshot_for_inspector() -> Value {
     with_profiler(|state| {
-        if state.frame_count > 0 || !state.phases.is_empty() {
-            let live = build_snapshot(state);
-            if state
-                .published
-                .get("count")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                > 0
-            {
-                // Merge live summary into published window for responsive UI.
-                let mut merged = state.published.clone();
-                if let Some(summary) = live.get("summary") {
-                    merged["summary"] = summary.clone();
-                }
-                if let Some(render) = live.get("render") {
-                    merged["render"] = render.clone();
-                }
-                return merged;
-            }
-            return live;
+        state.consumer_seen = true;
+        if state.frame_count == 0 && state.phases.is_empty() {
+            return state.published.clone();
         }
-        state.published.clone()
+        let published_window = state
+            .published
+            .get("count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            > 0;
+        if published_window {
+            // Merge the live summary into the published window for a
+            // responsive UI; every other key (phases, render) is the
+            // published one, so the JSON shape is unchanged.
+            let mut merged = state.published.clone();
+            merged["summary"] = summary_json(state);
+            return merged;
+        }
+        build_snapshot(state)
     })
 }

@@ -12,6 +12,7 @@
 //! those. Slots live as long as their object does — statics, skinned meshes
 //! (`SCENE_FLAG_SKINNED`, palette in `aux`) and terrain splats alike.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
@@ -177,6 +178,54 @@ pub struct SceneBin {
     pub face: u8,
 }
 
+/// Merge adjacent bins that draw the same face and whose index ranges touch
+/// or overlap, so one slot's draw list costs fewer indirect commands.
+///
+/// The merged range is `[a.first_index, max(end_a, end_b))`: with touching
+/// ranges it covers exactly the two originals and nothing else; with
+/// overlapping ranges it draws the overlap once instead of twice (same
+/// triangles, so the image is unchanged for opaque draws; the overlap was
+/// already double-submitted by whoever produced the bins).
+///
+/// Bins never merge across a gap (the skipped indices belong to another bin or
+/// are deliberately skipped) or a face change, and `index_count == 0` (whole
+/// mesh) never merges — its real range is only known at resolve time.
+///
+/// This runs at insert and is safe there: the cull tests each geo against its
+/// slot's rows, so two same-face bins of one slot have identical per-frame
+/// visibility (frustum/HiZ/face read the slot's box and the bin's face) and
+/// merging them never changes what is drawn or culled — only the command
+/// count. Multimesh groups are the opposite case (own visibility bit and box
+/// each) and merge per frame instead; see [`GpuScene::write_multimesh_rows`].
+///
+/// `enabled == false` returns the input untouched, without allocating.
+fn merge_bins(bins: &[SceneBin], enabled: bool) -> Cow<'_, [SceneBin]> {
+    if !enabled || bins.len() < 2 {
+        return Cow::Borrowed(bins);
+    }
+    let mut out: Vec<SceneBin> = Vec::with_capacity(bins.len());
+    for &bin in bins {
+        if let Some(prev) = out.last_mut() {
+            let prev_end = prev.first_index + prev.index_count;
+            let merges = prev.face == bin.face
+                && prev.index_count != 0
+                && bin.index_count != 0
+                && bin.first_index >= prev.first_index
+                && bin.first_index <= prev_end;
+            if merges {
+                let end = prev_end.max(bin.first_index + bin.index_count);
+                prev.index_count = end - prev.first_index;
+                continue;
+            }
+        }
+        out.push(bin);
+    }
+    if out.len() == bins.len() {
+        return Cow::Borrowed(bins);
+    }
+    Cow::Owned(out)
+}
+
 /// Everything a slot is created from.
 #[derive(Clone, Copy)]
 pub struct SceneRecord<'a> {
@@ -226,21 +275,27 @@ pub struct SceneEntry {
 /// Bookkeeping of ONE multimesh slot: its per-group material-carrier rows and
 /// the mask words the draw list was last built from.
 ///
-/// The slot's draw list is its geo range (`face_geo_start..+face_geo_count`,
-/// pre-reserved to `groups.len()` rows at insert): row `g` holds group `g`'s
+/// The slot's draw list is its geo range (`face_geo_start..+face_geo_count`),
+/// pre-reserved to one row per group at insert: row `g` holds group `g`'s
 /// index range when its mask bit is set, a zeroed row when it is not. A mask
 /// change rewrites that list in place ([`GpuScene::update_mask`]) — no rows
 /// are created or removed, nothing is allocated.
+///
+/// With `r_merge_bins` on, [`GpuScene::update_mask`] coalesces the *visible*
+/// runs into the run's head row and zeroes the rest (see
+/// [`GpuScene::write_multimesh_rows`]). The reserved range and the row
+/// positions stay the group's — only the non-empty rows change, so the cull
+/// plan draws fewer commands. A coalesced row's head carrier culls on the
+/// union of the run's boxes; an unmerged row keeps its group's own box.
 #[derive(Clone, Debug)]
 pub struct MultimeshState {
-    /// The resolved submeshes, in group order — pre-reserved at insert
-    /// (capacity = group count) and read-only afterwards; [`GpuScene::update_mask`]
-    /// reads them to rewrite the draw list in place.
+    /// The resolved groups, in group order — pre-reserved at insert
+    /// (capacity = group count) and read-only afterwards;
+    /// [`GpuScene::update_mask`] reads them to rewrite the draw list in place.
     pub groups: Vec<MultimeshGroup>,
-    /// Material-carrier row slot per group, in group order (one row per
-    /// group: the carrier carries the group's material row for the mesh
-    /// shaders AND its group bbox as the cull target; its model mirrors the
-    /// slot's).
+    /// Material-carrier row slot per group, in group order (the carrier
+    /// carries the group's material row for the mesh shaders AND its bbox as
+    /// the cull target; its model mirrors the slot's).
     pub group_carriers: Vec<SceneSlot>,
     /// The mask words the list was last built from (u64, bit `g` = group `g`).
     pub mask: Vec<u64>,
@@ -452,6 +507,10 @@ pub struct GpuScene {
     clear_epoch: u64,
     /// `material_data.z` of every slot (`r_fullbright`).
     fullbright: u32,
+    /// `r_merge_bins`: merge touching same-face index ranges into one indirect
+    /// draw — mesh bins at insert ([`merge_bins`]), multimesh groups on the
+    /// visible run each mask ([`GpuScene::write_multimesh_rows`]).
+    merge_bins: bool,
     /// Bumped whenever a GPU array is recreated; bind groups holding it must be rebuilt.
     generation: u64,
     gpu: Option<SceneGpu>,
@@ -693,7 +752,8 @@ impl GpuScene {
             );
             return None;
         }
-        let bins = Self::bins_of(&rec);
+        let bins = merge_bins(Self::bins_of(&rec), self.merge_bins);
+        let bins: &[SceneBin] = &bins;
         let count = bins.len() as u32;
         let start = self.alloc_geo_range(count);
         let slot = self.allocator.alloc();
@@ -748,7 +808,8 @@ impl GpuScene {
 
         // The draw list: one pre-reserved geo row per group, in group order —
         // row g = group g when its bit is set, zeroed when not. The list is
-        // rewritten in place by [`Self::update_mask`] and never resized.
+        // rewritten in place by [`Self::update_mask`] and never resized, so
+        // `face_geo_count` is the RESERVED row count, not the draw count.
         let list_start = self.alloc_geo_range(rec.groups.len() as u32);
         let slot = self.allocator.alloc();
         if self.slots.len() <= slot as usize {
@@ -831,29 +892,10 @@ impl GpuScene {
             state.group_carriers = group_carriers;
         }
 
-        // Fill the list from the initial mask (unresolved rows: the mesh pass
-        // resolves them — the CPU fields are the source of truth).
-        for (g, group) in rec.groups.iter().enumerate() {
-            let visible = rec
-                .mask_words
-                .get(g / 64)
-                .is_some_and(|&w| w & (1u64 << (g % 64)) != 0);
-            let carrier = self.slots[slot as usize]
-                .as_ref()
-                .expect("set above")
-                .multimesh
-                .as_ref()
-                .expect("set above")
-                .group_carriers[g];
-            let row = &mut self.geos[list_start as usize + g];
-            if visible {
-                let shader_id = self.slots[carrier as usize]
-                    .as_ref()
-                    .expect("carrier set above")
-                    .shader_id;
-                Self::fill_group_row(row, group, carrier, shader_id, None);
-            }
-        }
+        // Fill the list from the initial mask — the same rule a later mask
+        // change runs ([`Self::write_multimesh_rows`]): one row per group when
+        // `r_merge_bins` is off, the visible runs coalesced when on.
+        self.write_multimesh_rows(slot, None);
         self.dirty_geo.mark(list_start, rec.groups.len() as u32);
         self.dirty_meta.mark(slot, 1);
         self.epoch += 1;
@@ -898,17 +940,19 @@ impl GpuScene {
     }
 
     /// New visibility mask for a multimesh slot: rewrites the slot's draw
-    /// list IN PLACE (row `g` = group `g` when the bit is set, zeroed when
-    /// not), marks exactly that slot's list dirty, and moves the epoch (the
+    /// list IN PLACE — row `g` = group `g` when the bit is set, zeroed when
+    /// not — marks exactly that slot's list dirty, and moves the epoch (the
     /// plan's group membership changed). No rows are created or removed, no
     /// meta row is touched, nothing is allocated — the list, the resolved
     /// groups and the mask words were pre-reserved at insert. Identical words
     /// are a no-op (the steady state of visibility writes).
     ///
-    /// A shorter slice zero-fills the stored mask tail; a longer one is
-    /// rejected — masks are sized at insert.
+    /// With `r_merge_bins` the *visible* runs coalesce into one row per run
+    /// ([`Self::write_multimesh_rows`]); off writes the unmerged list, the
+    /// pre-merge layout. A shorter slice zero-fills the stored mask tail; a
+    /// longer one is rejected — masks are sized at insert.
     pub fn update_mask(&mut self, slot: SceneSlot, mask_words: &[u64]) -> bool {
-        let (gpu_handle, geo_start, geo_count) = {
+        let (handle, geo_start, geo_count) = {
             let Some(entry) = self.slots.get(slot as usize).and_then(|e| e.as_ref()) else {
                 return false;
             };
@@ -943,40 +987,120 @@ impl GpuScene {
             state.mask[..mask_words.len()].copy_from_slice(mask_words);
             state.mask[mask_words.len()..].fill(0);
         }
-
-        // Rewrite every row of the list from the stored resolved groups.
-        // `gpu_handle` reflects whether the mesh was already resolved —
-        // resolved rows are written pool-absolute (the mesh pass re-resolves
-        // only on a mesh re-upload).
-        for g in 0..geo_count as usize {
-            let visible = mask_words
-                .get(g / 64)
-                .is_some_and(|&w| w & (1u64 << (g % 64)) != 0);
-            let (group, carrier, shader_id) = {
-                let state = self.slots[slot as usize]
-                    .as_ref()
-                    .expect("checked live above")
-                    .multimesh
-                    .as_ref()
-                    .expect("checked above");
-                let group = state.groups[g];
-                let carrier = state.group_carriers[g];
-                let shader_id = self.slots[carrier as usize]
-                    .as_ref()
-                    .expect("carrier set at insert")
-                    .shader_id;
-                (group, carrier, shader_id)
-            };
-            let row = &mut self.geos[geo_start as usize + g];
-            if !visible {
-                *row = empty_geo();
-            } else {
-                Self::fill_group_row(row, &group, carrier, shader_id, gpu_handle);
-            }
-        }
+        self.write_multimesh_rows(slot, handle);
         self.dirty_geo.mark(geo_start, geo_count);
         self.epoch += 1;
         true
+    }
+
+    /// Rewrite the multimesh slot's draw list from its stored groups and
+    /// mask. `handle` is the slot's resolved GPU handle, or `None` while it
+    /// is unresolved (rows then carry only the CPU range + carrier and the
+    /// mesh pass fills the pool-absolute form in).
+    ///
+    /// Without `r_merge_bins` this is exactly the pre-merge layout: row `g` =
+    /// group `g` when its bit is set, zeroed when not.
+    ///
+    /// With `r_merge_bins` the *visible* runs of consecutive groups that share
+    /// face/material/shader/stream and whose index ranges touch collapse into
+    /// the run's head row; the rest of the run's rows are zeroed. Row
+    /// positions and the reserved range never change, so an invisible group
+    /// never draws and a later mask change re-splits the run from the same
+    /// stored groups. A coalesced run's head carrier takes the union of the
+    /// run's boxes as its cull target (the row draws when any of its groups
+    /// is); a solo run keeps its group's own box, resetting a carrier a
+    /// previous mask had widened. Bounds are only rewritten when they change.
+    fn write_multimesh_rows(&mut self, slot: SceneSlot, handle: Option<GpuMeshHandle>) {
+        let state = self.slots[slot as usize]
+            .as_mut()
+            .expect("live multimesh slot")
+            .multimesh
+            .take()
+            .expect("multimesh");
+        let (model, geo_start) = {
+            let entry = self.slots[slot as usize]
+                .as_ref()
+                .expect("live multimesh slot");
+            (
+                glam::Mat4::from_cols_array_2d(&entry.meta.model),
+                entry.meta.face_geo_start as usize,
+            )
+        };
+        let merge = self.merge_bins;
+        let group_count = state.groups.len();
+        let mut g = 0usize;
+        while g < group_count {
+            if !mask_visible(&state.mask, g) {
+                self.geos[geo_start + g] = empty_geo();
+                g += 1;
+                continue;
+            }
+            let head = state.groups[g];
+            let carrier = state.group_carriers[g];
+            let shader_id = self.slots[carrier as usize]
+                .as_ref()
+                .expect("carrier set at insert")
+                .shader_id;
+            let mut bin = head.bin;
+            let mut end = bin.first_index + bin.index_count;
+            let mut bounds = transform_aabb(head.bounds_min, head.bounds_max, &model);
+            let mut next = g + 1;
+            if merge {
+                while next < group_count && mask_visible(&state.mask, next) {
+                    let cand = state.groups[next];
+                    let merges = bin.face == cand.bin.face
+                        && bin.index_count != 0
+                        && cand.bin.index_count != 0
+                        && cand.bin.first_index >= bin.first_index
+                        && cand.bin.first_index <= end
+                        && head.material_row == cand.material_row
+                        && head.shader_id == cand.shader_id
+                        && head.transparent == cand.transparent;
+                    if !merges {
+                        break;
+                    }
+                    end = end.max(cand.bin.first_index + cand.bin.index_count);
+                    bounds = bounds.merge(transform_aabb(cand.bounds_min, cand.bounds_max, &model));
+                    next += 1;
+                }
+            }
+            bin.index_count = end - bin.first_index;
+            let mut merged = head;
+            merged.bin = bin;
+            Self::fill_group_row(
+                &mut self.geos[geo_start + g],
+                &merged,
+                carrier,
+                shader_id,
+                handle,
+            );
+            for r in (g + 1)..next {
+                self.geos[geo_start + r] = empty_geo();
+            }
+            if merge {
+                let changed = {
+                    let entry = self.slots[carrier as usize]
+                        .as_mut()
+                        .expect("carrier set at insert");
+                    let (min, max) = (bounds.min.to_array(), bounds.max.to_array());
+                    if entry.meta.bounds_min == min && entry.meta.bounds_max == max {
+                        false
+                    } else {
+                        entry.meta.bounds_min = min;
+                        entry.meta.bounds_max = max;
+                        true
+                    }
+                };
+                if changed {
+                    self.dirty_meta.mark(carrier, 1);
+                }
+            }
+            g = next;
+        }
+        self.slots[slot as usize]
+            .as_mut()
+            .expect("live multimesh slot")
+            .multimesh = Some(state);
     }
 
     /// Move a persistent slot: new world matrix and bounds. Multimesh slots
@@ -1011,6 +1135,13 @@ impl GpuScene {
                 entry.meta.bounds_min = union.min.to_array();
                 entry.meta.bounds_max = union.max.to_array();
             });
+            // With `r_merge_bins` a coalesced run's head carrier culls on the
+            // union of its boxes (not one group's): rewrite the list so those
+            // cull targets follow the new matrix.
+            if self.merge_bins {
+                let handle = self.entry(slot).gpu_handle;
+                self.write_multimesh_rows(slot, handle);
+            }
             self.epoch += 1;
             return true;
         }
@@ -1152,6 +1283,18 @@ impl GpuScene {
         }
         self.epoch += 1;
         true
+    }
+
+    /// `r_merge_bins`: merge touching same-face index ranges into one
+    /// indirect draw. Mesh bins merge at insert ([`merge_bins`]: same-face bins
+    /// of one slot have identical per-frame visibility, so the insert-time
+    /// merge loses nothing); multimesh groups merge per frame on the *visible*
+    /// run ([`Self::write_multimesh_rows`]) — each group has its own visibility
+    /// bit and box, so an insert-time merge would coarsen the PVS. Live slots
+    /// keep their layout until their next mask change (multimesh) or
+    /// re-insert (mesh bins).
+    pub fn set_merge_bins(&mut self, on: bool) {
+        self.merge_bins = on;
     }
 
     /// `r_fullbright`: rewrites `material_data.z` of every slot. The cvar is
@@ -1516,6 +1659,13 @@ impl GpuScene {
             scratch,
         );
     }
+}
+
+/// `true` when bit `g` of a little-endian mask is set; words past the end
+/// read as not visible (an unhidden group never sits past its mask).
+fn mask_visible(mask: &[u64], g: usize) -> bool {
+    mask.get(g / 64)
+        .is_some_and(|w| w & (1u64 << (g % 64)) != 0)
 }
 
 fn empty_geo() -> SceneGeo {
@@ -2398,5 +2548,270 @@ mod tests {
         assert_eq!(scene.entry(carrier).meta.material_data[1], 77);
         assert!(scene.remove(slot));
         assert_eq!(scene.skinned_slot_count(), 0);
+    }
+
+    fn bin(first_index: u32, index_count: u32, face: u8) -> SceneBin {
+        SceneBin {
+            first_index,
+            index_count,
+            face,
+        }
+    }
+
+    /// Every `(face, index)` a bin list draws, sorted — the union a merge must
+    /// preserve for non-overlapping inputs.
+    fn drawn(bins: &[SceneBin]) -> Vec<(u8, u32)> {
+        let mut out: Vec<(u8, u32)> = bins
+            .iter()
+            .flat_map(|b| (b.first_index..b.first_index + b.index_count).map(move |i| (b.face, i)))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// xorshift32: deterministic pseudo-random bins without a dev-dependency.
+    fn next_u32(state: &mut u32) -> u32 {
+        *state ^= *state << 13;
+        *state ^= *state >> 17;
+        *state ^= *state << 5;
+        *state
+    }
+
+    #[test]
+    fn merge_preserves_drawn_indices_per_face() {
+        let mut seed = 0x1234_5678u32;
+        for _ in 0..2000 {
+            let count = (next_u32(&mut seed) % 6) as usize;
+            let mut bins = Vec::with_capacity(count);
+            let mut cursor = 0u32;
+            for _ in 0..count {
+                // A gap of 0..=3 indices (0 = touching), a run of 1..=6, face 0..=6.
+                cursor += next_u32(&mut seed) % 4;
+                let len = 1 + next_u32(&mut seed) % 6;
+                let face = (next_u32(&mut seed) % 7) as u8;
+                bins.push(bin(cursor, len, face));
+                cursor += len;
+            }
+            let merged = merge_bins(&bins, true);
+            assert!(merged.len() <= bins.len());
+            assert_eq!(drawn(&bins), drawn(&merged), "{bins:?} -> {merged:?}");
+            // Idempotent, and off is the identity.
+            assert_eq!(&*merge_bins(&merged, true), &*merged);
+            assert_eq!(&*merge_bins(&bins, false), &bins[..]);
+        }
+    }
+
+    #[test]
+    fn merge_stops_at_gaps_face_changes_and_whole_mesh_bins() {
+        // A 3-bin touching chain (per face) collapses to one.
+        let chain = [bin(0, 4, 0), bin(4, 4, 0), bin(8, 4, 0)];
+        assert_eq!(&*merge_bins(&chain, true), &[bin(0, 12, 0)][..]);
+        // A gap stays a gap: the skipped indices are not drawn.
+        let gap = [bin(0, 4, 0), bin(6, 2, 0)];
+        assert_eq!(&*merge_bins(&gap, true), &gap[..]);
+        // Different faces never merge; the same-face run still does.
+        let faces = [bin(0, 4, 0), bin(4, 4, 1), bin(8, 4, 1)];
+        assert_eq!(
+            &*merge_bins(&faces, true),
+            &[bin(0, 4, 0), bin(4, 8, 1)][..]
+        );
+        // `index_count == 0` is "whole mesh": its end is only known at resolve.
+        let whole = [bin(0, 0, 0), bin(4, 4, 0)];
+        assert_eq!(&*merge_bins(&whole, true), &whole[..]);
+    }
+
+    #[test]
+    fn merge_cvar_collapses_a_slot_geo_range() {
+        let bins = [bin(0, 4, 3), bin(4, 4, 3), bin(8, 4, 3)];
+        let mut off = GpuScene::new();
+        let off_slot = off.insert(record(&bins)).unwrap();
+        assert_eq!(off.entry(off_slot).meta.face_geo_count, 3);
+
+        let mut on = GpuScene::new();
+        on.set_merge_bins(true);
+        let on_slot = on.insert(record(&bins)).unwrap();
+        assert_eq!(on.entry(on_slot).meta.face_geo_count, 1);
+        let geos = on.geos(on_slot);
+        assert_eq!(
+            (geos[0].first_index, geos[0].index_count, geos[0].face),
+            (0, 12, 3)
+        );
+    }
+
+    /// The slot's indirect commands: the rows that still carry an index
+    /// range. Hidden groups' rows are zeroed, so this is the command count
+    /// the cull plan builds (off = one per visible group, on = one per
+    /// coalesced visible run).
+    fn commands(scene: &GpuScene, slot: SceneSlot) -> usize {
+        scene
+            .geos(slot)
+            .iter()
+            .filter(|geo| geo.index_count != 0)
+            .count()
+    }
+
+    /// `r_merge_bins` on the multimesh path merges the VISIBLE run a mask
+    /// leaves: a hidden group splits it (its geometry is never in a merged
+    /// range), an all-visible run collapses to one command. The merged range
+    /// is the union of the run's ranges.
+    #[test]
+    fn merge_cvar_coalesces_visible_multimesh_runs() {
+        let groups: Vec<MultimeshGroup> = (0..5)
+            .map(|g| multimesh_group(g * 10, 10, 3, 7))
+            .collect();
+        let mut scene = GpuScene::new();
+        scene.set_merge_bins(true);
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b1_1111]))
+            .unwrap();
+        // All visible, touching, same material: one command over 0..50.
+        assert_eq!(commands(&scene, slot), 1);
+        assert_eq!(
+            (
+                scene.geos(slot)[0].first_index,
+                scene.geos(slot)[0].index_count
+            ),
+            (0, 50)
+        );
+
+        // Group 1 hidden: a 3-long visible run after it plus the single group
+        // before it -> exactly two commands, and the hidden row is zeroed.
+        assert!(scene.update_mask(slot, &[0b1_1101]));
+        assert_eq!(commands(&scene, slot), 2);
+        assert_eq!(
+            (
+                scene.geos(slot)[0].first_index,
+                scene.geos(slot)[0].index_count
+            ),
+            (0, 10)
+        );
+        assert_eq!(
+            (
+                scene.geos(slot)[2].first_index,
+                scene.geos(slot)[2].index_count
+            ),
+            (20, 30)
+        );
+        assert_eq!(scene.geos(slot)[1].index_count, 0);
+        assert_eq!(scene.geos(slot)[3].index_count, 0);
+    }
+
+    /// A material change and a hole in the index range both break a run, so
+    /// the merge never draws geometry the groups did not submit.
+    #[test]
+    fn merge_cvar_keeps_material_and_gap_breaks() {
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 4, 7), // other material: breaks the run
+            multimesh_group(20, 10, 3, 7),
+            multimesh_group(40, 10, 3, 7), // 30..40 skipped: a gap breaks it
+        ];
+        let mut scene = GpuScene::new();
+        scene.set_merge_bins(true);
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b1111]))
+            .unwrap();
+        assert_eq!(commands(&scene, slot), 4);
+    }
+
+    /// Re-running with a flipped mask recomputes the runs from scratch: a
+    /// merged pair splits when one side drops out, and re-merges when both
+    /// come back.
+    #[test]
+    fn merge_cvar_recomputes_on_a_mask_flip() {
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 3, 7),
+        ];
+        let mut scene = GpuScene::new();
+        scene.set_merge_bins(true);
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b11]))
+            .unwrap();
+        assert_eq!(commands(&scene, slot), 1);
+
+        // The head drops: only the tail group survives, on its own row.
+        assert!(scene.update_mask(slot, &[0b10]));
+        assert_eq!(commands(&scene, slot), 1);
+        assert_eq!(scene.geos(slot)[0].index_count, 0);
+        assert_eq!(
+            (
+                scene.geos(slot)[1].first_index,
+                scene.geos(slot)[1].index_count
+            ),
+            (10, 10)
+        );
+
+        // And back: the pair merges again over the union range.
+        assert!(scene.update_mask(slot, &[0b11]));
+        assert_eq!(commands(&scene, slot), 1);
+        assert_eq!(
+            (
+                scene.geos(slot)[0].first_index,
+                scene.geos(slot)[0].index_count
+            ),
+            (0, 20)
+        );
+
+        // Nothing visible: no command at all.
+        assert!(scene.update_mask(slot, &[0b00]));
+        assert_eq!(commands(&scene, slot), 0);
+    }
+
+    /// Off is the pre-merge layout byte for byte: one command per visible
+    /// group, none of them widened.
+    #[test]
+    fn merge_cvar_off_leaves_one_command_per_visible_group() {
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 3, 7),
+            multimesh_group(20, 10, 3, 7),
+        ];
+        let mut scene = GpuScene::new();
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b111]))
+            .unwrap();
+        assert_eq!(commands(&scene, slot), 3);
+        assert_eq!(
+            (
+                scene.geos(slot)[0].first_index,
+                scene.geos(slot)[0].index_count
+            ),
+            (0, 10)
+        );
+        assert!(scene.update_mask(slot, &[0b101]));
+        assert_eq!(commands(&scene, slot), 2);
+    }
+
+    /// A coalesced run's head carrier culls on the union of the run's boxes
+    /// (so the merged row is never culled while one of its groups is in
+    /// view); an unmerged row keeps its group's own box.
+    #[test]
+    fn merge_cvar_widens_the_run_head_carrier_box() {
+        let groups = [
+            multimesh_group(0, 10, 3, 7),
+            multimesh_group(10, 10, 3, 7),
+        ];
+        let mut scene = GpuScene::new();
+        scene.set_merge_bins(true);
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b11]))
+            .unwrap();
+        let model = glam::Mat4::from_cols_array_2d(&MODEL);
+        let union = transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model)
+            .merge(transform_aabb(
+                groups[1].bounds_min,
+                groups[1].bounds_max,
+                &model,
+            ));
+        let carrier = scene
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .unwrap()
+            .group_carriers[0];
+        let entry = scene.entry(carrier);
+        assert_eq!(entry.meta.bounds_min, union.min.to_array());
+        assert_eq!(entry.meta.bounds_max, union.max.to_array());
     }
 }

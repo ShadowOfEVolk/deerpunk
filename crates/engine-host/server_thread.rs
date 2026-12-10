@@ -150,6 +150,7 @@ fn server_main(
         cvar: shared_cvar,
         gamedir: gamedir.clone(),
         um: Default::default(),
+        um_packet_scratch: Vec::new(),
         gamelib_schedule: Schedule::new(),
         signal_bus: crate::signal_bus::SignalBus::new(),
         resources,

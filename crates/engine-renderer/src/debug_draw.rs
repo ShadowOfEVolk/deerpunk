@@ -107,10 +107,10 @@ pub struct DebugDraw {
 }
 
 impl DebugDraw {
+    /// Empty draw list. Storage grows on the first push: a frame with no
+    /// debug lines (the common case) allocates nothing.
     pub fn new() -> Self {
-        Self {
-            primitives: Vec::with_capacity(256),
-        }
+        Self::default()
     }
     pub fn clear(&mut self) {
         self.primitives.clear();
@@ -280,18 +280,20 @@ pub struct DebugVertex {
     pub color: [f32; 4],
 }
 
-/// Конвертирует линии в квады (2 треугольника каждая).
-/// Каждая линия → 6 вершин (4 угла квада, 2 треугольника).
-pub fn collect_vertices(
+/// Converts the snapshot's lines into quads (2 triangles each) into `out`
+/// (cleared first): each line → 6 vertices (4 quad corners, 2 triangles).
+/// Reuses `out`'s allocation across frames; no per-frame allocation once warm.
+pub fn collect_vertices_into(
     snap: &RenderSnapshot,
     line_width: f32,
     max_verts: usize,
-) -> Vec<DebugVertex> {
-    let mut verts = Vec::with_capacity(max_verts.min(65536));
+    out: &mut Vec<DebugVertex>,
+) {
+    out.clear();
     let up = [0.0f32, 0.0, 1.0]; // Z-up
 
     for prim in &snap.debug_draw {
-        if verts.len() + 6 > max_verts {
+        if out.len() + 6 > max_verts {
             break;
         }
         match prim {
@@ -326,34 +328,61 @@ pub fn collect_vertices(
                 let v3 = [end[0] + nx * hw, end[1] + ny * hw, end[2] + nz * hw];
 
                 // 2 треугольника: (v0, v1, v2) и (v1, v3, v2)
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v0,
                     color: c,
                 });
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v1,
                     color: c,
                 });
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v2,
                     color: c,
                 });
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v1,
                     color: c,
                 });
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v3,
                     color: c,
                 });
-                verts.push(DebugVertex {
+                out.push(DebugVertex {
                     position: v2,
                     color: c,
                 });
             }
         }
     }
-    verts
+}
+
+#[cfg(test)]
+mod collect_vertices_tests {
+    use super::*;
+
+    #[test]
+    fn collect_vertices_into_reuses_and_clears_the_buffer() {
+        let mut snap = RenderSnapshot::new(deerpunk_engine_common::components::ColorLoad::Clear);
+        snap.debug_draw = vec![DebugPrimitive::Line {
+            start: [0.0; 3],
+            end: [1.0, 0.0, 0.0],
+            color: DebugColor::RED,
+        }];
+        // Pre-filled buffer: the caller's scratch carries the previous frame.
+        let mut out = vec![
+            DebugVertex {
+                position: [9.0; 3],
+                color: [9.0; 4],
+            };
+            8
+        ];
+        collect_vertices_into(&snap, 1.0, 4096, &mut out);
+        assert_eq!(out.len(), 6, "one line → two triangles");
+        // Same frame twice: the reused buffer must not accumulate.
+        collect_vertices_into(&snap, 1.0, 4096, &mut out);
+        assert_eq!(out.len(), 6);
+    }
 }
 
 #[cfg(test)]

@@ -36,7 +36,17 @@ pub trait Component: Sized {
             return id;
         }
         let id = Self::register(crate::engine());
-        let id = Self::slot().get().copied().unwrap_or(id);
+        let id = match Self::slot().get() {
+            Some(&cached) => cached,
+            None => {
+                // Engine-owned components' `register` only looks the id up; cache
+                // it here or every `index()` call would re-register (hot path).
+                if id != 0 {
+                    let _ = Self::slot().set(id);
+                }
+                id
+            }
+        };
         if id == 0 {
             panic!(
                 "component {} has no id in this gamelib's world — registration dropped or component belongs to the other gamelib",

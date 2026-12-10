@@ -9,9 +9,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use deerpunk_engine_common::mem::{self, Domain, HeapSnapshot, Rates};
+use deerpunk_engine_common::mem::{self, Domain, HeapSnapshot, MemProfReport, Rates, Usage};
 use deerpunk_engine_common::world::WorldMemory;
-use deerpunk_engine_ffi::GamelibHeapStats;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::texture_pool::slot_index;
 use deerpunk_engine_renderer::{Renderer, VramUsage};
@@ -22,6 +21,12 @@ use crate::inspector::ServerInspectShare;
 
 /// Rows of the per-texture table logged by `memreport`.
 const TEXTURE_TOP_ROWS: usize = 25;
+
+/// Frames of a sampled call site shown per `memprof` entry.
+const SITE_FRAMES: usize = 16;
+
+/// Largest live blocks a `memtop` report lists by default.
+const MEMTOP_DEFAULT_TOP: usize = 20;
 
 /// Indent of a domain's rates line: past the 4-space tree indent and the
 /// 13-wide label column.
@@ -48,6 +53,49 @@ pub fn register_commands(cmd: &mut CmdSystem, share: Arc<ServerInspectShare>) {
         for line in memlist_lines(&report) {
             log::info!("[memlist] {line}");
         }
+    }));
+    cmd.register(CommandRegistration::new("memprof").execute(|ctx| {
+        match ctx.args.first().copied() {
+            Some("on") => {
+                let every = ctx
+                    .args
+                    .get(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(mem::MEMPROF_DEFAULT_EVERY);
+                mem::memprof_start(every);
+                log::info!(
+                    "[memprof] sampling on: 1 in every {} allocations, tables reset",
+                    mem::memprof_every()
+                );
+            }
+            Some("off") => {
+                mem::memprof_stop();
+                log::info!("[memprof] sampling off");
+            }
+            Some("reset") => {
+                mem::memprof_reset();
+                log::info!("[memprof] tables reset");
+            }
+            Some("top") => print_memprof(
+                ctx.args
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(mem::MEMPROF_DEFAULT_TOP),
+            ),
+            Some(n) => match n.parse::<usize>() {
+                Ok(top) => print_memprof(top),
+                Err(_) => log::warn!("[memprof] usage: memprof on [N] | off | reset | [top] [N]"),
+            },
+            None => print_memprof(mem::MEMPROF_DEFAULT_TOP),
+        }
+    }));
+    cmd.register(CommandRegistration::new("memtop").execute(|ctx| {
+        let top = ctx
+            .args
+            .first()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(MEMTOP_DEFAULT_TOP);
+        print_memtop(top);
     }));
     cmd.register(CommandRegistration::new("memreport").execute(|ctx| {
         let Some(client) = ctx.cmd.client_engine_mut() else {
@@ -236,69 +284,59 @@ struct MemReport {
     heap: HeapSnapshot,
     /// Last closed window's rates, indexed by [`Domain`].
     rates: [Rates; Domain::COUNT],
+    /// Last closed window's gamelib rates, same window as `rates`.
+    game_rates: [Rates; Domain::COUNT],
     /// Sim-thread snapshot; `None` until the first one arrives.
     server_ecs: Option<WorldMemory>,
-    server_game: Option<GamelibHeapStats>,
-    /// Main-thread reads (`None` without a client engine).
+    /// Main-thread read (`None` without a client engine).
     client_ecs: Option<WorldMemory>,
-    client_game: Option<GamelibHeapStats>,
     assets_bytes: u64,
     assets_count: u64,
     vram: Option<VramUsage>,
 }
 
-/// Gather the `memlist` inputs. Server ECS / game-dll numbers come from the
-/// last published sim-thread snapshot (they cannot be read from here); client
-/// numbers and VRAM are read directly on this, the main, thread.
+/// Gather the `memlist` inputs. Server ECS numbers come from the last
+/// published sim-thread snapshot (they cannot be read from here); client
+/// numbers, the game-dll counters and VRAM are read directly on this, the
+/// main, thread.
+///
+/// The sim-thread `mem` share still carries a `game` slot, but `memlist` no
+/// longer reads it: the host's own snapshot counts gamelib allocations
+/// (`HeapSnapshot::game`), so both sides come from one source.
 fn gather_report(cmd: &CmdSystem, share: &ServerInspectShare) -> MemReport {
-    let (server_ecs, server_game) = parse_share(share.mem_snapshot());
+    let server_ecs = parse_share(share.mem_snapshot());
     let (assets_bytes, assets_count) = cmd.resources().map_or((0, 0), |r| r.memory_usage());
-    let (client_ecs, client_game, vram) = match cmd.client_engine_mut() {
+    let (client_ecs, vram) = match cmd.client_engine_mut() {
         Some(client) => (
             Some(client.world.memory_usage()),
-            client.gamelib_heap_stats(),
             Some(client.renderer().vram_usage()),
         ),
-        None => (None, None, None),
+        None => (None, None),
     };
     MemReport {
         rss: mem::process_rss(),
         heap: mem::snapshot(),
         rates: mem::rates(),
+        game_rates: mem::game_rates(),
         server_ecs,
-        server_game,
         client_ecs,
-        client_game,
         assets_bytes,
         assets_count,
         vram,
     }
 }
 
-/// Decode the sim-thread `mem` snapshot into ECS + game-dll data; each side is
-/// `None` when the snapshot is missing or the field is `null`.
-fn parse_share(
-    snapshot: Option<(u64, Arc<Value>)>,
-) -> (Option<WorldMemory>, Option<GamelibHeapStats>) {
-    let Some((_, value)) = snapshot else {
-        return (None, None);
-    };
-    let ecs = value.get("ecs").and_then(|e| {
+/// Decode the sim-thread `mem` snapshot into the server ECS numbers; `None`
+/// when the snapshot is missing or the field is `null`.
+fn parse_share(snapshot: Option<(u64, Arc<Value>)>) -> Option<WorldMemory> {
+    let (_, value) = snapshot?;
+    value.get("ecs").and_then(|e| {
         Some(WorldMemory {
             bytes: e.get("bytes")?.as_u64()?,
             entities: e.get("entities")?.as_u64()?,
             components: e.get("components")?.as_u64()?,
         })
-    });
-    let game = value.get("game").and_then(|g| {
-        Some(GamelibHeapStats {
-            live_bytes: g.get("live_bytes")?.as_u64()?,
-            peak_bytes: g.get("peak_bytes")?.as_u64()?,
-            allocs: g.get("allocs")?.as_u64()?,
-            ..Default::default()
-        })
-    });
-    (ecs, game)
+    })
 }
 
 /// Render the `memlist` tree. Domains print in [`MEMLIST_DOMAINS`] order; a
@@ -331,24 +369,38 @@ fn memlist_lines(report: &MemReport) -> Vec<String> {
         ));
         let rates = report.rates[domain as usize];
         if rates.allocs_per_sec != 0.0 {
-            let frame = if domain == Domain::Server {
-                "per tick"
-            } else {
-                "per frame"
-            };
-            lines.push(format!(
-                "{RATES_INDENT}{} allocs/s · {}/s · {frame} {} allocs · {}",
-                fmt_rate(rates.allocs_per_sec),
-                fmt_iec(rates.bytes_per_sec as u64),
-                thousands(rates.allocs_per_frame as u64),
-                fmt_iec(rates.bytes_per_frame as u64)
-            ));
+            lines.push(rates_line(domain, rates));
         }
     }
 
-    lines.push("  game dll   (own heaps)".to_string());
-    lines.push(game_line("server", report.server_game.as_ref()));
-    lines.push(game_line("client", report.client_game.as_ref()));
+    lines.push("  game dll   (host allocator)".to_string());
+    // Gamelib allocations are counted by the host, not the DLL export: the
+    // server DLL runs on the sim thread (`Domain::Server`), the client DLL on
+    // whatever other domain its thread was labelled with.
+    lines.push(game_line(
+        "server",
+        &report.heap.game[Domain::Server as usize],
+    ));
+    let server_game_rates = report.game_rates[Domain::Server as usize];
+    if server_game_rates.allocs_per_sec != 0.0 {
+        lines.push(rates_line(Domain::Server, server_game_rates));
+    }
+    let client_game = Domain::ALL
+        .iter()
+        .filter(|d| **d != Domain::Server)
+        .fold(Usage::default(), |acc, d| {
+            add_usage(acc, report.heap.game[*d as usize])
+        });
+    lines.push(game_line("client", &client_game));
+    let client_game_rates = Domain::ALL
+        .iter()
+        .filter(|d| **d != Domain::Server)
+        .fold(Rates::default(), |acc, d| {
+            add_rates(acc, report.game_rates[*d as usize])
+        });
+    if client_game_rates.allocs_per_sec != 0.0 {
+        lines.push(rates_line(Domain::Client, client_game_rates));
+    }
 
     lines.push("  ecs worlds".to_string());
     lines.push(ecs_line("server", report.server_ecs));
@@ -374,15 +426,164 @@ fn memlist_lines(report: &MemReport) -> Vec<String> {
     lines
 }
 
-fn game_line(label: &str, stats: Option<&GamelibHeapStats>) -> String {
-    match stats {
-        Some(s) => format!(
-            "    {label:<6}     {} live · peak {} · {} allocs",
-            fmt_iec(s.live_bytes),
-            fmt_iec(s.peak_bytes),
-            thousands(s.allocs)
-        ),
-        None => format!("    {label:<6}     n/a"),
+// ── memprof ──────────────────────────────────────────────────
+
+/// Log a `memprof` report: the gather clones the per-site table, formatting
+/// happens outside the profiler's lock.
+fn print_memprof(top: usize) {
+    let report = mem::memprof_report(top);
+    for line in memprof_lines(&report) {
+        log::info!("[memprof] {line}");
+    }
+}
+
+/// Render the `memprof` report: an estimated *allocated* table (samples ×
+/// period) and a *live* table (sampled blocks still allocated), each site
+/// showing its top [`SITE_FRAMES`] frames.
+fn memprof_lines(report: &MemProfReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "memprof {} · 1 in {} allocs · {} sites",
+        if report.sampling { "on" } else { "off" },
+        report.every.max(1),
+        thousands(report.sites as u64)
+    ));
+    lines.push("allocated (est. = samples × period):".to_string());
+    push_site_lines(&mut lines, &report.allocated, |s| {
+        format!(
+            "{} · {} allocs · {}",
+            fmt_iec(s.bytes),
+            thousands(s.allocs),
+            site_label(s)
+        )
+    });
+    lines.push("live (sampled blocks still allocated):".to_string());
+    push_site_lines(&mut lines, &report.live, |s| {
+        format!("{} · {}", fmt_iec(s.live_bytes), site_label(s))
+    });
+    lines
+}
+
+/// Append a site table: a header line and the site's top [`SITE_FRAMES`]
+/// frames, or `(none)` when the table is empty.
+fn push_site_lines(
+    lines: &mut Vec<String>,
+    sites: &[mem::SiteReport],
+    header: impl Fn(&mem::SiteReport) -> String,
+) {
+    if sites.is_empty() {
+        lines.push("  (none)".to_string());
+        return;
+    }
+    for site in sites {
+        lines.push(format!("  {}", header(site)));
+        for frame in site.frames.lines().take(SITE_FRAMES) {
+            lines.push(format!("    {frame}"));
+        }
+    }
+}
+
+// ── memtop ───────────────────────────────────────────────────
+
+/// Log the largest live blocks from the always-on table (see
+/// [`mem::top_blocks`]); independent of `memprof` sampling.
+fn print_memtop(n: usize) {
+    let blocks = mem::top_blocks();
+    let heap = mem::snapshot();
+    for line in memtop_lines(&blocks, &heap, n) {
+        log::info!("[memtop] {line}");
+    }
+}
+
+/// Render the `memtop` report: the `n` largest live blocks, each with its
+/// domain label, game flag, alignment, allocation number and its share of the
+/// owning heap's live bytes.
+fn memtop_lines(blocks: &[mem::TopBlock], heap: &HeapSnapshot, n: usize) -> Vec<String> {
+    let shown = n.min(blocks.len());
+    let shown_bytes: u64 = blocks[..shown].iter().map(|b| b.size).sum();
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "memtop · {} of {} tracked · {} · heap {} live",
+        shown,
+        blocks.len(),
+        fmt_iec(shown_bytes),
+        fmt_iec(heap.total.live_bytes)
+    ));
+    if shown == 0 {
+        lines.push("  (none tracked)".to_string());
+        return lines;
+    }
+    for block in &blocks[..shown] {
+        let domain_live = if block.game {
+            heap.game[block.domain as usize].live_bytes
+        } else {
+            heap.domains[block.domain as usize].live_bytes
+        };
+        let share = if domain_live == 0 {
+            0.0
+        } else {
+            100.0 * block.size as f64 / domain_live as f64
+        };
+        let label = heap_label(block.domain, block.game);
+        lines.push(format!(
+            "  {:>10}  {:<13}  align {:<4}  seq {:<7}  game {:<3}  {share:>5.1}% of {label}",
+            fmt_iec(block.size),
+            label,
+            block.align,
+            block.seq,
+            if block.game { "yes" } else { "no" },
+        ));
+    }
+    lines
+}
+
+/// One "game dll" line from the host's aggregate game counters.
+fn game_line(label: &str, usage: &Usage) -> String {
+    format!(
+        "    {label:<6}     {} live · peak {} · {} allocs",
+        fmt_iec(usage.live_bytes),
+        fmt_iec(usage.peak_bytes),
+        thousands(usage.allocs)
+    )
+}
+
+/// One rates line, shared by the engine domains and the game-dll section:
+/// `allocs/s · bytes/s · per frame|tick allocs · bytes`.
+fn rates_line(domain: Domain, rates: Rates) -> String {
+    let frame = if domain == Domain::Server {
+        "per tick"
+    } else {
+        "per frame"
+    };
+    format!(
+        "{RATES_INDENT}{} allocs/s · {}/s · {frame} {} allocs · {}",
+        fmt_rate(rates.allocs_per_sec),
+        fmt_iec(rates.bytes_per_sec as u64),
+        thousands(rates.allocs_per_frame as u64),
+        fmt_iec(rates.bytes_per_frame as u64)
+    )
+}
+
+/// Saturating sum of two counter snapshots (guards against a wrapped counter
+/// overflowing the fold).
+fn add_usage(a: Usage, b: Usage) -> Usage {
+    Usage {
+        live_bytes: a.live_bytes.saturating_add(b.live_bytes),
+        peak_bytes: a.peak_bytes.saturating_add(b.peak_bytes),
+        allocs: a.allocs.saturating_add(b.allocs),
+        total_allocs: a.total_allocs.saturating_add(b.total_allocs),
+        total_bytes: a.total_bytes.saturating_add(b.total_bytes),
+    }
+}
+
+/// Sum of two rate snapshots; rates are linear in the window deltas, so adding
+/// per-domain rates aggregates them.
+fn add_rates(a: Rates, b: Rates) -> Rates {
+    Rates {
+        allocs_per_sec: a.allocs_per_sec + b.allocs_per_sec,
+        bytes_per_sec: a.bytes_per_sec + b.bytes_per_sec,
+        allocs_per_frame: a.allocs_per_frame + b.allocs_per_frame,
+        bytes_per_frame: a.bytes_per_frame + b.bytes_per_frame,
     }
 }
 
@@ -411,6 +612,23 @@ fn domain_label(domain: Domain) -> &'static str {
         Domain::Inspector => "inspector",
         Domain::Log => "log",
     }
+}
+
+/// Heap label for a tracked block / profiler site: a gamelib allocation keeps
+/// the `.game` suffix so it names the game heap, not the engine heap sharing
+/// that domain.
+fn heap_label(domain: Domain, game: bool) -> &'static str {
+    match (domain, game) {
+        (Domain::Client, true) => "client.game",
+        (Domain::Server, true) => "server.game",
+        _ => domain_label(domain),
+    }
+}
+
+/// `memprof` site label: a gamelib sample keeps the `.game` suffix so the site
+/// names the game heap, not the engine heap sharing that domain.
+fn site_label(site: &mem::SiteReport) -> &'static str {
+    heap_label(site.domain, site.game)
 }
 
 /// IEC byte units with one decimal (`412.3 MiB`); bare bytes below 1 KiB.
@@ -501,6 +719,20 @@ mod tests {
             allocs: 5,
             ..Default::default()
         };
+        // Gamelib allocations counted by the host: the server on the sim
+        // thread, the client spread over the main-thread domains.
+        heap.game[Domain::Server as usize] = Usage {
+            live_bytes: 32_505_856, // 31.0 MiB
+            peak_bytes: 41_943_040, // 40.0 MiB
+            allocs: 210_344,
+            ..Default::default()
+        };
+        heap.game[Domain::Client as usize] = Usage {
+            live_bytes: 4_194_304, // 4.0 MiB
+            peak_bytes: 8_388_608, // 8.0 MiB
+            allocs: 12_345,
+            ..Default::default()
+        };
 
         let mut rates = [Rates::default(); Domain::COUNT];
         rates[Domain::Render as usize] = Rates {
@@ -528,19 +760,27 @@ mod tests {
             bytes_per_frame: 1_024.0,
         };
 
+        let mut game_rates = [Rates::default(); Domain::COUNT];
+        game_rates[Domain::Client as usize] = Rates {
+            allocs_per_sec: 12_345.0,
+            bytes_per_sec: 4_194_304.0,
+            allocs_per_frame: 206.0,
+            bytes_per_frame: 69_632.0,
+        };
+        game_rates[Domain::Server as usize] = Rates {
+            allocs_per_sec: 210.0,
+            bytes_per_sec: 1_048_576.0,
+            allocs_per_frame: 7.0,
+            bytes_per_frame: 32_768.0,
+        };
+
         MemReport {
             rss: Some(67_108_864), // 64.0 MiB
             heap,
             rates,
+            game_rates,
             server_ecs: None,
-            server_game: Some(GamelibHeapStats {
-                live_bytes: 32_505_856, // 31.0 MiB
-                peak_bytes: 41_943_040, // 40.0 MiB
-                allocs: 210_344,
-                ..Default::default()
-            }),
             client_ecs: None,
-            client_game: None,
             assets_bytes: 524_288,
             assets_count: 312,
             vram: Some(VramUsage {
@@ -570,9 +810,11 @@ mod tests {
             "                    900 allocs/s · 20.0 KiB/s · per tick 3 allocs · 1.0 KiB",
             "    assets          512.0 KiB · 40 allocs",
             "    other           256.0 KiB · 5 allocs",
-            "  game dll   (own heaps)",
+            "  game dll   (host allocator)",
             "    server     31.0 MiB live · peak 40.0 MiB · 210 344 allocs",
-            "    client     n/a",
+            "                    210 allocs/s · 1.0 MiB/s · per tick 7 allocs · 32.0 KiB",
+            "    client     4.0 MiB live · peak 8.0 MiB · 12 345 allocs",
+            "                    12.3k allocs/s · 4.0 MiB/s · per frame 206 allocs · 68.0 KiB",
             "  ecs worlds",
             "    server     n/a",
             "    client     n/a",
@@ -596,6 +838,124 @@ mod tests {
         assert_eq!(
             lines.last().unwrap(),
             "  assets     512.0 KiB in 312 assets"
+        );
+    }
+
+    /// Fixed profiler report: three sites, one with five frames (only the top
+    /// `SITE_FRAMES` print), one game-dll site, and one with no live bytes.
+    fn fixed_prof() -> MemProfReport {
+        let site =
+            |frames: &str, domain: Domain, game: bool, allocs: u64, bytes: u64, live_bytes: u64| {
+                mem::SiteReport {
+                    frames: frames.to_string(),
+                    domain,
+                    game,
+                    allocs,
+                    bytes,
+                    live_bytes,
+                }
+            };
+        MemProfReport {
+            sampling: true,
+            every: 32,
+            sites: 3,
+            allocated: vec![
+                site(
+                    "a::b (f.rs:1:1)\nc::d (g.rs:2:2)\ne::f\ng::h\ni::j",
+                    Domain::Client,
+                    false,
+                    1_280,
+                    4_096,
+                    2_048,
+                ),
+                site("x::y", Domain::Server, false, 32, 512, 0),
+                site(
+                    "sdk_common::heap::dispatch_alloc\ndeerpunk_game::player::tick",
+                    Domain::Client,
+                    true,
+                    64,
+                    1_024,
+                    0,
+                ),
+            ],
+            live: vec![site(
+                "a::b (f.rs:1:1)\nc::d (g.rs:2:2)\ne::f\ng::h\ni::j",
+                Domain::Client,
+                false,
+                1_280,
+                4_096,
+                2_048,
+            )],
+        }
+    }
+
+    #[test]
+    fn memprof_renders_fixed_report() {
+        let lines = memprof_lines(&fixed_prof());
+        let expected = [
+            "memprof on · 1 in 32 allocs · 3 sites",
+            "allocated (est. = samples × period):",
+            "  4.0 KiB · 1 280 allocs · client.engine",
+            "    a::b (f.rs:1:1)",
+            "    c::d (g.rs:2:2)",
+            "    e::f",
+            "    g::h",
+            "    i::j",
+            "  512 B · 32 allocs · server.engine",
+            "    x::y",
+            "  1.0 KiB · 64 allocs · client.game",
+            "    sdk_common::heap::dispatch_alloc",
+            "    deerpunk_game::player::tick",
+            "live (sampled blocks still allocated):",
+            "  2.0 KiB · client.engine",
+            "    a::b (f.rs:1:1)",
+            "    c::d (g.rs:2:2)",
+            "    e::f",
+            "    g::h",
+            "    i::j",
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    /// Fixed top-block list: blocks span two engine domains and the server game
+    /// heap, so the header sum, the per-domain share and the `.game` label are
+    /// all exercised. `N` caps the rows; an empty table says so.
+    #[test]
+    fn memtop_renders_fixed_report() {
+        let mut heap = HeapSnapshot::default();
+        heap.total.live_bytes = 1 << 30; // 1.0 GiB
+        heap.domains[Domain::Client as usize].live_bytes = 1 << 29; // 512.0 MiB
+        heap.domains[Domain::Server as usize].live_bytes = 1 << 28; // 256.0 MiB
+        heap.game[Domain::Server as usize].live_bytes = 1 << 27; // 128.0 MiB
+        let block = |ptr, size, align, domain, game, seq| mem::TopBlock {
+            ptr,
+            size,
+            align,
+            domain,
+            game,
+            seq,
+        };
+        let blocks = vec![
+            block(0x1000, 1 << 28, 16, Domain::Client, false, 5),
+            block(0x2000, 1 << 27, 64, Domain::Server, true, 9),
+            block(0x3000, 1 << 26, 16, Domain::Server, false, 11),
+        ];
+        let lines = memtop_lines(&blocks, &heap, 20);
+        let expected = [
+            "memtop · 3 of 3 tracked · 448.0 MiB · heap 1.0 GiB live",
+            "   256.0 MiB  client.engine  align 16    seq 5        game no    50.0% of client.engine",
+            "   128.0 MiB  server.game    align 64    seq 9        game yes  100.0% of server.game",
+            "    64.0 MiB  server.engine  align 16    seq 11       game no    25.0% of server.engine",
+        ];
+        assert_eq!(lines, expected);
+
+        assert_eq!(memtop_lines(&blocks, &heap, 1).len(), 2);
+        assert_eq!(
+            memtop_lines(&[], &heap, 20),
+            [
+                "memtop · 0 of 0 tracked · 0 B · heap 1.0 GiB live",
+                "  (none tracked)"
+            ]
         );
     }
 }

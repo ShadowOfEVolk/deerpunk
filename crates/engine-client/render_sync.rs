@@ -12,15 +12,15 @@ use crate::{entity_debug, phys_debug};
 /// component. `None` on a missing/wrong-shaped value (the caller's default
 /// applies — a malformed cvar string never takes down the frame).
 fn parse_vec3_f32(s: &str) -> Option<[f32; 3]> {
-    let tokens: Vec<_> = s.split_whitespace().collect();
-    if tokens.len() != 3 {
+    // Allocation-free: `apply_renderer_cvars` runs this every frame.
+    let mut tokens = s.split_whitespace();
+    let x = tokens.next()?.parse().ok()?;
+    let y = tokens.next()?.parse().ok()?;
+    let z = tokens.next()?.parse().ok()?;
+    if tokens.next().is_some() {
         return None;
     }
-    Some([
-        tokens[0].parse().ok()?,
-        tokens[1].parse().ok()?,
-        tokens[2].parse().ok()?,
-    ])
+    Some([x, y, z])
 }
 
 fn parse_vec3_u32(s: &str) -> Option<[u32; 3]> {
@@ -66,6 +66,7 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_sky_albedo([a, a, a]);
     r.set_sky_debug_log(cvar.get_f32_or("r_sky_debug", 0.0) >= 0.5);
     r.set_draw_transparent(cvar.get_bool_or("r_drawtransparent", true));
+    r.set_merge_bins(cvar.get_usize_or("r_merge_bins", 0) != 0);
     r.set_occlusion(cvar.get_bool_or("r_occlusion", true));
     r.set_gbuffer(cvar.get_bool_or("r_gbuffer", true));
     r.set_gbuffer_debug(cvar.get_f32_or("r_gbuffer_debug", 0.0).round().max(0.0) as u32);
@@ -131,4 +132,20 @@ pub fn build_debug_draw(
     phys_debug::tick(cvar, client_world, server_world, physics, &mut draw);
     entity_debug::tick(cvar, meshes, client_world, &mut draw);
     draw
+}
+
+#[cfg(test)]
+mod parse_vec3_tests {
+    use super::*;
+
+    #[test]
+    fn exactly_three_whitespace_separated_components() {
+        assert_eq!(parse_vec3_f32("8 8 8"), Some([8.0; 3]));
+        assert_eq!(parse_vec3_f32("  1\t2\n3 "), Some([1.0, 2.0, 3.0]));
+        // Wrong shape stays None: the caller's default applies.
+        assert_eq!(parse_vec3_f32("8 8"), None);
+        assert_eq!(parse_vec3_f32("8 8 8 8"), None);
+        assert_eq!(parse_vec3_f32("8 x 8"), None);
+        assert_eq!(parse_vec3_u32("4.6 2 0"), Some([5, 2, 0]));
+    }
 }

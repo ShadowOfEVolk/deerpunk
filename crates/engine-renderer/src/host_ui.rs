@@ -19,7 +19,7 @@ struct HostUiDraw {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct HostUiCmd {
     x: f32,
     y: f32,
@@ -198,6 +198,9 @@ pub struct HostUi {
     screen_buf: wgpu::Buffer,
     input: UiFrameInput,
     screen: [f32; 2],
+    /// Grow-only command staging for [`HostUi::end_frame`] (no per-frame
+    /// allocation; only the first frame allocates).
+    cmds: Vec<HostUiCmd>,
 }
 
 unsafe impl Send for HostUi {}
@@ -407,6 +410,7 @@ impl HostUi {
             screen_buf,
             input: UiFrameInput::default(),
             screen: [1.0, 1.0],
+            cmds: Vec::new(),
         }
     }
 
@@ -545,18 +549,9 @@ impl HostUi {
         target: &wgpu::TextureView,
     ) {
         CURRENT.with(|c| c.set(std::ptr::null_mut()));
-        let mut cmds = vec![
-            HostUiCmd {
-                x: 0.0,
-                y: 0.0,
-                w: 0.0,
-                h: 0.0,
-                elem_count: 0,
-                index_offset: 0,
-                tex: 0
-            };
-            8192
-        ];
+        // Reused across frames (grow-only): the converter refills it in place.
+        let mut cmds = std::mem::take(&mut self.cmds);
+        cmds.resize(8192, HostUiCmd::default());
         let mut draw = HostUiDraw {
             verts: std::ptr::null(),
             vert_stride: 20,
@@ -567,18 +562,7 @@ impl HostUi {
         let mut n =
             unsafe { host_ui_convert(self.ui, cmds.as_mut_ptr(), cmds.len() as i32, &mut draw) };
         if n == cmds.len() as i32 {
-            cmds.resize(
-                cmds.len() * 2,
-                HostUiCmd {
-                    x: 0.0,
-                    y: 0.0,
-                    w: 0.0,
-                    h: 0.0,
-                    elem_count: 0,
-                    index_offset: 0,
-                    tex: 0,
-                },
-            );
+            cmds.resize(cmds.len() * 2, HostUiCmd::default());
             n = unsafe {
                 host_ui_convert(self.ui, cmds.as_mut_ptr(), cmds.len() as i32, &mut draw)
             };
@@ -645,6 +629,7 @@ impl HostUi {
                 }
             }
         }
+        self.cmds = cmds;
         unsafe { host_ui_finish(self.ui) };
     }
 }

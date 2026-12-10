@@ -49,9 +49,44 @@ pub fn raw_ctx() -> *mut u8 {
 }
 
 /// Build a leaked [`EngineApi`] and [`init_engine`]. Typical `*_init` entry.
+///
+/// Also resolves the host allocator proxy (`v1:mem:*`) so subsequent gamelib
+/// allocations use the host's one process-wide allocator. When the host lacks
+/// those methods the proxy stays on its `System` fallback.
 #[inline]
 pub fn install_engine(ctx: *mut u8, resolver: deerpunk_engine_api::Resolver) -> &'static EngineApi {
     let api = Box::leak(Box::new(EngineApi::new(ctx, resolver)));
     init_engine(api);
+    install_host_mem(ctx, resolver);
     api
+}
+
+/// Resolve and install the host allocator entry points, once, from `resolver`.
+///
+/// Not lazy: the three names are looked up here, at init, so the allocator
+/// hot path never calls the resolver.
+fn install_host_mem(ctx: *mut u8, resolver: deerpunk_engine_api::Resolver) {
+    let resolve = |name: &str| {
+        let bytes = name.as_bytes();
+        let ptr = resolver(bytes.as_ptr(), bytes.len());
+        (!ptr.is_null()).then_some(ptr)
+    };
+    let (Some(alloc), Some(realloc), Some(dealloc)) = (
+        resolve("v1:mem:alloc"),
+        resolve("v1:mem:realloc"),
+        resolve("v1:mem:dealloc"),
+    ) else {
+        return;
+    };
+    // SAFETY: the resolver returned the `v1:mem:*` trampolines, whose ABI is
+    // exactly these signatures (a leading `ctx: *mut u8`, then the pointer /
+    // size / alignment arguments).
+    unsafe {
+        crate::heap::install_host_mem(crate::heap::HostMemFns {
+            ctx,
+            alloc: std::mem::transmute(alloc),
+            realloc: std::mem::transmute(realloc),
+            dealloc: std::mem::transmute(dealloc),
+        });
+    }
 }

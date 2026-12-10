@@ -38,11 +38,25 @@ impl UserMessageRpc {
     }
 
     pub fn to_packet(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(1 + self.data.len());
-        p.push(SVC::UserMessage as u8);
-        p.extend_from_slice(&self.encode());
+        let mut p = Vec::with_capacity(2 + self.data.len());
+        write_packet(self.msg_id, &self.data, &mut p);
         p
     }
+}
+
+/// Write `SVC::UserMessage` + `u8 msg_id` + payload into `out` (cleared first).
+///
+/// A hot sender can reuse one buffer across messages instead of allocating a
+/// fresh `Vec` per send; the bytes are identical to [`UserMessageRpc::to_packet`].
+pub fn write_packet(msg_id: u16, data: &[u8], out: &mut Vec<u8>) {
+    assert!(
+        msg_id <= u8::MAX as u16,
+        "user message id {msg_id} exceeds wire u8"
+    );
+    out.clear();
+    out.push(SVC::UserMessage as u8);
+    out.push(msg_id as u8);
+    out.extend_from_slice(data);
 }
 
 pub fn encode_set_view(net_id: u16) -> Vec<u8> {
@@ -86,5 +100,13 @@ mod tests {
         let back = UserMessageRpc::decode(&rpc.encode()).unwrap();
         assert_eq!(back.msg_id, 1);
         assert_eq!(decode_set_view(&back.data), Some(42));
+    }
+
+    #[test]
+    fn write_packet_matches_to_packet() {
+        let rpc = UserMessageRpc::new(7, vec![1, 2, 3]);
+        let mut buf = Vec::new();
+        write_packet(rpc.msg_id, &rpc.data, &mut buf);
+        assert_eq!(buf, rpc.to_packet());
     }
 }

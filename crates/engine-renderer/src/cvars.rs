@@ -93,6 +93,12 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_merge_bins",
+    "0",
+    "Merge touching same-face index ranges of one scene object into a single indirect draw (0/1). Runs on the bins that are VISIBLE for the frame: mesh bins at insert (same-face bins of one slot share their visibility, so the merge changes only the command count), MultiMesh3D groups on every mask change (a run of consecutive visible groups with the same material/shader/stream and touching ranges collapses; a hidden group splits the run, its geometry is never merged in). Off is byte-for-byte the unmerged layout.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_occlusion",
     "1",
     "HiZ occlusion after the depth prepass (0 = the prepass still writes depth, nothing is culled by occlusion; for A/B checks).",

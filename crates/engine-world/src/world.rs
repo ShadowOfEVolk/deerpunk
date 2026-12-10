@@ -1480,7 +1480,10 @@ impl World {
             return None;
         }
         unsafe {
-            let it = Box::new(sys::ecs_query_iter(self.inner, q.query));
+            // Inline (not boxed): `ecs_query_iter` returns a self-contained
+            // value and `ecs_query_next` mutates it in place, so a stack-owned
+            // iterator needs no heap allocation.
+            let it = sys::ecs_query_iter(self.inner, q.query);
             Some(QueryBatches {
                 it,
                 detect_changes: q.detect_changes,
@@ -1534,7 +1537,7 @@ pub struct QueryBatch {
 }
 
 pub struct QueryBatches<'a> {
-    it: Box<sys::ecs_iter_t>,
+    it: sys::ecs_iter_t,
     detect_changes: bool,
     skip_marks: bool,
     done: bool,
@@ -1566,7 +1569,7 @@ impl<'a> Iterator for QueryBatches<'a> {
             if self.skip_marks {
                 self.it.flags |= sys::EcsIterSkip;
             }
-            if !sys::ecs_query_next(&mut *self.it) {
+            if !sys::ecs_query_next(&mut self.it) {
                 self.done = true;
                 return None;
             }
@@ -1581,12 +1584,12 @@ impl<'a> Iterator for QueryBatches<'a> {
                 let col = if size == 0 {
                     std::ptr::null()
                 } else {
-                    sys::ecs_field_w_size(&*self.it, size, f as i8)
+                    sys::ecs_field_w_size(&self.it, size, f as i8)
                 };
                 columns.push(col as *const std::ffi::c_void);
                 sizes.push(size);
             }
-            let changed = self.detect_changes && sys::ecs_iter_changed(&mut *self.it);
+            let changed = self.detect_changes && sys::ecs_iter_changed(&mut self.it);
             Some(QueryBatch {
                 entities: self.it.entities,
                 count,

@@ -16,7 +16,7 @@ use std::time::Instant;
 use deerpunk_engine_common::cvar::CvarSystem;
 use deerpunk_engine_common::network::protocol::{CLC, SVC};
 use deerpunk_engine_common::network::sound_event::{SoundPlayRpc, SoundStopRpc};
-use deerpunk_engine_common::network::user_message::UserMessageRpc;
+use deerpunk_engine_common::network::user_message::write_packet;
 use deerpunk_engine_common::network::{
     HostCommand, NetLoopback, UserCmd, UserCmdAckRpc, USERCMD_SIZE,
 };
@@ -88,6 +88,9 @@ pub struct ServerThreadCtx {
     /// Per-side user-message registry (ids must match the client side by
     /// registration order; hooks live on the main Host's registry).
     pub um: UserMessageRegistry,
+    /// Reused `SVC::UserMessage` packet buffer for [`Self::um_send`] (cleared
+    /// per send) so per-tick sends do not allocate a fresh `Vec`.
+    pub(crate) um_packet_scratch: Vec<u8>,
     /// Gamelib systems from `v1:schedule:add_system` (ticked from [`Self::tick`]).
     pub gamelib_schedule: Schedule,
     /// Server-only SignalBus (topics, FIFO, drain callback). Lives on the sim
@@ -844,12 +847,14 @@ impl ServerThreadCtx {
         let Some(msg_id) = self.um.id_of(name) else {
             return Err(format!("user message '{name}' not registered"));
         };
-        let rpc = UserMessageRpc::new(msg_id, data.to_vec());
-        let pkt = rpc.to_packet();
+        let mut scratch = std::mem::take(&mut self.um_packet_scratch);
+        write_packet(msg_id, data, &mut scratch);
+        let packets = std::slice::from_ref(&scratch);
         match slot {
-            None => self.deliver_s2c_broadcast(&[pkt]),
-            Some(s) => self.deliver_s2c_to_slot(s, &[pkt]),
+            None => self.deliver_s2c_broadcast(packets),
+            Some(s) => self.deliver_s2c_to_slot(s, packets),
         }
+        self.um_packet_scratch = scratch;
         Ok(())
     }
 }
@@ -1928,6 +1933,34 @@ impl ServerThreadCtx {
             _ => log::info!(target: "gamelib", "{msg}"),
         }
         0
+    }
+}
+
+/// The server DLL's `v1:mem` entry points. The main-host binds would deref the
+/// sim-thread ctx as a `Host`; these facade tramps keep the server gamelib's
+/// allocator proxy pointing at the same process-wide allocator (see
+/// `engine-common::mem::host_alloc`).
+#[methoddb::namespace(name = "v1:mem", on_host, ctx = "server", scope = ["server", "client"])]
+impl ServerThreadCtx {
+    #[methoddb::bind(name = "alloc")]
+    pub fn api_mem_alloc(&self, size: usize, align: usize) -> usize {
+        deerpunk_engine_common::mem::host_alloc(size, align) as usize
+    }
+
+    #[methoddb::bind(name = "realloc")]
+    pub fn api_mem_realloc(
+        &self,
+        ptr: usize,
+        old_size: usize,
+        align: usize,
+        new_size: usize,
+    ) -> usize {
+        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size) as usize
+    }
+
+    #[methoddb::bind(name = "dealloc")]
+    pub fn api_mem_dealloc(&self, ptr: usize, size: usize, align: usize) {
+        deerpunk_engine_common::mem::host_dealloc(ptr as *mut u8, size, align)
     }
 }
 

@@ -15,6 +15,8 @@ pub(crate) struct DebugLines {
     pipeline: Option<wgpu::RenderPipeline>,
     pipeline_occluded: Option<wgpu::RenderPipeline>,
     vertex_buf: wgpu::Buffer,
+    /// Grow-only staging for the frame's line quads (uploaded as-is).
+    vertices: Vec<crate::debug_draw::DebugVertex>,
 }
 
 impl DebugLines {
@@ -57,6 +59,7 @@ impl DebugLines {
             pipeline: None,
             pipeline_occluded: None,
             vertex_buf,
+            vertices: Vec::new(),
         }
     }
 
@@ -71,6 +74,11 @@ impl Renderer {
     /// Frame-graph pass `debug` (camera phase, `cam_pass::DEBUG`): debug
     /// lines over the scene, depth-tested into this camera's depth slot.
     fn debug_lines_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
+        // No debug primitives: no uniform write, no vertex upload, no pass.
+        if ctx.snapshot.debug_draw.is_empty() {
+            ctx.prof.debug_verts = 0;
+            return;
+        }
         let inv_vp = deerpunk_engine_common::coord::mat4_inverse(ctx.snapshot.view_proj);
         let debug_view = DebugViewUniform {
             inv_view_proj: inv_vp,
@@ -90,8 +98,16 @@ impl Renderer {
             bytemuck::bytes_of(&debug_view),
         );
 
-        let verts = crate::debug_draw::collect_vertices(ctx.snapshot, 1.5, 120000);
-        if verts.is_empty() {
+        crate::debug_draw::collect_vertices_into(
+            ctx.snapshot,
+            1.5,
+            120000,
+            &mut self.debug_lines.vertices,
+        );
+        let vcount = self.debug_lines.vertices.len() as u32;
+        if vcount == 0 {
+            // Every line was degenerate — nothing to draw.
+            ctx.prof.debug_verts = 0;
             return;
         }
         self.ensure_debug_pipelines(ctx.hdr_format);
@@ -99,9 +115,8 @@ impl Renderer {
         self.gpu.queue.write_buffer(
             &self.debug_lines.vertex_buf,
             0,
-            bytemuck::cast_slice(&verts),
+            bytemuck::cast_slice(&self.debug_lines.vertices),
         );
-        let vcount = verts.len() as u32;
         let depth_view = ctx
             .res
             .depth
@@ -296,11 +311,10 @@ impl RenderFeature for DebugLines {
     fn enabled(
         _pass: ForwardPass,
         _r: &Renderer,
-        _ctx: &crate::frame::context::FrameCtx<'_>,
+        ctx: &crate::frame::context::FrameCtx<'_>,
     ) -> bool {
-        // Runs whenever the camera mask asks for it; the pass itself is a
-        // no-op when the frame carries no debug vertices.
-        true
+        // Nothing to draw this frame: skip the pass and its buffers.
+        !ctx.snapshot.debug_draw.is_empty()
     }
 
     fn encode(

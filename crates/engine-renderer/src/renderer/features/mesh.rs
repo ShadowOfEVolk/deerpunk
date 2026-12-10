@@ -1532,11 +1532,16 @@ impl Renderer {
                 self.skinned_shadow_globals_bgs.insert(handle, bgs);
             }
         }
-        let block = GpuBoneBlock::from_palette(palette);
-        let buf = self.bone_gpu_bufs.get(&handle).unwrap();
-        self.gpu
-            .queue
-            .write_buffer(buf, 0, bytemuck::bytes_of(&block));
+        // The shadow and the mesh prepare both push the frame's palettes with
+        // the same snapshot data, so the frame's second push (and the block
+        // build) is redundant.
+        if self.bone_palette_uploaded.insert(handle) {
+            let block = GpuBoneBlock::from_palette(palette);
+            let buf = self.bone_gpu_bufs.get(&handle).unwrap();
+            self.gpu
+                .queue
+                .write_buffer(buf, 0, bytemuck::bytes_of(&block));
+        }
         &self.skinned_mesh_globals_bgs.get(&handle).unwrap()[self.frame_ring()]
     }
 
@@ -2339,6 +2344,12 @@ impl Renderer {
     pub fn set_fullbright(&mut self, on: bool) {
         self.fullbright = on;
         self.scene.set_fullbright(on);
+    }
+
+    /// `r_merge_bins` — merge touching same-face bins into one indirect draw
+    /// (mesh bins at insert, multimesh groups on the visible run each mask).
+    pub fn set_merge_bins(&mut self, on: bool) {
+        self.scene.set_merge_bins(on);
     }
 
     /// `r_drawtransparent` — skip the alpha-blended mesh stream when off.

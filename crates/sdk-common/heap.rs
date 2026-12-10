@@ -1,151 +1,266 @@
-//! Gamelib heap accounting.
+//! Gamelib heap: a stateless proxy over the host's allocator.
 //!
-//! A gamelib links its own copy of the Rust runtime, so the engine's counting
-//! allocator never sees its heap. This module installs a `#[global_allocator]`
-//! over `System` that counts the DLL's own live/peak bytes and allocations,
-//! and exports the totals via [`deerpunk_gamelib_heap_stats`] for the host's
-//! `memlist`.
+//! A gamelib links its own Rust runtime, so its `#[global_allocator]` is this
+//! proxy. Once [`install_host_mem`] records the host's `v1:mem:*` entry points
+//! (called from `install_engine`), every allocation goes through the host's one
+//! counting allocator, which owns the only header in the process: a free from
+//! either side is consistent and exactly counted, and gamelib blocks are
+//! charged the host's separate "game" counters.
 //!
-//! It carries no domains and allocator internals never allocate: only atomics
-//! and `System` are touched.
+//! Before install — or against an old host without `v1:mem` — the proxy falls
+//! back to `System` with no header. The host recognizes those blocks by their
+//! missing signature and releases them as raw pointers, so the fallback is
+//! safe.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 use deerpunk_engine_ffi::{GamelibHeapStats, GAMELIB_HEAP_STATS_VERSION};
 
-/// Per-allocation header (`[size, align]` of the caller's layout) placed just
-/// before the returned pointer. The `System` pointer is `data - max(align,
-/// HEADER)`, so the returned pointer keeps the caller's alignment.
-const HEADER: usize = 2 * std::mem::size_of::<usize>();
-
-pub struct HeapCountingAllocator {
-    live_bytes: AtomicU64,
-    peak_bytes: AtomicU64,
-    allocs: AtomicU64,
+/// Host allocator entry points, as resolved from `v1:mem:*`.
+///
+/// `ctx` is the leading engine pointer every MethodDB trampoline takes; the
+/// arguments match the trampoline signatures exactly.
+pub struct HostMemFns {
+    pub ctx: *mut u8,
+    pub alloc: unsafe extern "C" fn(*mut u8, usize, usize) -> usize,
+    pub realloc: unsafe extern "C" fn(*mut u8, usize, usize, usize, usize) -> usize,
+    pub dealloc: unsafe extern "C" fn(*mut u8, usize, usize, usize),
 }
 
-impl HeapCountingAllocator {
-    pub const fn new() -> Self {
-        Self {
-            live_bytes: AtomicU64::new(0),
-            peak_bytes: AtomicU64::new(0),
-            allocs: AtomicU64::new(0),
-        }
-    }
+// SAFETY: the trampoline addresses are immutable for the life of the process
+// and the `ctx` outlives the loaded DLL (the host owns it).
+unsafe impl Send for HostMemFns {}
+unsafe impl Sync for HostMemFns {}
 
-    fn read(&self) -> GamelibHeapStats {
-        GamelibHeapStats {
-            live_bytes: self.live_bytes.load(Ordering::Relaxed),
-            peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
-            allocs: self.allocs.load(Ordering::Relaxed),
-            struct_bytes: std::mem::size_of::<GamelibHeapStats>() as u32,
-            version: GAMELIB_HEAP_STATS_VERSION,
-        }
-    }
+/// The host allocator, or `None` while the gamelib runs on its own `System`
+/// fallback. Set once by [`install_host_mem`]; the allocator reads it directly
+/// rather than resolving lazily on the first allocation.
+static HOST_MEM: OnceLock<HostMemFns> = OnceLock::new();
+
+/// Record the host allocator entry points. Called once by `install_engine`,
+/// only when all three `v1:mem:*` methods resolved.
+pub(crate) fn install_host_mem(fns: HostMemFns) {
+    let _ = HOST_MEM.set(fns);
 }
 
-impl Default for HeapCountingAllocator {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// The stateless gamelib allocator installed as the DLL's `#[global_allocator]`.
+pub struct HostProxyAllocator;
 
 #[global_allocator]
-static GAMELIB_HEAP: HeapCountingAllocator = HeapCountingAllocator::new();
+static HOST_PROXY: HostProxyAllocator = HostProxyAllocator;
 
-unsafe impl GlobalAlloc for HeapCountingAllocator {
+unsafe impl GlobalAlloc for HostProxyAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let size = layout.size().max(1);
-        // Align the `System` allocation to at least the header so the data
-        // placed one `align` further stays aligned to the caller's request.
-        let align = layout.align().max(HEADER);
-        let sys_layout = match Layout::from_size_align(size + align, align) {
-            Ok(l) => l,
-            Err(_) => return std::ptr::null_mut(),
-        };
-        let base = System.alloc(sys_layout);
-        if base.is_null() {
-            return base;
-        }
-        let data = base.add(align);
-        let header = data as *mut usize;
-        header.sub(2).write(size);
-        header.sub(1).write(layout.align());
-
-        self.live_bytes.fetch_add(size as u64, Ordering::Relaxed);
-        self.allocs.fetch_add(1, Ordering::Relaxed);
-        self.peak_bytes
-            .fetch_max(self.live_bytes.load(Ordering::Relaxed), Ordering::Relaxed);
-        data
+        dispatch_alloc(HOST_MEM.get(), layout)
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        let header = ptr as *mut usize;
-        let size = header.sub(2).read();
-        let align = header.sub(1).read().max(HEADER);
-        System.dealloc(
-            ptr.sub(align),
-            Layout::from_size_align_unchecked(size + align, align),
-        );
-        self.live_bytes.fetch_sub(size as u64, Ordering::Relaxed);
-        self.allocs.fetch_sub(1, Ordering::Relaxed);
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        dispatch_dealloc(HOST_MEM.get(), ptr, layout)
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        dispatch_realloc(HOST_MEM.get(), ptr, layout, new_size)
+    }
+}
+
+/// Allocate through the host, or `System` when there is none yet. `size == 0`
+/// follows the `GlobalAlloc` contract (a dangling pointer) and never calls the
+/// host.
+unsafe fn dispatch_alloc(fns: Option<&HostMemFns>, layout: Layout) -> *mut u8 {
+    if layout.size() == 0 {
+        return layout.align() as *mut u8;
+    }
+    match fns {
+        Some(f) => (f.alloc)(f.ctx, layout.size(), layout.align()) as *mut u8,
+        None => System.alloc(layout),
+    }
+}
+
+unsafe fn dispatch_dealloc(fns: Option<&HostMemFns>, ptr: *mut u8, layout: Layout) {
+    if layout.size() == 0 {
+        return;
+    }
+    match fns {
+        Some(f) => (f.dealloc)(f.ctx, ptr as usize, layout.size(), layout.align()),
+        None => System.dealloc(ptr, layout),
+    }
+}
+
+unsafe fn dispatch_realloc(
+    fns: Option<&HostMemFns>,
+    ptr: *mut u8,
+    layout: Layout,
+    new_size: usize,
+) -> *mut u8 {
+    if new_size == 0 {
+        dispatch_dealloc(fns, ptr, layout);
+        return layout.align() as *mut u8;
+    }
+    if layout.size() == 0 {
+        let grown = Layout::from_size_align_unchecked(new_size, layout.align());
+        return dispatch_alloc(fns, grown);
+    }
+    match fns {
+        Some(f) => {
+            (f.realloc)(f.ctx, ptr as usize, layout.size(), layout.align(), new_size) as *mut u8
+        }
+        None => System.realloc(ptr, layout, new_size),
     }
 }
 
 /// Fill `out` with this DLL's heap counters. Returns 0 on success, -1 for a
-/// null `out`. Reads plain atomics, so it is safe to call from any thread.
+/// null `out`.
+///
+/// Superseded: the host now counts gamelib allocations itself (`v1:mem`), so
+/// this always reports zeros. The export is kept unchanged for the host's
+/// loader ABI (old and new hosts must still resolve it).
 #[no_mangle]
 pub extern "C" fn deerpunk_gamelib_heap_stats(out: *mut GamelibHeapStats) -> i32 {
     if out.is_null() {
         return -1;
     }
-    unsafe { out.write(GAMELIB_HEAP.read()) };
+    unsafe {
+        out.write(GamelibHeapStats {
+            struct_bytes: std::mem::size_of::<GamelibHeapStats>() as u32,
+            version: GAMELIB_HEAP_STATS_VERSION,
+            ..Default::default()
+        })
+    };
     0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    // A local instance keeps the counters independent of the test harness's
-    // own allocations through the global `GAMELIB_HEAP`.
-    #[test]
-    fn alloc_roundtrip_tracks_and_frees() {
-        let a = HeapCountingAllocator::new();
-        assert_eq!(a.read().live_bytes, 0);
-
-        let layout = Layout::from_size_align(1234, 64).unwrap();
-        let p = unsafe { a.alloc(layout) };
-        assert!(!p.is_null());
-        assert_eq!(p as usize % 64, 0, "requested alignment kept");
-        unsafe { std::ptr::write_bytes(p, 0xAB, layout.size()) };
-
-        let during = a.read();
-        assert_eq!(during.live_bytes, 1234);
-        assert_eq!(during.allocs, 1);
-        assert_eq!(during.peak_bytes, 1234);
-
-        unsafe { a.dealloc(p, layout) };
-        let after = a.read();
-        assert_eq!(after.live_bytes, 0);
-        assert_eq!(after.allocs, 0);
-        assert_eq!(after.peak_bytes, 1234, "peak survives frees");
+    /// One proxied call, as seen by the test host functions.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Call {
+        kind: u8,
+        ptr: usize,
+        size: usize,
+        align: usize,
+        new_size: usize,
     }
 
-    #[test]
-    fn alignment_and_size_edges_roundtrip() {
-        let a = HeapCountingAllocator::new();
-        for (size, align) in [(0usize, 1usize), (1, 1), (17, 8), (64, 16), (100, 4096)] {
-            let layout = Layout::from_size_align(size, align).unwrap();
-            let p = unsafe { a.alloc(layout) };
-            assert!(!p.is_null(), "alloc({size}, {align})");
-            assert_eq!(p as usize % align, 0, "alignment {align}");
-            unsafe { std::ptr::write_bytes(p, 0x5A, size.max(1)) };
-            unsafe { a.dealloc(p, layout) };
+    static CALLS: Mutex<Vec<Call>> = Mutex::new(Vec::new());
+    /// Serializes the tests that inspect `CALLS` (they mutate shared state).
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    unsafe extern "C" fn test_alloc(ctx: *mut u8, size: usize, align: usize) -> usize {
+        CALLS.lock().unwrap().push(Call {
+            kind: 0,
+            ptr: ctx as usize,
+            size,
+            align,
+            new_size: 0,
+        });
+        0x1000
+    }
+
+    unsafe extern "C" fn test_realloc(
+        _ctx: *mut u8,
+        ptr: usize,
+        old_size: usize,
+        align: usize,
+        new_size: usize,
+    ) -> usize {
+        CALLS.lock().unwrap().push(Call {
+            kind: 1,
+            ptr,
+            size: old_size,
+            align,
+            new_size,
+        });
+        ptr + 1
+    }
+
+    unsafe extern "C" fn test_dealloc(_ctx: *mut u8, ptr: usize, size: usize, align: usize) {
+        CALLS.lock().unwrap().push(Call {
+            kind: 2,
+            ptr,
+            size,
+            align,
+            new_size: 0,
+        });
+    }
+
+    fn fns() -> HostMemFns {
+        HostMemFns {
+            ctx: 0xABCD as *mut u8,
+            alloc: test_alloc,
+            realloc: test_realloc,
+            dealloc: test_dealloc,
         }
-        let s = a.read();
-        assert_eq!(s.live_bytes, 0);
-        assert_eq!(s.allocs, 0);
+    }
+
+    /// Before install the proxy is a plain `System` allocator: a full
+    /// alloc/realloc/dealloc round-trip works with no host calls.
+    #[test]
+    fn fallback_round_trips_through_system() {
+        let _serial = SERIAL.lock().unwrap();
+        let layout = Layout::from_size_align(64, 16).unwrap();
+        let p = unsafe { dispatch_alloc(None, layout) };
+        assert!(!p.is_null());
+        unsafe { std::ptr::write_bytes(p, 0x5A, 64) };
+        let grown = unsafe { dispatch_realloc(None, p, layout, 4096) };
+        assert!(!grown.is_null());
+        unsafe { std::ptr::write_bytes(grown, 0xA5, 4096) };
+        unsafe { dispatch_dealloc(None, grown, Layout::from_size_align(4096, 16).unwrap()) };
+        assert!(CALLS.lock().unwrap().is_empty());
+    }
+
+    /// With the host installed, every call reaches it with the exact
+    /// arguments of the matching `v1:mem` method.
+    #[test]
+    fn install_routes_calls_to_host() {
+        let _serial = SERIAL.lock().unwrap();
+        CALLS.lock().unwrap().clear();
+        let f = fns();
+        let layout = Layout::from_size_align(100, 32).unwrap();
+        let p = unsafe { dispatch_alloc(Some(&f), layout) };
+        assert_eq!(p as usize, 0x1000);
+        let grown = unsafe { dispatch_realloc(Some(&f), p, layout, 200) };
+        assert_eq!(grown as usize, 0x1001);
+        let new_layout = Layout::from_size_align(200, 32).unwrap();
+        unsafe { dispatch_dealloc(Some(&f), grown, new_layout) };
+        let calls = CALLS.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                Call { kind: 0, ptr: 0xABCD, size: 100, align: 32, new_size: 0 },
+                Call { kind: 1, ptr: 0x1000, size: 100, align: 32, new_size: 200 },
+                Call { kind: 2, ptr: 0x1001, size: 200, align: 32, new_size: 0 },
+            ]
+        );
+    }
+
+    /// A zero-size alloc/dealloc follows the contract and never reaches the
+    /// host.
+    #[test]
+    fn size_zero_never_calls_the_host() {
+        let _serial = SERIAL.lock().unwrap();
+        CALLS.lock().unwrap().clear();
+        let f = fns();
+        let zero = Layout::from_size_align(0, 8).unwrap();
+        assert_eq!(unsafe { dispatch_alloc(Some(&f), zero) } as usize, 8);
+        unsafe { dispatch_dealloc(Some(&f), 0x1234 as *mut u8, zero) };
+        assert!(CALLS.lock().unwrap().is_empty());
+    }
+
+    /// The retained export is inert: it reports zeros with the right
+    /// version/struct size and rejects a null pointer.
+    #[test]
+    fn heap_stats_export_reports_zeros() {
+        let mut out = GamelibHeapStats::default();
+        assert_eq!(deerpunk_gamelib_heap_stats(&mut out), 0);
+        assert_eq!(out.live_bytes, 0);
+        assert_eq!(out.peak_bytes, 0);
+        assert_eq!(out.allocs, 0);
+        assert_eq!(out.struct_bytes, std::mem::size_of::<GamelibHeapStats>() as u32);
+        assert_eq!(out.version, GAMELIB_HEAP_STATS_VERSION);
+        assert_eq!(deerpunk_gamelib_heap_stats(std::ptr::null_mut()), -1);
     }
 }

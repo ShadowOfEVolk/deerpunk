@@ -884,6 +884,33 @@ impl crate::Host {
     }
 }
 
+/// The host's process-wide allocator, called by the gamelib SDK's allocator
+/// proxy (`deerpunk_engine_sdk::heap`). Pointers travel as `usize` because
+/// MethodDB has no raw-pointer return type; `dealloc` returns `()`.
+#[methoddb::namespace(name = "v1:mem", on_host, scope = ["server", "client"])]
+impl crate::Host {
+    #[methoddb::bind(name = "alloc")]
+    pub fn api_mem_alloc(&self, size: usize, align: usize) -> usize {
+        deerpunk_engine_common::mem::host_alloc(size, align) as usize
+    }
+
+    #[methoddb::bind(name = "realloc")]
+    pub fn api_mem_realloc(
+        &self,
+        ptr: usize,
+        old_size: usize,
+        align: usize,
+        new_size: usize,
+    ) -> usize {
+        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size) as usize
+    }
+
+    #[methoddb::bind(name = "dealloc")]
+    pub fn api_mem_dealloc(&self, ptr: usize, size: usize, align: usize) {
+        deerpunk_engine_common::mem::host_dealloc(ptr as *mut u8, size, align)
+    }
+}
+
 #[methoddb::namespace(name = "v1:resources", on_host, scope = ["server", "client"])]
 impl crate::Host {
     #[methoddb::bind(name = "register")]
