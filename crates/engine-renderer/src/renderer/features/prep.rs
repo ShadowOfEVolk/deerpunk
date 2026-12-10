@@ -69,6 +69,27 @@ fn report_vertex_stride_mismatch(
     }
 }
 
+/// Stale scene handles already logged: one line per packed handle, so a slot
+/// that stays unresolved does not spam the log every frame.
+static REPORTED_STALE_SCENE_MESHES: LazyLock<Mutex<HashSet<usize>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// The scene slot holds a mesh handle the registry no longer knows (freed
+/// slot + generation bump) — the slot is left unresolved and draws nothing.
+fn report_stale_scene_mesh(mesh: MeshHandle) {
+    let first = REPORTED_STALE_SCENE_MESHES
+        .lock()
+        .map(|mut seen| seen.insert(mesh.0))
+        .unwrap_or(true);
+    if first {
+        log::warn!(
+            "[render] scene slot holds a stale mesh handle idx={} gen={}: not resolved, the mesh is not drawn",
+            mesh.idx(),
+            mesh.gen()
+        );
+    }
+}
+
 impl Renderer {
     /// First GPU resolution of every live slot whose mesh was never resolved.
     /// Entries whose shader is not registered are skipped (no vertex layout).
@@ -86,6 +107,14 @@ impl Renderer {
             };
             let mesh = entry.mesh;
             let shader_id = entry.shader_id;
+            // A handle freed while the scene still held its packed value
+            // (recycled slot, generation bumped) can never resolve: skip it
+            // instead of panicking in `mesh_for_draw`. The slot stays
+            // unresolved; the component setter logged the staleness.
+            if self.registry_mesh_opt(mesh).is_none() {
+                report_stale_scene_mesh(mesh);
+                continue;
+            }
             let handle = match self.mesh_for_draw(&mesh, &layout) {
                 Ok(handle) => handle,
                 Err(err) => {
