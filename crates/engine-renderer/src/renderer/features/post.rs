@@ -327,15 +327,56 @@ impl Renderer {
         if self.post.chain().active() {
             let w = frame_width();
             let h = frame_height();
+            let time = self.post.chain_start.elapsed().as_secs_f32();
+            // riteg's iFrame advances at the 30 fps authoring rate regardless
+            // of render fps, so the tape model plays at real-time speed.
+            let frame = (time * 30.0).floor();
+            // Temporal postfx (`t_history`, opted in via
+            // `v1:renderer:postfx_history`): prime a freshly (re)created
+            // history texture with this frame's LDR before the chain reads it,
+            // then store this frame for the next. With a non-zero decay
+            // (`v1:renderer:postfx_history_decay`) the store accumulates a
+            // multi-frame trail (`mix(ldr, prev_accum, decay)`); at decay 0 it
+            // stays the plain copy. Disabled → no textures, no copy.
+            let copy_history =
+                |encoder: &mut wgpu::CommandEncoder, src: &wgpu::Texture, dst: &wgpu::Texture| {
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: src,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: dst,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d {
+                            width: w,
+                            height: h,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                };
+            {
+                let chain = self.post.chain_mut();
+                chain.ensure_history(&self.gpu.device, w, h);
+                if chain.history_used() && chain.history_prime() {
+                    if let (Some(src), Some(dst)) =
+                        (self.hdr.ldr_texture.as_ref(), chain.history_texture())
+                    {
+                        copy_history(encoder, src, dst);
+                        chain.mark_history_primed();
+                    }
+                }
+            }
             let ldr_view = self
                 .hdr
                 .ldr_view
                 .as_ref()
                 .expect("LDR texture not initialized");
-            let time = self.post.chain_start.elapsed().as_secs_f32();
-            // riteg's iFrame advances at the 30 fps authoring rate regardless
-            // of render fps, so the tape model plays at real-time speed.
-            let frame = (time * 30.0).floor();
             self.post.chain_mut().encode(
                 &self.gpu.device,
                 &self.gpu.queue,
@@ -351,6 +392,23 @@ impl Renderer {
                 // so it cannot tell darkness from here).
                 self.hdr.lum_log_avg,
             );
+            let chain = self.post.chain_mut();
+            if chain.history_used() {
+                if chain.history_decay() > 0.0 {
+                    chain.encode_accumulate(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        encoder,
+                        ldr_view,
+                        w,
+                        h,
+                    );
+                } else if let (Some(src), Some(dst)) =
+                    (self.hdr.ldr_texture.as_ref(), chain.history_texture())
+                {
+                    copy_history(encoder, src, dst);
+                }
+            }
         }
         ctx.prof.tonemap_ui.post_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
 

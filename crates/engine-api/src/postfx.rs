@@ -25,6 +25,10 @@ pub struct PostFxApi {
     unregister_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
     /// Enable/disable a registered effect → 0 ok, -1 error.
     enable_fn: extern "C" fn(*mut u8, *const u8, usize, i32) -> i32,
+    /// Enable/disable the previous-frame LDR history buffer → 0 ok, -1 error.
+    history_fn: extern "C" fn(*mut u8, i32) -> i32,
+    /// Set the history accumulation decay (fraction kept) → 0 ok, -1 error.
+    history_decay_fn: extern "C" fn(*mut u8, f32) -> i32,
 }
 
 unsafe impl Send for PostFxApi {}
@@ -43,6 +47,10 @@ impl PostFxApi {
                 crate::fn_from_erased(resolve(r, "v1:renderer:postfx_unregister"))
             },
             enable_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_enable")) },
+            history_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_history")) },
+            history_decay_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:renderer:postfx_history_decay"))
+            },
         }
     }
 
@@ -120,6 +128,32 @@ impl PostFxApi {
             Ok(())
         } else {
             Err(format!("postfx.enable '{name}' failed"))
+        }
+    }
+
+    /// Enable/disable the previous-frame LDR history buffer, bound to effect
+    /// modules as `t_history`. Effects that sample it get the previous
+    /// frame's tonemapped image; the pass keeps and copies the buffer only
+    /// while enabled. Off by default.
+    pub fn history(&self, on: bool) -> Result<(), String> {
+        let code = (self.history_fn)(self.ctx, on as i32);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err("postfx.history failed".to_string())
+        }
+    }
+
+    /// Set the fraction of the previous accumulation kept each frame
+    /// (`t_history` decay): the history buffer becomes a real multi-frame
+    /// trail instead of a one-frame-delayed copy. `0` restores the plain copy
+    /// semantics; the value is clamped to `[0, 1]` (non-finite → 0).
+    pub fn history_decay(&self, decay: f32) -> Result<(), String> {
+        let code = (self.history_decay_fn)(self.ctx, decay);
+        if code == 0 {
+            Ok(())
+        } else {
+            Err("postfx.history_decay failed".to_string())
         }
     }
 }

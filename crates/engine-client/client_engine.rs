@@ -2671,6 +2671,17 @@ impl ClientEngine {
         self.renderer.postfx_set_effect_enabled(name, on)
     }
 
+    /// Enable/disable the previous-frame LDR history buffer (`t_history`).
+    pub fn postfx_set_history(&mut self, on: bool) {
+        self.renderer.postfx_set_history(on);
+    }
+
+    /// Fraction of the previous accumulated history kept each frame; `0`
+    /// restores the plain previous-frame copy (clamped to `[0, 1]`).
+    pub fn postfx_set_history_decay(&mut self, decay: f32) {
+        self.renderer.postfx_set_history_decay(decay);
+    }
+
     /// Create a GPU material from a loaded [`MaterialAsset`] that came from
     /// `path` (a resource URI): keyed by that path first.
     pub fn load_material_from_file(

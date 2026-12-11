@@ -343,7 +343,10 @@ impl super::Renderer {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    // The post chain copies it into its previous-frame
+                    // history texture when a postfx effect samples t_history.
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             self.hdr.ldr_view = Some(ldr_tex.create_view(&wgpu::TextureViewDescriptor::default()));

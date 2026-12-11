@@ -96,6 +96,26 @@ fn postfx_enable(host: &mut crate::Host, name: &str, on: bool) -> i32 {
     }
 }
 
+fn postfx_history(host: &mut crate::Host, on: bool) -> i32 {
+    let Some(ce) = host.client_engine.as_mut() else {
+        log::error!("[renderer] postfx_history: no client engine");
+        return -1;
+    };
+    ce.postfx_set_history(on);
+    log::trace!("[renderer] postfx_history = {on}");
+    0
+}
+
+fn postfx_history_decay(host: &mut crate::Host, decay: f32) -> i32 {
+    let Some(ce) = host.client_engine.as_mut() else {
+        log::error!("[renderer] postfx_history_decay: no client engine");
+        return -1;
+    };
+    ce.postfx_set_history_decay(decay);
+    log::trace!("[renderer] postfx_history_decay = {decay}");
+    0
+}
+
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     /// Register a named vec4 post-fx variable slot (`kind` must be 0; scalars
@@ -130,5 +150,19 @@ impl crate::Host {
     #[methoddb::bind(name = "postfx_enable")]
     pub fn api_renderer_postfx_enable(&mut self, name: &str, on: bool) -> i32 {
         postfx_enable(self, name, on)
+    }
+
+    /// Enable/disable the previous-frame LDR history buffer (`t_history`) →
+    /// 0 ok, -1 error.
+    #[methoddb::bind(name = "postfx_history")]
+    pub fn api_renderer_postfx_history(&mut self, on: bool) -> i32 {
+        postfx_history(self, on)
+    }
+
+    /// Fraction of the previous accumulated history kept each frame (clamped
+    /// to `[0, 1]`; `0` = plain previous-frame copy) → 0 ok, -1 error.
+    #[methoddb::bind(name = "postfx_history_decay")]
+    pub fn api_renderer_postfx_history_decay(&mut self, decay: f32) -> i32 {
+        postfx_history_decay(self, decay)
     }
 }

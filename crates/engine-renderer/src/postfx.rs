@@ -360,6 +360,28 @@ pub(crate) struct PostFxChain {
     bind: Option<wgpu::BindGroup>,
     w: u32,
     h: u32,
+    /// Opt-in (`v1:renderer:postfx_history`): the pass keeps two history
+    /// textures (ping-pong) holding the previous frame's LDR target and binds
+    /// the read one as `t_history`. Off by default — no textures, no copy.
+    history_used: bool,
+    /// Ping-pong pair; `history_read` indexes the texture `t_history` binds.
+    history_tex: [Option<wgpu::Texture>; 2],
+    history_view: [Option<wgpu::TextureView>; 2],
+    history_read: usize,
+    /// Fraction of the previous accumulation kept each frame (`0` = the plain
+    /// previous-frame copy, i.e. the original one-frame-delay semantics).
+    history_decay: f32,
+    /// 1×1 stand-in bound as `t_history` when no effect uses it.
+    dummy_view: wgpu::TextureView,
+    /// The history textures were (re)created and hold no previous frame yet;
+    /// the pass primes the read one with the current LDR before the chain.
+    history_prime: bool,
+    /// Size of the current history textures (recreate on mismatch).
+    history_size: (u32, u32),
+    /// `post fx history accumulate` pipeline (`t_history` accumulator) and the
+    /// small uniform carrying its `(screen, decay)` parameters.
+    accum_pipeline: Option<wgpu::RenderPipeline>,
+    decay_buf: wgpu::Buffer,
 }
 
 impl PostFxChain {
@@ -398,8 +420,36 @@ impl PostFxChain {
                     },
                     count: None,
                 },
+                // `t_history` — previous frame's LDR target (effects that
+                // sample it get a real texture, others a 1×1 stand-in).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+        let dummy_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("post fx history dummy"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("post fx linear"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -411,6 +461,12 @@ impl PostFxChain {
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("post fx uniform"),
             size: size_of::<FxEnvC>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let decay_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post fx history decay"),
+            size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -428,6 +484,16 @@ impl PostFxChain {
             bind: None,
             w: 0,
             h: 0,
+            history_used: false,
+            history_tex: [None, None],
+            history_view: [None, None],
+            history_read: 0,
+            history_decay: 0.0,
+            dummy_view,
+            history_prime: false,
+            history_size: (0, 0),
+            accum_pipeline: None,
+            decay_buf,
         }
     }
 
@@ -560,6 +626,99 @@ impl PostFxChain {
         self.bind = None;
     }
 
+    /// Enable/disable the previous-frame LDR history buffer (`t_history`).
+    /// Turning it off drops both textures; turning it on (re)creates them on
+    /// the next pass. Idempotent.
+    pub(crate) fn set_history_enabled(&mut self, on: bool) {
+        if self.history_used == on {
+            return;
+        }
+        self.history_used = on;
+        if !on {
+            self.history_tex = [None, None];
+            self.history_view = [None, None];
+            self.history_read = 0;
+            self.history_size = (0, 0);
+            self.history_prime = false;
+            self.bind = None;
+        }
+    }
+
+    /// Fraction of the previous accumulation kept each frame (`0` = the plain
+    /// previous-frame copy). A non-finite value is treated as `0`; out-of-range
+    /// values are clamped to `[0, 1]`.
+    pub(crate) fn set_history_decay(&mut self, decay: f32) {
+        self.history_decay = if decay.is_finite() {
+            decay.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Keep the ping-pong LDR history textures while history is enabled;
+    /// (re)create both at the current output size. The pass calls this before
+    /// the chain so a freshly created read texture can be primed with the
+    /// current LDR (see the pass).
+    pub(crate) fn ensure_history(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        if !self.history_used || (self.history_size == (w, h) && self.history_tex[0].is_some()) {
+            return;
+        }
+        let desc = wgpu::TextureDescriptor {
+            label: Some("post fx history"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        };
+        for i in 0..2 {
+            let tex = device.create_texture(&desc);
+            self.history_view[i] = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.history_tex[i] = Some(tex);
+        }
+        self.history_size = (w, h);
+        self.history_read = 0;
+        self.history_prime = true;
+        // The live bind group holds the previous history view.
+        self.bind = None;
+    }
+
+    /// Whether the pass should run history copies (some effect samples it).
+    pub(crate) fn history_used(&self) -> bool {
+        self.history_used
+    }
+
+    /// The accumulated history texture the chain reads (`None` until
+    /// [`Self::ensure_history`] ran). Prime it with the current LDR before the
+    /// chain's first read.
+    pub(crate) fn history_texture(&self) -> Option<&wgpu::Texture> {
+        self.history_tex[self.history_read].as_ref()
+    }
+
+    /// The per-frame decay the pass pushes into the accumulator.
+    pub(crate) fn history_decay(&self) -> f32 {
+        self.history_decay
+    }
+
+    /// The history texture holds no previous frame yet — prime it before the
+    /// chain reads it.
+    pub(crate) fn history_prime(&self) -> bool {
+        self.history_prime
+    }
+
+    pub(crate) fn mark_history_primed(&mut self) {
+        self.history_prime = false;
+    }
+
     /// Regenerate + recompile the compositor shader when registrations
     /// changed or the surface format moved. A broken effect module logs an
     /// error and leaves the chain inactive (pipeline `None`) — never a panic.
@@ -663,6 +822,7 @@ impl PostFxChain {
         src: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
         uniform_buf: &wgpu::Buffer,
+        history: &wgpu::TextureView,
         label: &str,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -680,6 +840,10 @@ impl PostFxChain {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(history),
                 },
             ],
         })
@@ -708,6 +872,7 @@ impl PostFxChain {
         if !self.active() {
             return;
         }
+        self.ensure_history(device, w, h);
         let pipeline = self
             .pipeline
             .as_ref()
@@ -715,12 +880,16 @@ impl PostFxChain {
         if self.bind.is_none() || self.w != w || self.h != h {
             self.w = w;
             self.h = h;
+            let history = self.history_view[self.history_read]
+                .as_ref()
+                .unwrap_or(&self.dummy_view);
             self.bind = Some(Self::make_bind_group(
                 device,
                 &self.bg_layout,
                 ldr_view,
                 &self.linear_sampler,
                 &self.uniform_buf,
+                history,
                 "post fx bg",
             ));
         }
@@ -762,6 +931,135 @@ impl PostFxChain {
         pass.draw(0..3, 0..1);
     }
 
+    /// Accumulate the trail: `mix(ldr_clean, prev_accum, decay)` into the free
+    /// back texture, then swap so the chain's `t_history` binds the fresh
+    /// accumulation next frame. The caller keeps the plain-copy path when
+    /// `decay == 0`, so this runs only for a real multi-frame trail.
+    pub(crate) fn encode_accumulate(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        ldr_view: &wgpu::TextureView,
+        w: u32,
+        h: u32,
+    ) {
+        self.ensure_accum_pipeline(device);
+        let params = [w as f32, h as f32, self.history_decay, 0.0];
+        queue.write_buffer(&self.decay_buf, 0, bytemuck::bytes_of(&params));
+        let read = self.history_read;
+        let back = 1 - read;
+        let (Some(read_view), Some(back_view)) =
+            (&self.history_view[read], &self.history_view[back])
+        else {
+            return;
+        };
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post fx history accumulate bg"),
+            layout: &self.bg_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(ldr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.decay_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(read_view),
+                },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("post fx history accumulate"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: back_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(
+                self.accum_pipeline
+                    .as_ref()
+                    .expect("ensure_accum_pipeline built it"),
+            );
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.history_read = back;
+        // The live chain bind group holds the previous read view.
+        self.bind = None;
+    }
+
+    /// Build the accumulate pipeline once — its target is the fixed
+    /// `Rgba16Float` history format, so there is no surface-format dependency.
+    /// Reuses the chain's bind group layout (identical binding shape).
+    fn ensure_accum_pipeline(&mut self, device: &wgpu::Device) {
+        if self.accum_pipeline.is_some() {
+            return;
+        }
+        let source = history_accumulate_source();
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("post fx history accumulate"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("post fx history accumulate layout"),
+            bind_group_layouts: &[Some(&self.bg_layout)],
+            immediate_size: 0,
+        });
+        self.accum_pipeline = Some(device.create_render_pipeline(
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("post fx history accumulate pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_accumulate"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            },
+        ));
+    }
+
     /// Generated single-pass WGSL: engine header (`FxBlock` + bindings), the
     /// enabled effect modules verbatim in registration order, then the
     /// fullscreen-triangle vertex shader and the fragment chain.
@@ -786,6 +1084,18 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> FragIn {
 }
 ";
 
+/// `post fx history accumulate` shader (header + bindings + fragment stage; the
+/// shared fullscreen-triangle vertex stage is inserted between the two by
+/// [`history_accumulate_source`]): `mix(ldr_clean, prev_accum, decay)`.
+const HISTORY_ACCUMULATE_HEADER: &str = "struct FragIn { @builtin(position) frag: vec4<f32>,\n}\nstruct HistParams { screen: vec2<f32>, decay: f32, _pad: f32,\n}\n@group(0) @binding(0) var t_src: texture_2d<f32>;\n@group(0) @binding(1) var s_lin: sampler;\n@group(0) @binding(2) var<uniform> hist: HistParams;\n@group(0) @binding(3) var t_prev: texture_2d<f32>;\n";
+const HISTORY_ACCUMULATE_FS: &str = "@fragment\nfn fs_accumulate(in: FragIn) -> @location(0) vec4<f32> {\n    let uv = in.frag.xy / hist.screen;\n    let clean = textureSample(t_src, s_lin, uv);\n    let prev = textureSample(t_prev, s_lin, uv);\n    return mix(clean, prev, hist.decay);\n}\n";
+
+/// The full `post fx history accumulate` WGSL (shared vertex stage +
+/// accumulate fragment stage).
+fn history_accumulate_source() -> String {
+    format!("{HISTORY_ACCUMULATE_HEADER}{FULLSCREEN_VS}{HISTORY_ACCUMULATE_FS}")
+}
+
 /// Build the compositor WGSL for the given variables and effects (pure, so
 /// the unit test can assert on it without a GPU). Only enabled effects are
 /// compiled in, in registration order; an effect's module text appears once
@@ -806,6 +1116,9 @@ fn generate_chain_source(vars: &[PostFxVar], effects: &[PostFxEffect]) -> String
     src.push_str("@group(0) @binding(0) var t_src: texture_2d<f32>;\n");
     src.push_str("@group(0) @binding(1) var s_lin: sampler;\n");
     src.push_str("@group(0) @binding(2) var<uniform> fx: FxBlock;\n");
+    // Previous frame's LDR target: an effect may sample it for temporal
+    // effects (the pass keeps/copies it only when one does).
+    src.push_str("@group(0) @binding(3) var t_history: texture_2d<f32>;\n");
     for effect in effects.iter().filter(|e| e.enabled) {
         src.push_str(&effect.wgsl);
         if !effect.wgsl.ends_with('\n') {
@@ -927,5 +1240,19 @@ mod tests {
         )
         .validate(&module)
         .expect("validate generated post fx source");
+    }
+
+    /// The history-accumulate shader is built at runtime with no parse guard
+    /// (its target format is fixed), so it must parse and validate with naga.
+    #[test]
+    fn history_accumulate_source_parses_and_validates() {
+        let src = history_accumulate_source();
+        let module = naga::front::wgsl::parse_str(&src).expect("parse accumulate source");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate accumulate source");
     }
 }
