@@ -24,6 +24,15 @@ const COMPRESSION_FEATURES: wgpu::Features =
 /// `INDIRECT_EXECUTION` carries multi-draw indirect and compute dispatch.
 const REQUIRED_DOWNLEVEL: wgpu::DownlevelFlags = wgpu::DownlevelFlags::INDIRECT_EXECUTION;
 
+/// Optional frame-timestamp features (`r_speeds` GPU ms). `TIMESTAMP_QUERY` is
+/// the capability the timer needs; `TIMESTAMP_QUERY_INSIDE_ENCODERS` selects the
+/// direct `write_timestamp` path. Apple Metal has the former but not the
+/// latter (it samples at stage boundaries only), so the timer then writes each
+/// marker with an otherwise empty compute pass carrying `timestamp_writes`.
+const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
+const TIMESTAMP_QUERY_INSIDE_ENCODERS: wgpu::Features =
+    wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+
 /// Device limits above the WebGPU baseline: the mesh fragment stage binds
 /// one [`MAX_TEXTURE_SET_ENTRIES`]-entry flat texture array. The array
 /// travels as a single bindless argument buffer (Metal: one pointer-table
@@ -53,6 +62,13 @@ pub struct Gpu {
     pub multi_draw_indirect: bool,
     /// `Features::INDIRECT_FIRST_INSTANCE`.
     pub indirect_first_instance: bool,
+    /// `TIMESTAMP_QUERY` is enabled; GPU frame timestamps can be recorded.
+    /// False on backends without it.
+    pub timestamps: bool,
+    /// `TIMESTAMP_QUERY_INSIDE_ENCODERS` is enabled: the timer writes markers
+    /// directly into the encoder. False on Metal, where each marker is an
+    /// empty compute pass with `timestamp_writes`.
+    pub timestamps_inside_encoders: bool,
 }
 
 impl Gpu {
@@ -98,13 +114,33 @@ impl Gpu {
                 exceeded.join(", ")
             );
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features:
-                REQUIRED_FEATURES.union(COMPRESSION_FEATURES.intersection(adapter.features())),
-            required_limits,
-            ..Default::default()
-        }))
+        let features = adapter.features();
+        let timestamps = features.contains(TIMESTAMP_QUERY);
+        let timestamps_inside_encoders = features.contains(TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        let (device, queue) = pollster::block_on(
+            adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: REQUIRED_FEATURES
+                    .union(COMPRESSION_FEATURES.intersection(features))
+                    .union(TIMESTAMP_QUERY.intersection(features))
+                    .union(TIMESTAMP_QUERY_INSIDE_ENCODERS.intersection(features)),
+                required_limits,
+                ..Default::default()
+            }),
+        )
         .expect("no device for wgpu");
+        // Startup diagnostic: which timestamp path the timer will use.
+        log::info!(
+            "[gpu] {} [{:?}]: gpu timestamps {}",
+            info.name,
+            info.backend,
+            if !timestamps {
+                "off"
+            } else if timestamps_inside_encoders {
+                "in-encoder"
+            } else {
+                "pass-boundary"
+            }
+        );
         // Validation errors must never vanish silently: the default handler
         // only routes through the log crate, which may not be wired in every
         // host — surface them explicitly.
@@ -124,6 +160,8 @@ impl Gpu {
             queue,
             multi_draw_indirect,
             indirect_first_instance,
+            timestamps,
+            timestamps_inside_encoders,
         }
     }
 }

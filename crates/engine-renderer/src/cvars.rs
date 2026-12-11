@@ -66,7 +66,8 @@ deerpunk_engine_common::cvar_def!(
     "r_phys_debug",
     "0",
     "Collider wireframe (0=off; +1 world part under crosshair, +2 server \
-     snapshot: player capsules + prop compounds near the view; 3=both). \
+     snapshot: player capsules + prop compounds near the local player's \
+     authoritative position; 3=both). \
      Server geometry is listen-server only (no remote client data).",
     RENDERINFO
 );

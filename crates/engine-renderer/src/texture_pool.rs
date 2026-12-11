@@ -329,6 +329,7 @@ impl TexturePool {
                     depth_or_array_layers: 1,
                 },
             );
+            crate::render_profile::note_upload(data.len() as u64);
         }
         Ok(pack_slot(index))
     }
@@ -417,6 +418,7 @@ impl TexturePool {
                     depth_or_array_layers: 1,
                 },
             );
+            crate::render_profile::note_upload(bytes.len() as u64);
         }
         Ok(pack_slot(index))
     }
@@ -585,6 +587,7 @@ impl TexturePool {
                     depth_or_array_layers: 1,
                 },
             );
+            crate::render_profile::note_upload(data.len() as u64);
         }
         Ok(())
     }
@@ -667,6 +670,7 @@ impl TexturePool {
                     depth_or_array_layers: 1,
                 },
             );
+            crate::render_profile::note_upload(bytes.len() as u64);
         }
         Ok(())
     }

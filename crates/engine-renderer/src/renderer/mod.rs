@@ -22,9 +22,10 @@ use wgpu::util::DeviceExt;
 use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
-use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
 use crate::frame::context::{FrameCtx, FrameResources};
+use crate::gpu_timing::{GpuFrameTimer, GpuTimer};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
+use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
 use crate::texture_pool::{COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES, TextureInfoRow, TexturePool};
 
@@ -864,6 +865,16 @@ pub struct Renderer {
 
     /// Last frame CPU encode breakdown (`r_speeds`).
     last_profile: RenderFrameProfile,
+    /// GPU frame timestamps (`r_speeds` GPU ms). Optional: without the device
+    /// timestamp features it records nothing.
+    gpu_timer: GpuTimer,
+    /// Timestamp session of the frame currently being encoded. Started in
+    /// `encode_compose`/`encode_frame`, finished at `encoder.finish` (after the
+    /// host UI) so the total covers the frame's whole command stream.
+    gpu_timer_frame: Option<GpuFrameTimer>,
+    /// Monotonic profile commit counter, published as
+    /// [`RenderFrameProfile::frame_seq`] on every `last_profile` assignment.
+    frame_seq: u64,
     pending_extract_ms: f32,
     pending_prep_ms: f32,
     pending_prep_ui_ms: f32,
@@ -918,6 +929,8 @@ pub struct PendingSurfaceTail {
     pub encoder_finish_ms: f32,
     pub game_frame_ui_ms: Option<f32>,
     pub after_encode_ms: f32,
+    /// GPU timestamp slot to map once the deferred command buffer is submitted.
+    pub gpu_timer_slot: Option<u8>,
 }
 
 #[inline]
@@ -1917,6 +1930,12 @@ impl Renderer {
         let texture_set = features::texture_set::TextureSet::new();
         let depth_targets = features::depth_targets::DepthTargets::new();
         let mesh_feature = crate::renderer::features::mesh::MeshFeature::new();
+        let gpu_timer = GpuTimer::new(
+            device,
+            queue,
+            gpu.timestamps,
+            gpu.timestamps_inside_encoders,
+        );
         Self {
             gpu,
             frame_meshes: std::ptr::null(),
@@ -2056,6 +2075,9 @@ impl Renderer {
             scene_ambient,
             scene_fog,
             last_profile: RenderFrameProfile::default(),
+            gpu_timer,
+            gpu_timer_frame: None,
+            frame_seq: 0,
             pending_extract_ms: 0.0,
             pending_prep_ms: 0.0,
             pending_prep_ui_ms: 0.0,
@@ -2081,6 +2103,31 @@ impl Renderer {
 
     pub fn set_defer_surface_submit(&mut self, defer: bool) {
         self.defer_surface_submit = defer;
+    }
+
+    /// `r_speeds` HUD level. `>= 2` records GPU frame timestamps, `>= 3` the
+    /// per-group breakdown (prepass/Hi-Z/AO/mesh/post); below 2 the renderer
+    /// records nothing, so a closed HUD costs no timestamp work.
+    pub fn set_gpu_timing_level(&mut self, level: usize) {
+        self.gpu_timer.set_level(level as u32);
+    }
+
+    /// Finish the pending frame's timestamp session: write the frame-end
+    /// timestamp and resolve the queries into the readback buffer. Returns the
+    /// slot to [`Self::commit_frame_timer`] after the submit.
+    fn finish_frame_timer(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
+        let session = self.gpu_timer_frame.take()?;
+        let (slot, mask) = session.finish(encoder);
+        self.gpu_timer.mark_encoded(slot, mask);
+        Some(slot)
+    }
+
+    /// Map the readback of a finished session; call only after the command
+    /// buffer that holds it was submitted.
+    fn commit_frame_timer(&mut self, slot: Option<usize>) {
+        if let Some(slot) = slot {
+            self.gpu_timer.commit(slot);
+        }
     }
 
     /// `r_render_scale` — fraction of the output size the 3D scene renders
@@ -2141,6 +2188,10 @@ impl Renderer {
     ) {
         self.queue_lum_readback_after_submit(lum_copied);
         self.queue_capture_readback_after_submit();
+        // The deferred command buffer is on the queue by now: map its
+        // timestamp readback.
+        let timer_slot = tail.gpu_timer_slot.map(usize::from);
+        self.commit_frame_timer(timer_slot);
         if let Some(ui) = tail.game_frame_ui_ms {
             self.last_profile.game_frame_ui_ms = ui;
         }
@@ -2771,6 +2822,20 @@ impl Renderer {
         self.post.chain_mut().set_enabled(name, on)
     }
 
+    /// Enable/disable the previous-frame LDR history buffer (`t_history`):
+    /// effects that sample `t_history` get the previous frame's tonemapped
+    /// image. Off by default — no texture, no copy.
+    pub fn postfx_set_history(&mut self, on: bool) {
+        self.post.chain_mut().set_history_enabled(on);
+    }
+
+    /// `v1:renderer:postfx_history_decay` — fraction of the previous
+    /// accumulated history kept each frame. `0` restores the plain
+    /// previous-frame copy; the value is clamped to `[0, 1]` (non-finite → 0).
+    pub fn postfx_set_history_decay(&mut self, decay: f32) {
+        self.post.chain_mut().set_history_decay(decay);
+    }
+
     /// `r_show_light_sources` — light-marker billboards over the tonemapped
     /// output (`features/light_markers.rs`).
     pub fn set_show_light_sources(&mut self, enabled: bool) {
@@ -2841,6 +2906,7 @@ impl Renderer {
         self.process_lum_readback();
         self.process_capture_readback();
         self.gpu_cull.poll_stats();
+        self.gpu_timer.poll();
 
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -2908,6 +2974,7 @@ impl Renderer {
         self.process_lum_readback();
         self.process_capture_readback();
         self.gpu_cull.poll_stats();
+        self.gpu_timer.poll();
 
         let Some(surface) = &self.surface else {
             return Ok(());
@@ -2981,6 +3048,7 @@ impl Renderer {
         self.process_lum_readback();
         self.process_capture_readback();
         self.gpu_cull.poll_stats();
+        self.gpu_timer.poll();
         crate::gamelib_profile::zone_end();
 
         let Some(surface) = &self.surface else {
@@ -3160,6 +3228,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
+        let mut gpu_timer = self.gpu_timer.begin(&mut encoder);
 
         let mut res = FrameResources::default();
         for (cam_i, cam) in cameras.iter().enumerate() {
@@ -3186,6 +3255,7 @@ impl Renderer {
                 &mut frame_ctx,
                 &mut encoder,
                 Phase::Camera,
+                gpu_timer.as_mut(),
             );
         }
         {
@@ -3212,6 +3282,7 @@ impl Renderer {
                 &mut frame_ctx,
                 &mut encoder,
                 Phase::Post,
+                gpu_timer.as_mut(),
             );
         }
 
@@ -3247,6 +3318,19 @@ impl Renderer {
             visible_instances,
             visible_occluders: post.visible_occluders,
         };
+        // Last completed GPU timestamp readback (a frame or two late).
+        if let Some(t) = self.gpu_timer.last() {
+            prof.gpu_ms = Some(t.total_ms);
+            prof.gpu_pass_ms = t.pass_ms;
+        }
+        let (upload_bytes, upload_calls) = crate::render_profile::take_uploads();
+        prof.upload_bytes = upload_bytes;
+        prof.upload_calls = upload_calls;
+        // The session is finished at `encoder.finish` (after the host UI), not
+        // here, so the total covers the frame's whole command stream.
+        self.gpu_timer_frame = gpu_timer;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        prof.frame_seq = self.frame_seq;
         self.last_profile = prof;
 
         encoder
@@ -3309,6 +3393,10 @@ impl Renderer {
         let lum_copied = self.append_lum_copy_to_encoder(&mut encoder);
         self.encode_capture_copy_after_ui(&mut encoder);
 
+        // Frame-end timestamp + query resolve go last, so the GPU total covers
+        // the host UI and copy commands appended above too.
+        let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
+
         let finish_start = std::time::Instant::now();
         crate::gamelib_profile::zone_begin("render.finish");
         let cmd_buf = encoder.finish();
@@ -3320,9 +3408,17 @@ impl Renderer {
             encoder_finish_ms,
             game_frame_ui_ms,
             after_encode_ms: tail_start.elapsed().as_secs_f32() * 1000.0,
+            gpu_timer_slot: gpu_timer_slot.map(|s| s as u8),
         };
 
         if self.defer_surface_submit {
+            // A pending frame the host never kicked is dropped here; free its
+            // timestamp slot instead of leaking it.
+            if let Some(old) = self.pending_surface_present.take() {
+                if let Some(slot) = old.tail.gpu_timer_slot {
+                    self.gpu_timer.discard(slot as usize);
+                }
+            }
             self.pending_surface_present = Some(PendingSurfacePresent {
                 cmds: vec![cmd_buf],
                 surface: current,
@@ -3339,6 +3435,7 @@ impl Renderer {
         let queue_submit_ms = submit_start.elapsed().as_secs_f32() * 1000.0;
         self.queue_lum_readback_after_submit(lum_copied);
         self.queue_capture_readback_after_submit();
+        self.commit_frame_timer(gpu_timer_slot);
         let after_submit_ms = encoder_finish_ms + queue_submit_ms;
 
         // `None` = benchmark frame: nothing was acquired, nothing to present.
@@ -3375,6 +3472,7 @@ impl Renderer {
 
         // Step 1: Pump GPU callbacks so map_async completions fire
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        self.gpu_timer.poll();
 
         // Step 2: Try to collect previous frame's readback (non-blocking)
         if let Some(rx) = &self.readback_rx {
@@ -3453,7 +3551,9 @@ impl Renderer {
                 depth_or_array_layers: 1,
             },
         );
+        let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
+        self.commit_frame_timer(gpu_timer_slot);
 
         // Step 5: Start async map (callback fires next time poll() is called)
         let slice = readback_clone.slice(..);
@@ -3655,7 +3755,9 @@ impl Renderer {
         // before any pass runs; the shared target is expected at scene size
         // (render passes need matching attachment sizes).
         let mut encoder = self.encode_frame(snapshot, &shared.view, TEX_FORMAT, None, shaders);
+        let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
+        self.commit_frame_timer(gpu_timer_slot);
         self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     }
 
@@ -3725,6 +3827,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame encoder"),
             });
+        let mut gpu_timer = self.gpu_timer.begin(&mut encoder);
 
         let mut res = FrameResources::default();
         let mut frame_ctx = FrameCtx {
@@ -3751,6 +3854,7 @@ impl Renderer {
             &mut frame_ctx,
             &mut encoder,
             crate::frame::scope::Phase::Camera,
+            gpu_timer.as_mut(),
         );
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
@@ -3782,6 +3886,19 @@ impl Renderer {
             visible_instances,
             visible_occluders: snapshot.visible_occluders,
         };
+        // Last completed GPU timestamp readback (a frame or two late).
+        if let Some(t) = self.gpu_timer.last() {
+            prof.gpu_ms = Some(t.total_ms);
+            prof.gpu_pass_ms = t.pass_ms;
+        }
+        let (upload_bytes, upload_calls) = crate::render_profile::take_uploads();
+        prof.upload_bytes = upload_bytes;
+        prof.upload_calls = upload_calls;
+        // The session is finished by the submit path (`render_offscreen` /
+        // `render_into_shared`), not here.
+        self.gpu_timer_frame = gpu_timer;
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        prof.frame_seq = self.frame_seq;
         self.last_profile = prof;
 
         encoder

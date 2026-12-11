@@ -9,6 +9,7 @@ mod frustum;
 pub mod gamelib_profile;
 pub mod gpu;
 pub mod gpu_scene;
+pub mod gpu_timing;
 pub mod renderer;
 pub use renderer::frame;
 pub use renderer::{TerrainFamilies, TerrainSplatKey};

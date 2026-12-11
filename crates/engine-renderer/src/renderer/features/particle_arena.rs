@@ -267,6 +267,7 @@ impl ParticleArena {
                 lo,
                 &self.state.mirror_bytes()[lo as usize..(lo + span) as usize],
             );
+            crate::render_profile::note_upload(span);
             bytes += span;
         }
         self.state.clear_dirty();

@@ -9,9 +9,33 @@
 
 use crate::frame::context::FrameCtx;
 use crate::frame::scope::Phase;
+use crate::gpu_timing::GpuFrameTimer;
 use crate::render_graph::ForwardPass;
 use crate::render_profile::{GraphNodeTiming, lap_ms};
 use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
+
+/// `r_speeds` GPU group of a pass, in profile order: prepass, Hi-Z, AO, mesh,
+/// post. `None` for a pass outside the five groups (sky, shadows, SSIL, …):
+/// those stay attributed to the nearest earlier group by the timestamp spans.
+fn gpu_group(pass: ForwardPass) -> Option<u8> {
+    match pass {
+        ForwardPass::GeometryPrepass => Some(0),
+        ForwardPass::HizBuild | ForwardPass::CullOcclusion => Some(1),
+        ForwardPass::AmbientOcclusion => Some(2),
+        ForwardPass::Mesh => Some(3),
+        ForwardPass::Bloom
+        | ForwardPass::TonemapUi
+        | ForwardPass::PostFx
+        | ForwardPass::GbufferDebug
+        | ForwardPass::ShadowDebug
+        | ForwardPass::SsilDebug
+        | ForwardPass::LightMarkers
+        | ForwardPass::Hud
+        | ForwardPass::Surfaces
+        | ForwardPass::ScreenSprites => Some(4),
+        _ => None,
+    }
+}
 
 /// Sealed proof that the executor (and only the executor) dispatched a pass.
 ///
@@ -84,13 +108,14 @@ fn run_entry(
     ctx: &mut FrameCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
     phase: Phase,
+    timer: Option<&mut GpuFrameTimer>,
 ) {
     // Provider resource preparation, once the walk reaches the entry.
     if matches!(phase, Phase::Camera) {
         dispatch_prepare(entry.feature, r, ctx);
     }
     if let Some(decl) = entry.decl {
-        run_pass(entry.feature, decl, r, ctx, encoder, phase);
+        run_pass(entry.feature, decl, r, ctx, encoder, phase, timer);
     }
 }
 
@@ -102,6 +127,7 @@ fn run_pass(
     ctx: &mut FrameCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
     phase: Phase,
+    timer: Option<&mut GpuFrameTimer>,
 ) {
     let name = decl.pass.name();
     let lap_start = *ctx.lap;
@@ -121,6 +147,14 @@ fn run_pass(
         let _ = lap_ms(ctx.lap);
         push_graph_timing(ctx, name, lap_start, skipped);
         return;
+    }
+
+    // Record the GPU group start immediately before the group's first running
+    // pass; `mark_group` ignores repeats and levels below `r_speeds 3`.
+    if let Some(timer) = timer {
+        if let Some(group) = gpu_group(decl.pass) {
+            timer.mark_group(encoder, group);
+        }
     }
 
     debug_assert!(
@@ -146,10 +180,11 @@ pub fn run_frame_graph(
     ctx: &mut FrameCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
     phase: Phase,
+    mut timer: Option<&mut GpuFrameTimer>,
 ) {
     // Depth is owned by the per-camera depth pool (provider), not the graph.
     for i in 0..REGISTRY.len() {
-        run_entry(&REGISTRY[i], r, ctx, encoder, phase);
+        run_entry(&REGISTRY[i], r, ctx, encoder, phase, timer.as_deref_mut());
     }
 }
 

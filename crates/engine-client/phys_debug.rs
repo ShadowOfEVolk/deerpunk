@@ -2,7 +2,7 @@
 //!
 //! Bit 0 (client): the world (map) collider part under the crosshair.
 //! Bit 1 (server): player capsules + prop colliders (`RigidBody` +
-//! `ArenaColliders`) around the local view — built on the sim thread from the
+//! `ArenaColliders`) around the local player — built on the sim thread from the
 //! real server world/backend ([`build_server_lines`] via the host's
 //! `PhysDebugShare`) and published to the local host, so server-only compound
 //! detail (e.g. a pot's retaining cups) is visible. Geometry is the real arena
@@ -25,11 +25,11 @@ const MAX_DIST: f32 = 4096.0;
 /// `r_phys_debug` bit 0 — the coarse static world part under the crosshair.
 pub const SHOW_WORLD: usize = 1;
 /// `r_phys_debug` bit 1 — server collider snapshot (player capsules + prop
-/// compounds) near the local view; built on the sim thread, consumed locally.
+/// compounds) near the local player; built on the sim thread, consumed locally.
 pub const SHOW_PROPS: usize = 2;
 
-/// Default `r_phys_debug_dist`: prop colliders within this camera distance are
-/// drawn (engine units). Bounds the per-frame wire cost.
+/// Default `r_phys_debug_dist`: prop colliders within this distance of the
+/// server's local player are drawn (engine units). Bounds the per-frame wire cost.
 pub const SHOW_DIST_DEFAULT: f32 = 2048.0;
 
 /// Hard cap on server snapshot line segments (a runaway prop field cannot
@@ -98,12 +98,6 @@ pub fn tick(
         draw_part(out, &hit, DebugColor::CYAN);
         crosshair_marker(out, hit.hit_point);
     }
-}
-
-/// The camera eye for `world` (`None` before a camera exists) — the host uses
-/// it to cull the server-side prop snapshot around the local view.
-pub fn camera_origin(world: &World) -> Option<[f32; 3]> {
-    camera_ray(world).map(|(origin, _)| origin)
 }
 
 /// Build the server-side collider wireframe into `out`: the player capsules and

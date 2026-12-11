@@ -167,6 +167,58 @@ deerpunk_engine_common::cvar_def!(
     deerpunk_engine_common::cvar_def::RENDERINFO
 );
 
+/// Smoothed CPU→GPU upload rate for the `r_speeds` HUD. Fed once per rendered
+/// frame (from `render_frame`), so re-drawing the panel never re-counts a
+/// frame's stale profile; `mib_per_sec` uses the wall-clock time between
+/// render frames (the frame's real duration, not the sim `dt`).
+#[cfg(feature = "client")]
+#[derive(Default)]
+struct UploadRate {
+    bytes_per_frame: f32,
+    calls_per_frame: f32,
+    mib_per_sec: f32,
+    seeded: bool,
+    last: Option<std::time::Instant>,
+    /// Last `RenderFrameProfile::frame_seq` folded in. A surface acquire
+    /// failure or GPU-skipped frame leaves the profile in place, so the
+    /// sequence is unchanged and the stale frame is not averaged twice.
+    last_seq: Option<u64>,
+}
+
+#[cfg(feature = "client")]
+impl UploadRate {
+    /// Fold one *fresh* rendered frame's payload totals in (α = 0.1). The
+    /// wall-clock gap between samples is the frame's real duration.
+    fn sample(&mut self, seq: u64, bytes: u64, calls: u64, now: std::time::Instant) {
+        if self.last_seq == Some(seq) {
+            return;
+        }
+        self.last_seq = Some(seq);
+        let dt = self
+            .last
+            .replace(now)
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.0);
+        let (bytes, calls) = (bytes as f32, calls as f32);
+        let mib = if dt > 0.0 {
+            bytes / (1024.0 * 1024.0) / dt
+        } else {
+            0.0
+        };
+        if !self.seeded {
+            self.bytes_per_frame = bytes;
+            self.calls_per_frame = calls;
+            self.mib_per_sec = mib;
+            self.seeded = true;
+            return;
+        }
+        const A: f32 = 0.1;
+        self.bytes_per_frame += (bytes - self.bytes_per_frame) * A;
+        self.calls_per_frame += (calls - self.calls_per_frame) * A;
+        self.mib_per_sec += (mib - self.mib_per_sec) * A;
+    }
+}
+
 // ── Host ─────────────────────────────────────────────────────
 //
 // Foundation: cvar/cmd/fs/resources/mesh_registry/inspector/time — all on
@@ -250,6 +302,9 @@ pub struct Host {
     /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — client
     /// gamelib and configs are up (gamelib commands and `stuffcmds` work).
     game_configs_executed: bool,
+    /// `r_speeds` HUD smoothing state; one per Host (no global storage).
+    #[cfg(feature = "client")]
+    upload_rate: UploadRate,
 }
 
 /// The engine's built-in backend: kira under `audio-kira`, `NullAudio`
@@ -393,6 +448,8 @@ impl Host {
             cli_inspector_port: None,
             cli_inspector_host: None,
             game_configs_executed: false,
+            #[cfg(feature = "client")]
+            upload_rate: UploadRate::default(),
         }
     }
 
@@ -1500,6 +1557,28 @@ impl Host {
             lines.extend(deerpunk_engine_renderer::frame::format_graph_speeds_lines(
                 p,
             ));
+            // CPU→GPU upload rate (tracked payload bytes only): per-frame,
+            // smoothed MiB/s over rendered frames, and write calls/frame. Two
+            // rows: the infobox panel is a fixed 420px (~60 columns) and
+            // clips longer labels.
+            let rate = &self.upload_rate;
+            lines.push(format!(
+                "upload {:.1} KiB/frame  {:.2} MiB/s  {:.2} calls/frame",
+                rate.bytes_per_frame / 1024.0,
+                rate.mib_per_sec,
+                rate.calls_per_frame
+            ));
+            lines.push("  (CPU→GPU payload)".to_string());
+            // GPU frame time from device timestamps; the percentage is
+            // explicitly the 16.7 ms 60 Hz frame budget, not utilization.
+            match p.gpu_ms {
+                Some(ms) => lines.push(format!(
+                    "gpu {:.2} ms  ({:.0}% of 16.7 ms 60 Hz budget)",
+                    ms,
+                    ms / 16.667 * 100.0
+                )),
+                None => lines.push("gpu n/a (no timestamp readback)".to_string()),
+            }
         }
         if level >= 3 {
             let eg = &p.extract_gpu;
@@ -1581,6 +1660,24 @@ impl Host {
                 exposure,
                 target_exposure
             ));
+            // GPU timestamp breakdown, fixed graph order (prepass, Hi-Z, AO,
+            // mesh, post); a pass the backend did not timestamp reads n/a.
+            // Wrapped to ≤3 groups per row: the 5 groups don't fit the fixed
+            // 420px (~60 column) infobox on one line.
+            const GPU_PASSES: [&str; 5] = ["prepass", "hiz", "ao", "mesh", "post"];
+            let pass_ms: Vec<String> = p
+                .gpu_pass_ms
+                .iter()
+                .zip(GPU_PASSES)
+                .map(|(ms, name)| match ms {
+                    Some(ms) => format!("{name} {ms:.2}"),
+                    None => format!("{name} n/a"),
+                })
+                .collect();
+            for (i, row) in pass_ms.chunks(3).enumerate() {
+                let head = if i == 0 { "gpu passes: " } else { "            " };
+                lines.push(format!("{head}{}", row.join("  ")));
+            }
         }
         if level >= 4 {
             let m = &p.mesh_stats;
@@ -2120,6 +2217,11 @@ impl Host {
             // extract compiles newly active variants before the next draw.
             client.shader_registry.sync_cvars(&self.cvar);
             client.advance_time(dt);
+            // `r_speeds` level gates GPU timestamp queries for this frame's
+            // encode (only ≥ 2 timestamps; the HUD reads the readback).
+            client
+                .renderer_mut()
+                .set_gpu_timing_level(self.cvar.get_usize_or("r_speeds", 0));
         }
         {
             let _g = system_profiler::scope("host.sound_origins");
@@ -2202,14 +2304,6 @@ impl Host {
             let _g = system_profiler::scope("frame.debug_draw");
             let _m = domain_scope(MemDomain::Render);
             if let Some(client) = self.client_engine.as_ref() {
-                // Publish the local view origin so the sim thread can cull its
-                // collider snapshot around it (server geometry is server-only;
-                // a remote client never receives it).
-                if let Some(origin) =
-                    deerpunk_engine_client::phys_debug::camera_origin(&client.world)
-                {
-                    self.server_phys_debug.set_view(origin);
-                }
                 // The client's own (query-only) physics backend holds the map
                 // collider arena the client world's `PhysCollider`s index into;
                 // `null_phys` here left `r_phys_debug` with nothing to resolve.
@@ -2270,6 +2364,19 @@ impl Host {
                 let profile = client.renderer().frame_profile();
                 deerpunk_engine_client::render_gpu_log::log_frame(&self.cvar, profile);
                 system_profiler::ingest_render_profile(profile);
+            }
+        }
+        // `r_speeds` upload rate: sampled at most once per *committed* frame.
+        // `frame_seq` only advances when the renderer produced a new profile,
+        // so a surface acquire failure (profile left in place) or a skipped
+        // frame is never averaged as fresh. The HUD reads the smoothed value,
+        // so a panel redraw cannot re-count either.
+        if self.cvar.get_usize_or("r_speeds", 0) >= 2 {
+            if let Some(client) = self.client_engine.as_ref() {
+                let p = client.renderer().frame_profile();
+                let (seq, bytes, calls) = (p.frame_seq, p.upload_bytes, p.upload_calls);
+                self.upload_rate
+                    .sample(seq, bytes, calls, std::time::Instant::now());
             }
         }
         // One-shot `screenshot` capture: take + write when the readback lands.

@@ -1556,6 +1556,7 @@ impl Renderer {
             self.gpu
                 .queue
                 .write_buffer(buf, 0, bytemuck::bytes_of(&block));
+            crate::render_profile::note_upload(std::mem::size_of_val(&block) as u64);
         }
         &self.skinned_mesh_globals_bgs.get(&handle).unwrap()
             [ring_index(camera.min(MAX_CAMERAS - 1), self.frame_ring())]
@@ -2235,10 +2236,14 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(vb, v_off, &vertices[..vert_bytes]);
+        crate::render_profile::note_upload(vert_bytes as u64);
         self.gpu.queue.write_buffer(
             ib,
             i_off,
             bytemuck::cast_slice(&indices[..handle.idx_count as usize]),
+        );
+        crate::render_profile::note_upload(
+            handle.idx_count as u64 * crate::mesh_allocator::MESH_INDEX_SIZE as u64,
         );
         handle
     }
@@ -2322,9 +2327,13 @@ impl Renderer {
         debug_assert!(v_off as u64 + vertices.len() as u64 <= vb.size());
         debug_assert!(i_off as u64 + indices.len() as u64 * 4 <= ib.size());
         self.gpu.queue.write_buffer(vb, v_off, vertices);
+        crate::render_profile::note_upload(vertices.len() as u64);
         self.gpu
             .queue
             .write_buffer(ib, i_off, bytemuck::cast_slice(indices));
+        crate::render_profile::note_upload(
+            indices.len() as u64 * crate::mesh_allocator::MESH_INDEX_SIZE as u64,
+        );
         handles
     }
 
@@ -2775,6 +2784,7 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            crate::render_profile::note_upload(data.len() as u64);
         }
     }
 }

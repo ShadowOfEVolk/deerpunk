@@ -318,6 +318,7 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.instance_buf, 0, bytemuck::cast_slice(instances));
+        crate::render_profile::note_upload(std::mem::size_of_val(instances) as u64);
     }
 
     pub(in crate::renderer) fn write_hud_buffers(
@@ -339,6 +340,7 @@ impl Renderer {
         self.gpu
             .queue
             .write_buffer(&self.hud_instance_buf, 0, bytemuck::cast_slice(instances));
+        crate::render_profile::note_upload(std::mem::size_of_val(instances) as u64);
     }
 
     pub(in crate::renderer) fn build_pipeline(

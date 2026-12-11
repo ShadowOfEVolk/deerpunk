@@ -112,7 +112,7 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 
 | Cvar | Default | Meaning |
 |---|---|---|
-| `r_speeds` | `0` | Render HUD levels: 1 GPU+draw stats, 2 +render graph+CPU encode, 3 +extract/cull, 4 +shader diagnostics. |
+| `r_speeds` | `0` | Render HUD levels: 1 GPU+draw stats, 2 +render graph+CPU encode + CPU→GPU upload rate + GPU frame time, 3 +extract/cull+GPU pass breakdown, 4 +shader diagnostics. Levels ≥ 2 enable GPU timestamp queries (off below 2, so the default HUD never pays for them). The GPU line is frame time against a labeled 16.7 ms 60 Hz budget (`n/a` until the first async readback lands, or when the backend cannot timestamp) — never a utilization percentage. Uploads count tracked CPU→GPU payload bytes only (scene meta+geo, mesh geometry+bones, material SSBO, textures, particles, sprites — not GPU→GPU copies or readbacks), reported as KiB/frame, smoothed MiB/s and calls/frame. |
 | `r_showalloc` | `0` | Nuklear mesh GPU-pool bars — side and top views of slab usage; N>1 shows only allocator N-1. |
 | `r_vram_budget_mb` | `1024` | VRAM assumed for the `r_speeds` memory bar. |
 | `r_fullbright` | `0` | Skip mesh lighting (albedo only). |
@@ -152,8 +152,8 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `r_sky_turbidity` | `3.0` | Hosek-Wilkie atmosphere turbidity 1..10. |
 | `r_sky_albedo` | `0.25` | Hosek-Wilkie ground albedo 0..1. |
 | `r_sky_debug` | `0` | Log the Hosek sky each scene extract. |
-| `r_phys_debug` | `0` | Collider wireframe: +1 the world part under the crosshair, +2 the server snapshot (player capsules + prop compounds) around the local view, `3` both. Colors follow the collision masks (cyan = meets terrain, orange = prop/player detail compound). The server geometry is listen-server only — the sim thread publishes it to the local host; a remote client has no server world, so nothing is drawn there. |
-| `r_phys_debug_dist` | `2048` | `r_phys_debug` prop-collider draw distance, engine units. |
+| `r_phys_debug` | `0` | Collider wireframe: +1 the world part under the crosshair, +2 the server snapshot (player capsules + prop compounds) around the local player, `3` both. Colors follow the collision masks (cyan = meets terrain, orange = prop/player detail compound). The server geometry is listen-server only — the sim thread publishes it to the local host; a remote client has no server world, so nothing is drawn there. |
+| `r_phys_debug_dist` | `2048` | `r_phys_debug` prop-collider draw distance, engine units, measured from the local player's authoritative server-side entity position (not the client camera: a freecam does not move the snapshot). |
 | `r_particles_max` | `1048576` | Particle pool capacity (applied by recreating the pool). Defined in `engine-client/cvars.rs`. |
 | `r_loggpu` | `0` | Log GPU resource uploads. |
 | `r_logbindgroups` | `0` | Log each mesh-pass bind group with repeat detection. |

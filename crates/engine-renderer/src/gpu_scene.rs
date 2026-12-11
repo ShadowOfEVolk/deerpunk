@@ -1736,6 +1736,7 @@ impl GpuScene {
             u64::from(first_row) * std::mem::size_of::<T>() as u64,
             scratch,
         );
+        crate::render_profile::note_upload(scratch.len() as u64);
     }
 }
 

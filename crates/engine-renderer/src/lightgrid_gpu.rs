@@ -765,6 +765,7 @@ impl LightGridGpu {
             self.slots.push([rgb[0], rgb[1], rgb[2], 0.0]);
         }
         queue.write_buffer(&self.slots_buf, 0, bytemuck::cast_slice(&self.slots));
+        crate::render_profile::note_upload(self.slots.len() as u64 * BYTES_PER_VEC4);
     }
 
     fn apply_chunk(&mut self, queue: &wgpu::Queue, chunk: &LightGridGpuChunk) -> bool {
@@ -806,6 +807,7 @@ impl LightGridGpu {
                     node_off as u64 * NODE_BYTES,
                     bytemuck::cast_slice(&layer.nodes),
                 );
+                crate::render_profile::note_upload(node_len as u64 * NODE_BYTES);
             }
             let padded = |colors: &[[f32; 3]]| -> Vec<[f32; 4]> {
                 colors
@@ -820,6 +822,7 @@ impl LightGridGpu {
                     probe_off as u64 * BYTES_PER_VEC4,
                     bytemuck::cast_slice(&padded(&layer.probes)),
                 );
+                crate::render_profile::note_upload(probe_len as u64 * BYTES_PER_VEC4);
             }
             let constant_len = layer.constants.len() as u32;
             if constant_len > 0 {
@@ -828,6 +831,7 @@ impl LightGridGpu {
                     constant_off as u64 * BYTES_PER_VEC4,
                     bytemuck::cast_slice(&padded(&layer.constants)),
                 );
+                crate::render_profile::note_upload(constant_len as u64 * BYTES_PER_VEC4);
             }
             metas.push(LayerMeta {
                 slot: self.slot_index.get(&layer.slot).copied().unwrap_or(0),
@@ -882,9 +886,11 @@ impl LightGridGpu {
         }
         if !chunks.is_empty() {
             queue.write_buffer(&self.chunks_buf, 0, bytemuck::cast_slice(&chunks));
+            crate::render_profile::note_upload(std::mem::size_of_val(chunks.as_slice()) as u64);
         }
         if !layers.is_empty() {
             queue.write_buffer(&self.layers_buf, 0, bytemuck::cast_slice(&layers));
+            crate::render_profile::note_upload(std::mem::size_of_val(layers.as_slice()) as u64);
         }
     }
 

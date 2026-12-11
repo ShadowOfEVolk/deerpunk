@@ -162,6 +162,9 @@ impl MaterialAllocator {
             // Copy old data.
             let _old_size = self.entries.len() * std::mem::size_of::<MaterialGpuEntry>();
             queue.write_buffer(&new_buf, 0, bytemuck::cast_slice(&self.entries));
+            crate::render_profile::note_upload(
+                (self.entries.len() * std::mem::size_of::<MaterialGpuEntry>()) as u64,
+            );
             self.gpu_buf = new_buf;
             self.generation += 1;
         }
@@ -172,6 +175,7 @@ impl MaterialAllocator {
         // Write just the new entry.
         let offset = (id as usize * std::mem::size_of::<MaterialGpuEntry>()) as u64;
         queue.write_buffer(&self.gpu_buf, offset, bytemuck::cast_slice(&[entry]));
+        crate::render_profile::note_upload(std::mem::size_of::<MaterialGpuEntry>() as u64);
 
         id
     }
@@ -179,6 +183,9 @@ impl MaterialAllocator {
     pub fn flush(&mut self, queue: &wgpu::Queue) {
         if self.dirty {
             queue.write_buffer(&self.gpu_buf, 0, bytemuck::cast_slice(&self.entries));
+            crate::render_profile::note_upload(
+                (self.entries.len() * std::mem::size_of::<MaterialGpuEntry>()) as u64,
+            );
             self.dirty = false;
         }
     }

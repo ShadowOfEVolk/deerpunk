@@ -249,6 +249,25 @@ pub struct RenderFrameProfile {
     pub cluster_ms: f32,
     pub debug_verts: u32,
 
+    /// CPU→GPU payload bytes counted this frame (see [`note_upload`]): scene
+    /// meta+geo rows, mesh geometry + bone palettes, material SSBO, texture
+    /// uploads, particle and sprite instances. Excludes GPU→GPU copies,
+    /// readbacks, and the tiny per-frame uniform/ring writes. Zero when idle.
+    pub upload_bytes: u64,
+    /// Counted `queue.write_buffer` / `write_texture` calls (one per counted
+    /// write; see [`note_upload`]).
+    pub upload_calls: u64,
+    /// GPU frame time from device timestamps, ms (`None` when the backend can
+    /// not timestamp or the HUD is below level 2).
+    pub gpu_ms: Option<f64>,
+    /// Per-pass GPU milliseconds in graph order: prepass, Hi-Z, AO, mesh, post
+    /// (`None` for a pass the backend did not timestamp).
+    pub gpu_pass_ms: [Option<f64>; 5],
+    /// Monotonic commit counter: bumped once each time the renderer publishes a
+    /// profile. A consumer comparing it to its last value tells a stale profile
+    /// (e.g. a frame that failed to acquire the surface) from a fresh one.
+    pub frame_seq: u64,
+
     pub mesh_stats: MeshEncodeStats,
     pub speeds_hud: FrameSpeedsHud,
 }
@@ -273,4 +292,63 @@ pub(crate) fn lap_ms(start: &mut std::time::Instant) -> f32 {
     let ms = now.duration_since(*start).as_secs_f32() * 1000.0;
     *start = now;
     ms
+}
+
+/// CPU→GPU byte/call accounting for the current frame.
+///
+/// Producers report each counted `queue.write_buffer` / `write_texture`
+/// payload with [`note_upload`]; the frame owner drains the totals into
+/// [`RenderFrameProfile::upload_bytes`] / `upload_calls` with [`take_uploads`]
+/// once per frame, so an idle frame reports zero. State is render-thread
+/// local: no atomics on the write path and nothing shared across threads.
+mod upload_account {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BYTES: Cell<u64> = const { Cell::new(0) };
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[inline]
+    pub(super) fn note(bytes: u64) {
+        BYTES.with(|b| b.set(b.get().wrapping_add(bytes)));
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take() -> (u64, u64) {
+        let bytes = BYTES.with(|b| b.replace(0));
+        let calls = CALLS.with(|c| c.replace(0));
+        (bytes, calls)
+    }
+}
+
+/// Report one counted CPU→GPU payload: the byte length a
+/// `queue.write_buffer` / `write_texture` call transferred. Call once per
+/// write. No-op cost when nothing reads the totals (a thread-local add).
+#[inline]
+pub fn note_upload(bytes: u64) {
+    upload_account::note(bytes);
+}
+
+/// Drain this frame's counted CPU→GPU totals and reset the accumulator:
+/// `(bytes, calls)`. The renderer calls this once per frame into
+/// [`RenderFrameProfile::upload_bytes`] / [`upload_calls`].
+pub fn take_uploads() -> (u64, u64) {
+    upload_account::take()
+}
+
+#[cfg(test)]
+mod upload_account_tests {
+    use super::{note_upload, take_uploads};
+
+    #[test]
+    fn upload_totals_accumulate_and_reset() {
+        // The accumulator is thread-local; tests run on private threads.
+        let _ = take_uploads();
+        note_upload(1000);
+        note_upload(24);
+        assert_eq!(take_uploads(), (1024, 2));
+        // An idle frame reports zero.
+        assert_eq!(take_uploads(), (0, 0));
+    }
 }

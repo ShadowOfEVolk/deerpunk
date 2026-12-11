@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deerpunk_engine_common::cvar::CvarSystem;
+use deerpunk_engine_common::network::field_apply::read_field;
+use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::protocol::{CLC, SVC};
 use deerpunk_engine_common::network::sound_event::{SoundPlayRpc, SoundStopRpc};
 use deerpunk_engine_common::network::user_message::write_packet;
@@ -21,6 +23,7 @@ use deerpunk_engine_common::network::{
     HostCommand, NetLoopback, UserCmd, UserCmdAckRpc, USERCMD_SIZE,
 };
 use deerpunk_engine_common::physics::{PhysicsStats, PhysicsUnits};
+use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::world::World;
 
@@ -82,10 +85,12 @@ impl PhysStatsShare {
 /// debug draw. A remote client has no such share, so it never sees server
 /// geometry, and there is no net/FFI and no per-frame roundtrip — the same
 /// shape as [`PhysStatsShare`].
+///
+/// The snapshot is culled on the sim thread around the local pawn's
+/// authoritative `TransformComponent` position (see `tick_sim`), not the
+/// client camera: server geometry is server-side, so it must not depend on
+/// the client's presentation view (which a freecam can move anywhere).
 pub struct PhysDebugShare {
-    /// View origin the host last rendered from; the sim thread culls the
-    /// snapshot around it. `None` until the host has a camera.
-    view: parking_lot::Mutex<Option<[f32; 3]>>,
     /// Published world-space line segments (empty when the cvar is off).
     lines: parking_lot::Mutex<Vec<deerpunk_engine_renderer::DebugPrimitive>>,
 }
@@ -93,19 +98,8 @@ pub struct PhysDebugShare {
 impl PhysDebugShare {
     pub fn new() -> Self {
         Self {
-            view: parking_lot::Mutex::new(None),
             lines: parking_lot::Mutex::new(Vec::new()),
         }
-    }
-
-    /// Host: publish the camera origin to cull the snapshot around.
-    pub fn set_view(&self, origin: [f32; 3]) {
-        *self.view.lock() = Some(origin);
-    }
-
-    /// Sim thread: the view origin the host last published.
-    pub fn view(&self) -> Option<[f32; 3]> {
-        *self.view.lock()
     }
 
     /// Sim thread: replace the snapshot (reuses the stored allocation).
@@ -384,13 +378,16 @@ impl ServerThreadCtx {
         // `r_phys_debug` server snapshot (bit 1): the client world has no
         // props, so the sim thread builds the real collider wireframe from
         // the server world/backend and publishes it for the local host.
-        // Publish only while the cvar is on; clear once when it turns off.
+        // Cull around the local pawn's authoritative position (not the client
+        // camera: a freecam would move the snapshot with a view the server
+        // does not own). Publish only while the cvar is on; clear once when
+        // it turns off, and publish an empty snapshot when the pawn is absent.
         {
             let on = self.cvar.get_usize_or("r_phys_debug", 0)
                 & deerpunk_engine_client::phys_debug::SHOW_PROPS
                 != 0;
             if on {
-                match self.phys_debug.view() {
+                match self.local_pawn_position() {
                     Some(origin) => {
                         let dist = self.cvar.get_f32_or(
                             "r_phys_debug_dist",
@@ -415,6 +412,23 @@ impl ServerThreadCtx {
             }
         }
         true
+    }
+
+    /// Authoritative world position of the local player's pawn, read on the
+    /// sim thread from its replicated `TransformComponent`. `None` before the
+    /// pawn spawns or when no local slot is in play. The camera is a client
+    /// concept the sim thread does not own, so the debug snapshot anchors here.
+    fn local_pawn_position(&self) -> Option<[f32; 3]> {
+        let entity = self
+            .engine
+            .players
+            .local_slot()
+            .and_then(|slot| self.engine.players.get(slot))
+            .and_then(|p| p.entity)?;
+        match read_field(&self.engine.world, entity, PropertyId::TRANSFORM_POSITION) {
+            Some(FieldValue::Vec3(pos)) => Some(pos),
+            _ => None,
+        }
     }
 
     /// Per-tick physics tuning from cvars, read every tick so console
