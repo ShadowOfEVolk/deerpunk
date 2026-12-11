@@ -22,6 +22,28 @@ directory of game content, and the game itself as two dynamic libraries the host
 authoritative server simulation and a client. Game code talks to the engine only through
 **MethodDB**: stable string names (`v1:*`) resolved once at init into function pointers.
 
+## Features
+
+- 🌐 **Built-in multiplayer** — authoritative server simulation, client prediction and interpolation, and entity replication based on relevance to each client.
+- 🧩 **Separate client and server game libraries** — one engine executable loads both; game code calls the engine through the versioned **MethodDB** C ABI.
+- 🧱 **ECS worlds and data-driven prefabs** — build entities from JSON components and extend the engine with game-defined components and systems.
+- 📦 **Asset and resource manager** — URI-based asset loading, resource caching, and custom loaders registered by game libraries.
+- ⚡ **Persistent GPU scene** — keep mesh and instance data resident on the GPU and update what changes instead of rebuilding the scene every frame.
+- 👁️ **GPU-driven rendering** — compute frustum and Hi-Z occlusion culling, batched indirect draws, and separate opaque and transparent streams.
+- 🎥 **Stacked cameras** — per-camera visibility masks and depth targets for overlays such as first-person viewmodels.
+- 💡 **HDR lighting and post-processing** — clustered lights, shadows, ambient occlusion, tonemapping, and configurable post effects.
+- 🎨 **Data-driven materials** — material assets, custom WGSL shaders, shader variants, and explicit vertex layouts.
+- 🦴 **Skeletal animation with ozz** — skinned meshes, clip playback, crossfades, bone-masked layers, and additive pose overrides.
+- 🧊 **Rapier physics** — rigid bodies, colliders, sensors, raycasts, and character movement queries.
+- ✨ **Data-driven particles** — burst and continuous emitters, sprite atlases, gravity and world collision, and server-triggered effects.
+- 🖼️ **glTF scene loading** — bring meshes, materials, skins, and animation clips into the engine.
+- 🖥️ **RmlUi with Lua** — styled documents, scripted interfaces, and data binding for menus and HUDs.
+- 🔊 **Replaceable audio backend** — Kira by default, with a provider API for game integrations such as FMOD.
+- 🔍 **Live inspection and headless automation** — WebSocket inspector, console commands and cvars, frame stepping, and scripted captures.
+
+[deerpunk-gold](https://github.com/ShadowOfEVolk/deerpunk-gold) extends game libraries
+with GoldSrc BSP, WAD, MDL, and SPR support outside the engine core.
+
 ## Quick start
 
 1. Clone and fetch the third-party submodules (RmlUi, freetype, Lua; SDL2 and the rest

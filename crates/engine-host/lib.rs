@@ -225,6 +225,9 @@ pub struct Host {
     /// `phys_speeds` infobox feed, published by the sim thread each tick.
     #[cfg(feature = "client")]
     server_phys_stats: Arc<server_ctx::PhysStatsShare>,
+    /// `r_phys_debug` server collider wireframe, published by the sim thread.
+    #[cfg(feature = "client")]
+    server_phys_debug: Arc<server_ctx::PhysDebugShare>,
     /// `--headless` (`DEERPUNK_HEADLESS=1`): hidden window; frames render only
     /// through the inspector's `frame.step`, and paused state survives a
     /// vanished tool (no auto-resume).
@@ -380,6 +383,8 @@ impl Host {
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
             #[cfg(feature = "client")]
             server_phys_stats: Arc::new(server_ctx::PhysStatsShare::new()),
+            #[cfg(feature = "client")]
+            server_phys_debug: Arc::new(server_ctx::PhysDebugShare::new()),
             headless,
             frames_paused: headless,
             frames_stepped_by_tool: false,
@@ -535,6 +540,7 @@ impl Host {
                 self.server_enabled_flag.clone(),
                 self.server_inspector_share.clone(),
                 self.server_phys_stats.clone(),
+                self.server_phys_debug.clone(),
             );
             self.server_thread = Some(server_thread);
             log::info!("[host] server simulation thread spawned");
@@ -581,8 +587,6 @@ impl Host {
             let client = self.client_engine.as_mut().unwrap();
             client.init_ui(gamedir_ui);
             client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
-            // Engine particle effects: `<gamedir>/particles/*.json`.
-            client.init_particles_catalog(&gamedir);
         }
         self.rebind_cmd_refs();
 
@@ -593,6 +597,14 @@ impl Host {
 
         if let Some(path) = self.client_dll_path.take() {
             self.load_client_dll(&path);
+        }
+
+        // Engine particle effects load AFTER the client gamelib inits: a
+        // `collide_world` effect is a hard load error without a registered
+        // `WorldCollider`, and the gamelib registers it in `client_init`
+        // (`v1:particles:set_world_collider`).
+        if let Some(client) = self.client_engine.as_mut() {
+            client.init_particles_catalog(&gamedir);
         }
     }
 
@@ -2116,14 +2128,32 @@ impl Host {
             let _g = system_profiler::scope("frame.debug_draw");
             let _m = domain_scope(MemDomain::Render);
             if let Some(client) = self.client_engine.as_ref() {
-                let null_phys = deerpunk_engine_common::physics::NullPhysics;
+                // Publish the local view origin so the sim thread can cull its
+                // collider snapshot around it (server geometry is server-only;
+                // a remote client never receives it).
+                if let Some(origin) =
+                    deerpunk_engine_client::phys_debug::camera_origin(&client.world)
+                {
+                    self.server_phys_debug.set_view(origin);
+                }
+                // The client's own (query-only) physics backend holds the map
+                // collider arena the client world's `PhysCollider`s index into;
+                // `null_phys` here left `r_phys_debug` with nothing to resolve.
                 let mut draw = deerpunk_engine_client::render_sync::build_debug_draw(
                     &self.cvar,
                     &client.world,
                     &client.world,
-                    &null_phys,
+                    &*self.client_physics,
                     &self.mesh_registry,
                 );
+                // Server-side prop/capsule wireframe, built by the sim thread
+                // from the real server backend (the client world has no props).
+                if self.cvar.get_usize_or("r_phys_debug", 0)
+                    & deerpunk_engine_client::phys_debug::SHOW_PROPS
+                    != 0
+                {
+                    self.server_phys_debug.append_to(&mut draw.primitives);
+                }
                 if let Some(client) = self.client_engine.as_mut() {
                     draw.primitives.extend(client.take_game_debug().primitives);
                     *client.debug_draw() = draw;

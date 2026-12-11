@@ -10,6 +10,11 @@ pub struct PhysicsWorld {
     pub tile_body_map: HashMap<(i32, i32), RigidBodyHandle>,
     /// ECS Entity (u64) → vehicle controller (для танков).
     pub vehicle_map: HashMap<u64, DynamicRayCastVehicleController>,
+    /// Feeds Rapier's `step_with_events`: contact-force events land in
+    /// [`Self::contact_force_rx`], the collision channel is dropped (nothing
+    /// consumes it, so sends fail silently instead of buffering forever).
+    pub event_collector: ChannelEventCollector,
+    pub contact_force_rx: std::sync::mpsc::Receiver<ContactForceEvent>,
 }
 
 pub mod categories {
@@ -37,11 +42,15 @@ impl PhysicsWorld {
         // shell. Bodies must also opt in via `RigidBodyBuilder::ccd_enabled`.
         inner.integration_parameters.max_ccd_substeps = 4;
 
+        let (collision_tx, _collision_rx) = std::sync::mpsc::channel();
+        let (contact_force_tx, contact_force_rx) = std::sync::mpsc::channel();
         Self {
             inner,
             body_map: HashMap::new(),
             tile_body_map: HashMap::new(),
             vehicle_map: HashMap::new(),
+            event_collector: ChannelEventCollector::new(collision_tx, contact_force_tx),
+            contact_force_rx,
         }
     }
 
@@ -98,7 +107,10 @@ impl PhysicsWorld {
 
     pub fn step(&mut self, dt: f32) {
         self.inner.integration_parameters.dt = dt;
-        self.inner.step();
+        // `step_with_events` with the collector: opted-in colliders report
+        // contact-force events into `contact_force_rx` (drained by the
+        // backend). No-op for scenes with no opt-in.
+        self.inner.step_with_events(&(), &self.event_collector);
     }
 
     pub fn last_profile(&self) -> RapierProfile {

@@ -7,7 +7,7 @@
 //! `physics.prepare` (ECS → Rapier: BVH + `PhysicsSyncIn` system) → `physics.sim.step` → `physics.writeback` (`PhysicsWriteback*` systems).
 //! Colliders attach via Flecs `Collider` OnSet; gamelib teleports via `set_body_transform`.
 
-use super::abi::{Collider, ColliderPart, PartsHandle, ShapeGeom, ShapeHandle};
+use super::abi::{Collider, ColliderPart, PartsHandle, PhysContactPair, ShapeGeom, ShapeHandle};
 
 /// Result of [`PhysicsBackend::cast_capsule`] (world-space).
 #[derive(Clone, Copy, Debug)]
@@ -267,6 +267,18 @@ pub trait PhysicsBackend: Send {
     /// Smaller = tighter collision (voxel scale); larger = air cushion (HL scale).
     /// Default is backend-specific (Rapier: 0.5).
     fn set_capsule_skin(&mut self, _skin: f32) {}
+
+    /// Opt `entity`'s colliders into contact-force event reporting (`enabled`)
+    /// or out of it. The request persists across body rebuilds and is applied
+    /// when the body is next created, so it may be made before the body
+    /// exists. Default: no-op (backend reports no contacts).
+    fn set_contact_events(&mut self, _entity: u64, _enabled: bool) {}
+
+    /// Drain contact pairs aggregated since the last call into `out`, writing
+    /// at most `out.len()` of them. Returns the number written. Default: 0.
+    fn pop_contacts(&mut self, _out: &mut [PhysContactPair]) -> usize {
+        0
+    }
 
     /// Wire Flecs OnSet/OnRemove for [`Collider`] / [`super::character::CharacterController`].
     fn attach_ecs(&mut self, _world: &deerpunk_engine_world::World) {}

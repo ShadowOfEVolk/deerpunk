@@ -2546,6 +2546,23 @@ impl crate::Host {
             None => 0,
         }
     }
+
+    /// Contact-force events are a server-sim feature: the client backend has
+    /// none, so this is a no-op (kept so the client DLL's resolver table is
+    /// complete).
+    #[methoddb::bind(name = "set_contact_events")]
+    pub fn api_physics_set_contact_events(&mut self, entity: u64, enable: u32) -> i32 {
+        self.client_physics.set_contact_events(entity, enable != 0);
+        0
+    }
+
+    /// Client-side no-op counterpart of the server `pop_contacts` bind: writes
+    /// nothing, returns 0.
+    #[methoddb::bind(name = "pop_contacts")]
+    pub fn api_physics_pop_contacts(&mut self, out: *mut c_void, max: usize) -> i32 {
+        let _ = (out, max);
+        0
+    }
 }
 
 #[methoddb::namespace(name = "v1:schedule", on_host, scope = ["server", "client"])]

@@ -10,8 +10,8 @@ use crate::gpu_scene::{SHADER_TERRAIN_SPLAT, SceneSlot};
 use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::features::gpu_cull::ring_index;
-use crate::renderer::{FRAME_RING_SLOTS, Renderer, SceneUploadStats};
+use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
+use crate::renderer::{Renderer, SceneUploadStats};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -132,7 +132,9 @@ impl Renderer {
         self.scene.sync_gpu(&self.gpu.device, &self.gpu.queue);
         let generation = self.scene.generation();
         if self.mesh_globals_bgs_generation != generation {
-            for i in 0..FRAME_RING_SLOTS {
+            // One group 0 per (camera, ring): each binds that slot's mesh
+            // view buffer (see `prepare_mesh_frame`).
+            for i in 0..CAMERA_ARENAS {
                 let meta = self.scene.meta_buffer();
                 let mesh_view = &self.mesh_view_bufs[i];
                 let bg = self
@@ -311,11 +313,12 @@ impl Renderer {
         if dirty_meta != 0 || dirty_geo != 0 {
             self.scene_sync_and_bind();
         }
-        // One-shot post-mortem when the cull's death detector fired: copy the
-        // primary camera's arena + the scene arrays and log a CPU-vs-GPU
-        // comparison (the render-death black-frames diagnosis).
-        if self.gpu_cull.take_death_alarm() {
-            let slot = ring_index(0, self.frame_ring());
+        // One-shot post-mortem when the cull's death detector fired: copy that
+        // arena + the scene arrays and log a CPU-vs-GPU comparison (the
+        // render-death black-frames diagnosis). The slot is the readback's
+        // ring, not the current frame's — the copy must show the arena whose
+        // stats tripped the alarm.
+        if let Some(slot) = self.gpu_cull.take_death_alarm() {
             self.gpu_cull.debug_dump(&self.scene, slot, "cull death");
         }
         // The per-frame draw plan over the geos is built by the GPU-cull

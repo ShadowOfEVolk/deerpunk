@@ -22,7 +22,10 @@ struct VsOut {
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
     var out: VsOut;
-    out.pos = sky.view_proj * vec4<f32>(in.position, 1.0);
+    // Camera-relative convention: `sky.view_proj` is the rotation-only
+    // (`mesh_clip_from_world`) matrix, so world positions must be made
+    // camera-relative before the multiply.
+    out.pos = sky.view_proj * vec4<f32>(in.position - sky.camera_pos.xyz, 1.0);
     out.color = in.color;
     return out;
 }

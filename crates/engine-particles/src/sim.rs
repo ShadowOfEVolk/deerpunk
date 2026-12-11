@@ -219,6 +219,8 @@ impl ParticleSim {
                 fade_out: self.def.particle.fade_out,
                 tag: self.tag,
                 state: ParticleState::Air,
+                lit: self.def.particle.lit,
+                ground_normal: Vec3::ZERO,
                 phase,
                 affectors: Arc::clone(&self.affectors_shared),
             });

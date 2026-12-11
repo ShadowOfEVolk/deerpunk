@@ -8,12 +8,16 @@
 
 use std::sync::Arc;
 
-/// Per-particle instance payload, 40 bytes, no implicit padding.
+/// Per-particle instance payload, 56 bytes, no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuParticle {
     /// World-space quad center.
     pub center: [f32; 3],
+    /// Ground normal for a resting ground-aligned particle; `[0, 0, 0]` = a
+    /// plain camera billboard. A non-zero normal makes the vertex shader lie
+    /// the quad in the surface plane instead of facing the camera.
+    pub normal: [f32; 3],
     /// Quad half-size (the quad is square; `half` scales the static quad).
     pub half: f32,
     /// In-plane spin, radians. Applied in the vertex shader.
@@ -22,9 +26,12 @@ pub struct GpuParticle {
     pub uv_rect: [f32; 4],
     /// `unorm8x4` tint; alpha carries fade × opacity for the dither cut.
     pub tint: [u8; 4],
+    /// `1.0` = shade by the scene sun/ambient (`particle.lit` in the effect
+    /// JSON); `0.0` = unlit (the sprite's own color, the default).
+    pub lit: f32,
 }
 
-pub const GPU_PARTICLE_STRIDE: u32 = 40;
+pub const GPU_PARTICLE_STRIDE: u32 = 56;
 
 /// One instanced draw over the frame's instance buffer: `len` instances
 /// starting at `offset`, bound to `tex_uri`. Ranges keep pool order grouped

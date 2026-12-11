@@ -112,6 +112,22 @@ impl Collider {
     }
 }
 
+/// One aggregated contact pair reported by `v1:physics:pop_contacts` for a body
+/// that opted in via `v1:physics:set_contact_events`.
+///
+/// The entity pair is unordered (`entity_a <= entity_b`) and deduplicated over
+/// the tick's substeps and collider parts; `force` is the peak
+/// `total_force_magnitude` seen for the pair. Rapier reports forces in solver
+/// (normalized) scale, so `force` is a debug signal — gameplay thresholds
+/// belong in the game layer. Entity `0` = world / tile body.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysContactPair {
+    pub entity_a: u64,
+    pub entity_b: u64,
+    pub force: f32,
+}
+
 /// Encode a box shape ABI blob (`half_extents` = full half-size XYZ).
 pub fn encode_shape_box(half_extents: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 * 5);

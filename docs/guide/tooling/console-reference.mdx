@@ -152,7 +152,8 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `r_sky_turbidity` | `3.0` | Hosek-Wilkie atmosphere turbidity 1..10. |
 | `r_sky_albedo` | `0.25` | Hosek-Wilkie ground albedo 0..1. |
 | `r_sky_debug` | `0` | Log the Hosek sky each scene extract. |
-| `r_phys_debug` | `0` | Wireframe the collider part under the crosshair. |
+| `r_phys_debug` | `0` | Collider wireframe: +1 the world part under the crosshair, +2 the server snapshot (player capsules + prop compounds) around the local view, `3` both. Colors follow the collision masks (cyan = meets terrain, orange = prop/player detail compound). The server geometry is listen-server only — the sim thread publishes it to the local host; a remote client has no server world, so nothing is drawn there. |
+| `r_phys_debug_dist` | `2048` | `r_phys_debug` prop-collider draw distance, engine units. |
 | `r_particles_max` | `1048576` | Particle pool capacity (applied by recreating the pool). Defined in `engine-client/cvars.rs`. |
 | `r_loggpu` | `0` | Log GPU resource uploads. |
 | `r_logbindgroups` | `0` | Log each mesh-pass bind group with repeat detection. |

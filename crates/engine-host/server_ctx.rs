@@ -75,6 +75,55 @@ impl PhysStatsShare {
     }
 }
 
+/// Server-side collider debug wireframe (`r_phys_debug` bit 1), shared sim
+/// thread → local host. The sim thread publishes the server world's real
+/// collider geometry (world-space line segments: player capsules + prop
+/// compounds) each tick while the cvar is on; the host appends it to its own
+/// debug draw. A remote client has no such share, so it never sees server
+/// geometry, and there is no net/FFI and no per-frame roundtrip — the same
+/// shape as [`PhysStatsShare`].
+pub struct PhysDebugShare {
+    /// View origin the host last rendered from; the sim thread culls the
+    /// snapshot around it. `None` until the host has a camera.
+    view: parking_lot::Mutex<Option<[f32; 3]>>,
+    /// Published world-space line segments (empty when the cvar is off).
+    lines: parking_lot::Mutex<Vec<deerpunk_engine_renderer::DebugPrimitive>>,
+}
+
+impl PhysDebugShare {
+    pub fn new() -> Self {
+        Self {
+            view: parking_lot::Mutex::new(None),
+            lines: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Host: publish the camera origin to cull the snapshot around.
+    pub fn set_view(&self, origin: [f32; 3]) {
+        *self.view.lock() = Some(origin);
+    }
+
+    /// Sim thread: the view origin the host last published.
+    pub fn view(&self) -> Option<[f32; 3]> {
+        *self.view.lock()
+    }
+
+    /// Sim thread: replace the snapshot (reuses the stored allocation).
+    pub fn publish(&self, lines: &[deerpunk_engine_renderer::DebugPrimitive]) {
+        let mut dst = self.lines.lock();
+        dst.clear();
+        dst.extend_from_slice(lines);
+    }
+
+    /// Host: append the snapshot to `out` (no-op while empty).
+    pub fn append_to(&self, out: &mut Vec<deerpunk_engine_renderer::DebugPrimitive>) {
+        let src = self.lines.lock();
+        if !src.is_empty() {
+            out.extend_from_slice(&src);
+        }
+    }
+}
+
 /// Everything the server simulation genuinely needs on its thread.
 pub struct ServerThreadCtx {
     /// The simulation itself + the loaded server gamelib DLL.
@@ -111,6 +160,10 @@ pub struct ServerThreadCtx {
     pub inspect_share: Arc<ServerInspectShare>,
     /// `phys_speeds` infobox feed, published by the sim thread each tick.
     pub phys_stats: Arc<PhysStatsShare>,
+    /// Collider debug wireframe (`r_phys_debug` bit 1) → local host.
+    pub phys_debug: Arc<PhysDebugShare>,
+    /// `r_phys_debug` bit 1 was on last tick (clears the snapshot once off).
+    pub(crate) phys_debug_was_on: bool,
     /// Server gamelib console commands, registered thread-side and executed
     /// here (old server-thread CmdSystem semantics).
     pub console_commands: Vec<ConsoleCommand>,
@@ -327,6 +380,39 @@ impl ServerThreadCtx {
         if self.cvar.get_f32_or("phys_speeds", 0.0) != 0.0 {
             self.phys_stats
                 .publish(self.engine.physics.stats_snapshot());
+        }
+        // `r_phys_debug` server snapshot (bit 1): the client world has no
+        // props, so the sim thread builds the real collider wireframe from
+        // the server world/backend and publishes it for the local host.
+        // Publish only while the cvar is on; clear once when it turns off.
+        {
+            let on = self.cvar.get_usize_or("r_phys_debug", 0)
+                & deerpunk_engine_client::phys_debug::SHOW_PROPS
+                != 0;
+            if on {
+                match self.phys_debug.view() {
+                    Some(origin) => {
+                        let dist = self.cvar.get_f32_or(
+                            "r_phys_debug_dist",
+                            deerpunk_engine_client::phys_debug::SHOW_DIST_DEFAULT,
+                        );
+                        let mut draw = deerpunk_engine_renderer::DebugDraw::new();
+                        deerpunk_engine_client::phys_debug::build_server_lines(
+                            &self.engine.world,
+                            &*self.engine.physics,
+                            origin,
+                            dist,
+                            &mut draw,
+                        );
+                        self.phys_debug.publish(&draw.primitives);
+                    }
+                    None => self.phys_debug.publish(&[]),
+                }
+                self.phys_debug_was_on = true;
+            } else if self.phys_debug_was_on {
+                self.phys_debug.publish(&[]);
+                self.phys_debug_was_on = false;
+            }
         }
         true
     }
@@ -1654,6 +1740,34 @@ impl ServerThreadCtx {
             }
             None => 0,
         }
+    }
+
+    /// Opt `entity`'s colliders into (`enable != 0`) or out of contact-force
+    /// event reporting. Server-sim only; a no-op on backends without contact
+    /// events. The request persists across body rebuilds.
+    #[methoddb::bind(name = "set_contact_events")]
+    pub fn api_physics_set_contact_events(&mut self, entity: u64, enable: u32) -> i32 {
+        self.engine.physics.set_contact_events(entity, enable != 0);
+        0
+    }
+
+    /// Drain contact pairs aggregated since the last call into the caller's
+    /// buffer of up to `max` [`deerpunk_engine_common::physics::PhysContactPair`]s.
+    /// Returns the count written, or `-1` for a null buffer / zero capacity.
+    #[methoddb::bind(name = "pop_contacts")]
+    pub fn api_physics_pop_contacts(&mut self, out: *mut c_void, max: usize) -> i32 {
+        if out.is_null() || max == 0 {
+            return -1;
+        }
+        // SAFETY: the SDK passes a buffer of `max` `PhysContactPair`s (the
+        // layout is `repr(C)` and mirrored in the SDK); we write at most `max`.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(
+                out as *mut deerpunk_engine_common::physics::PhysContactPair,
+                max,
+            )
+        };
+        self.engine.physics.pop_contacts(buf) as i32
     }
 }
 

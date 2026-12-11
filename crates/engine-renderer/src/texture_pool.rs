@@ -383,8 +383,7 @@ impl TexturePool {
             let blocks_y = (level_height / CompressedFormat::BLOCK_TEXELS) as usize;
             // KTX2 levels are tightly packed. wgpu takes a single block row
             // without a pitch; more rows need a 256-byte multiple pitch — the
-            // tight one when it already is (wide levels), else a padded copy
-            // (small levels only).
+            // tight one when it already is aligned, otherwise a padded copy.
             let tight_pitch = blocks_x * format.block_bytes();
             let mut padded = Vec::new();
             let (bytes, bytes_per_row) = if blocks_y == 1 {
@@ -392,7 +391,7 @@ impl TexturePool {
             } else if tight_pitch.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) {
                 (data.as_slice(), Some(tight_pitch as u32))
             } else {
-                let pitch = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+                let pitch = tight_pitch.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
                 padded.resize(pitch * blocks_y, 0);
                 for (row, src) in data.chunks_exact(tight_pitch).enumerate() {
                     padded[row * pitch..row * pitch + tight_pitch].copy_from_slice(src);

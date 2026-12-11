@@ -45,6 +45,10 @@ pub enum Affector {
         bounce: f32,
         friction: f32,
         rest: Rest,
+        /// Orient the sprite to the surface plane once the particle settles.
+        align_ground: bool,
+        /// Lift along the surface normal applied when the particle settles.
+        rest_offset: f32,
     },
     /// Game-defined effect, resolved through [`AffectorRegistry`].
     /// Unknown names are rejected at load time.
@@ -176,13 +180,24 @@ pub fn apply_affectors(
     }
 }
 
-/// Segment test + response for `CollideWorld`. Returns true if the particle settled.
+/// Segment test + response for `CollideWorld`. Returns true if the particle settled
+/// with [`Rest::Stop`] (the caller removes it). On [`Rest::Sleep`] the particle parks
+/// on the surface: `rest_offset` lifts it along the surface normal and
+/// `align_ground` captures that normal so the renderer can orient the sprite to the
+/// surface plane (zero normal = camera billboard).
+///
+/// `gravity_step` is the velocity the effect's gravity adds in one step
+/// (`g * dt`); it lets a floor bounce that cannot lift the particle back off
+/// the surface settle instead of jittering in place (see the rest test below).
 pub fn collide_world(
     p: &mut Particle,
     prev: Vec3,
     bounce: f32,
     friction: f32,
     rest: Rest,
+    align_ground: bool,
+    rest_offset: f32,
+    gravity_step: f32,
     collider: &dyn WorldCollider,
 ) -> bool {
     let dir = p.pos - prev;
@@ -202,11 +217,22 @@ pub fn collide_world(
         let reflected = v - n * (vn * (1.0 + bounce));
         p.vel = reflected * friction.max(0.0);
     }
-    if p.vel.length() < 0.15 {
+    // Settle when slow, or when the particle landed on a floor and the bounce
+    // cannot separate it again: the post-bounce speed along the normal is at or
+    // below the gravity added in one step, so the next step pulls it straight
+    // back into the surface. Without the second test a bouncy particle jitters
+    // in place forever (gravity re-injects a full step of speed every frame)
+    // and `Rest::Sleep` is never reached, so it never aligns to the ground.
+    let can_leave = p.vel.dot(n) > gravity_step * n.z;
+    if p.vel.length() < 0.15 || (n.z > 0.7 && !can_leave) {
         match rest {
             Rest::Stop => return true, // caller removes the particle
             Rest::Sleep => {
                 p.vel = Vec3::ZERO;
+                p.pos += n * rest_offset;
+                if align_ground {
+                    p.ground_normal = n;
+                }
                 p.state = ParticleState::Rest;
             }
         }

@@ -21,7 +21,9 @@ pub(crate) struct DebugLines {
 
 impl DebugLines {
     /// `globals_layout` is the sky pass's view-uniform layout — the debug
-    /// shader shares it (`debug.wgsl` reads view/proj only).
+    /// shader shares it. `view_proj` follows the camera-relative
+    /// `mesh_clip_from_world` convention (rotation-only, eye at the origin),
+    /// so `debug.wgsl` subtracts `camera_pos` from each world-space vertex.
     pub(crate) fn new(device: &wgpu::Device, globals_layout: &wgpu::BindGroupLayout) -> Self {
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("debug view globals"),

@@ -54,6 +54,13 @@ pub struct Particle {
     /// effect keeps its `quota` in the shared pool.
     pub tag: u32,
     pub state: ParticleState,
+    /// Shade by the scene sun/ambient (`particle.lit`); unlit sprites keep
+    /// their own color.
+    pub lit: bool,
+    /// Surface normal captured when the particle settles on the ground with
+    /// `collide_world.align_ground`; zero = a plain camera billboard. The
+    /// renderer orients the quad to the surface plane when non-zero.
+    pub ground_normal: Vec3,
     /// Random phase seed for sway/flutter/spin_wobble affectors.
     pub phase: f32,
     /// Affectors resolved from the effect def, shared by every particle of

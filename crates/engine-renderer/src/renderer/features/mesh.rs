@@ -19,9 +19,9 @@ use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::gpu_cull::{
-    CommandGroup, CullHiz, CullParams, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
-    PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT, ring_index, shadow_ring_index,
-    shadow_view_slot_of,
+    ring_index, shadow_ring_index, shadow_view_slot_of, CommandGroup, CullHiz, CullParams,
+    CAMERA_ARENAS, MAX_CAMERAS, PARAM_SLOT_OPAQUE, PARAM_SLOT_OPAQUE_RECHECK,
+    PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::features::shadow::{
     CascadeDecision, LightFrame, MAX_SHADOW_CASCADES, SunShadowUniform, bounds_reach_light_frame,
@@ -548,7 +548,13 @@ impl Renderer {
             // provisional commands (visible ones, no counting — the
             // occlusion re-check does the run's accounting), then
             // `pass_cull_occlusion` rewrites them with the HiZ verdict.
-            let recheck = ctx.camera == 0 && stream == STREAM_OPAQUE;
+            // The re-check only runs under `r_occlusion`; with occlusion off
+            // this dispatch is the opaque run's terminal one, so it must do
+            // the run's accounting itself or the opaque numbers vanish from
+            // `r_speeds` and the death detector (which would then judge a
+            // frame from the transparent run alone).
+            let recheck =
+                ctx.camera == 0 && stream == STREAM_OPAQUE && self.mesh_feature.occlusion;
             params.recheck = u32::from(recheck);
             // The re-check dispatch owns `PARAM_SLOT_OPAQUE_RECHECK`; the
             // provisional params must not land there too, or the later
@@ -740,7 +746,8 @@ impl Renderer {
         // Bone palettes of the frame's skinned slots (the mesh passes'
         // prepare runs later, after this pass).
         for palette in ctx.snapshot.bone_palettes.iter() {
-            self.ensure_skinned_bone_bind_group(palette.handle, &palette.matrices);
+            // Shadow passes are primary-only.
+            self.ensure_skinned_bone_bind_group(0, palette.handle, &palette.matrices);
         }
 
         // Caster plan inputs: both stream runs' bases (the shadow dispatch
@@ -1073,12 +1080,15 @@ impl Renderer {
         render_scope!("prepare_mesh_frame");
 
         for palette in ctx.snapshot.bone_palettes.iter() {
-            self.ensure_skinned_bone_bind_group(palette.handle, &palette.matrices);
+            self.ensure_skinned_bone_bind_group(ctx.camera, palette.handle, &palette.matrices);
         }
 
-        let ring = self.frame_ring();
+        // Per (camera, ring): every camera's write lands before the frame's
+        // single submit, so a ring-shared buffer would show the last camera's
+        // matrix to every pass (the overlay overwrote the world view).
+        let slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         self.gpu.queue.write_buffer(
-            &self.mesh_view_bufs[ring],
+            &self.mesh_view_bufs[slot],
             0,
             bytemuck::bytes_of(&crate::renderer::MeshViewUniform {
                 view_proj: ctx.snapshot.view_proj,
@@ -1123,7 +1133,7 @@ impl Renderer {
         }
         self.gpu
             .queue
-            .write_buffer(&self.lights_bufs[ring], 0, bytemuck::bytes_of(&lights));
+            .write_buffer(&self.lights_bufs[slot], 0, bytemuck::bytes_of(&lights));
     }
 
     /// One run of the shared mesh draw loop: one render pass, one
@@ -1209,7 +1219,7 @@ impl Renderer {
         // RESOURCE usage the receiver binding would force).
         let lights_bg = match flavour {
             MeshPassFlavour::SunShadow => &self.lights_caster_bgs[ring],
-            _ => &self.lights_bgs[ring],
+            _ => &self.lights_bgs[arena_slot],
         };
         pass.set_bind_group(2, lights_bg, &[]);
         crate::bind_log::group(2, "lights");
@@ -1321,7 +1331,7 @@ impl Renderer {
                                     [shadow_view_slot_of(arena_slot)]
                                     .as_ref()
                                     .expect("shadow group 0 bind group missing — upload_prep must run before the shadow pass"),
-                                _ => self.mesh_globals_bgs[ring]
+                                _ => self.mesh_globals_bgs[arena_slot]
                                     .as_ref()
                                     .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass"),
                             };
@@ -1352,7 +1362,7 @@ impl Renderer {
                                 }
                                 _ => &self.skinned_mesh_globals_bgs.get(&palette).expect(
                                     "bone palette missing — upload bone_palettes before draw",
-                                )[ring],
+                                )[arena_slot],
                             };
                             pass.set_bind_group(0, globals, &[]);
                             crate::bind_log::group(
@@ -1378,7 +1388,7 @@ impl Renderer {
                                     [shadow_view_slot_of(arena_slot)]
                                     .as_ref()
                                     .expect("shadow group 0 bind group missing — upload_prep must run before the shadow pass"),
-                                _ => self.mesh_globals_bgs[ring]
+                                _ => self.mesh_globals_bgs[arena_slot]
                                     .as_ref()
                                     .expect("scene group 0 bind group missing — upload_prep must run before the mesh pass"),
                             };
@@ -1445,6 +1455,7 @@ impl Renderer {
 impl Renderer {
     pub(in crate::renderer) fn ensure_skinned_bone_bind_group(
         &mut self,
+        camera: usize,
         handle: u32,
         palette: &[[[f32; 4]; 4]],
     ) -> &wgpu::BindGroup {
@@ -1459,8 +1470,8 @@ impl Renderer {
         }
         if !self.skinned_mesh_globals_bgs.contains_key(&handle) {
             let bone_buf = self.bone_gpu_bufs.get(&handle).expect("bone palette buf");
-            let mut bgs = Vec::with_capacity(FRAME_RING_SLOTS);
-            for slot in 0..FRAME_RING_SLOTS {
+            let mut bgs = Vec::with_capacity(CAMERA_ARENAS);
+            for slot in 0..CAMERA_ARENAS {
                 bgs.push(
                     self.gpu
                         .device
@@ -1488,7 +1499,7 @@ impl Renderer {
                         }),
                 );
             }
-            let bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
+            let bgs: [wgpu::BindGroup; CAMERA_ARENAS] =
                 bgs.try_into().expect("skinned globals ring");
             self.skinned_mesh_globals_bgs.insert(handle, bgs);
             // Shadow-caster group 0 for the same palette: scene meta + bones +
@@ -1542,7 +1553,8 @@ impl Renderer {
                 .queue
                 .write_buffer(buf, 0, bytemuck::bytes_of(&block));
         }
-        &self.skinned_mesh_globals_bgs.get(&handle).unwrap()[self.frame_ring()]
+        &self.skinned_mesh_globals_bgs.get(&handle).unwrap()
+            [ring_index(camera.min(MAX_CAMERAS - 1), self.frame_ring())]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2537,6 +2549,9 @@ impl Renderer {
             .cloned()
             .unwrap_or_else(|| self.ao_dummy_view.clone());
         for (i, bg) in self.lights_bgs.iter_mut().enumerate() {
+            // Per (camera, ring): the per-ring shadow/DDGI uniforms are
+            // primary-produced; the lights/cluster buffers are per camera.
+            let ring = i % FRAME_RING_SLOTS;
             *bg = self
                 .gpu
                 .device
@@ -2558,7 +2573,7 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
-                            resource: self.shadow_uniform_bufs[i].as_entire_binding(),
+                            resource: self.shadow_uniform_bufs[ring].as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 4,
@@ -2594,7 +2609,7 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 11,
-                            resource: self.ddgi.uniform_buf(i).as_entire_binding(),
+                            resource: self.ddgi.uniform_buf(ring).as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 12,
@@ -2611,7 +2626,8 @@ impl Renderer {
                         },
                     ],
                 });
-            // Caster twin: never binds the live map (see the field doc).
+        }
+        for i in 0..FRAME_RING_SLOTS {
             self.lights_caster_bgs[i] =
                 self.gpu
                     .device
@@ -2677,9 +2693,6 @@ impl Renderer {
                                     self.ddgi.linear_sampler(),
                                 ),
                             },
-                            // Caster pipelines never sample the scene color:
-                            // bind the dummy twin, same convention as the
-                            // shadow map above.
                             wgpu::BindGroupEntry {
                                 binding: 13,
                                 resource: wgpu::BindingResource::TextureView(

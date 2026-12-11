@@ -226,6 +226,12 @@ pub struct ParticleDef {
     /// Flat color or gradient over lifetime.
     #[serde(default = "default_color")]
     pub color: ColorDef,
+    /// Shade the sprite by the scene sun + ambient instead of its own flat
+    /// color (the default). Opt-in: `"lit": true` in the effect's `particle`
+    /// block. Resting ground-aligned particles use the captured surface
+    /// normal; billboards use the camera-facing normal.
+    #[serde(default)]
+    pub lit: bool,
 }
 
 fn default_size() -> OneOrRange {
@@ -273,6 +279,12 @@ pub enum AffectorDef {
         bounce: f32,
         friction: f32,
         rest: String,
+        /// Opt-in: orient the sprite to the surface plane once the particle
+        /// settles (Rest). Default `false` (camera billboard).
+        align_ground: bool,
+        /// Lift along the surface normal applied when the particle settles.
+        /// Default `0.0` (no offset).
+        rest_offset: f32,
     },
     /// Passthrough: params kept verbatim for the registered custom affector.
     Custom(serde_json::Value),
@@ -355,6 +367,11 @@ impl AffectorDef {
                     .and_then(|x| x.as_str())
                     .map(String::from)
                     .unwrap_or_else(default_rest),
+                align_ground: v
+                    .get("align_ground")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                rest_offset: field_f32_or(&v, "rest_offset", 0.0),
             },
             _ => Self::Custom(v),
         })
@@ -377,6 +394,8 @@ impl AffectorDef {
                 bounce,
                 friction,
                 rest,
+                align_ground,
+                rest_offset,
             } => {
                 let rest = match rest.as_str() {
                     "stop" => Rest::Stop,
@@ -387,6 +406,8 @@ impl AffectorDef {
                     bounce,
                     friction,
                     rest,
+                    align_ground,
+                    rest_offset,
                 }
             }
             Self::Custom(v) => {

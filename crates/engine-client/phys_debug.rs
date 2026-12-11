@@ -1,10 +1,19 @@
-//! Host physics collider wireframe (`r_phys_debug`): camera ray → static collider part.
+//! Collider wireframe debug draw (`r_phys_debug`).
+//!
+//! Bit 0 (client): the world (map) collider part under the crosshair.
+//! Bit 1 (server): player capsules + prop colliders (`RigidBody` +
+//! `ArenaColliders`) around the local view — built on the sim thread from the
+//! real server world/backend ([`build_server_lines`] via the host's
+//! `PhysDebugShare`) and published to the local host, so server-only compound
+//! detail (e.g. a pot's retaining cups) is visible. Geometry is the real arena
+//! shape (`physics.debug_parts`/`debug_shape`), never the visual mesh or a
+//! fabricated bound; a remote client has no server world, so it shows nothing.
 
 use crate::client_engine::{DebugColor, DebugDrawBuf};
 use deerpunk_engine_common::components::{CameraComponent, TransformComponent};
 use deerpunk_engine_common::physics::{
-    CharacterController, PhysCollider, PhysicsBackend, ShapeGeom, BODY_TYPE_STATIC,
-    PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID,
+    categories, ArenaColliders, CharacterController, ColliderPart, PhysCollider, PhysicsBackend,
+    ShapeGeom, ARENA_COLLIDERS_MAX, BODY_TYPE_STATIC, PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID,
 };
 use deerpunk_engine_common::world::World;
 use glam::{Quat, Vec3};
@@ -13,22 +22,71 @@ use deerpunk_engine_common::cvar::CvarSystem;
 
 const MAX_DIST: f32 = 4096.0;
 
-/// Fill `out` with wireframe of the static collider part under the crosshair.
+/// `r_phys_debug` bit 0 — the coarse static world part under the crosshair.
+pub const SHOW_WORLD: usize = 1;
+/// `r_phys_debug` bit 1 — server collider snapshot (player capsules + prop
+/// compounds) near the local view; built on the sim thread, consumed locally.
+pub const SHOW_PROPS: usize = 2;
+
+/// Default `r_phys_debug_dist`: prop colliders within this camera distance are
+/// drawn (engine units). Bounds the per-frame wire cost.
+pub const SHOW_DIST_DEFAULT: f32 = 2048.0;
+
+/// Hard cap on server snapshot line segments (a runaway prop field cannot
+/// stall the sim thread or flood the snapshot).
+const MAX_LINES: usize = 1 << 16;
+
+/// Orange: detail collider (meets props/players, never the terrain — the
+/// authored compound, e.g. a pot's retaining cups). Magenta: neither the
+/// terrain nor the player/props (kinematic / sensor-only).
+const PROP_DETAIL: DebugColor = DebugColor {
+    r: 1.0,
+    g: 0.55,
+    b: 0.1,
+    a: 1.0,
+};
+const KINEMATIC: DebugColor = DebugColor {
+    r: 1.0,
+    g: 0.1,
+    b: 1.0,
+    a: 1.0,
+};
+
+/// Color a collider from its actual collision categories/masks (not its body
+/// type): cyan = collides with the terrain (coarse map brush / prop hull),
+/// orange = detail (props/player only), magenta = everything else.
+fn color_for_collision(category_bits: u32, mask_bits: u32) -> DebugColor {
+    let terrain = categories::TERRAIN;
+    let detail = categories::PROJECTILE | categories::PLAYER;
+    if category_bits & terrain != 0 || mask_bits & terrain != 0 {
+        DebugColor::CYAN
+    } else if mask_bits & detail != 0 {
+        PROP_DETAIL
+    } else {
+        KINEMATIC
+    }
+}
+
+/// Client-side collider view: `r_phys_debug` bit 0 → the world (map) collider
+/// part under the crosshair. Bit 1 (server geometry) is not drawn here — the
+/// sim thread publishes it through the host's `PhysDebugShare` and the host
+/// appends the snapshot (see [`build_server_lines`]), so a remote client (no
+/// server world) never sees fabricated or stale geometry.
 pub fn tick(
     cvar: &CvarSystem,
     client_world: &World,
-    server_world: &World,
+    world: &World,
     physics: &dyn PhysicsBackend,
     out: &mut DebugDrawBuf,
 ) {
-    if cvar.get_usize_or("r_phys_debug", 0) == 0 {
+    if cvar.get_usize_or("r_phys_debug", 0) & SHOW_WORLD == 0 {
         return;
     }
     let Some((origin, dir)) = camera_ray(client_world) else {
         return;
     };
 
-    // Aim marker (always) — proves debug_draw → GPU path is alive.
+    // Aim marker — proves debug_draw → GPU path is alive.
     let tip = [
         origin[0] + dir[0] * 32.0,
         origin[1] + dir[1] * 32.0,
@@ -36,14 +94,35 @@ pub fn tick(
     ];
     out.line(origin, tip, DebugColor::YELLOW);
 
-    draw_player_capsules(server_world, out);
+    if let Some(hit) = pick_world_part(world, physics, origin, dir) {
+        draw_part(out, &hit, DebugColor::CYAN);
+        crosshair_marker(out, hit.hit_point);
+    }
+}
 
-    let Some(hit) = pick_world_part(server_world, physics, origin, dir) else {
-        return;
-    };
+/// The camera eye for `world` (`None` before a camera exists) — the host uses
+/// it to cull the server-side prop snapshot around the local view.
+pub fn camera_origin(world: &World) -> Option<[f32; 3]> {
+    camera_ray(world).map(|(origin, _)| origin)
+}
 
-    draw_part(out, &hit, DebugColor::CYAN);
-    let p = hit.hit_point;
+/// Build the server-side collider wireframe into `out`: the player capsules and
+/// every prop collider (`RigidBody` + `ArenaColliders`) within `max_dist` of
+/// `origin`, from the real arena shapes/transforms. Runs on the sim thread; the
+/// host consumes the result through its `PhysDebugShare`.
+pub fn build_server_lines(
+    world: &World,
+    physics: &dyn PhysicsBackend,
+    origin: [f32; 3],
+    max_dist: f32,
+    out: &mut DebugDrawBuf,
+) {
+    draw_player_capsules(world, out);
+    draw_prop_colliders(world, physics, origin, max_dist, out);
+}
+
+/// Crosshair hit marker: three red spans through `p`.
+fn crosshair_marker(out: &mut DebugDrawBuf, p: [f32; 3]) {
     let s = 4.0;
     out.line(
         [p[0] - s, p[1], p[2]],
@@ -59,6 +138,96 @@ pub fn tick(
         [p[0], p[1], p[2] - s],
         [p[0], p[1], p[2] + s],
         DebugColor::RED,
+    );
+}
+
+/// Draw every prop collider (`RigidBody` + `ArenaColliders`) within `max_dist`
+/// of `origin`, using the real arena shapes/transforms. Both entries of a
+/// two-entry prop (terrain hull + authored compound) are drawn, color-coded by
+/// their collision masks.
+fn draw_prop_colliders(
+    world: &World,
+    physics: &dyn PhysicsBackend,
+    origin: [f32; 3],
+    max_dist: f32,
+    out: &mut DebugDrawBuf,
+) {
+    let Some(rb_id) = world.component_lookup("RigidBody") else {
+        return;
+    };
+    let Some(ac_id) = world.component_lookup("ArenaColliders") else {
+        return;
+    };
+    let t_id = world.component_init::<TransformComponent>();
+    let o = Vec3::from_array(origin);
+    let max2 = max_dist * max_dist;
+
+    for e in world.inspect_entities() {
+        if !world.has(e.id, rb_id) || !world.has(e.id, ac_id) || !world.has(e.id, t_id) {
+            continue;
+        }
+        let t = unsafe { &*(world.get_raw(e.id, t_id) as *const TransformComponent) };
+        if (t.position - o).length_squared() > max2 {
+            continue;
+        }
+        let ac = unsafe { &*(world.get_raw(e.id, ac_id) as *const ArenaColliders) };
+        let count = (ac.count as usize).min(ARENA_COLLIDERS_MAX);
+        for entry in &ac.entries[..count] {
+            if entry.parts == PARTS_HANDLE_INVALID {
+                continue;
+            }
+            let Some(parts) = physics.debug_parts(entry.parts) else {
+                continue;
+            };
+            let color = color_for_collision(entry.category_bits, entry.mask_bits);
+            for part in &parts {
+                if out.primitives.len() >= MAX_LINES {
+                    return;
+                }
+                if part.shape == SHAPE_HANDLE_INVALID {
+                    continue;
+                }
+                let Some(geom) = physics.debug_shape(part.shape) else {
+                    continue;
+                };
+                draw_collider_part(out, &geom, t.position, t.rotation, part, color);
+            }
+        }
+    }
+}
+
+/// Draw one collider part (local shape + local transform) in world space.
+fn draw_collider_part(
+    out: &mut DebugDrawBuf,
+    geom: &ShapeGeom,
+    ent_pos: Vec3,
+    ent_rot: Quat,
+    part: &ColliderPart,
+    color: DebugColor,
+) {
+    let part_pos = Vec3::from_array(part.local_pos);
+    let part_rot = Quat::from_xyzw(
+        part.local_rot[0],
+        part.local_rot[1],
+        part.local_rot[2],
+        part.local_rot[3],
+    );
+    let world_pos = ent_pos + ent_rot * part_pos;
+    let world_rot = ent_rot * part_rot;
+    let world_verts: Vec<[f32; 3]> = match geom {
+        ShapeGeom::Convex { vertices } | ShapeGeom::TriMesh { vertices, .. } => vertices
+            .iter()
+            .map(|v| (ent_pos + ent_rot * (part_pos + part_rot * Vec3::from_array(*v))).to_array())
+            .collect(),
+        _ => Vec::new(),
+    };
+    draw_geom_world(
+        out,
+        geom,
+        world_pos.to_array(),
+        [world_rot.x, world_rot.y, world_rot.z, world_rot.w],
+        &world_verts,
+        color,
     );
 }
 
@@ -263,19 +432,39 @@ fn pick_world_part(
 }
 
 fn draw_part(out: &mut DebugDrawBuf, hit: &PartHit, color: DebugColor) {
-    match &hit.geom {
+    draw_geom_world(
+        out,
+        &hit.geom,
+        hit.center,
+        hit.rot_xyzw,
+        &hit.world_verts,
+        color,
+    );
+}
+
+/// Wireframe one decoded shape at a world pose (`world_verts` = the decoded
+/// vertices for the vertex-cloud shapes, already in world space).
+fn draw_geom_world(
+    out: &mut DebugDrawBuf,
+    geom: &ShapeGeom,
+    center: [f32; 3],
+    rot_xyzw: [f32; 4],
+    world_verts: &[[f32; 3]],
+    color: DebugColor,
+) {
+    match geom {
         ShapeGeom::Box { half_extents } => {
-            out.obb(hit.center, *half_extents, hit.rot_xyzw, color);
+            out.obb(center, *half_extents, rot_xyzw, color);
         }
         ShapeGeom::Ball { radius } => {
-            out.sphere(hit.center, *radius, color);
+            out.sphere(center, *radius, color);
         }
         ShapeGeom::Cylinder {
             radius,
             half_height,
         } => {
-            let center = Vec3::from_array(hit.center);
-            let rotation = Quat::from_array(hit.rot_xyzw);
+            let center = Vec3::from_array(center);
+            let rotation = Quat::from_array(rot_xyzw);
             let height = rotation * Vec3::Z * *half_height;
             let ring = |i: usize| {
                 let (s, c) = (i as f32 * (std::f32::consts::TAU / 16.0)).sin_cos();
@@ -291,11 +480,11 @@ fn draw_part(out: &mut DebugDrawBuf, hit: &PartHit, color: DebugColor) {
             }
         }
         ShapeGeom::Convex { .. } => {
-            out.convex_wire(&hit.world_verts, color);
+            out.convex_wire(world_verts, color);
         }
         ShapeGeom::HalfSpace { .. } => {}
         ShapeGeom::TriMesh { .. } => {
-            out.convex_wire(&hit.world_verts, color);
+            out.convex_wire(world_verts, color);
         }
         ShapeGeom::VoxelVolume { origin, .. } => {
             // Debug AABB of the whole chunk volume (16³ unit cells).
@@ -378,5 +567,48 @@ fn ray_sphere(o: Vec3, d: Vec3, center: Vec3, radius: f32) -> Option<f32> {
         Some(t1)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deerpunk_engine_common::physics::categories;
+
+    fn rgb(c: DebugColor) -> (f32, f32, f32) {
+        (c.r, c.g, c.b)
+    }
+
+    #[test]
+    fn collider_color_follows_collision_masks_not_body_type() {
+        const CYAN: (f32, f32, f32) = (0.0, 1.0, 1.0);
+        const ORANGE: (f32, f32, f32) = (1.0, 0.55, 0.1);
+        const MAGENTA: (f32, f32, f32) = (1.0, 0.1, 1.0);
+        // Map brush: terrain category, all masks → coarse.
+        assert_eq!(
+            rgb(color_for_collision(categories::TERRAIN, 0xFFFF)),
+            CYAN
+        );
+        // Prop world entry: prop category, terrain mask → coarse.
+        assert_eq!(
+            rgb(color_for_collision(
+                categories::PROJECTILE,
+                categories::TERRAIN | categories::SENSOR
+            )),
+            CYAN
+        );
+        // Prop detail entry: props/players, no terrain → detail compound.
+        assert_eq!(
+            rgb(color_for_collision(
+                categories::PROJECTILE,
+                categories::PROJECTILE | categories::PLAYER | categories::SENSOR
+            )),
+            ORANGE
+        );
+        // Neither terrain nor props/players → kinematic.
+        assert_eq!(
+            rgb(color_for_collision(categories::SENSOR, categories::SENSOR)),
+            MAGENTA
+        );
     }
 }

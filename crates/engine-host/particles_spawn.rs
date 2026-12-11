@@ -15,13 +15,10 @@ use glam::Vec3;
 /// to `hit_out` and returns non-zero; zero = no hit. `user_data` is passed
 /// through verbatim and must stay alive for the session (no drop callback,
 /// same convention as `v1:client_world:register_observer`).
-pub type ParticleRaycastFn = extern "C-unwind" fn(
-    origin: *const f32,
-    dir: *const f32,
-    max_dist: f32,
-    hit_out: *mut f32,
-    user_data: *mut c_void,
-) -> i32;
+///
+/// The type lives in the shared FFI contract (engine-api's typed wrapper uses
+/// the same one); re-exported here for the MethodDB bind's path.
+pub use deerpunk_engine_ffi::ParticleRaycastFn;
 
 /// Adapter: FFI raycast closure → [`WorldCollider`].
 struct FfiCollider {

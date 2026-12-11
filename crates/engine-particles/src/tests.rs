@@ -43,6 +43,7 @@ fn test_def() -> EffectDef {
                 start: [1.0; 4],
                 end: [1.0; 4],
             },
+            lit: false,
         },
         affectors: vec![],
         quota: 512,
@@ -67,6 +68,8 @@ fn test_particle() -> crate::Particle {
         fade_out: 0.0,
         tag: 0,
         state: ParticleState::Air,
+        lit: false,
+        ground_normal: Vec3::ZERO,
         phase: 0.0,
         affectors: Arc::from(Vec::new()),
     }
@@ -115,7 +118,9 @@ fn parses_all_builtin_affectors() {
         Affector::CollideWorld {
             bounce: 0.3,
             friction: 0.6,
-            rest: Rest::Sleep
+            rest: Rest::Sleep,
+            align_ground: false,
+            rest_offset: 0.0,
         }
     );
 }
@@ -153,6 +158,24 @@ fn hex_colors_flat_and_gradient() {
     assert_eq!(def.particle.color.end, [0.0, 0.0, 1.0, 128.0 / 255.0]);
     let mid = def.particle.color.eval(0.5);
     assert!((mid[0] - 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn lit_defaults_false_and_parses_true() {
+    // Absent `lit` → unlit: existing effects keep their own color.
+    let src = r#"{
+        "sprite": {"texture": "a.png"},
+        "emitter": {"kind": "burst"},
+        "particle": {"ttl": 1.0}
+    }"#;
+    assert!(!EffectDef::parse(src, &reg(), false).unwrap().particle.lit);
+
+    let lit_src = r#"{
+        "sprite": {"texture": "a.png"},
+        "emitter": {"kind": "burst"},
+        "particle": {"ttl": 1.0, "lit": true}
+    }"#;
+    assert!(EffectDef::parse(lit_src, &reg(), false).unwrap().particle.lit);
 }
 
 #[test]
@@ -362,6 +385,8 @@ fn gravity_collide_def() -> EffectDef {
             bounce: 0.0,
             friction: 0.5,
             rest: "sleep".into(),
+            align_ground: false,
+            rest_offset: 0.0,
         },
     ];
     def
@@ -394,6 +419,8 @@ fn integrate_collides_and_rests() {
     assert_eq!(p.state, ParticleState::Rest, "particle should settle");
     assert!(p.pos.z.abs() < 1e-3, "rests on floor, z={}", p.pos.z);
     assert_eq!(p.vel.length(), 0.0);
+    // align_ground defaults off → a plain billboard (zero normal).
+    assert_eq!(p.ground_normal, Vec3::ZERO);
     let z_rest = p.pos.z;
     pool.integrate(1.0 / 60.0);
     assert!(
@@ -414,6 +441,8 @@ fn rest_stop_despawns_on_landing() {
         bounce: 0.0,
         friction: 0.5,
         rest: "stop".into(),
+        align_ground: false,
+        rest_offset: 0.0,
     };
     let mut sim = ParticleSim::new(def, &reg(), true).unwrap();
     let mut pool = ParticlePool::new(64);
@@ -434,6 +463,135 @@ fn rest_stop_despawns_on_landing() {
         }
     }
     assert_eq!(pool.stats().0, 0, "stop-rest particles despawn on landing");
+}
+
+#[test]
+fn collide_ground_align_orients_and_offsets_on_rest() {
+    let mut def = gravity_collide_def();
+    def.affectors[1] = AffectorDef::CollideWorld {
+        bounce: 0.0,
+        friction: 0.5,
+        rest: "sleep".into(),
+        align_ground: true,
+        rest_offset: 0.05,
+    };
+    let mut sim = ParticleSim::new(def, &reg(), true).unwrap();
+    let mut pool = ParticlePool::new(64);
+    pool.set_collider(Some(Arc::new(FloorCollider)));
+    let payload = SpawnPayload {
+        dir: Some([0.0, 0.0, -1.0]),
+        count: Some(1),
+        ..Default::default()
+    };
+    sim.spawn_burst(
+        &mut pool,
+        Vec3::new(0.0, 0.0, 2.0),
+        Vec3::ZERO,
+        &payload,
+        0.0,
+    );
+    // Airborne: still a billboard (zero normal) until real ground contact.
+    assert_eq!(pool.particles()[0].ground_normal, Vec3::ZERO);
+    for _ in 0..200 {
+        pool.integrate(1.0 / 60.0);
+        if pool.particles()[0].state == ParticleState::Rest {
+            break;
+        }
+    }
+    let p = &pool.particles()[0];
+    assert_eq!(p.state, ParticleState::Rest, "particle settles");
+    assert!(
+        (p.pos.z - 0.05).abs() < 1e-4,
+        "rest_offset lifts off the floor, z={}",
+        p.pos.z
+    );
+    assert!(
+        (p.ground_normal - Vec3::Z).length() < 1e-4,
+        "aligned to the floor normal: {:?}",
+        p.ground_normal
+    );
+    // The packed instance carries the normal for the vertex shader.
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].normal, [0.0, 0.0, 1.0]);
+}
+
+/// Plane at `z = 0` that hits on any crossing, like Rapier's solid cast: a
+/// ray starting exactly on the surface hits at toi 0. `FloorCollider` skips
+/// those starts, which hid the bounce-never-settles case below.
+struct SolidPlaneCollider;
+impl WorldCollider for SolidPlaneCollider {
+    fn raycast(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> Option<ColliderHit> {
+        if dir.z.abs() < 1e-9 {
+            return None;
+        }
+        let t = -origin.z / dir.z;
+        if t < 0.0 || t > max_dist {
+            return None;
+        }
+        Some(ColliderHit {
+            point: origin + dir * t,
+            normal: Vec3::Z,
+            dist: t,
+        })
+    }
+}
+
+#[test]
+fn bouncy_floor_particle_settles_and_aligns() {
+    // The authored break-debris settings: gravity 800, bounce 0.35,
+    // `align_ground` with a small rest offset. Before the floor-rest test the
+    // per-step gravity kept re-injecting speed on contact, `Rest::Sleep` was
+    // never reached, and the packed instance stayed a camera billboard.
+    let mut def = gravity_collide_def();
+    def.particle.ttl = OneOrRange::Single(4.0);
+    def.affectors = vec![
+        AffectorDef::Gravity { g: 800.0 },
+        AffectorDef::CollideWorld {
+            bounce: 0.35,
+            friction: 1.0,
+            rest: "sleep".into(),
+            align_ground: true,
+            rest_offset: 0.02,
+        },
+    ];
+    let mut sim = ParticleSim::new(def, &reg(), true).unwrap();
+    let mut pool = ParticlePool::new(64);
+    pool.set_collider(Some(Arc::new(SolidPlaneCollider)));
+    let payload = SpawnPayload {
+        dir: Some([0.0, 0.0, -1.0]),
+        count: Some(1),
+        ..Default::default()
+    };
+    sim.spawn_burst(
+        &mut pool,
+        Vec3::new(0.0, 0.0, 4.0),
+        Vec3::ZERO,
+        &payload,
+        0.0,
+    );
+    let mut settled = false;
+    for _ in 0..239 {
+        pool.integrate(1.0 / 60.0);
+        if let Some(p) = pool.particles().first() {
+            if p.state == ParticleState::Rest {
+                settled = true;
+                break;
+            }
+        }
+    }
+    assert!(settled, "bouncy particle must settle before its ttl");
+    let p = &pool.particles()[0];
+    assert!(
+        (p.pos.z - 0.02).abs() < 1e-3,
+        "rest_offset lifts it off the floor: z={}",
+        p.pos.z
+    );
+    assert!(
+        (p.ground_normal - Vec3::Z).length() < 1e-4,
+        "aligned to the floor normal: {:?}",
+        p.ground_normal
+    );
 }
 
 #[test]
@@ -583,11 +741,12 @@ fn gpu_particle_layout_matches_stride() {
         std::mem::size_of::<GpuParticle>() as u32,
         GPU_PARTICLE_STRIDE
     );
-    // center[12] half[4] rot[4] uv_rect[16] tint[4] — no implicit padding.
+    // center[12] normal[12] half[4] rot[4] uv_rect[16] tint[4] lit[4] — no padding.
     assert_eq!(
-        std::mem::offset_of!(GpuParticle, tint) as u32,
+        std::mem::offset_of!(GpuParticle, lit) as u32,
         GPU_PARTICLE_STRIDE - 4
     );
+    assert_eq!(std::mem::offset_of!(GpuParticle, tint) as u32, 48);
 }
 
 #[test]
@@ -668,6 +827,19 @@ fn pack_groups_by_texture_in_first_seen_order() {
     pool.clear();
     pool.pack_into(&mut frame);
     assert!(frame.instances.is_empty() && frame.ranges.is_empty());
+}
+
+#[test]
+fn pack_carries_lit_flag() {
+    let mut pool = ParticlePool::new(2);
+    let mut lit = test_particle();
+    lit.lit = true;
+    assert!(pool.spawn(lit));
+    assert!(pool.spawn(test_particle())); // unlit
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].lit, 1.0);
+    assert_eq!(frame.instances[1].lit, 0.0);
 }
 
 #[test]

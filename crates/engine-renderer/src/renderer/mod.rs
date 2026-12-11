@@ -22,6 +22,7 @@ use wgpu::util::DeviceExt;
 use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
+use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
 use crate::frame::context::{FrameCtx, FrameResources};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
@@ -383,7 +384,9 @@ pub(crate) fn sprite_slot_uv(slot: &SpriteSlot, atlas_size: u32) -> [f32; 4] {
     ]
 }
 
-/// Matches `gamedir/shaders/debug.wgsl` (view/proj only — not the sky dome).
+/// Matches `gamedir/shaders/debug.wgsl`: `view_proj` is the camera-relative
+/// `mesh_clip_from_world` matrix (rotation-only, eye at the origin), so the
+/// shader subtracts `camera_pos` from world positions before the multiply.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct DebugViewUniform {
@@ -546,8 +549,9 @@ pub struct Renderer {
     /// Group 0 of static mesh pipelines: binding 0 = `scene.meta_buffer()`,
     /// binding 2 = the view uniform. `None` until the first scene sync; rebuilt
     /// whenever `mesh_globals_bgs_generation` differs from `scene.generation()`.
-    mesh_globals_bgs: [Option<wgpu::BindGroup>; FRAME_RING_SLOTS],
-    mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    mesh_globals_bgs: [Option<wgpu::BindGroup>; CAMERA_ARENAS],
+    /// Camera view uniform, one per (camera, ring) flat slot.
+    mesh_view_bufs: [wgpu::Buffer; CAMERA_ARENAS],
     /// Scene generation the group 0 bind groups were built at.
     mesh_globals_bgs_generation: u64,
     /// Ring slot of the frame being encoded, read through [`Self::frame_ring`].
@@ -560,7 +564,7 @@ pub struct Renderer {
     /// second push is skipped (`ensure_skinned_bone_bind_group`). Cleared at
     /// the start of `encode_frame`.
     bone_palette_uploaded: HashSet<u32>,
-    skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; FRAME_RING_SLOTS]>,
+    skinned_mesh_globals_bgs: HashMap<u32, [wgpu::BindGroup; CAMERA_ARENAS]>,
     /// Group 1 of terrain splat pipelines: five layer textures + splat map + sampler.
     terrain_splat_bg_layout: wgpu::BindGroupLayout,
     /// Pipeline layout of terrain splat pipelines (group 0 = mesh globals,
@@ -610,8 +614,13 @@ pub struct Renderer {
     /// `r_fullbright` — mesh lighting forced off in the shader.
     fullbright: bool,
     wireframe: bool,
-    lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS],
+    /// Point-light uniforms and their group-2 bind groups, one per (camera,
+    /// ring) flat slot: `prepare_mesh_frame` writes each camera's lights
+    /// before the frame's single submit.
+    lights_bufs: [wgpu::Buffer; CAMERA_ARENAS],
+    lights_bgs: [wgpu::BindGroup; CAMERA_ARENAS],
+    /// Per (camera, ring) flat slot; the caster twin below stays per ring —
+    /// the sun-shadow pass is primary-camera only.
     /// Same layout, binding 1 on the dummy view: the caster passes bind
     /// group 2 too (the pipeline layout requires it), and binding the real
     /// shadow array there would conflict with the layer being rendered into
@@ -1031,8 +1040,12 @@ impl Renderer {
                 ],
             });
         // Storage-array stride (16). Camera lives in `mesh_view`, not in each slot.
-        let mut mesh_view_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
-        for i in 0..FRAME_RING_SLOTS {
+        // One buffer per (camera, ring): `prepare_mesh_frame` writes each
+        // camera's view during encoding, and wgpu orders every write before
+        // the single frame submit, so a shared ring buffer would leave only
+        // the last camera's matrix visible to all passes.
+        let mut mesh_view_bufs = Vec::with_capacity(CAMERA_ARENAS);
+        for i in 0..CAMERA_ARENAS {
             let mesh_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh view {i}")),
                 size: 256,
@@ -1041,7 +1054,7 @@ impl Renderer {
             });
             mesh_view_bufs.push(mesh_view_buf);
         }
-        let mesh_view_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
+        let mesh_view_bufs: [wgpu::Buffer; CAMERA_ARENAS] =
             mesh_view_bufs.try_into().expect("mesh view ring");
         // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
         // Binding 1: one flat binding array of individual textures
@@ -1397,13 +1410,16 @@ impl Renderer {
         // rebuild) carry its atlas views + uniform + sampler (bindings 9-12),
         // so it exists before them.
         let ddgi = features::ddgi::Ddgi::new(device);
-        let mut lights_bufs = Vec::with_capacity(FRAME_RING_SLOTS);
-        let mut lights_bgs = Vec::with_capacity(FRAME_RING_SLOTS);
-        for (i, uniform_buf) in shadow_uniform_bufs
-            .iter()
-            .enumerate()
-            .take(FRAME_RING_SLOTS)
-        {
+        // One lights buffer + bind group per (camera, ring): the mesh prepare
+        // writes each camera's lights during encoding, before the single frame
+        // submit — a ring-shared buffer would expose only the last camera's.
+        let mut lights_bufs = Vec::with_capacity(CAMERA_ARENAS);
+        let mut lights_bgs = Vec::with_capacity(CAMERA_ARENAS);
+        for i in 0..CAMERA_ARENAS {
+            // Per-ring resources bound alongside: the shadow uniform and the
+            // DDGI atlas uniform are produced by primary-camera passes only.
+            let ring = i % FRAME_RING_SLOTS;
+            let uniform_buf = &shadow_uniform_bufs[ring];
             let lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("point lights {i}")),
                 size: std::mem::size_of::<LightsUniform>() as u64,
@@ -1460,7 +1476,7 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 11,
-                        resource: ddgi.uniform_buf(i).as_entire_binding(),
+                        resource: ddgi.uniform_buf(ring).as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 12,
@@ -1539,9 +1555,9 @@ impl Renderer {
                 ],
             })
         });
-        let lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] =
+        let lights_bufs: [wgpu::Buffer; CAMERA_ARENAS] =
             lights_bufs.try_into().expect("lights ring");
-        let lights_bgs: [wgpu::BindGroup; FRAME_RING_SLOTS] =
+        let lights_bgs: [wgpu::BindGroup; CAMERA_ARENAS] =
             lights_bgs.try_into().expect("lights bg ring");
 
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

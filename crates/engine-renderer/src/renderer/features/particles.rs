@@ -15,7 +15,7 @@ use wgpu::util::DeviceExt;
 
 use deerpunk_engine_common::particle_gpu::GPU_PARTICLE_STRIDE;
 
-use super::super::{DEPTH_FORMAT, MeshViewUniform, Renderer};
+use super::super::{Renderer, DEPTH_FORMAT};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
@@ -70,6 +70,24 @@ pub(crate) const QUAD_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
 /// Instance capacity the renderer starts with; grows ×2 to fit the frame.
 pub(crate) const PARTICLE_INSTANCES_INIT: usize = 4096;
 
+/// Group-0 uniform for the particle pass: the camera matrices plus the scene
+/// sun/ambient the lit shader path shades with (the same values the mesh
+/// pass uploads into `LightsUniform`). Written once per frame for the
+/// primary camera (the pass is `primary_only`), so one buffer serves it.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParticleViewUniform {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 3],
+    _pad_cam: f32,
+    /// xyz = sun direction, w = intensity (0 = sun off).
+    sun_dir: [f32; 4],
+    /// rgb = scene ambient (linear), a = unused.
+    ambient: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ParticleViewUniform>() == 112);
+
 /// The native-particles feature: the static quad buffers, the persistent
 /// instance arena, the view uniform + bind group, the format-keyed pipelines
 /// and the texture-slot/`texture_2d`-bind-group caches — moved off the
@@ -105,7 +123,7 @@ impl Particles {
         let arena = super::particle_arena::ParticleArena::new(device, PARTICLE_INSTANCES_INIT);
         let view_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particle view"),
-            size: std::mem::size_of::<crate::renderer::MeshViewUniform>() as u64,
+            size: std::mem::size_of::<ParticleViewUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -238,10 +256,12 @@ impl Renderer {
     /// changed one uploads only its coalesced span(s). Returns the instance
     /// bytes uploaded.
     fn sync_particles(&mut self, snapshot: &RenderSnapshot) -> u64 {
-        let view = MeshViewUniform {
+        let view = ParticleViewUniform {
             view_proj: snapshot.view_proj,
             camera_pos: snapshot.camera_pos,
             _pad_cam: 0.0,
+            sun_dir: self.scene_sun_dir,
+            ambient: self.scene_ambient,
         };
         self.gpu
             .queue
@@ -342,8 +362,9 @@ impl Renderer {
                 },
             ],
         };
-        // Mirrors `GpuParticle` exactly: center @2 off 0, size @3 off 12,
-        // rot @4 off 16, uv_rect @5 off 20, tint unorm8x4 @6 off 36.
+        // Mirrors `GpuParticle` exactly: center @2 off 0, normal @3 off 12,
+        // half @4 off 24, rot @5 off 28, uv_rect @6 off 32, tint unorm8x4 @7 off 48,
+        // lit @8 off 52.
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: GPU_PARTICLE_STRIDE as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -354,24 +375,34 @@ impl Renderer {
                     shader_location: 2,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32,
+                    format: wgpu::VertexFormat::Float32x3,
                     offset: 12,
                     shader_location: 3,
                 },
                 wgpu::VertexAttribute {
                     format: wgpu::VertexFormat::Float32,
-                    offset: 16,
+                    offset: 24,
                     shader_location: 4,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x4,
-                    offset: 20,
+                    format: wgpu::VertexFormat::Float32,
+                    offset: 28,
                     shader_location: 5,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Unorm8x4,
-                    offset: 36,
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 32,
                     shader_location: 6,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Unorm8x4,
+                    offset: 48,
+                    shader_location: 7,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32,
+                    offset: 52,
+                    shader_location: 8,
                 },
             ],
         };
@@ -465,5 +496,26 @@ impl RenderFeature for Particles {
             r.particles.texture_bgs.clear();
         }
         r.particles_pass(ctx, enc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The built-in particle shader (dither include expanded) must parse and
+    /// validate — the pipeline is created from this exact string, and the
+    /// instance `lit` attribute / view uniforms live only in WGSL + the
+    /// `GpuParticle` layout, so nothing else checks them.
+    #[test]
+    fn particle_shader_parses_and_validates() {
+        let module =
+            naga::front::wgsl::parse_str(PARTICLE_SHADER.as_str()).expect("parse particle shader");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate particle shader");
     }
 }

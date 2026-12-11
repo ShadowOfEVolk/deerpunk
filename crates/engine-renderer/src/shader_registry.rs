@@ -1106,7 +1106,7 @@ mod billboard_gpu_tests {
         super::compile_shader_source(path, &[], &src, &root).map(|_| ())
     }
 
-    /// The native instanced particle shader (static quad + 40-byte
+    /// The native instanced particle shader (static quad + 52-byte
     /// `GpuParticle` instances) must survive preprocess + naga reflect.
     #[test]
     fn internal_billboard_instanced_shader_reflects() {

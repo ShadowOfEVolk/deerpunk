@@ -21,7 +21,7 @@ use crate::particle::{Particle, ParticleState};
 
 const _: () = assert!(
     std::mem::size_of::<GpuParticle>() == GPU_PARTICLE_STRIDE as usize,
-    "GpuParticle must stay 40 bytes",
+    "GpuParticle must stay 56 bytes",
 );
 
 /// Dense pool of live particles shared by all effect instances.
@@ -123,23 +123,40 @@ impl ParticlePool {
             apply_affectors(&affectors, reg, p, &mut ctx);
             p.pos += p.vel * dt;
             if ctx.want_collide {
-                let (bounce, friction, rest) = affectors
+                let (bounce, friction, rest, align_ground, rest_offset) = affectors
                     .iter()
                     .find_map(|a| match a {
                         Affector::CollideWorld {
                             bounce,
                             friction,
                             rest,
-                        } => Some((*bounce, *friction, *rest)),
+                            align_ground,
+                            rest_offset,
+                        } => Some((*bounce, *friction, *rest, *align_ground, *rest_offset)),
                         _ => None,
                     })
                     .unwrap();
+                // Per-step gravity velocity: lets a floor bounce that cannot
+                // lift the particle settle instead of jittering forever.
+                // shortcut: only `Gravity` feeds this; an effect that pushes
+                // down with `LinearForce` instead won't settle the same way —
+                // fold it in when such an effect appears.
+                let gravity_step = affectors
+                    .iter()
+                    .find_map(|a| match a {
+                        Affector::Gravity { g } => Some(*g * dt),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0);
                 let settled = collide_world(
                     p,
                     prev,
                     bounce,
                     friction,
                     rest,
+                    align_ground,
+                    rest_offset,
+                    gravity_step,
                     collider.expect("collide_world without collider"),
                 );
                 if settled {
@@ -231,9 +248,11 @@ fn pack_one(p: &Particle) -> GpuParticle {
     let enc = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
     GpuParticle {
         center: p.pos.to_array(),
+        normal: p.ground_normal.to_array(),
         half: p.size,
         rot: p.rot,
         uv_rect: p.uv_rect,
         tint: [enc(base[0]), enc(base[1]), enc(base[2]), enc(alpha)],
+        lit: if p.lit { 1.0 } else { 0.0 },
     }
 }

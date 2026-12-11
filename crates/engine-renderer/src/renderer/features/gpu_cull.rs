@@ -53,8 +53,8 @@ pub const CULL_WORKGROUP_SIZE: u32 = 64;
 pub const MAX_CAMERAS: usize = 4;
 /// Arenas of the camera slots (`MAX_CAMERAS * FRAME_RING_SLOTS`); the shadow
 /// caster arenas live above them — one per (ring slot, cascade), never a
-/// camera slot.
-const CAMERA_ARENAS: usize = MAX_CAMERAS * FRAME_RING_SLOTS;
+/// camera slot. Also the flat-slot count of the per-camera mesh uniforms.
+pub const CAMERA_ARENAS: usize = MAX_CAMERAS * FRAME_RING_SLOTS;
 
 /// Flat shadow-caster arena slot:
 /// [`CAMERA_ARENAS`] `+ (cascade * FRAME_RING_SLOTS + frame_ring)`.
@@ -78,9 +78,9 @@ pub const STREAM_TRANSPARENT: u32 = 1;
 const MIN_ARENA_COMMANDS: u32 = 1024;
 /// Stride of one `DrawIndexedIndirectArgs` command in an arena.
 const INDIRECT_CMD_SIZE: u64 = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
-/// Bytes of the three atomic counters the cull accumulates into
-/// (candidates, visible, hiz-occluded).
-const STATS_BYTES: u64 = 12;
+/// Bytes of the four atomic counters the cull accumulates into
+/// (candidates, visible, hiz-occluded, provisional frustum-visible).
+const STATS_BYTES: u64 = 16;
 
 const _: () = assert!(std::mem::size_of::<SceneGeoGpu>() == 32);
 const _: () = assert!(std::mem::size_of::<SceneMetaGpu>() == 128);
@@ -668,11 +668,13 @@ pub struct GpuCull {
     /// Placeholder pyramid bound at binding 5 until the first HiZ pyramid
     /// exists (the params gate the test off with `hiz_mips == 0`).
     dummy_hiz_view: wgpu::TextureView,
-    /// Counters of the most recent completed readback.
+    /// Counters of the most recent completed readback of the primary camera's
+    /// arena (stacking cameras' readbacks are not consumed).
     last_stats: Option<(u32, u32, u32)>,
-    /// Post-cull truth of the most recent completed command readback: what
-    /// the GPU cull actually emitted last frame (1 frame of delay), counted
-    /// against the plan the copy was produced under.
+    /// Post-cull truth of the most recent completed command readback of the
+    /// primary camera's arena (one frame of delay): what the GPU cull actually
+    /// emitted last frame, counted against the plan the copy was produced
+    /// under.
     last_drawn: Option<DrawnFrame>,
     /// Same, per shadow cascade (`shadow_ring_index` slots): cascades
     /// overwrite each other otherwise, and `r_speeds` sums them.
@@ -685,9 +687,10 @@ pub struct GpuCull {
     death_frames: u32,
     /// The current death episode was already reported (re-arms on recovery).
     death_reported: bool,
-    /// Latched when a death episode is first reported; the renderer consumes
-    /// it to trigger the one-shot post-mortem dump.
-    death_alarm: bool,
+    /// Latched when a death episode is first reported, holding the arena slot
+    /// whose stats tripped it; the renderer consumes it to trigger the
+    /// one-shot post-mortem dump of exactly that arena.
+    death_alarm: Option<usize>,
     /// Post-mortem dump in flight (one-shot): staging copies of the arena, the
     /// scene arrays and the side buffers, with the CPU mirror images to
     /// compare against.
@@ -810,7 +813,7 @@ impl GpuCull {
             plan: CommandGroups::default(),
             death_frames: 0,
             death_reported: false,
-            death_alarm: false,
+            death_alarm: None,
             dump: None,
         }
     }
@@ -1003,7 +1006,7 @@ impl GpuCull {
         // Queue writes are ordered before the submitted encoder runs, so the
         // dispatch reads exactly these values. Dispatches of a frame write
         // disjoint params slots, group_bases entries per stream run, and zero
-        // the same stats, so they accumulate into one counter triple. The
+        // the same stats, so they accumulate into one counter set. The
         // opaque run's provisional and re-check dispatches both write the
         // opaque group base — same value, idempotent.
         queue.write_buffer(
@@ -1022,7 +1025,7 @@ impl GpuCull {
             )
         };
         queue.write_buffer(&arena.group_bases, group_bases_offset, group_bases_bytes);
-        queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 3]));
+        queue.write_buffer(&arena.stats, 0, bytemuck::bytes_of(&[0u32; 4]));
 
         let hiz_generation = hiz.as_ref().map_or(0, |h| h.generation);
         let hiz_view = hiz.map_or(&*dummy_hiz_view, |h| h.view);
@@ -1118,8 +1121,8 @@ impl GpuCull {
             &mut self.last_stats,
             &mut self.last_shadow_stats,
         );
-        if let Some(words) = camera_words {
-            self.note_camera_stats(words);
+        if let Some((slot, words)) = camera_words {
+            self.note_camera_stats(words, slot);
         }
         // Drawn counters: the camera arena whose command copy completed this
         // call, counted against the plan the copy was produced under.
@@ -1133,8 +1136,9 @@ impl GpuCull {
         }
     }
 
-    /// Map/poll every arena's pending commands copy; returns the camera-arena
-    /// index that completed this call, if any (shadow arenas copy nothing).
+    /// Map/poll every arena's pending commands copy; returns the primary
+    /// camera arena (slot `0`'s ring) that completed this call, if any. Shadow
+    /// arenas copy nothing; stacking cameras' copies are unmapped and dropped.
     fn pump_commands_arenas(
         device: &wgpu::Device,
         arenas: &mut [CullArena],
@@ -1182,7 +1186,10 @@ impl GpuCull {
                     arena.commands_staging.unmap();
                     arena.commands_map_rx = None;
                     arena.commands_copy_pending = false;
-                    if i < CAMERA_ARENAS {
+                    // Only the primary camera's arena (slot 0's ring) feeds the
+                    // HUD counters; a stacking camera's readback (the overlay
+                    // viewmodel) must not overwrite the world's numbers.
+                    if i < FRAME_RING_SLOTS {
                         completed = Some(i);
                     }
                 }
@@ -1203,14 +1210,18 @@ impl GpuCull {
         completed
     }
 
-    /// Map/poll every arena's pending stats copy; returns the camera-arena
-    /// triple of the arena that completed this call, if any.
+    /// Map/poll every arena's pending stats copy; returns the primary camera
+    /// arena's triple if one completed this call, and stores it in
+    /// `last_stats`. Shadow cascades feed `last_shadow_stats`; stacking
+    /// cameras' arenas are unmapped but not reported — their visibility says
+    /// nothing about the world frame (an empty overlay layer is a healthy
+    /// zero), while the render-death detector and `r_speeds` read here.
     fn pump_stats_arenas(
         device: &wgpu::Device,
         arenas: &mut [CullArena],
         last_stats: &mut Option<(u32, u32, u32)>,
         last_shadow_stats: &mut [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
-    ) -> Option<[u32; 3]> {
+    ) -> Option<(usize, [u32; 4])> {
         let mut mapped = false;
         for arena in arenas.iter_mut() {
             if !arena.copy_pending || arena.map_rx.is_some() {
@@ -1241,7 +1252,7 @@ impl GpuCull {
                         .slice(..)
                         .get_mapped_range()
                         .expect("stats readback map");
-                    let words: [u32; 3] = *bytemuck::from_bytes(&data);
+                    let words: [u32; 4] = *bytemuck::from_bytes(&data);
                     drop(data);
                     arena.staging.unmap();
                     arena.map_rx = None;
@@ -1249,9 +1260,11 @@ impl GpuCull {
                     if let Some(cascade) = i.checked_sub(CAMERA_ARENAS) {
                         last_shadow_stats[cascade / FRAME_RING_SLOTS] =
                             Some((words[0], words[1], words[2]));
-                    } else {
+                    } else if i < FRAME_RING_SLOTS {
+                        // Primary camera only: a stacking camera's episode of
+                        // zero visible is not the world cull dying.
                         *last_stats = Some((words[0], words[1], words[2]));
-                        camera_words = Some(words);
+                        camera_words = Some((i, words));
                     }
                 }
                 Ok(Err(e)) => {
@@ -1271,14 +1284,20 @@ impl GpuCull {
         camera_words
     }
 
-    /// Render-death detector over the camera-arena readback. The occlusion
-    /// re-check counts every frustum-visible geo as visible or occluded, so a
-    /// healthy frame at a populated scene satisfies
-    /// `visible + occluded <= candidates` with a nonzero sum; a long run of
-    /// `candidates > 0, visible == 0, occluded == 0` is the cull-everything
-    /// signature of the black-frame bug.
-    fn note_camera_stats(&mut self, words: [u32; 3]) {
-        let (candidates, visible, occluded) = (words[0], words[1], words[2]);
+    /// Render-death detector over the primary camera's arena readback. The
+    /// provisional prepass dispatch reports the frustum-visible geos it drew
+    /// (`stats[3]`); the occlusion re-check re-runs the same frustum test into
+    /// the same run, so a healthy frame keeps at least that many commands
+    /// (`visible + occluded >= stats[3]`, with the transparent run adding
+    /// more). A re-check that writes nothing while the prepass found drawable
+    /// geometry is the cull-everything signature of the black-frame bug.
+    ///
+    /// The pre-frustum `candidates` count alone cannot tell a broken re-check
+    /// from a camera whose whole frustum is empty (a sky-facing frame), which
+    /// is why the detector keys on `stats[3]` and not on `candidates > 0`.
+    fn note_camera_stats(&mut self, words: [u32; 4], arena_slot: usize) {
+        let (candidates, visible, occluded, prepass_visible) =
+            (words[0], words[1], words[2], words[3]);
         if visible.saturating_add(occluded) > candidates {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -1288,14 +1307,14 @@ impl GpuCull {
                 );
             }
         }
-        if candidates > 0 && visible == 0 && occluded == 0 {
+        if cull_death_signature(prepass_visible, visible, occluded) {
             self.death_frames = self.death_frames.saturating_add(1);
             if self.death_frames >= 90 && !self.death_reported {
                 self.death_reported = true;
-                self.death_alarm = true;
+                self.death_alarm = Some(arena_slot);
                 log::error!(
                     "[gpu-cull] render death: {0} consecutive readbacks culled everything \
-                     (candidates {candidates}, visible 0, occluded 0)",
+                     (candidates {candidates}, visible 0, occluded 0, prepass {prepass_visible}, arena {arena_slot})",
                     self.death_frames,
                 );
             }
@@ -1303,7 +1322,7 @@ impl GpuCull {
             if self.death_reported {
                 log::info!(
                     "[gpu-cull] cull recovered after {} dead readbacks (candidates {candidates}, \
-                     visible {visible}, occluded {occluded})",
+                     visible {visible}, occluded {occluded}, prepass {prepass_visible})",
                     self.death_frames
                 );
             }
@@ -1312,9 +1331,10 @@ impl GpuCull {
         }
     }
 
-    /// Consume the death alarm (set once per death episode).
-    pub fn take_death_alarm(&mut self) -> bool {
-        std::mem::take(&mut self.death_alarm)
+    /// Consume the death alarm (set once per death episode); returns the arena
+    /// slot whose readback tripped it.
+    pub fn take_death_alarm(&mut self) -> Option<usize> {
+        self.death_alarm.take()
     }
 
     /// One-shot post-mortem for the render-death bug: copy the camera arena,
@@ -1439,15 +1459,15 @@ impl GpuCull {
         }
     }
 
-    /// `(candidates, visible, hiz-occluded)` of the most recent completed
-    /// stats readback. `occluded` counts the commands the HiZ occlusion test
+    /// `(candidates, visible, hiz-occluded)` of the primary camera's most
+    /// recent completed stats readback. `occluded` counts the commands the HiZ occlusion test
     /// dropped this frame.
     pub fn last_stats(&self) -> Option<(u32, u32, u32)> {
         self.last_stats
     }
 
-    /// Post-cull truth of the most recent completed command readback (one
-    /// frame of delay): the commands the GPU cull actually emitted last
+    /// Post-cull truth of the primary camera's most recent completed command
+    /// readback (one frame of delay): the commands the GPU cull actually emitted last
     /// frame, their index sum and the `(shader, buffer)` batches that
     /// emitted ≥ 1 command. `None` until the first readback completes.
     /// NOT consumed yet — the infobox wiring is the next change (keep
@@ -1492,6 +1512,14 @@ fn cpu_geo_image(scene: &GpuScene) -> Vec<u8> {
     out
 }
 
+/// Render-death signature: the provisional prepass dispatch found at least one
+/// frustum-visible geo, but the occlusion re-check that re-ran the same run
+/// wrote none. A frame whose frustum is empty (`prepass_visible == 0` — the
+/// camera faces the sky) is healthy, not dead.
+fn cull_death_signature(prepass_visible: u32, visible: u32, occluded: u32) -> bool {
+    prepass_visible > 0 && visible == 0 && occluded == 0
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
@@ -1525,11 +1553,12 @@ fn log_dump(dump: &DumpState) {
 
     let stats = words("stats");
     log::error!(
-        "[cull-dump] slot {}: stats [candidates {}, visible {}, occluded {}], group_bases {:?}",
+        "[cull-dump] slot {}: stats [candidates {}, visible {}, occluded {}, prepass {}], group_bases {:?}",
         dump.slot,
         stats.first().copied().unwrap_or(0),
         stats.get(1).copied().unwrap_or(0),
         stats.get(2).copied().unwrap_or(0),
+        stats.get(3).copied().unwrap_or(0),
         &words("group_bases")[..2.min(words("group_bases").len())],
     );
 
@@ -1545,13 +1574,14 @@ fn log_dump(dump: &DumpState) {
         let u = |off: usize| -> u32 {
             u32::from_le_bytes(bytes[off..off + 4].try_into().expect("params slice"))
         };
+        let rows = view_proj_rows(bytes);
         log::error!(
-            "[cull-dump] params[{slot}]: view_proj rows [{:.3?} {:.3?} {:.3?} {:.3?}], camera {:.2?}, \
+            "[cull-dump] params[{slot}]: view_proj rows {:.3?} {:.3?} {:.3?} {:.3?}, camera {:.2?}, \
              stream {}, geo_count {}, group_base {}, hiz_mips {}, recheck {}, shadow {}",
-            (0..4).map(|i| f(i * 16)).collect::<Vec<_>>(),
-            (0..4).map(|i| f(16 + i * 16)).collect::<Vec<_>>(),
-            (0..4).map(|i| f(32 + i * 16)).collect::<Vec<_>>(),
-            (0..4).map(|i| f(48 + i * 16)).collect::<Vec<_>>(),
+            rows[0],
+            rows[1],
+            rows[2],
+            rows[3],
             [f(64), f(68), f(72)],
             u(80),
             u(84),
@@ -1666,6 +1696,23 @@ fn compare_gpu_rows(
         decode(g),
         decode(c),
     );
+}
+
+/// Decode the first 64 bytes of a params slot — `CullParams::view_proj`,
+/// stored column-major like glam's `to_cols_array_2d` — into rows for
+/// logging. Reading columns as if they were rows printed a matrix mixing
+/// viewport fields and camera position into the last elements.
+fn view_proj_rows(bytes: &[u8]) -> [[f32; 4]; 4] {
+    let f = |r: usize, c: usize| -> f32 {
+        let off = (c * 4 + r) * 4;
+        f32::from_le_bytes(bytes[off..off + 4].try_into().expect("view_proj slice"))
+    };
+    [
+        [f(0, 0), f(0, 1), f(0, 2), f(0, 3)],
+        [f(1, 0), f(1, 1), f(1, 2), f(1, 3)],
+        [f(2, 0), f(2, 1), f(2, 2), f(2, 3)],
+        [f(3, 0), f(3, 1), f(3, 2), f(3, 3)],
+    ]
 }
 
 /// One-line plan summary for the dump context.
@@ -1829,6 +1876,35 @@ mod tests {
     }
 
     #[test]
+    fn dump_decodes_view_proj_rows_from_columns() {
+        // Columns are stored consecutively (glam `to_cols_array_2d`); the
+        // dump must transpose them into rows, or the last element of a row
+        // reads the next column's first element (in the live dump that mixed
+        // viewport fields and camera x into the matrix).
+        let cols: [[f32; 4]; 4] = [
+            [1.0, 2.0, 3.0, 4.0],
+            [5.0, 6.0, 7.0, 8.0],
+            [9.0, 10.0, 11.0, 12.0],
+            [13.0, 14.0, 15.0, 16.0],
+        ];
+        let mut bytes = [0u8; 64];
+        for (c, col) in cols.iter().enumerate() {
+            for (r, v) in col.iter().enumerate() {
+                bytes[(c * 4 + r) * 4..(c * 4 + r + 1) * 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        assert_eq!(
+            view_proj_rows(&bytes),
+            [
+                [1.0, 5.0, 9.0, 13.0],
+                [2.0, 6.0, 10.0, 14.0],
+                [3.0, 7.0, 11.0, 15.0],
+                [4.0, 8.0, 12.0, 16.0],
+            ]
+        );
+    }
+
+    #[test]
     fn cull_wgsl_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(CULL_WGSL).expect("parse cull.wgsl");
         let _ = naga::valid::Validator::new(
@@ -1837,6 +1913,21 @@ mod tests {
         )
         .validate(&module)
         .expect("validate cull.wgsl");
+    }
+
+    /// The false render-death this keys on: a healthy camera whose frustum
+    /// holds no drawable geo (sky-facing) still reads `candidates > 0` from
+    /// the pre-frustum counter, so the detector must not treat that as death.
+    /// Only a re-check that drops geometry the prepass drew is the bug.
+    #[test]
+    fn death_signature_needs_a_drawn_prepass() {
+        // Sky-facing: pre-frustum candidates exist, the prepass drew none.
+        assert!(!cull_death_signature(0, 0, 0));
+        // Healthy: the prepass drew and the re-check kept (or HiZ-dropped) them.
+        assert!(!cull_death_signature(190, 190, 0));
+        assert!(!cull_death_signature(190, 150, 40));
+        // Death: the prepass drew, the re-check wrote nothing.
+        assert!(cull_death_signature(190, 0, 0));
     }
 
     /// Opaque groups sort before the transparent one; a group's commands are

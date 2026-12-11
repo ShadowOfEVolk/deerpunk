@@ -12,7 +12,8 @@
 //! f32  axes[4]   // 0=forward, 1=side, 2=up, 3=reserved
 //! u32  sequence  // client cmd number (offset 36, GoldSrc-style ack)
 //! f32  claimed_x,y,z  // offset 40 when `USERCMD_FLAG_CLAIMED_FEET`
-//! u8   pad[8]
+//! f32  eye_height     // offset 52 when `USERCMD_FLAG_EYE_HEIGHT` (reserved pad)
+//! u8   pad[8]         // offset 52..60 reserved; 60..64 trailing
 //! ```
 
 pub const USERCMD_VERSION: u16 = 1;
@@ -46,6 +47,8 @@ pub const BUTTON_DROP: u64 = 1 << 11;
 pub const USERCMD_FLAG_CLAIMED_FEET: u16 = 1 << 0;
 /// Client reports being on ground (rides with the claimed feet).
 pub const USERCMD_FLAG_GROUNDED: u16 = 1 << 1;
+/// Client shipped its predicted eye height (offset 52, reserved pad bytes).
+pub const USERCMD_FLAG_EYE_HEIGHT: u16 = 1 << 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UserCmd {
@@ -60,6 +63,9 @@ pub struct UserCmd {
     pub claimed_feet: [f32; 3],
     /// Decoded from [`USERCMD_FLAG_GROUNDED`].
     pub grounded: bool,
+    /// Client-predicted eye height above the feet; read via [`UserCmd::eye_height`].
+    /// `0.0` when [`USERCMD_FLAG_EYE_HEIGHT`] is absent.
+    pub eye_height: f32,
 }
 
 impl Default for UserCmd {
@@ -74,6 +80,7 @@ impl Default for UserCmd {
             sequence: 0,
             claimed_feet: [0.0; 3],
             grounded: false,
+            eye_height: 0.0,
         }
     }
 }
@@ -94,6 +101,23 @@ impl UserCmd {
         } else {
             None
         }
+    }
+
+    /// Client-shipped predicted eye height above the feet, when present.
+    ///
+    /// The wire is untrusted, so non-finite values are reported as absent
+    /// (the caller falls back to its own standing eye height).
+    pub fn eye_height(&self) -> Option<f32> {
+        if self.flags & USERCMD_FLAG_EYE_HEIGHT != 0 && self.eye_height.is_finite() {
+            Some(self.eye_height)
+        } else {
+            None
+        }
+    }
+
+    pub fn set_eye_height(&mut self, eye_height: f32) {
+        self.flags |= USERCMD_FLAG_EYE_HEIGHT;
+        self.eye_height = eye_height;
     }
 
     pub fn set_grounded(&mut self, grounded: bool) {
@@ -121,6 +145,9 @@ impl UserCmd {
                 let o = 40 + i * 4;
                 out[o..o + 4].copy_from_slice(&self.claimed_feet[i].to_le_bytes());
             }
+        }
+        if self.flags & USERCMD_FLAG_EYE_HEIGHT != 0 {
+            out[52..56].copy_from_slice(&self.eye_height.to_le_bytes());
         }
         out
     }
@@ -150,6 +177,11 @@ impl UserCmd {
                 *axis = f32::from_le_bytes(bytes[o..o + 4].try_into().ok()?);
             }
         }
+        let eye_height = if flags & USERCMD_FLAG_EYE_HEIGHT != 0 {
+            f32::from_le_bytes(bytes[52..56].try_into().ok()?)
+        } else {
+            0.0
+        };
         Some(Self {
             grounded: flags & USERCMD_FLAG_GROUNDED != 0,
             version,
@@ -160,6 +192,7 @@ impl UserCmd {
             axes,
             sequence,
             claimed_feet,
+            eye_height,
         })
     }
 
@@ -202,5 +235,40 @@ mod tests {
         assert_eq!(back, cmd);
         let pkt = cmd.encode_clc_packet();
         assert_eq!(UserCmd::decode_clc_packet(&pkt), Some(cmd));
+    }
+
+    #[test]
+    fn legacy_command_has_no_eye_height() {
+        let cmd = UserCmd::default();
+        assert_eq!(cmd.eye_height(), None);
+        // Reserved bytes stay zero when the flag is absent.
+        assert_eq!(cmd.encode()[52..56], [0; 4]);
+        let back = UserCmd::decode(&cmd.encode()).unwrap();
+        assert_eq!(back.eye_height(), None);
+        assert_eq!(back, cmd);
+    }
+
+    #[test]
+    fn eye_height_roundtrips() {
+        let mut cmd = UserCmd::default();
+        cmd.set_eye_height(42.5);
+        let back = UserCmd::decode(&cmd.encode()).unwrap();
+        assert_eq!(back.eye_height(), Some(42.5));
+        assert_eq!(back, cmd);
+    }
+
+    #[test]
+    fn nonfinite_eye_height_is_rejected() {
+        // A malformed wire value must never reach a view transform.
+        let mut cmd = UserCmd::default();
+        cmd.set_eye_height(f32::NAN);
+        let back = UserCmd::decode(&cmd.encode()).unwrap();
+        assert_eq!(back.eye_height(), None);
+
+        // Also when a hostile sender sets the flag with a bad payload directly.
+        let mut bytes = UserCmd::default().encode();
+        bytes[2..4].copy_from_slice(&USERCMD_FLAG_EYE_HEIGHT.to_le_bytes());
+        bytes[52..56].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert_eq!(UserCmd::decode(&bytes).unwrap().eye_height(), None);
     }
 }

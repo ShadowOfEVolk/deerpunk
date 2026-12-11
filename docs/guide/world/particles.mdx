@@ -32,8 +32,8 @@ Everything lives in `engine-particles` as plain data:
   never knows about voxels; `collide_world` just asks the hook and reflects against the hit.
 
 Draw data is resolved at spawn time, so packing is a straight copy: each particle becomes a
-40-byte `GpuParticle` (center, half-size, rotation, UV rect, 8-bit tint), grouped into
-contiguous ranges by texture.
+56-byte `GpuParticle` (center, surface normal, half-size, rotation, UV rect, 8-bit tint, lit
+flag), grouped into contiguous ranges by texture.
 
 ## The tick and who owns what
 
@@ -105,6 +105,20 @@ The `procedural` sprite kind parses but currently refuses to load: the only decl
 
 Per-effect `quota` (default 512) caps how many of the pool's slots one effect instance may
 hold; extra spawns are dropped. It is the fair-share mechanism in a pool every effect shares.
+
+`collide_world` takes two optional, opt-in fields (`bounce`, `friction` and `rest` as
+before): `"align_ground": true` lies the sprite in the surface plane once the particle
+settles on real ground contact (its normal becomes the hit normal) instead of the camera
+billboard, and `"rest_offset": <units>` lifts the resting particle along that normal to keep
+a flat sprite off the surface. Both default off, so effects that omit them keep the plain
+billboard.
+
+`"lit": true` in the `particle` block (default `false`) shades the sprite by the scene sun
+and ambient the mesh pass already uses (`LightsUniform`), instead of drawing its own flat
+color. A resting ground-aligned particle is shaded by its captured surface normal; a
+billboard is shaded by its camera-facing normal. Unlit effects (everything that omits the
+field) are unchanged. Baked lightmaps do **not** apply here — they belong to BSP brush
+surfaces; a lit particle sees only the dynamic scene sun/ambient.
 
 ## Limits
 

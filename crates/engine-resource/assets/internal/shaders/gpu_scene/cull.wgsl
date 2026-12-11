@@ -78,11 +78,14 @@
 // transparent group runs as the plan lists them. No HiZ, no provisional
 // mode; the counters accumulate into the shadow arena's own stats.
 //
-// Stats: `stats[0]` counts candidates of this run (non-empty geos matching
-// `params.stream`), `stats[1]` counts drawn commands, `stats[2]` the
-// commands the occlusion test dropped; all accumulate across the dispatches
-// of a frame (each dispatch zeroes first, and the zeroing writes land
-// before the encoder runs).
+/// Stats: `stats[0]` counts candidates of this run (non-empty geos matching
+/// `params.stream`), `stats[1]` counts drawn commands, `stats[2]` the
+/// commands the occlusion test dropped; all accumulate across the dispatches
+/// of a frame (each dispatch zeroes first, and the zeroing writes land
+/// before the encoder runs). `stats[3]` counts the frustum-visible geos of
+/// the provisional prepass-feed dispatch only: it is the reference the
+/// render-death detector compares the occlusion re-check against, since
+/// `stats[0]` (pre-frustum) cannot tell an empty view from a broken re-check.
 
 const SCENE_FLAG_HIDDEN: u32 = 1u;
 const SCENE_FLAG_TRANSPARENT: u32 = 2u;
@@ -161,7 +164,7 @@ struct CullParams {
 /// Base command index of each stream run (`group_bases[stream]`), mirroring
 /// `params.group_base` for GPU-side consumers.
 @group(0) @binding(3) var<storage, read> group_bases: array<u32>;
-@group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>, 3>;
+@group(0) @binding(4) var<storage, read_write> stats: array<atomic<u32>, 4>;
 /// HiZ pyramid of this frame's depth-prepass depth (R32Float max-depth
 /// chain, built by `hiz_build` earlier in the same frame).
 @group(0) @binding(5) var hiz_pyramid: texture_2d<f32>;
@@ -388,6 +391,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!visible) {
         arena[cmd] = DrawIndexedIndirectArgs(0u, 0u, 0u, 0, 0u);
         return;
+    }
+    // The provisional prepass feed reports how many geos its frustum test
+    // found drawable: the re-check re-runs the same test, so a re-check that
+    // writes nothing while this is nonzero is the render-death signature.
+    if (provisional) {
+        atomicAdd(&stats[3u], 1u);
     }
     // HiZ occlusion: the occlusion re-check dispatch only (`hiz_mips != 0`,
     // the primary camera after this frame's `hiz_build`).

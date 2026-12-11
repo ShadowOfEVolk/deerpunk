@@ -21,7 +21,7 @@ use parking_lot::Mutex;
 
 use crate::inspector::ServerInspectShare;
 use crate::schedule::Schedule;
-use crate::server_ctx::{PhysStatsShare, ServerThreadCtx, ServerToMain};
+use crate::server_ctx::{PhysDebugShare, PhysStatsShare, ServerThreadCtx, ServerToMain};
 use crate::server_frame::ServerFrame;
 use crate::ServerEngine;
 
@@ -56,6 +56,7 @@ impl ServerThread {
         enabled_flag: Arc<AtomicBool>,
         inspect_share: Arc<ServerInspectShare>,
         phys_stats: Arc<PhysStatsShare>,
+        phys_debug: Arc<PhysDebugShare>,
     ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
@@ -72,6 +73,7 @@ impl ServerThread {
                     enabled_flag,
                     inspect_share,
                     phys_stats,
+                    phys_debug,
                     running_t,
                     cmd_rx,
                     to_main_tx,
@@ -122,6 +124,7 @@ fn server_main(
     enabled_flag: Arc<AtomicBool>,
     inspect_share: Arc<ServerInspectShare>,
     phys_stats: Arc<PhysStatsShare>,
+    phys_debug: Arc<PhysDebugShare>,
     running: Arc<AtomicBool>,
     cmd_rx: crossbeam_channel::Receiver<ServerThreadCmd>,
     server_to_host: crossbeam_channel::Sender<ServerToMain>,
@@ -159,6 +162,8 @@ fn server_main(
         enabled_flag,
         inspect_share,
         phys_stats,
+        phys_debug,
+        phys_debug_was_on: false,
         console_commands: Vec::new(),
         inspect_world_ready: false,
         entities_delta: crate::inspector::CollectionDelta::new(),

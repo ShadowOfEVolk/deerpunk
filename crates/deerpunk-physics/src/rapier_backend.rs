@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 
 use super::abi::{
-    decode_shape, Collider, ColliderPart, PartsHandle, ShapeGeom, ShapeHandle, BODY_TYPE_DYNAMIC,
-    BODY_TYPE_KINEMATIC, PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID, VOXEL_VOLUME_SIZE,
+    decode_shape, Collider, ColliderPart, PartsHandle, PhysContactPair, ShapeGeom, ShapeHandle,
+    BODY_TYPE_DYNAMIC, BODY_TYPE_KINEMATIC, PARTS_HANDLE_INVALID, SHAPE_HANDLE_INVALID,
+    VOXEL_VOLUME_SIZE,
 };
 use super::backend::{
     CapsuleCastHit, PhysicsBackend, PhysicsBodyStat, PhysicsStats, PhysicsUnits, RayCastHit,
@@ -179,6 +180,17 @@ pub struct RapierPhysicsBackend {
     /// entry without the component present means "override was removed —
     /// revert to the `RigidBody` baseline".
     applied_motion: HashMap<u64, MotionOverride>,
+    /// Entities whose colliders report contact-force events (game opt-in via
+    /// [`PhysicsBackend::set_contact_events`]). Persists across body rebuilds
+    /// so a request made before the body exists still applies at creation.
+    contact_opt_in: std::collections::HashSet<u64>,
+    /// Reverse of `world.body_map` for O(1) contact-event collider→entity
+    /// lookup. Maintained at every body insert/teardown.
+    body_entity: HashMap<RigidBodyHandle, u64>,
+    /// Peak `total_force_magnitude` per unordered entity pair accumulated this
+    /// tick, deduplicated over substeps and collider parts. Drained by
+    /// [`PhysicsBackend::pop_contacts`].
+    contact_pairs: HashMap<(u64, u64), f32>,
     attached: bool,
     /// Contact skin (`target_distance`) for swept capsule casts. Smaller for
     /// voxel (1-unit) scale, larger for HL scale. Set via cvar `ph_capsule_skin`.
@@ -220,6 +232,9 @@ impl RapierPhysicsBackend {
             step_accumulator: 0.0,
             applied_velocity: HashMap::new(),
             applied_motion: HashMap::new(),
+            contact_opt_in: std::collections::HashSet::new(),
+            body_entity: HashMap::new(),
+            contact_pairs: HashMap::new(),
             attached: false,
             capsule_skin: 0.5,
             // Mirrors `PhysicsWorld::new` + the pre-cvar sleep constant, so
@@ -474,7 +489,7 @@ impl RapierPhysicsBackend {
         collider: &Collider,
         shape: SharedShape,
     ) {
-        self.world.destroy_body(entity);
+        self.teardown_body(entity);
 
         let rot = Quat::from_xyzw(
             rotation_xyzw[0],
@@ -507,9 +522,15 @@ impl RapierPhysicsBackend {
         if collider.density > 0.0 {
             cb = cb.density(collider.density);
         }
+        // Contact-force opt-in: sensors never solve, so they stay out.
+        if !collider.is_sensor() && self.contact_opt_in.contains(&entity) {
+            cb = cb
+                .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
+                .contact_force_event_threshold(0.0);
+        }
 
         let (handle, _) = self.world.inner.insert(rb, cb);
-        self.world.body_map.insert(entity, handle);
+        self.register_body(entity, handle);
         self.apply_units_sleep_threshold(handle);
         // One line per *dynamic* body only: static colliders (including voxel
         // volume terrain) and kinematic bodies would spam this on every chunk
@@ -546,7 +567,7 @@ impl RapierPhysicsBackend {
             .active_events(ActiveEvents::COLLISION_EVENTS);
 
         let (body, collider) = self.world.inner.insert(rb, cb);
-        self.world.body_map.insert(entity, body);
+        self.register_body(entity, body);
         self.characters.insert(
             entity,
             CharacterEntry {
@@ -565,6 +586,9 @@ impl RapierPhysicsBackend {
         if let Some(entry) = self.characters.remove(&entity) {
             self.world.inner.remove_body(entry.body);
             self.world.body_map.remove(&entity);
+            self.body_entity.remove(&entry.body);
+            self.contact_pairs
+                .retain(|(a, b), _| *a != entity && *b != entity);
             let _ = entry.collider;
         }
     }
@@ -604,6 +628,93 @@ impl RapierPhysicsBackend {
         }
         0
     }
+
+    /// Insert `entity`'s Rapier body into both the forward (`body_map`) and
+    /// reverse (`body_entity`) maps.
+    fn register_body(&mut self, entity: u64, handle: RigidBodyHandle) {
+        self.world.body_map.insert(entity, handle);
+        self.body_entity.insert(handle, entity);
+    }
+
+    /// Drop `entity`'s reverse-map entry and any pending contact pairs, then
+    /// destroy its Rapier body. The contact-event opt-in is intentionally kept
+    /// so a body rebuild (e.g. a prop rescue) keeps reporting.
+    fn teardown_body(&mut self, entity: u64) {
+        if let Some(handle) = self.world.body_map.get(&entity) {
+            self.body_entity.remove(handle);
+        }
+        self.contact_pairs
+            .retain(|(a, b), _| *a != entity && *b != entity);
+        self.world.destroy_body(entity);
+    }
+
+    /// Entity owning a collider, for contact-event attribution. O(1) via the
+    /// reverse map; `0` (world / tile body) when unknown.
+    fn entity_for_contact_collider(&self, ch: ColliderHandle) -> u64 {
+        let Some(rb) = self.world.inner.colliders.get(ch).and_then(|c| c.parent()) else {
+            return 0;
+        };
+        self.body_entity.get(&rb).copied().unwrap_or(0)
+    }
+
+    /// Drain this tick's Rapier contact-force events into `contact_pairs`.
+    /// Events fire per substep and per collider part, so the unordered entity
+    /// pair is deduplicated keeping the peak force.
+    fn collect_contact_events(&mut self) {
+        // Bound the buffer: a pathological pile-up must not grow it without
+        // limit. Existing pairs keep updating; new ones are dropped past the cap.
+        const MAX_PAIRS: usize = 4096;
+        while let Ok(ev) = self.world.contact_force_rx.try_recv() {
+            let a = self.entity_for_contact_collider(ev.collider1);
+            let b = self.entity_for_contact_collider(ev.collider2);
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if self.contact_pairs.len() >= MAX_PAIRS && !self.contact_pairs.contains_key(&key) {
+                continue;
+            }
+            let slot = self.contact_pairs.entry(key).or_insert(0.0);
+            *slot = slot.max(ev.total_force_magnitude);
+        }
+    }
+
+    /// Re-flag a live body's colliders to match `contact_opt_in`. No-op when
+    /// the body does not exist yet — the flag is applied at creation instead.
+    /// Sensors are skipped: they never solve, so they cannot report forces.
+    fn apply_contact_events_to_body(&mut self, entity: u64) {
+        let Some(&handle) = self.world.body_map.get(&entity) else {
+            return;
+        };
+        let enabled = self.contact_opt_in.contains(&entity);
+        let colliders: Vec<ColliderHandle> = match self.world.inner.bodies.get(handle) {
+            Some(body) => body.colliders().to_vec(),
+            None => return,
+        };
+        for ch in colliders {
+            let Some(c) = self.world.inner.colliders.get_mut(ch) else {
+                continue;
+            };
+            if c.is_sensor() {
+                continue;
+            }
+            if enabled {
+                c.set_active_events(c.active_events() | ActiveEvents::CONTACT_FORCE_EVENTS);
+                c.set_contact_force_event_threshold(0.0);
+            } else {
+                c.set_active_events(c.active_events() - ActiveEvents::CONTACT_FORCE_EVENTS);
+            }
+        }
+    }
+
+    /// Drop opt-in requests whose ECS entity no longer exists. A body rebuild
+    /// (rescue) keeps the entity alive, so temporary removals survive; only
+    /// final despawns are pruned. Iterates the (small) opt-in set, never the
+    /// body set.
+    fn prune_dead_opt_ins(&mut self, world: &World) {
+        if self.contact_opt_in.is_empty() {
+            return;
+        }
+        self.contact_opt_in.retain(|entity| world.is_alive(*entity));
+    }
+
     /// Per-entity sync (Flecs system `PhysicsSyncIn`).
     pub(crate) fn integrate_character(&mut self, world: &World, entity: u64, dt: f32) {
         let Some(entry) = self.characters.get(&entity) else {
@@ -966,7 +1077,7 @@ impl RapierPhysicsBackend {
         motion_override: Option<MotionOverride>,
         resolved: &[(SharedShape, ArenaCollider)],
     ) -> rapier3d::prelude::RigidBodyHandle {
-        self.world.destroy_body(entity);
+        self.teardown_body(entity);
         let rot = Quat::from_xyzw(
             rotation_xyzw[0],
             rotation_xyzw[1],
@@ -1016,9 +1127,15 @@ impl RapierPhysicsBackend {
             if entry.contact_skin.is_finite() && entry.contact_skin > 0.0 {
                 cb = cb.contact_skin(entry.contact_skin);
             }
+            // Arena entries are never sensors, so the opt-in applies directly.
+            if self.contact_opt_in.contains(&entity) {
+                cb = cb
+                    .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
+                    .contact_force_event_threshold(0.0);
+            }
             self.world.inner.insert_collider(cb, Some(handle));
         }
-        self.world.body_map.insert(entity, handle);
+        self.register_body(entity, handle);
         self.apply_units_sleep_threshold(handle);
         log::info!(
             "[physics] arena body entity={entity:#x} handle={handle:?} colliders={}",
@@ -1090,7 +1207,7 @@ impl RapierPhysicsBackend {
         collider: Option<&PodCollider>,
         shape: Option<SharedShape>,
     ) -> rapier3d::prelude::RigidBodyHandle {
-        self.world.destroy_body(entity);
+        self.teardown_body(entity);
         let rot = Quat::from_xyzw(
             rotation_xyzw[0],
             rotation_xyzw[1],
@@ -1115,14 +1232,14 @@ impl RapierPhysicsBackend {
         };
         let Some(shape) = shape else {
             let handle = self.world.inner.insert_body(rb);
-            self.world.body_map.insert(entity, handle);
+            self.register_body(entity, handle);
             self.apply_units_sleep_threshold(handle);
             log::info!("[physics] bridge body entity={entity:#x} handle={handle:?} (no collider)");
             return handle;
         };
         let Some(c) = collider else {
             let handle = self.world.inner.insert_body(rb);
-            self.world.body_map.insert(entity, handle);
+            self.register_body(entity, handle);
             self.apply_units_sleep_threshold(handle);
             log::info!("[physics] bridge body entity={entity:#x} handle={handle:?} (no collider)");
             return handle;
@@ -1142,8 +1259,13 @@ impl RapierPhysicsBackend {
         if c.density > 0.0 {
             cb = cb.density(c.density);
         }
+        if c.sensor == 0 && self.contact_opt_in.contains(&entity) {
+            cb = cb
+                .active_events(ActiveEvents::CONTACT_FORCE_EVENTS)
+                .contact_force_event_threshold(0.0);
+        }
         let (handle, _) = self.world.inner.insert(rb, cb);
-        self.world.body_map.insert(entity, handle);
+        self.register_body(entity, handle);
         self.apply_units_sleep_threshold(handle);
         log::info!("[physics] bridge body entity={entity:#x} handle={handle:?}");
         handle
@@ -1438,6 +1560,9 @@ impl PhysicsBackend for RapierPhysicsBackend {
         self.world.body_map.clear();
         self.world.tile_body_map.clear();
         self.world.vehicle_map.clear();
+        self.body_entity.clear();
+        self.contact_opt_in.clear();
+        self.contact_pairs.clear();
         self.attached = false;
     }
 
@@ -1621,7 +1746,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
             log::warn!(
                 "[physics] upsert_body entity={entity:#x}: mixed voxel + non-voxel parts unsupported, skipping"
             );
-            self.world.destroy_body(entity);
+            self.teardown_body(entity);
             return;
         }
         if voxel_only {
@@ -1684,7 +1809,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
                 // special path, without the generic empty-parts warning. A chunk
                 // edited from solid to all-air must drop its previous body.
                 if vol.solid.iter().all(|b| *b == 0) {
-                    self.world.destroy_body(entity);
+                    self.teardown_body(entity);
                     return;
                 }
             }
@@ -1696,7 +1821,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
                 "[physics] upsert_body entity={entity:#x}: empty/invalid parts={}",
                 collider.parts
             );
-            self.world.destroy_body(entity);
+            self.teardown_body(entity);
             return;
         };
         self.insert_body(entity, position, rotation_xyzw, collider, shape);
@@ -1712,7 +1837,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
         // other collider, and `destroy_body` is a safe no-op when the entity
         // has none.
         self.voxel_entities.remove(&entity);
-        self.world.destroy_body(entity);
+        self.teardown_body(entity);
     }
 
     fn set_body_transform(&mut self, entity: u64, position: [f32; 3], rotation_xyzw: [f32; 4]) {
@@ -1784,6 +1909,15 @@ impl PhysicsBackend for RapierPhysicsBackend {
         const FIXED_DT: f32 = 1.0 / 60.0;
         const MAX_SUBSTEPS: u32 = 5;
 
+        // The pair buffer is per server tick: drop anything a caller left
+        // undrained last tick so a missed pop cannot carry contacts across
+        // ticks (the Rapier event channel is drained fully below regardless).
+        self.contact_pairs.clear();
+        // Prune opt-ins whose ECS entity is gone for good. A body rebuild
+        // keeps the entity alive, so temporary removals survive; only final
+        // despawns are dropped — no explicit game opt-out required.
+        self.prune_dead_opt_ins(world);
+
         self.step_accumulator += dt;
         let max_acc = FIXED_DT * MAX_SUBSTEPS as f32;
         if self.step_accumulator > max_acc {
@@ -1794,6 +1928,9 @@ impl PhysicsBackend for RapierPhysicsBackend {
             self.step(FIXED_DT);
             self.step_accumulator -= FIXED_DT;
         }
+        // Aggregate this tick's contact-force events once, after the substeps,
+        // so multiple substeps collapse into one pair per unordered entity pair.
+        self.collect_contact_events();
         self.writeback(world);
     }
 
@@ -1916,6 +2053,37 @@ impl PhysicsBackend for RapierPhysicsBackend {
 
     fn set_capsule_skin(&mut self, skin: f32) {
         self.capsule_skin = skin;
+    }
+
+    fn set_contact_events(&mut self, entity: u64, enabled: bool) {
+        if enabled {
+            self.contact_opt_in.insert(entity);
+        } else {
+            self.contact_opt_in.remove(&entity);
+            // Dropping interest also drops any pairs already buffered for it.
+            self.contact_pairs
+                .retain(|(a, b), _| *a != entity && *b != entity);
+        }
+        self.apply_contact_events_to_body(entity);
+    }
+
+    fn pop_contacts(&mut self, out: &mut [PhysContactPair]) -> usize {
+        let mut written = 0;
+        // `retain` visits every pair; keep the ones that don't fit in `out`.
+        self.contact_pairs.retain(|&(a, b), force| {
+            if written < out.len() {
+                out[written] = PhysContactPair {
+                    entity_a: a,
+                    entity_b: b,
+                    force: *force,
+                };
+                written += 1;
+                false
+            } else {
+                true
+            }
+        });
+        written
     }
 }
 
@@ -2085,8 +2253,8 @@ extern "C-unwind" fn observer_rigid_body_remove(
 mod tests {
     use super::*;
     use crate::abi::{
-        encode_shape_box, encode_shape_voxel_volume, ColliderPart, VOXEL_VOLUME_BITSET_BYTES,
-        VOXEL_VOLUME_SIZE,
+        encode_shape_ball, encode_shape_box, encode_shape_voxel_volume, ColliderPart,
+        COLLIDER_FLAG_SENSOR, VOXEL_VOLUME_BITSET_BYTES, VOXEL_VOLUME_SIZE,
     };
 
     const ENTITY: u64 = 0xA11CE;
@@ -3054,5 +3222,214 @@ mod tests {
         assert!((p.normalized_allowed_linear_error - 0.032 / 32.0).abs() < 1e-9);
         assert!((p.normalized_prediction_distance - 1.28 / 32.0).abs() < 1e-9);
         assert!((p.normalized_max_corrective_velocity - 192.0 / 32.0).abs() < 1e-6);
+    }
+
+    // ── Opt-in contact-force events ──
+
+    /// Static box floor (top face at z=1); returns the spawned ECS entity.
+    fn spawn_floor(backend: &mut RapierPhysicsBackend, world: &World) -> u64 {
+        let entity = world.spawn();
+        let shape = backend.create_shape(&encode_shape_box([10.0, 10.0, 1.0]));
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(entity, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], &collider);
+        entity
+    }
+
+    /// Dynamic ball at `z` bound to the already-spawned `ball` entity.
+    fn spawn_ball(backend: &mut RapierPhysicsBackend, ball: u64, z: f32) {
+        let shape = backend.create_shape(&encode_shape_ball(1.0));
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let mut collider = Collider::static_parts(parts, 1, 0xFFFF);
+        collider.body_type = BODY_TYPE_DYNAMIC;
+        collider.density = 1.0;
+        backend.upsert_body(ball, [0.0, 0.0, z], [0.0, 0.0, 0.0, 1.0], &collider);
+    }
+
+    /// Floor + dynamic ball, both real ECS entities; returns `(floor, ball)`.
+    fn contact_scene(backend: &mut RapierPhysicsBackend, world: &World, ball_z: f32) -> (u64, u64) {
+        let floor = spawn_floor(backend, world);
+        let ball = world.spawn();
+        spawn_ball(backend, ball, ball_z);
+        (floor, ball)
+    }
+
+    fn sorted(a: u64, b: u64) -> (u64, u64) {
+        if a <= b {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    fn unordered(p: PhysContactPair) -> (u64, u64) {
+        sorted(p.entity_a, p.entity_b)
+    }
+
+    /// Runs `ticks` server ticks, popping each tick; returns the last pair seen.
+    fn run_and_collect(
+        backend: &mut RapierPhysicsBackend,
+        world: &World,
+        ticks: usize,
+    ) -> Option<PhysContactPair> {
+        let mut last = None;
+        for _ in 0..ticks {
+            backend.advance(world, 1.0 / 60.0);
+            let mut buf = [PhysContactPair::default(); 8];
+            if backend.pop_contacts(&mut buf) > 0 {
+                last = Some(buf[0]);
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn opted_in_body_reports_contact_while_no_opt_in_reports_none() {
+        let world = World::new();
+
+        let mut opted = RapierPhysicsBackend::new();
+        let (floor, ball) = contact_scene(&mut opted, &world, 5.0);
+        opted.set_contact_events(ball, true);
+        let pair = run_and_collect(&mut opted, &world, 150)
+            .expect("opted-in ball must report its landing contact");
+        assert_eq!(unordered(pair), sorted(floor, ball));
+        // Drained: the buffer is empty once popped.
+        let mut buf = [PhysContactPair::default(); 8];
+        assert_eq!(opted.pop_contacts(&mut buf), 0);
+
+        let mut plain = RapierPhysicsBackend::new();
+        contact_scene(&mut plain, &world, 5.0);
+        assert!(
+            run_and_collect(&mut plain, &world, 150).is_none(),
+            "a body that never opted in must report nothing"
+        );
+    }
+
+    #[test]
+    fn contacts_dedup_across_substeps_into_one_pair() {
+        let mut backend = RapierPhysicsBackend::new();
+        let world = World::new();
+        // Touching at rest, dynamic and awake: every one of the tick's five
+        // substeps emits an event for the same pair.
+        let (floor, ball) = contact_scene(&mut backend, &world, 2.0);
+        backend.set_contact_events(ball, true);
+
+        backend.advance(&world, 6.0 / 60.0);
+        let mut buf = [PhysContactPair::default(); 8];
+        let n = backend.pop_contacts(&mut buf);
+        assert_eq!(n, 1, "substeps must dedup to a single pair, got {n}");
+        assert_eq!(unordered(buf[0]), sorted(floor, ball));
+    }
+
+    #[test]
+    fn contact_opt_in_survives_rebuild_and_remove_flushes() {
+        let mut backend = RapierPhysicsBackend::new();
+        let world = World::new();
+        spawn_floor(&mut backend, &world);
+        let ball = world.spawn();
+        // Request before the body exists: applied at creation.
+        backend.set_contact_events(ball, true);
+        spawn_ball(&mut backend, ball, 5.0);
+        assert!(
+            run_and_collect(&mut backend, &world, 150).is_some(),
+            "opt-in requested before body creation must apply"
+        );
+
+        // Rebuild (rescue-style remove + re-upsert) keeps reporting.
+        backend.remove_body(ball);
+        let mut buf = [PhysContactPair::default(); 8];
+        assert_eq!(backend.pop_contacts(&mut buf), 0, "remove flushes pending pairs");
+        spawn_ball(&mut backend, ball, 5.0);
+        assert!(
+            run_and_collect(&mut backend, &world, 150).is_some(),
+            "opt-in must survive a body rebuild"
+        );
+
+        // Explicit opt-out stops reporting.
+        backend.set_contact_events(ball, false);
+        assert!(
+            run_and_collect(&mut backend, &world, 60).is_none(),
+            "disabling contact events must stop reporting"
+        );
+    }
+
+    #[test]
+    fn sensor_colliders_never_report_contacts() {
+        let mut backend = RapierPhysicsBackend::new();
+        let world = World::new();
+        spawn_floor(&mut backend, &world);
+
+        let ball = world.spawn();
+        let shape = backend.create_shape(&encode_shape_ball(1.0));
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let mut sensor = Collider::static_parts(parts, 1, 0xFFFF);
+        sensor.body_type = BODY_TYPE_DYNAMIC;
+        sensor.flags = COLLIDER_FLAG_SENSOR;
+        backend.upsert_body(ball, [0.0, 0.0, 2.0], [0.0, 0.0, 0.0, 1.0], &sensor);
+        backend.set_contact_events(ball, true);
+
+        assert!(
+            run_and_collect(&mut backend, &world, 60).is_none(),
+            "sensors solve no contacts, so they report none"
+        );
+    }
+
+    /// Despawn (entity gone) must prune the opt-in, while a temporary body
+    /// removal (entity still alive, e.g. a rescue rebuild) must keep it.
+    #[test]
+    fn opt_in_pruned_on_despawn_but_kept_on_body_rebuild() {
+        let mut backend = RapierPhysicsBackend::new();
+        let world = World::new();
+        let (_floor, ball) = contact_scene(&mut backend, &world, 2.0);
+        backend.set_contact_events(ball, true);
+        assert!(backend.contact_opt_in.contains(&ball));
+
+        // Temporary body removal: the entity is still alive, so the opt-in and
+        // its body rebuild survive.
+        backend.remove_body(ball);
+        backend.advance(&world, 1.0 / 60.0);
+        assert!(
+            backend.contact_opt_in.contains(&ball),
+            "a live entity keeps its opt-in across a body removal"
+        );
+        spawn_ball(&mut backend, ball, 2.0);
+        backend.advance(&world, 1.0 / 60.0);
+        let mut buf = [PhysContactPair::default(); 8];
+        assert!(
+            backend.pop_contacts(&mut buf) >= 1,
+            "the rebuilt body still reports contacts"
+        );
+
+        // Final despawn: the entity no longer exists, so the opt-in is pruned
+        // without any explicit opt-out from the game.
+        world.destroy(ball);
+        backend.advance(&world, 1.0 / 60.0);
+        assert!(
+            !backend.contact_opt_in.contains(&ball),
+            "a despawned entity is pruned from the opt-in set"
+        );
+    }
+
+    /// The pair buffer is per server tick: pairs a caller leaves undrained must
+    /// not survive into a later tick.
+    #[test]
+    fn undrained_pairs_do_not_cross_ticks() {
+        let mut backend = RapierPhysicsBackend::new();
+        let world = World::new();
+        let (_floor, ball) = contact_scene(&mut backend, &world, 2.0);
+        backend.set_contact_events(ball, true);
+
+        // Tick 1 accumulates a contact but the caller never pops it.
+        backend.advance(&world, 1.0 / 60.0);
+        // Move the ball out of contact; tick 2 has no pairs of its own.
+        backend.set_body_transform(ball, [0.0, 0.0, 500.0], [0.0, 0.0, 0.0, 1.0]);
+        backend.advance(&world, 1.0 / 60.0);
+
+        let mut buf = [PhysContactPair::default(); 8];
+        assert_eq!(
+            backend.pop_contacts(&mut buf),
+            0,
+            "an undrained pair from an earlier tick must not survive into this one"
+        );
     }
 }

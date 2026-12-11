@@ -65,7 +65,15 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "r_phys_debug",
     "0",
-    "Wireframe world collider part under crosshair (0=off, 1=on).",
+    "Collider wireframe (0=off; +1 world part under crosshair, +2 server \
+     snapshot: player capsules + prop compounds near the view; 3=both). \
+     Server geometry is listen-server only (no remote client data).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_phys_debug_dist",
+    "2048",
+    "r_phys_debug prop-collider draw distance in engine units.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

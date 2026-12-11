@@ -35,13 +35,13 @@ is a plain little-endian 64-byte blob. The schema is shared by both sides throug
 | Offset | Field | Meaning |
 |---:|---|---|
 | 0 | `version: u16` | `USERCMD_VERSION` = 1; mismatched blobs are dropped |
-| 2 | `flags: u16` | bit 0 = `claimed_feet` present |
+| 2 | `flags: u16` | bit 0 = `claimed_feet` present; bit 1 = `grounded`; bit 2 = `eye_height` |
 | 4 | `yaw`, `pitch: f32` | view angles (game-defined convention) |
 | 12 | `buttons: u64` | up to 64 button bits |
 | 20 | `axes: [f32; 4]` | 0 forward, 1 side, 2 up, 3 reserved |
 | 36 | `sequence: u32` | monotonic per client; echoed in the ack |
 | 40 | `claimed_feet: [f32; 3]` | when flagged: the feet the client claims to stand at |
-| 52 | pad | to 64 bytes |
+| 52 | `eye_height: f32` | when flagged: client-predicted eye height above the feet (reserved pad otherwise) |
 
 Buttons are engine constants (`BUTTON_ATTACK`, `BUTTON_JUMP`, `BUTTON_DUCK`,
 `BUTTON_MOVELEFT`, `BUTTON_MOVERIGHT`, `BUTTON_USE`, `BUTTON_SPEED`, `BUTTON_ATTACK2`,

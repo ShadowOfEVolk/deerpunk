@@ -81,7 +81,8 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer};
+use crate::renderer::features::gpu_cull::{ring_index, CAMERA_ARENAS, MAX_CAMERAS};
+use crate::renderer::Renderer;
 use crate::snapshot::PointLightDraw;
 
 /// Screen-space cluster grid of one camera frame. `tiles_x * tiles_y *
@@ -1288,7 +1289,7 @@ mod tests {
     }
 }
 
-/// The clustered-lights provider: per-ring-slot light/index/range/grid
+/// The clustered-lights provider: per (camera, ring) light/index/range/grid
 /// buffers (group 2 bindings 5–8), the CPU assignment scratch and the
 /// overflow-warning throttle. Its `prepare` runs at the provider's registry
 /// position (after the geometry prepass, before the mesh pass binds the
@@ -1298,13 +1299,14 @@ mod tests {
 /// [`Self::buffers_version`]).
 pub(crate) struct ClusteredLights {
     /// The frame's light storage, the global index list, the per-cluster
-    /// ranges and the small grid uniform, per ring slot. Ranges/grid are
+    /// ranges and the small grid uniform, per (camera, ring) flat slot.
+    /// Ranges/grid are
     /// recreated with the scene size (`ensure_buffers`,
     /// [`Self::buffers_version`] tells the bind-group rebuild).
-    lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
-    grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS],
+    lights_bufs: [wgpu::Buffer; CAMERA_ARENAS],
+    indices_bufs: [wgpu::Buffer; CAMERA_ARENAS],
+    ranges_bufs: [wgpu::Buffer; CAMERA_ARENAS],
+    grid_bufs: [wgpu::Buffer; CAMERA_ARENAS],
     /// Scene size the current ranges/grid buffers are sized for
     /// (`None` = the 1-tile placeholders from `new`).
     buffers_size: Option<(u32, u32)>,
@@ -1326,7 +1328,7 @@ impl ClusteredLights {
         // Light storage and index list are fixed-capacity; the ranges/grid
         // start as 1-tile placeholders and are recreated for the real scene
         // size on the first light upload.
-        let lights_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+        let lights_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster lights {slot}")),
                 size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuPointLight>())
@@ -1335,7 +1337,7 @@ impl ClusteredLights {
                 mapped_at_creation: false,
             })
         });
-        let indices_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+        let indices_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster indices {slot}")),
                 size: (MAX_CLUSTER_INDICES * std::mem::size_of::<u32>()) as u64,
@@ -1343,7 +1345,7 @@ impl ClusteredLights {
                 mapped_at_creation: false,
             })
         });
-        let ranges_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+        let ranges_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster ranges {slot}")),
                 size: (CLUSTER_SLICES as u64)
@@ -1352,7 +1354,7 @@ impl ClusteredLights {
                 mapped_at_creation: false,
             })
         });
-        let grid_bufs: [wgpu::Buffer; FRAME_RING_SLOTS] = std::array::from_fn(|slot| {
+        let grid_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster grid {slot}")),
                 size: std::mem::size_of::<crate::renderer::ClusterGridUniform>() as u64,
@@ -1374,19 +1376,19 @@ impl ClusteredLights {
     }
 
     /// Buffers the lights bind groups bind (mesh-side group-2 build).
-    pub(crate) fn lights_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+    pub(crate) fn lights_bufs(&self) -> &[wgpu::Buffer; CAMERA_ARENAS] {
         &self.lights_bufs
     }
 
-    pub(crate) fn indices_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+    pub(crate) fn indices_bufs(&self) -> &[wgpu::Buffer; CAMERA_ARENAS] {
         &self.indices_bufs
     }
 
-    pub(crate) fn ranges_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+    pub(crate) fn ranges_bufs(&self) -> &[wgpu::Buffer; CAMERA_ARENAS] {
         &self.ranges_bufs
     }
 
-    pub(crate) fn grid_bufs(&self) -> &[wgpu::Buffer; FRAME_RING_SLOTS] {
+    pub(crate) fn grid_bufs(&self) -> &[wgpu::Buffer; CAMERA_ARENAS] {
         &self.grid_bufs
     }
 
@@ -1414,7 +1416,7 @@ impl ClusteredLights {
         let (tiles_x, tiles_y) = ClusterGrid::tile_counts([size.0, size.1]);
         let ranges_size = ((tiles_x * tiles_y * CLUSTER_SLICES) as u64)
             .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64);
-        for slot in 0..FRAME_RING_SLOTS {
+        for slot in 0..CAMERA_ARENAS {
             // Plain reassignment, no `destroy()`: bind groups built earlier
             // in the frame (the sun-shadow pass binds group 2 before the
             // first light upload) still reference the old buffers, and a
@@ -1465,6 +1467,10 @@ impl RenderFeature for ClusteredLights {
         }
         let (scene_w, scene_h) = r.scene_size();
         let ring = r.frame_ring();
+        // Per (camera, ring): the cluster storage is written by every camera's
+        // prepare before the frame's single submit, so a ring-shared buffer
+        // would hand the world pass the overlay camera's clusters.
+        let slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
         let (near, far) = near_far_from_mesh_clip(&ctx.snapshot.view_proj);
         let started = std::time::Instant::now();
         let cluster = &mut r.clustered;
@@ -1507,7 +1513,7 @@ impl RenderFeature for ClusteredLights {
         };
         r.gpu
             .queue
-            .write_buffer(&cluster.grid_bufs[ring], 0, bytemuck::bytes_of(&uniform));
+            .write_buffer(&cluster.grid_bufs[slot], 0, bytemuck::bytes_of(&uniform));
         if !enabled {
             return;
         }
@@ -1521,17 +1527,17 @@ impl RenderFeature for ClusteredLights {
             });
         }
         r.gpu.queue.write_buffer(
-            &cluster.lights_bufs[ring],
+            &cluster.lights_bufs[slot],
             0,
             bytemuck::cast_slice(&cluster.light_scratch),
         );
         r.gpu.queue.write_buffer(
-            &cluster.indices_bufs[ring],
+            &cluster.indices_bufs[slot],
             0,
             bytemuck::cast_slice(&cluster.assign.indices),
         );
         r.gpu.queue.write_buffer(
-            &cluster.ranges_bufs[ring],
+            &cluster.ranges_bufs[slot],
             0,
             bytemuck::cast_slice(&cluster.assign.ranges),
         );

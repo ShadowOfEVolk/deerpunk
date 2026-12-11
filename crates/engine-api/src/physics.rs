@@ -1,4 +1,5 @@
 use crate::Resolver;
+use std::ffi::c_void;
 
 fn resolve(r: Resolver, name: &str) -> *const () {
     let bytes = name.as_bytes();
@@ -61,6 +62,23 @@ type TraceLineFn =
 
 type SetBodyLinvelFn = extern "C" fn(*mut u8, u64, f32, f32, f32) -> i32;
 
+/// Must match `deerpunk_engine_common::physics::PhysContactPair` layout.
+///
+/// One aggregated contact pair for a body that opted in via
+/// [`PhysicsApiResolved::set_contact_events`]: unordered entity pair
+/// (`entity_a <= entity_b`) deduplicated over the tick, plus the peak contact
+/// force magnitude (solver scale, debug signal only). Entity `0` = world body.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PhysContactPair {
+    pub entity_a: u64,
+    pub entity_b: u64,
+    pub force: f32,
+}
+
+type SetContactEventsFn = extern "C" fn(*mut u8, u64, u32) -> i32;
+type PopContactsFn = extern "C" fn(*mut u8, *mut c_void, usize) -> i32;
+
 /// Rapier segment trace (`v1:physics:trace_line`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +111,10 @@ pub struct PhysicsApiResolved {
     cast_capsule_fn: CastCapsuleFn,
     trace_line_fn: TraceLineFn,
     set_body_linvel_fn: SetBodyLinvelFn,
+    /// Server contact-force events. Optional: absent on clients and on hosts
+    /// built before the binds existed — the methods then degrade to no-op.
+    set_contact_events_fn: Option<SetContactEventsFn>,
+    pop_contacts_fn: Option<PopContactsFn>,
 }
 
 unsafe impl Send for PhysicsApiResolved {}
@@ -121,6 +143,10 @@ impl PhysicsApiResolved {
             set_body_linvel_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:physics:set_body_linvel"))
             },
+            set_contact_events_fn: crate::resolve_fn_opt(r, "v1:physics:set_contact_events")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            pop_contacts_fn: crate::resolve_fn_opt(r, "v1:physics:pop_contacts")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -203,5 +229,34 @@ impl PhysicsApiResolved {
     /// Set linear velocity for a dynamic Rapier body bound to `entity` (`0` = ok, `-1` = miss).
     pub fn set_body_linvel(&self, entity: u64, linvel: [f32; 3]) -> bool {
         (self.set_body_linvel_fn)(self.ctx, entity, linvel[0], linvel[1], linvel[2]) >= 0
+    }
+
+    /// Opt `entity`'s colliders into (`enabled`) or out of contact-force event
+    /// reporting. The request persists across body rebuilds and may be made
+    /// before the body exists. Returns `false` when the host has no server
+    /// contact-event backend (client, or an older host).
+    pub fn set_contact_events(&self, entity: u64, enabled: bool) -> bool {
+        match self.set_contact_events_fn {
+            Some(f) => f(self.ctx, entity, u32::from(enabled)) >= 0,
+            None => false,
+        }
+    }
+
+    /// Drain contact pairs aggregated since the last call into `out`, returning
+    /// the number written (≤ `out.len()`). Call in a loop until it returns 0 to
+    /// take a whole tick's pairs. Returns 0 when the host has no contact-event
+    /// backend.
+    pub fn pop_contacts(&self, out: &mut [PhysContactPair]) -> usize {
+        match self.pop_contacts_fn {
+            Some(f) => {
+                let n = f(self.ctx, out.as_mut_ptr() as *mut c_void, out.len());
+                if n > 0 {
+                    n as usize
+                } else {
+                    0
+                }
+            }
+            None => 0,
+        }
     }
 }
