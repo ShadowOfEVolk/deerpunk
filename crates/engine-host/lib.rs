@@ -26,6 +26,8 @@ pub mod gameinfo;
 mod hooks;
 pub mod inspector;
 #[cfg(feature = "client")]
+mod lightgrid_api;
+#[cfg(feature = "client")]
 mod mem_report;
 mod mesh_components;
 mod mesh_upload;
@@ -572,6 +574,15 @@ impl Host {
         };
         self.client_engine = Some(ClientEngine::new(&self.resources, startup));
 
+        // Geometry/storage cvars are structural: apply once at init and on
+        // scene reset, never per frame.
+        {
+            let cvar = self.cvar.clone();
+            if let Some(client) = self.client_engine.as_mut() {
+                client.lightgrid.apply_config(&cvar);
+            }
+        }
+
         let gamedir = self.fs.gamedir().to_path_buf();
         let title = self.gameinfo.window_title().to_string();
         let icon = self.gameinfo.icon_path(&gamedir);
@@ -845,7 +856,9 @@ impl Host {
     /// Full client ECS + stream + render resource flush (disconnect / closehost / reconnect).
     #[cfg(feature = "client")]
     fn flush_client_scene(&mut self) {
+        let cvar = self.cvar.clone();
         if let Some(client) = self.client_engine.as_mut() {
+            client.lightgrid.apply_config(&cvar);
             client.flush_client_scene(&mut self.mesh_registry);
             deerpunk_engine_client::draw_material_resolve::invalidate_all_draw_material_handles(
                 client,
@@ -1192,6 +1205,22 @@ impl Host {
         } else {
             None
         };
+        let lightgrid_hud = if self.cvar.get_usize_or("r_lightgridspeeds", 0) != 0 {
+            let camera_eye = self
+                .local_client_entity()
+                .and_then(|pawn| {
+                    self.client_engine.as_ref().and_then(|c| {
+                        deerpunk_engine_client::camera_util::active_world_camera_pose(
+                            &c.world,
+                            Some(pawn),
+                        )
+                    })
+                })
+                .map(|(eye, _)| [eye.x, eye.y, eye.z]);
+            Some(self.lightgrid_hud_lines(camera_eye))
+        } else {
+            None
+        };
         // `sv_showsystems`: server ECS-systems section. The server thread
         // records only while the cvar is on; lines are None until the first
         // tick completed.
@@ -1232,6 +1261,7 @@ impl Host {
             render_hud.as_deref(),
             phys_hud.as_deref(),
             systems_lines.as_deref(),
+            lightgrid_hud.as_deref(),
             compass_frame,
         );
 
@@ -1346,6 +1376,45 @@ impl Host {
                 "  ent {}: |v| {:.1} u/s  |w| {:.1} rad/s  z={:.1}",
                 b.entity, b.lin_speed, b.ang_speed, b.z
             ));
+        }
+        lines
+    }
+
+    /// `r_lightgridspeeds` infobox block; `r_lightgridinfo` adds the chunk
+    /// and slots under the active camera.
+    #[cfg(feature = "client")]
+    fn lightgrid_hud_lines(&self, camera_eye: Option<[f32; 3]>) -> Vec<String> {
+        let Some(client) = self.client_engine.as_ref() else {
+            return Vec::new();
+        };
+        let stats = client.lightgrid.stats();
+        let mut lines = vec![format!(
+            "lightgrid: {} chunks  {} layers  {} probes  {} nodes ({} const/{} dense)  {:.1} KiB ({} quant / {} exact)",
+            stats.chunks,
+            stats.layers,
+            stats.probes,
+            stats.nodes,
+            stats.constant_nodes,
+            stats.dense_nodes,
+            stats.total_bytes() as f64 / 1024.0,
+            stats.quantized_layers,
+            stats.layers - stats.quantized_layers,
+        )];
+        if self.cvar.get_usize_or("r_lightgridinfo", 0) != 0 {
+            if let Some(eye) = camera_eye {
+                let coord = client.lightgrid.chunk_at(eye);
+                let slots = client
+                    .lightgrid
+                    .chunk_slots(coord)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(format!(
+                    "  cam chunk {} {} {}  slots [{}]  ({:.1} {:.1} {:.1})",
+                    coord.x, coord.y, coord.z, slots, eye[0], eye[1], eye[2],
+                ));
+            }
         }
         lines
     }
@@ -2103,6 +2172,11 @@ impl Host {
 
         let view_ent = self.client_engine.as_mut().unwrap().rep.view_entity();
         let draw_world = self.cvar.get_usize_or("r_drawworld", 1) != 0;
+        // Particle pass local ambient gate (`r_lightgrid`), read live each frame.
+        self.client_engine
+            .as_mut()
+            .unwrap()
+            .set_lightgrid_enabled(self.cvar.get_bool_or("r_lightgrid", true));
         let scene = {
             let _g = system_profiler::scope("frame.extract");
             let _m = domain_scope(MemDomain::Render);
@@ -2146,6 +2220,8 @@ impl Host {
                     &*self.client_physics,
                     &self.mesh_registry,
                 );
+                // Light grid probe overlay (`r_lightgridshow`) is appended in
+                // the mutable client borrow below, once the debug lines exist.
                 // Server-side prop/capsule wireframe, built by the sim thread
                 // from the real server backend (the client world has no props).
                 if self.cvar.get_usize_or("r_phys_debug", 0)
@@ -2155,6 +2231,18 @@ impl Host {
                     self.server_phys_debug.append_to(&mut draw.primitives);
                 }
                 if let Some(client) = self.client_engine.as_mut() {
+                    // Light grid probe overlay (`r_lightgridshow`): drawn through
+                    // the same debug pass, culled against the primary surface
+                    // camera. Disjoint field borrows (lightgrid shared,
+                    // overlay_scratch mutable).
+                    let cull = client.camera_cull();
+                    deerpunk_engine_client::lightgrid_show::tick(
+                        &self.cvar,
+                        &client.lightgrid,
+                        cull,
+                        &mut client.overlay_scratch,
+                        &mut draw,
+                    );
                     draw.primitives.extend(client.take_game_debug().primitives);
                     *client.debug_draw() = draw;
                 }

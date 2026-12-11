@@ -244,6 +244,11 @@ pub struct ClientEngine {
     pub last_usercmd_send_secs: f32,
     pub usercmd_channel: crate::usercmd_channel::UsercmdChannel,
     pub local_sim: crate::local_sim::LocalSimOrg,
+    /// Client CPU light grid: gamelib-baked probe data (`v1:lightgrid:*`).
+    pub lightgrid: crate::lightgrid::LightGrid,
+    /// `r_lightgrid` gate for GPU light grid consumption (models + particles)
+    /// (`false` → particles fall back to the scene ambient). Synced by the host.
+    lightgrid_enabled: bool,
     pub network: ClientNet,
     /// Fullscreen sky (`gamedir/shaders/sky.wgsl`); colors from gamelib [`Self::gamelib_sky`].
     procedural_sky: bool,
@@ -252,6 +257,12 @@ pub struct ClientEngine {
     dead_scene_slots: Vec<deerpunk_engine_common::scene_submit::SceneSlot>,
     /// Per-frame surface cameras (sorted by `order`) for compose.
     camera_build_scratch: Vec<deerpunk_engine_renderer::snapshot::CameraRenderSnapshot>,
+    /// Primary surface camera's world view-projection for debug overlays,
+    /// culled against the frame the debug pass draws into.
+    camera_cull: crate::lightgrid_show::CameraCull,
+    /// Reused dedup sets for the `r_lightgridshow` overlay (kept here so a steady
+    /// frame never reallocates them).
+    pub overlay_scratch: crate::lightgrid_show::OverlayScratch,
     camera_compose_scratch: Vec<RenderSnapshot>,
     /// Gamelib overlays merged into frame debug draw (block outline, etc.).
     game_debug: DebugDraw,
@@ -376,11 +387,15 @@ impl ClientEngine {
             last_usercmd_send_secs: -1.0,
             usercmd_channel: crate::usercmd_channel::UsercmdChannel::default(),
             local_sim: crate::local_sim::LocalSimOrg::default(),
+            lightgrid: crate::lightgrid::LightGrid::new(),
+            lightgrid_enabled: true,
             network: ClientNet::default(),
             procedural_sky: false,
             gamelib_sky: None,
             dead_scene_slots: Vec::new(),
             camera_build_scratch: Vec::new(),
+            camera_cull: crate::lightgrid_show::CameraCull::default(),
+            overlay_scratch: crate::lightgrid_show::OverlayScratch::default(),
             camera_compose_scratch: Vec::new(),
             game_debug: DebugDraw::new(),
             pipelined_submit: None,
@@ -808,15 +823,23 @@ impl ClientEngine {
 
     /// Simulate + pack the particle frame. Called from `extract_scene_view`.
     fn tick_particles(&mut self, resources: &ResourceManager, dt: f32) {
-        let Self {
-            particles,
-            world,
-            renderer,
-            ..
-        } = self;
-        crate::particles::tick(particles, world, dt);
+        // `r_lightgrid` off → no reservations; particles fall back to the
+        // scene ambient in the shader. No production CPU grid sample.
+        let grid = if self.lightgrid_enabled {
+            Some(self.renderer.lightgrid_mut())
+        } else {
+            None
+        };
+        crate::particles::tick(&mut self.particles, &mut self.world, dt, grid);
         // First-use texture upload + particle-pass registration (no materials).
-        particles.ensure_textures_registered(resources, renderer);
+        self.particles
+            .ensure_textures_registered(resources, &mut self.renderer);
+    }
+
+    /// `r_lightgrid`: gate the particle pass's per-emitter light grid ambient.
+    /// The host syncs this from the cvar each frame.
+    pub fn set_lightgrid_enabled(&mut self, enabled: bool) {
+        self.lightgrid_enabled = enabled;
     }
 
     pub fn refresh_stream_meshes(
@@ -870,6 +893,7 @@ impl ClientEngine {
         self.server_sound_loops.clear();
         self.usercmd_channel.reset();
         self.local_sim.clear();
+        self.lightgrid.clear();
         self.audio_query = None;
         if self.extractor.is_some() {
             self.init_extractor();
@@ -883,6 +907,12 @@ impl ClientEngine {
     /// Mutable debug line buffer for the next surface render.
     pub fn debug_draw(&mut self) -> &mut DebugDraw {
         &mut self.pending_debug_draw
+    }
+
+    /// Primary surface camera's world view-projection + eye, for debug overlays
+    /// that cull against the frame the debug pass draws into.
+    pub fn camera_cull(&self) -> crate::lightgrid_show::CameraCull {
+        self.camera_cull
     }
 
     pub fn advance_time(&mut self, dt: f32) {
@@ -1294,6 +1324,13 @@ impl ClientEngine {
             self.shader_registry.ensure_gbuffer_variants(&root);
         }
         self.renderer.bind_mesh_registry(meshes);
+        {
+            // Client light grid → GPU: apply the pending sparse export and the
+            // live `r_lightgrid` gate before this frame's pass graph runs.
+            let export = self.lightgrid.take_gpu_export();
+            self.renderer
+                .lightgrid_sync(export.as_ref(), self.lightgrid_enabled);
+        }
         let mut sync_visited = None;
         let mut sync_unchanged = None;
         if let Some(ext) = self.extractor.as_ref() {
@@ -1389,6 +1426,14 @@ impl ClientEngine {
         let post_start = std::time::Instant::now();
         scene.game_time = self.time;
         {
+            // One GPU light grid request per eligible model (game-provided
+            // baked-light entities); the result index rides `material_data.w`
+            // into this frame's scene upload. No CPU grid sample.
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.lightgrid");
+            let (scene, grid) = self.renderer.scene_and_lightgrid_mut();
+            scene.sync_grid(grid);
+        }
+        {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("extract.bones");
             self.fill_bone_palettes(&mut scene);
         }
@@ -1475,6 +1520,7 @@ impl ClientEngine {
                 shader_id,
                 material_id,
                 uniform_aux: desc.uniform_aux,
+                grid_eligible: false,
                 layer_mask: desc.layer_mask,
                 model,
                 bounds,
@@ -2182,6 +2228,22 @@ impl ClientEngine {
             let s = &self.camera_build_scratch[i];
             (s.order, s.camera_pos[0].to_bits())
         });
+
+        // Primary surface camera's world view-projection + eye for debug
+        // overlays: this is the same camera `pack_surface_camera`/the debug pass
+        // use (`surface_indices.first()` = cameras[0]). `projection * view` is
+        // identical to the debug shader's `projection * rot * T(-eye)`, so a
+        // world-space AABB test matches what the pass draws.
+        self.camera_cull = match surface_indices.first() {
+            Some(&i) => {
+                let s = &self.camera_build_scratch[i];
+                crate::lightgrid_show::CameraCull {
+                    view_proj: (s.projection * s.view).to_cols_array_2d(),
+                    eye: s.camera_pos,
+                }
+            }
+            None => crate::lightgrid_show::CameraCull::default(),
+        };
 
         // Audio: listener from lowest-order surface camera.
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.audio");

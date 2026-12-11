@@ -56,6 +56,7 @@ export const SIDEBAR = [
       { slug: 'guide/rendering/draw-submission', label: 'Draw submission' },
       { slug: 'guide/rendering/mesh3d', label: 'Meshes on entities' },
       { slug: 'guide/rendering/lighting-and-post', label: 'Light, tonemap and post FX' },
+      { slug: 'guide/rendering/light-grid', label: 'The light grid' },
     ],
   },
   {

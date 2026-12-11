@@ -1223,6 +1223,10 @@ impl Renderer {
         };
         pass.set_bind_group(2, lights_bg, &[]);
         crate::bind_log::group(2, "lights");
+        // GPU light grid results (group 3, binding 0): the studio shaders read
+        // one vec4 per fragment by the scene row's `material_data.w`.
+        pass.set_bind_group(3, self.lightgrid.result_bind_group(), &[]);
+        crate::bind_log::group(3, "light grid");
         if !depth_only {
             ctx.draw_acc.note_bind();
         }

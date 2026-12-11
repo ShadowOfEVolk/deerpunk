@@ -21,7 +21,7 @@ use crate::particle::{Particle, ParticleState};
 
 const _: () = assert!(
     std::mem::size_of::<GpuParticle>() == GPU_PARTICLE_STRIDE as usize,
-    "GpuParticle must stay 56 bytes",
+    "GpuParticle must stay 72 bytes",
 );
 
 /// Dense pool of live particles shared by all effect instances.
@@ -37,6 +37,10 @@ pub struct ParticlePool {
     reg: AffectorRegistry,
     /// Live particles per effect tag (per-effect quota accounting).
     tag_counts: HashMap<u32, u32>,
+    /// GPU light grid slots of particles that died (or were cleared):
+    /// the client decrements its per-slot refcounts and releases the
+    /// result slots. One entry per particle, `u32::MAX` never enters.
+    released_ambient: Vec<u32>,
 }
 
 impl ParticlePool {
@@ -49,6 +53,7 @@ impl ParticlePool {
             collider: None,
             reg: AffectorRegistry::new(),
             tag_counts: HashMap::new(),
+            released_ambient: Vec::new(),
         }
     }
 
@@ -104,7 +109,12 @@ impl ParticlePool {
             let p = &mut self.particles[i];
             p.age += dt;
             if p.age >= p.ttl {
-                remove_at(&mut self.particles, &mut self.tag_counts, i);
+                remove_at(
+                    &mut self.particles,
+                    &mut self.tag_counts,
+                    &mut self.released_ambient,
+                    i,
+                );
                 continue;
             }
             if p.state == ParticleState::Rest {
@@ -160,7 +170,12 @@ impl ParticlePool {
                     collider.expect("collide_world without collider"),
                 );
                 if settled {
-                    remove_at(&mut self.particles, &mut self.tag_counts, i);
+                    remove_at(
+                    &mut self.particles,
+                    &mut self.tag_counts,
+                    &mut self.released_ambient,
+                    i,
+                );
                     continue;
                 }
             }
@@ -203,8 +218,20 @@ impl ParticlePool {
         (self.particles.len(), self.capacity)
     }
 
-    /// Drop every live particle (allocation is kept).
+    /// GPU ambient slots whose particles died since the last drain: one entry
+    /// per particle (the client decrements its refcounts and releases slots).
+    pub fn take_released_ambient(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.released_ambient)
+    }
+
+    /// Drop every live particle (allocation is kept). Every live particle's
+    /// ambient slot lands in the release list for the next drain.
     pub fn clear(&mut self) {
+        for p in &self.particles {
+            if p.ambient_index != u32::MAX {
+                self.released_ambient.push(p.ambient_index);
+            }
+        }
         self.particles.clear();
         self.tag_counts.clear();
     }
@@ -213,8 +240,16 @@ impl ParticlePool {
 /// Swap-remove the particle at `i` and keep the per-tag live count in sync.
 /// A free function so the pool's other fields stay borrowed (split borrows
 /// in `integrate`).
-fn remove_at(particles: &mut Vec<Particle>, tag_counts: &mut HashMap<u32, u32>, i: usize) {
+fn remove_at(
+    particles: &mut Vec<Particle>,
+    tag_counts: &mut HashMap<u32, u32>,
+    released_ambient: &mut Vec<u32>,
+    i: usize,
+) {
     let p = particles.swap_remove(i);
+    if p.ambient_index != u32::MAX {
+        released_ambient.push(p.ambient_index);
+    }
     match tag_counts.get_mut(&p.tag) {
         Some(c) => {
             *c -= 1;
@@ -254,5 +289,7 @@ fn pack_one(p: &Particle) -> GpuParticle {
         uv_rect: p.uv_rect,
         tint: [enc(base[0]), enc(base[1]), enc(base[2]), enc(alpha)],
         lit: if p.lit { 1.0 } else { 0.0 },
+        ambient_index: p.ambient_index,
+        _pad: [0; 3],
     }
 }

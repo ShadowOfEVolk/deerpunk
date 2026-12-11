@@ -26,6 +26,7 @@ pub mod deadline;
 pub mod events;
 pub mod frame;
 pub mod loader_queue;
+pub mod lightgrid_gpu;
 pub mod material;
 pub mod particle_gpu;
 pub mod scene_submit;

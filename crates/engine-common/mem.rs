@@ -49,11 +49,13 @@ pub enum Domain {
     Inspector,
     /// Log record formatting/dispatch in the host frame path.
     Log,
+    /// Client CPU light grid: gamelib `v1:lightgrid:*` uploads.
+    LightGrid,
 }
 
 impl Domain {
     /// Number of domains; also the length of every per-domain array.
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     /// Every domain in declaration order.
     pub const ALL: [Domain; Domain::COUNT] = [
@@ -66,6 +68,7 @@ impl Domain {
         Domain::Ui,
         Domain::Inspector,
         Domain::Log,
+        Domain::LightGrid,
     ];
 
     #[inline]
@@ -85,6 +88,7 @@ impl Domain {
             6 => Domain::Ui,
             7 => Domain::Inspector,
             8 => Domain::Log,
+            9 => Domain::LightGrid,
             _ => Domain::Other,
         }
     }

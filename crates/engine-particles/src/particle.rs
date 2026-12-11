@@ -57,6 +57,11 @@ pub struct Particle {
     /// Shade by the scene sun/ambient (`particle.lit`); unlit sprites keep
     /// their own color.
     pub lit: bool,
+    /// GPU light grid result slot reserved for this spawn batch at the
+    /// emitter position; sampled once and held for the particle's life (see
+    /// [`GpuParticle::ambient_index`](deerpunk_engine_common::particle_gpu::GpuParticle::ambient_index)).
+    /// `u32::MAX` = no request (grid off / slot exhausted).
+    pub ambient_index: u32,
     /// Surface normal captured when the particle settles on the ground with
     /// `collide_world.align_ground`; zero = a plain camera billboard. The
     /// renderer orients the quad to the surface plane when non-zero.

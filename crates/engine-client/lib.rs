@@ -30,6 +30,8 @@ pub mod client_engine;
 pub mod compass;
 pub mod console;
 pub mod fastpanel;
+pub mod lightgrid;
+pub mod lightgrid_show;
 pub mod local_sim;
 pub mod local_view;
 pub mod usercmd_channel;

@@ -903,6 +903,7 @@ mod tests {
             shader_id: shader,
             material_id: 3,
             uniform_aux: 0,
+            grid_eligible: false,
             layer_mask: 1,
             model: [
                 [1.0, 0.0, 0.0, 0.0],

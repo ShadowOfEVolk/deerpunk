@@ -1,0 +1,351 @@
+---
+/**
+ * The light grid motion sequence (guide/rendering/light-grid). Four scenes over one SVG:
+ * how a chunk+slot flattens into an adaptive octree (constant / dense / branch nodes), how
+ * independent slot layers and the reserved white slot sum into a live probe, how a
+ * lightstyle slot change recolors a payload that never moves, and how one GPU grid query
+ * travels from a fragment's result index through the compute sampler into the shader's
+ * fallback. Names from crates/engine-common/src/lightgrid_gpu.rs,
+ * crates/engine-renderer/src/lightgrid_gpu.rs and the `v1:lightgrid:*` binds.
+ *
+ * The scene runtime is the shared master clock of the mesh infographics
+ * (../meshviz/runtime.js): rendering is a pure function of the clock, so scrub, pause,
+ * reduced motion and the scene chips stay in sync by construction.
+ */
+import Controls from '../meshviz/Controls.astro';
+---
+
+<figure class="dp-fig" data-viz="lightgrid">
+  <div class="dp-fig__bar">
+    <span class="dp-fig__label">LIGHT GRID — OCTREE, SLOT LAYERS, GPU SAMPLE</span>
+    <Controls label="light grid" max={15.8} />
+  </div>
+  <div class="dp-fig__canvas">
+    <svg
+      class="dp-svg lg-svg"
+      viewBox="0 0 720 340"
+      role="img"
+      aria-label="Four stages of the light grid: an adaptive octree per chunk and slot whose uniform regions collapse to constant nodes and whose detail bottoms out in dense probe bricks; independent slot layers (slot 0 reserved white) multiplied by live coefficients and summed; a slot change that recolors the payload without an upload; and a GPU grid request flowing from a fragment's result index through the compute sampler into lightgrid_results, with the shader falling back when a is not 1."
+    >
+      <g id="lg-octree"></g>
+      <g id="lg-slots"></g>
+      <g id="lg-change"></g>
+      <g id="lg-gpu"></g>
+    </svg>
+    <p class="lg-hint" data-viz-hint></p>
+  </div>
+  <figcaption class="dp-fig__caption">
+    One chunk+slot is one adaptive octree on the CPU and a flattened mirror of it on the
+    GPU. Slot coefficients restyle stored probes live; no probe byte moves for a lightstyle
+    change. The shader trusts the sampled <code>rgb</code> only when validity is set.
+  </figcaption>
+</figure>
+
+<style>
+  .lg-svg {
+    min-width: 660px;
+  }
+  .lg-hint {
+    margin-top: 6px;
+    font: 400 13px/1.5 var(--dp-font-body);
+    color: var(--dp-text-muted);
+    min-height: 3em;
+  }
+  .lg-svg :global(.lg-probe) {
+    stroke: var(--dp-border-strong);
+    stroke-width: 1;
+  }
+  .lg-svg :global(.lg-drop) {
+    fill: none;
+    stroke: var(--dp-rust);
+    stroke-width: 1;
+    stroke-dasharray: 3 3;
+  }
+  .lg-svg :global(.lg-token) {
+    fill: var(--dp-ice);
+  }
+</style>
+
+<script>
+  import { runViz, attrs, easeInOut, mix, clamp01 } from '../meshviz/runtime.js';
+
+  const SCENES = [
+    {
+      id: 'octree',
+      label: 'Octree',
+      dur: 3.6,
+      hint: 'One chunk holds one adaptive octree per slot. A uniform region collapses to a single constant node (lossless); non-uniform detail bottoms out in a dense brick of individual probes; a branch splits all three axes, children in ox+2*oy+4*oz order. The renderer flattens this exact tree into LightGridGpuNode (kind 0 constant / 1 dense / 2 branch) and samples it in compute.',
+    },
+    {
+      id: 'slots',
+      label: 'Slot layers',
+      dur: 3.6,
+      hint: 'Layers are independent. Slot 0 is the reserved white unit multiplier — uploaded as an ordinary layer, never registered with set_slot. Every other slot is registered first, then carries its own probe brick. A probe\'s live color is Σ over the chunk\'s layers of layer value × that slot\'s coefficient.',
+    },
+    {
+      id: 'change',
+      label: 'Slot change',
+      dur: 4.2,
+      hint: 'A lightstyle change rewrites slot coefficients only. The probe payload stays byte-identical — no chunk upload, no GPU probe re-upload. The summed color recomputes from the same octree, which is exactly what set_slots batches: one allocation-free, atomic update of the live slot table.',
+    },
+    {
+      id: 'gpu',
+      label: 'GPU query',
+      dur: 4.4,
+      hint: 'One grid request per fragment or instance. The fragment reads its result index from mesh_uniform_slots[slot].material_data.w (u32::MAX = none); ForwardPass::LightGridSample (FeatureId::LightGrid, after UploadPrep) traverses the octree and packs rgb + validity into lightgrid_results[index] as a vec4. The shader uses rgb only when a > 0.5; a miss falls back to the material\'s baked aux or the scene ambient. A valid black stays black.',
+    },
+  ];
+
+  const N = 4;
+  // Stored probe payloads (linear multipliers): slot 0 white constant, slot 3 a warm
+  // falloff, slot 7 a cool spot. They never change in the sequence.
+  const P0 = [0.5, 0.5, 0.5];
+  const P3 = (i, j) => {
+    const t = 1 - 0.14 * (i + j);
+    return [0.95 * t, 0.62 * t, 0.3 * t];
+  };
+  const P7 = (i, j) => {
+    const d = Math.hypot(i - (N - 1) / 2, j - (N - 1) / 2) / ((N - 1) / 2);
+    const h = Math.max(0, 1 - d);
+    return [0.12 + 0.55 * h, 0.22 + 0.5 * h, 0.3 + 0.7 * h];
+  };
+  const summed = (c3, c7, i, j) => {
+    const b = P3(i, j);
+    const c = P7(i, j);
+    return [
+      P0[0] + b[0] * c3 + c[0] * c7,
+      P0[1] + b[1] * c3 + c[1] * c7,
+      P0[2] + b[2] * c3 + c[2] * c7,
+    ];
+  };
+  const css = (rgb) => {
+    const ch = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255);
+    return `rgb(${ch(rgb[0])} ${ch(rgb[1])} ${ch(rgb[2])})`;
+  };
+
+  function buildViz(fig) {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const q = (sel) => fig.querySelector(sel);
+    const el = (name, parent, at = {}) => {
+      const node = document.createElementNS(svgNS, name);
+      attrs(node, at);
+      parent.appendChild(node);
+      return node;
+    };
+    const txt = (parent, x, y, str, at = {}) => {
+      const node = el('text', parent, { x, y, ...at });
+      node.textContent = str;
+      return node;
+    };
+    const rect = (parent, x, y, w, h, at = {}) =>
+      el('rect', parent, { x, y, width: w, height: h, ...at });
+
+    const MONO = 'font-family: var(--dp-font-mono); font-size: 12px;';
+    const LABEL = 'font-size: 13px; fill: var(--dp-text);';
+    const DIM = 'font-size: 12px; fill: var(--dp-text-muted);';
+    const ZONE_MONO = 'font-family: var(--dp-font-mono); font-size: 12px; fill: var(--dp-ice);';
+
+    // ── Scene 0: the adaptive octree ───────────────────────────────────
+    const g0 = q('#lg-octree');
+    txt(g0, 44, 30, 'one chunk + one slot → one adaptive octree', { style: LABEL });
+    const cell = 34;
+    const gap = 3;
+    const ox = 44;
+    const oy = 48;
+    const octColor = (i, j) => {
+      if (j < 2) return [0.42, 0.42, 0.42];
+      const t = 1 - 0.1 * (i + j);
+      return [0.95 * t, 0.62 * t, 0.3 * t];
+    };
+    for (let j = 0; j < 6; j += 1) {
+      for (let i = 0; i < 6; i += 1) {
+        rect(g0, ox + i * (cell + gap), oy + j * (cell + gap), cell, cell, {
+          class: 'lg-probe',
+          fill: css(octColor(i, j)),
+        });
+      }
+    }
+    // Constant node: the top two rows are one uniform region, collapsed.
+    const constBox = rect(g0, ox, oy, 6 * (cell + gap) - gap, 2 * (cell + gap) - gap, {
+      fill: 'var(--dp-rust-dim)',
+      stroke: 'var(--dp-rust)',
+      'stroke-width': 2,
+    });
+    const constDrop = el('path', g0, {
+      class: 'lg-drop',
+      d: `M ${ox + 6 * (cell + gap) + 8} ${oy + (2 * (cell + gap)) / 2} L ${ox + 6 * (cell + gap) + 34} ${oy + (2 * (cell + gap)) / 2}`,
+    });
+    txt(g0, ox + 6 * (cell + gap) + 40, oy + (2 * (cell + gap)) / 2 + 4, 'Node::Constant → Node::kind 0', { style: MONO });
+    txt(g0, ox + 6 * (cell + gap) + 40, oy + (2 * (cell + gap)) / 2 + 22, 'whole region, one color, lossless', { style: DIM });
+
+    // Dense node: the lower-left 2×2 keeps detail.
+    const denseBox = rect(g0, ox, oy + 2 * (cell + gap), 2 * (cell + gap) - gap, 2 * (cell + gap) - gap, {
+      fill: 'none',
+      stroke: 'var(--dp-ice)',
+      'stroke-width': 2,
+    });
+    txt(g0, ox + 6 * (cell + gap) + 40, oy + 4.4 * (cell + gap), 'Node::Dense ≤ 64 probes (inline)', { style: ZONE_MONO });
+    txt(g0, ox + 6 * (cell + gap) + 40, oy + 4.4 * (cell + gap) + 18, 'the rest is a Branch → 8 children', { style: DIM });
+    txt(g0, 44, 320, 'stored exactly as f32, or as bf16 when r_lightgrid_quantize is on', { style: DIM });
+
+    // ── Scene 1: independent slot layers ───────────────────────────────
+    const g1 = q('#lg-slots');
+    txt(g1, 44, 30, 'layers stack and sum', { style: LABEL });
+    const ls = 20;
+    const lg = 3;
+    const drawLayer = (y, colorFn, tag, sub) => {
+      for (let j = 0; j < N; j += 1) {
+        for (let i = 0; i < N; i += 1) {
+          rect(g1, 44 + i * (ls + lg), y + j * (ls + lg), ls, ls, {
+            class: 'lg-probe',
+            fill: css(colorFn(i, j)),
+          });
+        }
+      }
+      txt(g1, 152, y + 22, tag, { style: MONO });
+      txt(g1, 152, y + 40, sub, { style: DIM });
+    };
+    drawLayer(64, () => P0, 'slot 0 — reserved white · × 1', 'uploaded as a layer');
+    drawLayer(170, P3, 'slot 3 — warm falloff · × c3', 'registered via set_slot');
+    drawLayer(276, P7, 'slot 7 — cool spot · × c7', 'live coefficient');
+    txt(g1, 420, 120, 'Σ layer · coefficient', { style: LABEL });
+    for (let j = 0; j < N; j += 1) {
+      for (let i = 0; i < N; i += 1) {
+        rect(g1, 420 + i * (34 + 5), 140 + j * (34 + 5), 34, 34, {
+          class: 'lg-probe',
+          fill: css(summed(1, 1, i, j)),
+        });
+      }
+    }
+    txt(g1, 420, 330, 'summed probe RGB — the value the engine samples', { style: DIM });
+
+    // ── Scene 2: slot change over a frozen payload ─────────────────────
+    const g2 = q('#lg-change');
+    txt(g2, 44, 30, 'lightstyle: coefficients move, probes do not', { style: LABEL });
+    // Frozen payload: the three layer bricks, tiny.
+    const fs2 = 14;
+    const fg2 = 2;
+    const drawMini = (y, colorFn) => {
+      for (let j = 0; j < N; j += 1) {
+        for (let i = 0; i < N; i += 1) {
+          rect(g2, 44 + i * (fs2 + fg2), y + j * (fs2 + fg2), fs2, fs2, {
+            class: 'lg-probe',
+            fill: css(colorFn(i, j)),
+          });
+        }
+      }
+    };
+    drawMini(58, () => P0);
+    drawMini(140, P3);
+    drawMini(222, P7);
+    txt(g2, 44, 300, 'probe payload — byte-identical for the whole scene', { style: DIM });
+    // Multiplier bars.
+    const barX = 150;
+    const barW = 150;
+    const bars = [];
+    for (let k = 0; k < 3; k += 1) {
+      const y = 66 + k * 82;
+      el('path', g2, { d: `M ${barX} ${y + 14} L ${barX + barW} ${y + 14}`, stroke: 'var(--dp-border)', 'stroke-width': 1 });
+      bars.push({
+        fill: rect(g2, barX, y, barW, 14, { fill: k === 0 ? 'var(--dp-bone)' : k === 1 ? 'var(--dp-rust)' : 'var(--dp-ice)' }),
+        label: txt(g2, barX, y + 34, '× 1', { style: MONO }),
+        name: ['slot 0', 'slot 3', 'slot 7'][k],
+      });
+    }
+    // Summed output.
+    txt(g2, 460, 40, 'summed, live', { style: LABEL });
+    const changeCells = [];
+    for (let j = 0; j < N; j += 1) {
+      for (let i = 0; i < N; i += 1) {
+        changeCells.push({
+          i,
+          j,
+          r: rect(g2, 460 + i * (40 + 5), 56 + j * (40 + 5), 40, 40, { class: 'lg-probe' }),
+        });
+      }
+    }
+    rect(g2, 330, 58, 150, 22, { fill: 'var(--dp-surface-2)', stroke: 'var(--dp-ice)' });
+    txt(g2, 338, 74, 'no chunk upload', { style: ZONE_MONO });
+
+    // ── Scene 3: the GPU query ─────────────────────────────────────────
+    const g3 = q('#lg-gpu');
+    txt(g3, 40, 30, 'one fragment → one grid result', { style: LABEL });
+    const nodeW = 148;
+    const nodeH = 70;
+    const nodes = [
+      { x: 40, y: 80, title: 'fragment', l1: 'material_data.w =', l2: 'result index', color: 'var(--dp-ice)' },
+      { x: 208, y: 80, title: 'compute', l1: 'ForwardPass::', l2: 'LightGridSample', color: 'var(--dp-rust)' },
+      { x: 376, y: 80, title: 'result', l1: 'lightgrid_results[i]', l2: 'vec4 (rgb, valid)', color: 'var(--dp-steel)' },
+      { x: 544, y: 80, title: 'shader', l1: 'a > 0.5 ? rgb', l2: ': fallback', color: 'var(--dp-bone)' },
+    ];
+    nodes.forEach((n, idx) => {
+      rect(g3, n.x, n.y, nodeW, nodeH, { fill: 'var(--dp-surface-2)', stroke: n.color, 'stroke-width': 2 });
+      txt(g3, n.x + 8, n.y + 18, n.title, { style: LABEL });
+      txt(g3, n.x + 8, n.y + 36, n.l1, { style: MONO });
+      txt(g3, n.x + 8, n.y + 52, n.l2, { style: DIM });
+      if (idx < nodes.length - 1) {
+        el('path', g3, {
+          class: 'dp-arrow dp-arrow--data',
+          d: `M ${n.x + nodeW + 3} ${n.y + nodeH / 2} L ${nodes[idx + 1].x - 5} ${nodes[idx + 1].y + nodeH / 2}`,
+        });
+      }
+    });
+    const token = rect(g3, 0, 0, 12, 12, { class: 'lg-token' });
+    // Outcome chips.
+    rect(g3, 40, 200, 300, 46, { fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border-strong)' });
+    rect(g3, 52, 214, 18, 18, { fill: 'rgb(20 20 20)', stroke: 'var(--dp-ice)' });
+    txt(g3, 80, 228, 'valid black (a = 1) → rgb 0,0,0 — stays black', { style: DIM });
+    rect(g3, 372, 200, 300, 46, { fill: 'var(--dp-surface-2)', stroke: 'var(--dp-border-strong)' });
+    rect(g3, 384, 214, 18, 18, { fill: 'var(--dp-bone)' });
+    txt(g3, 412, 228, 'miss (a = 0) → baked aux / scene ambient', { style: DIM });
+    txt(g3, 40, 290, 'mesh bind group 3 · binding 0 — particles: group 2 · binding 0', { style: MONO });
+    txt(g3, 40, 310, 'written by the compute pass, read the same frame — no readback', { style: DIM });
+
+    fig._lg = { groups: [g0, g1, g2, g3], constBox, denseBox, bars, changeCells, token, nodes, nodeW, nodeH };
+  }
+
+  function renderViz(fig, v) {
+    const P = fig._lg;
+    const s = v.index;
+    const p = v.p;
+    P.groups.forEach((g, i) => attrs(g, { opacity: i === s ? 1 : 0 }));
+
+    if (s === 0) {
+      // The constant node snaps in after the probes settle.
+      const c = clamp01((p - 0.35) / 0.3);
+      attrs(P.constBox, { opacity: c });
+      const d = clamp01((p - 0.6) / 0.3);
+      attrs(P.denseBox, { opacity: d });
+    }
+
+    if (s === 2) {
+      // Slot coefficients move; the payload rects keep their fill.
+      const c3 = mix(0.12, 1.35, easeInOut(clamp01(p / 0.7)));
+      const c7 = p < 0.5 ? 0 : 1;
+      P.bars[0].fill.setAttribute('width', String((1 / 1.5) * 150));
+      P.bars[1].fill.setAttribute('width', String((c3 / 1.5) * 150));
+      P.bars[2].fill.setAttribute('width', String((c7 / 1.5) * 150));
+      P.bars[0].label.textContent = '× 1';
+      P.bars[1].label.textContent = `× ${c3.toFixed(2)}`;
+      P.bars[2].label.textContent = `× ${c7.toFixed(2)}`;
+      for (const cell of P.changeCells) {
+        cell.r.setAttribute('fill', css(summed(c3, c7, cell.i, cell.j)));
+      }
+    }
+
+    if (s === 3) {
+      // The request token walks the four boxes.
+      const centers = P.nodes.map((n) => ({ x: n.x + P.nodeW / 2 - 6, y: n.y + P.nodeH / 2 - 6 }));
+      const scaled = p * (centers.length - 1);
+      const k = Math.min(centers.length - 2, Math.floor(scaled));
+      const f = scaled - k;
+      const x = mix(centers[k].x, centers[k + 1].x, easeInOut(clamp01(f)));
+      const y = mix(centers[k].y, centers[k + 1].y, easeInOut(clamp01(f)));
+      attrs(P.token, { x, y, opacity: p > 0.98 ? 0.25 : 1 });
+    }
+  }
+
+  for (const fig of document.querySelectorAll('[data-viz="lightgrid"]')) {
+    runViz(fig, { scenes: SCENES, build: buildViz, render: renderViz });
+  }
+</script>

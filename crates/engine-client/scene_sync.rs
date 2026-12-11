@@ -144,6 +144,7 @@ struct SkinnedInput {
     layer_mask: u32,
     bone_buffer: u32,
     uniform_aux: u32,
+    grid_eligible: bool,
     hidden: bool,
 }
 
@@ -533,6 +534,7 @@ impl SceneSync {
                                 shader_id,
                                 material_id: material_row,
                                 uniform_aux,
+                                grid_eligible: aux_col.is_some(),
                                 layer_mask: draw_layers,
                                 model,
                                 bounds: world_bounds,
@@ -585,6 +587,7 @@ impl SceneSync {
                                     shader_id,
                                     material_id: material_row,
                                     uniform_aux,
+                                    grid_eligible: aux_col.is_some(),
                                     layer_mask: draw_layers,
                                     model,
                                     bounds: world_bounds,
@@ -768,6 +771,7 @@ impl SceneSync {
                             aux_col.and_then(|c| c.get(i)).copied(),
                             dm,
                         ),
+                        grid_eligible: aux_col.is_some(),
                         hidden: world.has(ent, self.mesh_draw_hidden_id),
                     };
                     let transparent = shaders
@@ -920,6 +924,7 @@ impl SceneSync {
                                 shader_id: SHADER_TERRAIN_SPLAT,
                                 material_id: 0,
                                 uniform_aux: 0,
+                                grid_eligible: false,
                                 layer_mask: m.layer_mask,
                                 model,
                                 bounds,
@@ -957,6 +962,7 @@ impl SceneSync {
                                     shader_id: SHADER_TERRAIN_SPLAT,
                                     material_id: 0,
                                     uniform_aux: 0,
+                                    grid_eligible: false,
                                     layer_mask: m.layer_mask,
                                     model,
                                     bounds,
@@ -1204,6 +1210,7 @@ impl SceneSync {
                         model,
                         family,
                         aux,
+                        grid_eligible: aux_col.is_some(),
                         layer_mask: m.layer_mask,
                         entity_id: ent,
                         groups: &groups,
@@ -1301,6 +1308,7 @@ impl SceneSync {
             shader_id: cur.shader_id,
             material_id: cur.material_row,
             uniform_aux: cur.uniform_aux,
+            grid_eligible: cur.grid_eligible,
             layer_mask: cur.layer_mask,
             model: cur.model,
             bounds: cur.bounds,
@@ -1353,6 +1361,7 @@ mod tests {
             layer_mask: layer,
             bone_buffer: bone,
             uniform_aux: 0,
+            grid_eligible: false,
             hidden,
         }
     }

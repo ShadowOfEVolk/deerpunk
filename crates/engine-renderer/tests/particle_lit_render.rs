@@ -27,7 +27,7 @@ struct QuadVertex {
     uv: [f32; 2],
 }
 
-/// Instance payload, mirroring `GpuParticle` (56 bytes, `lit` last).
+/// Instance payload, mirroring `GpuParticle` (72 bytes, `ambient_index` last).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuParticle {
@@ -38,10 +38,12 @@ struct GpuParticle {
     uv_rect: [f32; 4],
     tint: [u8; 4],
     lit: f32,
+    ambient_index: u32,
+    _pad: [u32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<ParticleView>() == 112);
-const _: () = assert!(std::mem::size_of::<GpuParticle>() == 56);
+const _: () = assert!(std::mem::size_of::<GpuParticle>() == 72);
 
 /// The production shader (dither include expanded) exactly as the renderer
 /// compiles it.
@@ -59,7 +61,7 @@ fn particle_shader_wgsl() -> String {
 }
 
 /// Render one instance offscreen and return the center pixel `[r, g, b, a]`.
-fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
+fn render_one(gpu: &Gpu, lit: f32, grid: [f32; 4]) -> [u8; 4] {
     let device = &gpu.device;
     let queue = &gpu.queue;
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -71,6 +73,7 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
     });
 
     // Group 0: the view uniform. Group 1: the bound sprite texture + sampler.
+    // Group 2: the GPU light grid result buffer (one slot here).
     let view_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: None,
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -129,6 +132,33 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
         }],
     });
 
+    let grid_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let grid_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None,
+        contents: bytemuck::cast_slice(&[grid]),
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let grid_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None,
+        layout: &grid_bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: grid_buf.as_entire_binding(),
+        }],
+    });
+
     let white = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -174,7 +204,7 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
         label: None,
         layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: None,
-            bind_group_layouts: &[Some(&view_bgl), Some(&tex_bgl)],
+            bind_group_layouts: &[Some(&view_bgl), Some(&tex_bgl), Some(&grid_bgl)],
             immediate_size: 0,
         })),
         vertex: wgpu::VertexState {
@@ -236,6 +266,11 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
                             format: wgpu::VertexFormat::Float32,
                             offset: 52,
                             shader_location: 8,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32,
+                            offset: 56,
+                            shader_location: 9,
                         },
                     ],
                 }),
@@ -303,6 +338,8 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             tint: [128, 128, 128, 255],
             lit,
+            ambient_index: 0,
+            _pad: [0; 3],
         }),
         usage: wgpu::BufferUsages::VERTEX,
     });
@@ -352,6 +389,7 @@ fn render_one(gpu: &Gpu, lit: f32) -> [u8; 4] {
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &view_bg, &[]);
         pass.set_bind_group(1, &tex_bg, &[]);
+        pass.set_bind_group(2, &grid_bg, &[]);
         pass.set_vertex_buffer(0, quad.slice(..));
         pass.set_vertex_buffer(1, instance.slice(..));
         pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
@@ -403,8 +441,13 @@ fn lit_shades_by_sun_ambient_and_unlit_is_unchanged() {
     }
     let gpu = Gpu::new(&instance, None);
 
-    let unlit = render_one(&gpu, 0.0);
-    let lit = render_one(&gpu, 1.0);
+    let unlit = render_one(&gpu, 0.0, [0.0; 4]);
+    // Lit, no valid local sample → scene ambient fallback (0.2).
+    let lit_fallback = render_one(&gpu, 1.0, [0.0; 4]);
+    // Lit, valid local grid sample (0.4) → replaces the scene ambient.
+    let lit_local = render_one(&gpu, 1.0, [0.4, 0.4, 0.4, 1.0]);
+    // Lit, valid *black* local sample → black, not the ambient fallback.
+    let lit_black = render_one(&gpu, 1.0, [0.0, 0.0, 0.0, 1.0]);
 
     // Unlit: the sprite's own tint (0.5 gray) — the lighting factor is 1.
     assert_eq!(unlit[3], 255);
@@ -412,11 +455,32 @@ fn lit_shades_by_sun_ambient_and_unlit_is_unchanged() {
         (unlit[0] as i32 - 128).abs() <= 2,
         "unlit stays the tint color, got {unlit:?}"
     );
-    // Lit: sun faces away (dot = 0), so only the ambient (0.2) multiplies:
-    // 0.5 × 0.2 ≈ 0.1 → ~26. Clearly darker than unlit.
+    // Lit fallback: sun faces away (dot = 0), so only the ambient (0.2)
+    // multiplies: 0.5 × 0.2 ≈ 0.1 → ~26. Clearly darker than unlit.
     assert!(
-        (lit[0] as i32 - 26).abs() <= 4,
-        "lit pixel is tint × ambient, got {lit:?}"
+        (lit_fallback[0] as i32 - 26).abs() <= 4,
+        "lit pixel is tint × ambient, got {lit_fallback:?}"
     );
-    assert!(lit[0] < unlit[0] - 50, "lit must differ from unlit");
+    assert!(
+        lit_fallback[0] < unlit[0] - 50,
+        "lit must differ from unlit"
+    );
+    // Local sample wins over the scene ambient: 0.5 × 0.4 = 0.2 → ~51.
+    assert!(
+        (lit_local[0] as i32 - 51).abs() <= 4,
+        "lit pixel is tint × local grid ambient, got {lit_local:?}"
+    );
+    assert!(
+        lit_local[0] > lit_fallback[0] + 10,
+        "valid local sample must override the fallback"
+    );
+    // A valid black sample stays black — distinct from the ambient fallback.
+    assert_eq!(
+        lit_black[0], 0,
+        "valid black grid must not fall back to the scene ambient"
+    );
+    assert!(
+        lit_fallback[0] > lit_black[0] + 10,
+        "black local sample must differ from the fallback"
+    );
 }

@@ -29,8 +29,8 @@ pub(crate) use self::ids::FeatureId;
 
 use crate::renderer::features::{
     ao, bloom, clustered_lights, ddgi, debug, depth_targets, gpu_cull, hiz, hud, light_markers,
-    mesh, particles, post, prep, sky, sprites, ssil, surface, terrain_splat, texture_set,
-    transparent,
+    lightgrid, mesh, particles, post, prep, sky, sprites, ssil, surface, terrain_splat,
+    texture_set, transparent,
 };
 
 pub mod ids {
@@ -39,6 +39,7 @@ pub mod ids {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub(crate) enum FeatureId {
         Prep,
+        LightGrid,
         DepthTargets,
         TextureSet,
         TerrainSplat,
@@ -203,6 +204,16 @@ pub(crate) mod decls {
         0,
         &[],
         "render/upload_prep",
+    )];
+
+    /// Client light grid compute sample (primary camera) — after the scene
+    /// sync that submits studio requests, before the mesh draw that reads the
+    /// results.
+    pub(crate) const LIGHT_GRID: &[PassDecl] = &[PassDecl::camera(
+        P::LightGridSample,
+        0,
+        &[P::UploadPrep],
+        "render/lightgrid_sample",
     )];
 
     pub(crate) const SKY: &[PassDecl] =
@@ -408,6 +419,7 @@ pub(crate) mod decls {
 /// `r_speeds` tree.
 pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Prep, decls::PREP[0]),
+    pass_entry(FeatureId::LightGrid, decls::LIGHT_GRID[0]),
     entry(FeatureId::DepthTargets, None),
     entry(FeatureId::TextureSet, None),
     entry(FeatureId::TerrainSplat, None),
@@ -451,6 +463,7 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         // Each feature's own `DECLS` — the registry order is validated
         // against these (drift test), so the consts stay load-bearing.
         FeatureId::Prep => <prep::Prep as RenderFeature>::DECLS,
+        FeatureId::LightGrid => <lightgrid::LightGrid as RenderFeature>::DECLS,
         FeatureId::DepthTargets => <depth_targets::DepthTargets as RenderFeature>::DECLS,
         FeatureId::TextureSet => <texture_set::TextureSet as RenderFeature>::DECLS,
         FeatureId::TerrainSplat => <terrain_splat::TerrainSplatFeature as RenderFeature>::DECLS,
@@ -511,8 +524,9 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 29] = [
+        let expected: [ForwardPass; 30] = [
             ForwardPass::UploadPrep,
+            ForwardPass::LightGridSample,
             ForwardPass::Sky,
             ForwardPass::Sprites3d,
             ForwardPass::TransparentSort,

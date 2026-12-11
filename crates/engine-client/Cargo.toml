@@ -28,3 +28,7 @@ inventory = "0.3"
 crossbeam-channel = "0.5"
 libloading = "0.8"
 serde_json = "1"
+
+[dev-dependencies]
+bytemuck.workspace = true
+pollster.workspace = true

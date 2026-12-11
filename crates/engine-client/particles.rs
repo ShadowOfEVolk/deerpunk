@@ -73,6 +73,17 @@ pub struct ParticleFx {
     /// URIs already handed to `Renderer::register_particle_texture`.
     registered: HashSet<String>,
     pending_bursts: Vec<PendingBurst>,
+    /// Live particles" GPU light grid result slots (spawn-position deduped)
+    /// and their per-particle refcounts.
+    ambient: AmbientSlots,
+    /// Scratch for slots whose last particle died this tick.
+    release_scratch: Vec<u32>,
+    /// Slots freed outside a tick (pool capacity change): released on the
+    /// next tick like dead particles.
+    deferred_release: Vec<u32>,
+    /// Per-tick spawn-position dedup (cleared every tick, capacity reused):
+    /// same-frame batches share one sample, later frames get a fresh one.
+    spawn_slots: HashMap<[u32; 3], u32>,
     time: f32,
     /// Set once the catalog has been loaded (init gate).
     loaded: bool,
@@ -97,6 +108,10 @@ impl ParticleFx {
             uploaded: HashMap::new(),
             registered: HashSet::new(),
             pending_bursts: Vec::new(),
+            ambient: AmbientSlots::default(),
+            release_scratch: Vec::new(),
+            deferred_release: Vec::new(),
+            spawn_slots: HashMap::new(),
             time: 0.0,
             loaded: false,
         }
@@ -190,6 +205,13 @@ impl ParticleFx {
         let mut pool = ParticlePool::new(capacity);
         pool.set_registry(self.registry.clone());
         pool.set_collider(self.collider.clone());
+        // Every live particle dies with the old pool: return their grid
+        // slots (plus any already queued) on the next tick.
+        self.deferred_release
+            .extend(self.pool.take_released_ambient());
+        self.pool.clear();
+        self.deferred_release
+            .extend(self.pool.take_released_ambient());
         self.pool = pool;
     }
 
@@ -264,9 +286,105 @@ fn instance_for<'a>(
     }
 }
 
+/// Live particle GPU light grid slots: result index → live particle count.
+/// Never holds `u32::MAX`.
+#[derive(Default)]
+struct AmbientSlots {
+    refs: HashMap<u32, u32>,
+}
+
+impl AmbientSlots {
+    /// Record `count` particles sharing `index`.
+    fn bind(&mut self, index: u32, count: u32) {
+        if count == 0 || index == u32::MAX {
+            return;
+        }
+        *self.refs.entry(index).or_insert(0) += count;
+    }
+
+    /// One particle with `index` died; pushes the index to `out` and forgets
+    /// the slot when it was the last one.
+    fn release(&mut self, index: u32, out: &mut Vec<u32>) {
+        let Some(count) = self.refs.get_mut(&index) else {
+            return;
+        };
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        self.refs.remove(&index);
+        out.push(index);
+    }
+}
+
+/// Reserve one GPU result slot for a spawn batch. `frame_slots` dedups equal
+/// spawn positions only within the current tick (grid data and light styles
+/// are constant for a frame); it is cleared every tick, so a later batch at
+/// the same spot gets a FRESH spawn-time sample instead of inheriting an
+/// older batch's frozen result. `fresh` tells the caller to release the
+/// reservation when the batch spawned nothing.
+fn reserve_ambient(
+    grid: Option<&mut deerpunk_engine_renderer::lightgrid_gpu::LightGridGpu>,
+    frame_slots: &mut HashMap<[u32; 3], u32>,
+    pos: [f32; 3],
+) -> (u32, bool) {
+    let key = pos.map(f32::to_bits);
+    if let Some(&index) = frame_slots.get(&key) {
+        return (index, false);
+    }
+    let Some(grid) = grid else {
+        return (u32::MAX, false);
+    };
+    if !grid.active() {
+        return (u32::MAX, false);
+    }
+    let index = grid.reserve(pos).unwrap_or(u32::MAX);
+    if index != u32::MAX {
+        frame_slots.insert(key, index);
+    }
+    (index, true)
+}
+
+/// Return the slots of dead particles (reported by the pool) to the GPU
+/// result buffer; only the last particle of a batch actually frees it.
+fn release_dead(
+    pool: &mut ParticlePool,
+    slots: &mut AmbientSlots,
+    scratch: &mut Vec<u32>,
+    deferred: &mut Vec<u32>,
+    grid: Option<&mut deerpunk_engine_renderer::lightgrid_gpu::LightGridGpu>,
+) {
+    scratch.clear();
+    for index in deferred.drain(..).chain(pool.take_released_ambient()) {
+        slots.release(index, scratch);
+    }
+    if scratch.is_empty() {
+        return;
+    }
+    if let Some(grid) = grid {
+        for &index in scratch.iter() {
+            grid.release(index);
+        }
+    }
+}
+
 /// Drain queued bursts + stream emitter components into the shared pool,
 /// integrate once, and pack the frame. Called from `extract_scene_view`.
-pub(crate) fn tick(state: &mut ParticleFx, world: &mut World, dt: f32) {
+/// Each spawning emitter reserves ONE GPU light grid result slot at its spawn
+/// position for this batch and every particle of the batch reads that slot
+/// for its whole life — the GPU twin of the old CPU spawn-time bake. Batches
+/// at the same position only share a slot within one tick (the grid is fixed
+/// for the frame); a later batch always gets a fresh sample, so light-style
+/// and probe updates at a stationary emitter reach newly spawned particles.
+/// `r_lightgrid` off: new particles carry no index and every consumer falls
+/// back to the scene ambient (already-born particles too, because the grid
+/// clears its result buffer on disable). No production readback.
+pub(crate) fn tick(
+    state: &mut ParticleFx,
+    world: &mut World,
+    dt: f32,
+    grid: Option<&mut deerpunk_engine_renderer::lightgrid_gpu::LightGridGpu>,
+) {
     if !state.loaded {
         return;
     }
@@ -280,8 +398,23 @@ pub(crate) fn tick(state: &mut ParticleFx, world: &mut World, dt: f32) {
         collider,
         pool,
         pending_bursts,
+        ambient,
+        release_scratch,
+        deferred_release,
+        spawn_slots,
         ..
     } = state;
+    spawn_slots.clear();
+
+    // 0. Slots of particles that died last frame.
+    let mut grid = grid;
+    release_dead(
+        pool,
+        ambient,
+        release_scratch,
+        deferred_release,
+        grid.as_deref_mut(),
+    );
 
     // 1. Queued bursts.
     let bursts = std::mem::take(pending_bursts);
@@ -289,19 +422,45 @@ pub(crate) fn tick(state: &mut ParticleFx, world: &mut World, dt: f32) {
         if let Some(inst) =
             instance_for(instances, catalog, registry, collider.is_some(), &b.effect)
         {
-            inst.sim.spawn_burst(
+            // One GPU query for the whole burst, at its spawn point — only
+            // when the effect is lit (unlit sprites ignore it).
+            let lit = inst.sim.def.particle.lit;
+            let (index, fresh) = if lit {
+                reserve_ambient(grid.as_deref_mut(), spawn_slots, b.pos)
+            } else {
+                (u32::MAX, false)
+            };
+            let emitted = inst.sim.spawn_burst(
                 pool,
                 Vec3::new(b.pos[0], b.pos[1], b.pos[2]),
                 Vec3::new(b.base_vel[0], b.base_vel[1], b.base_vel[2]),
                 &b.payload,
                 time,
+                index,
             );
+            if emitted > 0 {
+                ambient.bind(index, emitted);
+            } else if fresh && index != u32::MAX {
+                if let Some(grid) = grid.as_deref_mut() {
+                    grid.release(index);
+                }
+            }
         }
     }
 
     // 2. Stream emitters (component-driven accumulators).
     drain_stream_emitters(
-        instances, catalog, registry, collider, world, dt, time, pool,
+        instances,
+        catalog,
+        registry,
+        collider,
+        world,
+        dt,
+        time,
+        pool,
+        grid.as_deref_mut(),
+        ambient,
+        spawn_slots,
     );
 
     // 3. Integrate + pack (fade × opacity math lives in the pool).
@@ -328,6 +487,7 @@ fn pack_frame(state: &mut ParticleFx) {
 
 /// Stream emitters: advance per-entity accumulators (stored on the component),
 /// spawn owed particles at the entity's position into the shared pool.
+#[allow(clippy::too_many_arguments)]
 fn drain_stream_emitters(
     instances: &mut Vec<EffectInstance>,
     catalog: &HashMap<String, EffectDef>,
@@ -337,6 +497,9 @@ fn drain_stream_emitters(
     dt: f32,
     time: f32,
     pool: &mut ParticlePool,
+    mut grid: Option<&mut deerpunk_engine_renderer::lightgrid_gpu::LightGridGpu>,
+    ambient_slots: &mut AmbientSlots,
+    spawn_slots: &mut HashMap<[u32; 3], u32>,
 ) {
     let t_id = world.component_init::<TransformComponent>();
     let pe_id = world.component_init::<ParticleEmitter>();
@@ -400,14 +563,56 @@ fn drain_stream_emitters(
         };
         let saved = inst.sim.def.emitter.inherit_velocity;
         inst.sim.def.emitter.inherit_velocity = inherit;
-        inst.sim.spawn_stream_at(
+        // One GPU query for the whole batch, at the emitter entity position
+        // — only when the effect is lit (unlit sprites ignore it).
+        let lit = inst.sim.def.particle.lit;
+        let (index, fresh) = if lit {
+            reserve_ambient(grid.as_deref_mut(), spawn_slots, pos)
+        } else {
+            (u32::MAX, false)
+        };
+        let emitted = inst.sim.spawn_stream_at(
             pool,
             Vec3::new(pos[0], pos[1], pos[2]),
             Vec3::ZERO, // emitter entity velocity tracking is a v2 feature
             owed,
             &SpawnPayload::default(),
             time,
+            index,
         );
+        if emitted > 0 {
+            ambient_slots.bind(index, emitted);
+        } else if fresh && index != u32::MAX {
+            if let Some(grid) = grid.as_deref_mut() {
+                grid.release(index);
+            }
+        }
         inst.sim.def.emitter.inherit_velocity = saved;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A batch's slot is shared by its particles; only the last death frees
+    /// it, and the no-slot sentinel never enters the table.
+    #[test]
+    fn ambient_slots_refcount() {
+        let mut slots = AmbientSlots::default();
+        slots.bind(7, 3);
+        slots.bind(u32::MAX, 5);
+        assert_eq!(slots.refs.get(&7), Some(&3));
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            slots.release(7, &mut out);
+        }
+        assert!(out.is_empty(), "slot still referenced");
+        slots.release(7, &mut out);
+        assert_eq!(out, vec![7]);
+        assert!(!slots.refs.contains_key(&7));
+        // Unknown / repeated releases are ignored.
+        slots.release(7, &mut out);
+        assert_eq!(out, vec![7]);
     }
 }

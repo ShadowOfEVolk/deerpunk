@@ -10,6 +10,7 @@ pub mod cvar;
 pub mod dynamic_load;
 pub mod host_access;
 pub mod input;
+pub mod lightgrid;
 pub mod log;
 pub mod materials;
 pub mod mesh;
@@ -75,6 +76,7 @@ pub struct EngineApi {
     pub audio: audio::AudioApi,
     pub materials: materials::MaterialsApi,
     pub textures: textures::TexturesApi,
+    pub lightgrid: lightgrid::LightGridApi,
     pub bone_buffer: bone_buffer::BoneBufferApi,
     pub anim: anim::AnimApi,
     pub mesh: mesh::MeshApi,
@@ -127,6 +129,7 @@ impl EngineApi {
             audio: audio::AudioApi::new(ctx, resolver),
             materials: materials::MaterialsApi::new(ctx, resolver),
             textures: textures::TexturesApi::new(ctx, resolver),
+            lightgrid: lightgrid::LightGridApi::new(ctx, resolver),
             bone_buffer: bone_buffer::BoneBufferApi::new(ctx, resolver),
             anim: anim::AnimApi::new(ctx, resolver),
             mesh: mesh::MeshApi::new(ctx, resolver),

@@ -95,6 +95,9 @@ const META_INITIAL: u32 = 1024;
 /// Initial `scene_geo` capacity in records; doubles when full.
 const GEO_INITIAL: u32 = 4096;
 
+/// No GPU light grid result index (`material_data.w`).
+pub const GRID_INDEX_NONE: u32 = u32::MAX;
+
 const WHOLE_MESH: [SceneBin; 1] = [SceneBin {
     first_index: 0,
     index_count: 0,
@@ -235,6 +238,10 @@ pub struct SceneRecord<'a> {
     pub material_id: u32,
     /// Copied to `material_data.y`.
     pub uniform_aux: u32,
+    /// The entity carries game-provided baked light (`MeshUniformAux`): the
+    /// engine submits one GPU light grid sample at the slot transform each
+    /// frame and writes the result index into `material_data.w`.
+    pub grid_eligible: bool,
     pub layer_mask: u32,
     /// Column-major world matrix.
     pub model: [[f32; 4]; 4],
@@ -260,6 +267,8 @@ pub struct SceneEntry {
     pub shader_id: ShaderId,
     /// Packed per-slot bind family (see [`SceneRecord::family`]).
     pub family: u32,
+    /// Request a GPU light grid sample at the slot transform.
+    pub grid_eligible: bool,
     pub entity_id: u64,
     /// GPU handle the geos were resolved with. `None` until the first resolve,
     /// so the mesh pass re-resolves when a mesh is re-uploaded elsewhere.
@@ -346,6 +355,9 @@ pub struct MultimeshRecord<'a> {
     /// Uniform aux (`material_data.y`) on the parent and every carrier row
     /// (the game's baked-light probe value; 0 when the shader ignores it).
     pub aux: u32,
+    /// Every row of this slot gets a GPU light grid result index
+    /// (`material_data.w`) from the slot transform.
+    pub grid_eligible: bool,
     pub layer_mask: u32,
     /// Opaque id for consumers that keep state per object (game systems, logs).
     pub entity_id: u64,
@@ -643,7 +655,12 @@ impl GpuScene {
         SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [rec.material_id, rec.uniform_aux, self.fullbright, 0],
+                material_data: [
+                    rec.material_id,
+                    rec.uniform_aux,
+                    self.fullbright,
+                    GRID_INDEX_NONE,
+                ],
                 bounds_min: rec.bounds.min.to_array(),
                 aux: family_key(rec.family),
                 bounds_max: rec.bounds.max.to_array(),
@@ -656,6 +673,7 @@ impl GpuScene {
             mesh: rec.mesh,
             shader_id: rec.shader_id,
             family: rec.family,
+            grid_eligible: rec.grid_eligible,
             entity_id: rec.entity_id,
             gpu_handle: None,
             group_of: None,
@@ -684,7 +702,7 @@ impl GpuScene {
         SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [material_row, rec.aux, self.fullbright, 0],
+                material_data: [material_row, rec.aux, self.fullbright, GRID_INDEX_NONE],
                 bounds_min,
                 aux: family_key_if_skinned(rec.family),
                 bounds_max,
@@ -697,6 +715,7 @@ impl GpuScene {
             mesh: rec.mesh,
             shader_id,
             family: rec.family,
+            grid_eligible: rec.grid_eligible,
             // Carriers are swept with their owner; the sweep's alive check
             // must not fire on them.
             entity_id: 0,
@@ -828,7 +847,7 @@ impl GpuScene {
         let parent = SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [0, rec.aux, self.fullbright, 0],
+                material_data: [0, rec.aux, self.fullbright, GRID_INDEX_NONE],
                 bounds_min: union.min.to_array(),
                 aux: family_key_if_skinned(rec.family),
                 bounds_max: union.max.to_array(),
@@ -844,6 +863,7 @@ impl GpuScene {
             // declares the same stride.
             shader_id: rec.groups[0].shader_id,
             family: rec.family,
+            grid_eligible: rec.grid_eligible,
             entity_id: rec.entity_id,
             gpu_handle: None,
             group_of: None,
@@ -1172,6 +1192,64 @@ impl GpuScene {
             self.edit_persistent(carrier, |entry| entry.meta.material_data[1] = aux);
         }
         changed
+    }
+
+    /// GPU light grid result index (`material_data.w`) for the slot and its
+    /// multimesh carrier rows. Multimesh carriers share the owner's transform,
+    /// so they inherit the owner's index; [`GRID_INDEX_NONE`] = no result.
+    pub fn update_grid_index(&mut self, slot: SceneSlot, index: u32) -> bool {
+        if !self.is_live(slot) {
+            return false;
+        }
+        let carriers = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
+            .map(|state| state.group_carriers.clone());
+        let mut changed = false;
+        {
+            let entry = self.entry_mut(slot);
+            if entry.meta.material_data[3] != index {
+                entry.meta.material_data[3] = index;
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty_meta.mark(slot, 1);
+        }
+        for carrier in carriers.into_iter().flatten() {
+            let entry = self.entry_mut(carrier);
+            if entry.meta.material_data[3] != index {
+                entry.meta.material_data[3] = index;
+                self.dirty_meta.mark(carrier, 1);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// One GPU light grid sample request per eligible model (the slot's world
+    /// translation; identity positions dedup inside `submit`) into
+    /// `material_data.w`, ready for the frame's upload prep. Multimesh carrier
+    /// rows inherit the owner's index. Inactive grid → every index cleared.
+    pub fn sync_grid(&mut self, grid: &mut crate::lightgrid_gpu::LightGridGpu) {
+        let active = grid.active();
+        for i in 0..self.slots.len() {
+            let Some(entry) = self.slots[i].as_ref() else {
+                continue;
+            };
+            if !entry.grid_eligible || entry.group_of.is_some() {
+                continue;
+            }
+            let index = if active {
+                let m = &entry.meta.model;
+                grid.submit([m[3][0], m[3][1], m[3][2]])
+                    .unwrap_or(GRID_INDEX_NONE)
+            } else {
+                GRID_INDEX_NONE
+            };
+            self.update_grid_index(i as u32, index);
+        }
     }
 
     /// New material row (`material_data.x`). A different shader re-keys the geos
@@ -1726,6 +1804,7 @@ mod tests {
             shader_id: 7,
             material_id: 3,
             uniform_aux: 0,
+            grid_eligible: false,
             layer_mask: 1,
             model: MODEL,
             bounds: Aabb::from_min_max(glam::Vec3::splat(-1.0), glam::Vec3::splat(1.0)),
@@ -1817,7 +1896,10 @@ mod tests {
 
         assert!(scene.update_aux(a, 4));
         assert!(scene.update_material(a, 9, 7, false));
-        assert_eq!(scene.entry(a).meta.material_data, [9, 4, 0, 0]);
+        assert_eq!(
+            scene.entry(a).meta.material_data,
+            [9, 4, 0, GRID_INDEX_NONE]
+        );
         assert!(scene.set_hidden(a, true));
         assert_ne!(scene.entry(a).meta.flags & SCENE_FLAG_HIDDEN, 0);
         assert!(scene.set_hidden(a, false));
@@ -2219,6 +2301,7 @@ mod tests {
             model: MODEL,
             family: FAMILY_STATIC,
             aux: 0,
+            grid_eligible: false,
             layer_mask: 1,
             entity_id: 42,
             groups,
@@ -2533,7 +2616,10 @@ mod tests {
             assert_eq!(scene.entry(row).meta.aux, 5, "palette key in meta.aux");
         }
         assert_eq!(scene.entry(slot).meta.material_data[1], 0x1234);
-        assert_eq!(scene.entry(carrier).meta.material_data, [3, 0x1234, 0, 0]);
+        assert_eq!(
+            scene.entry(carrier).meta.material_data,
+            [3, 0x1234, 0, GRID_INDEX_NONE]
+        );
 
         // Palette change: every row re-keys, the live count stays 2.
         assert!(scene.update_family(slot, FAMILY_SKINNED | 9));

@@ -56,3 +56,45 @@ deerpunk_engine_common::cvar_def!(
 );
 deerpunk_engine_common::cvar_def!("s_volume", "1", "Master audio volume (0..1).", ARCHIVE);
 deerpunk_engine_common::cvar_def!("s_debug", "0", "Audio debug output (1=on).");
+deerpunk_engine_common::cvar_def!(
+    "r_lightgrid",
+    "1",
+    "Use the Light Grid for baked spatial lighting (client): 0=off, 1=on. Consumers fall back to their own sampler when the grid has no data.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgrid_chunk_size",
+    "64",
+    "Light grid chunk edge in world units (changing it clears the grid).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgrid_probe_spacing",
+    "8",
+    "Light grid probe spacing in world units; probes_per_axis is chunk_size/spacing (changing it clears the grid).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgrid_quantize",
+    "0",
+    "Light grid probe storage: 0=exact f32 (lossless), 1=bf16 (changing it clears the grid).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgridspeeds",
+    "0",
+    "Infobox light grid block: chunk/layer/probe counts and exact vs quantized bytes (1=on).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgridinfo",
+    "0",
+    "Infobox light grid block also shows the chunk and slots under the active camera (1=on).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_lightgridshow",
+    "0",
+    "Draw stored light grid probes as debug boxes through the active camera's frustum: 0=off, 1=probe boxes colored by stored (live-slot) RGB. Uniform octree regions collapse to one region box; near-black probes keep a dark grey outline.",
+    RENDERINFO
+);

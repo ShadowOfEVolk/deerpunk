@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-/// Per-particle instance payload, 56 bytes, no implicit padding.
+/// Per-particle instance payload, 72 bytes, no implicit padding.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuParticle {
@@ -29,9 +29,17 @@ pub struct GpuParticle {
     /// `1.0` = shade by the scene sun/ambient (`particle.lit` in the effect
     /// JSON); `0.0` = unlit (the sprite's own color, the default).
     pub lit: f32,
+    /// Light grid result slot reserved at the emitter on spawn: the particle
+    /// shader reads `lightgrid_results[ambient_index]` (rgb + validity) once
+    /// per instance and falls back to the scene ambient when validity is 0.
+    /// `u32::MAX` = no request (grid off / miss / slot exhausted). Ignored
+    /// when `lit` is 0.
+    pub ambient_index: u32,
+    /// Alignment padding: keeps the stride 72 and the struct Pod-safe.
+    pub _pad: [u32; 3],
 }
 
-pub const GPU_PARTICLE_STRIDE: u32 = 56;
+pub const GPU_PARTICLE_STRIDE: u32 = 72;
 
 /// One instanced draw over the frame's instance buffer: `len` instances
 /// starting at `offset`, bound to `tex_uri`. Ranges keep pool order grouped

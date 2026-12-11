@@ -44,6 +44,7 @@ const MEMLIST_DOMAINS: [Domain; Domain::COUNT] = [
     Domain::Assets,
     Domain::Audio,
     Domain::Log,
+    Domain::LightGrid,
     Domain::Other,
 ];
 
@@ -611,6 +612,7 @@ fn domain_label(domain: Domain) -> &'static str {
         Domain::Ui => "ui",
         Domain::Inspector => "inspector",
         Domain::Log => "log",
+        Domain::LightGrid => "lightgrid",
     }
 }
 

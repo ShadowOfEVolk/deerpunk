@@ -717,6 +717,11 @@ pub struct Renderer {
     /// one persistent instance arena + the pass's pipelines/buffers.
     particles: features::particles::Particles,
 
+    /// Client light grid GPU storage + sampling pass (`lightgrid_gpu.rs`).
+    /// Consumers submit world positions and bind the result buffer in their
+    /// own pipeline layouts; the compute pass fills it before the mesh draw.
+    pub(crate) lightgrid: crate::lightgrid_gpu::LightGridGpu,
+
     /// Growable sprite atlas render source: an RGBA8 texture of
     /// [`SPRITE_ATLAS_MIN_SIZE`]², doubled on demand up to
     /// [`SPRITE_ATLAS_MAX_SIZE`]² (`sprite_atlas_size` tracks the current
@@ -941,6 +946,11 @@ impl Renderer {
         let gpu = crate::gpu::Gpu::new(instance, compatible_surface);
         let device = &gpu.device;
         let queue = &gpu.queue;
+
+        // Client light grid GPU storage + sampling pass. Built before the mesh
+        // and particle pipeline layouts so those can reference its result bind
+        // group layout.
+        let lightgrid = crate::lightgrid_gpu::LightGridGpu::new(device);
 
         let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("globals"),
@@ -1566,6 +1576,7 @@ impl Renderer {
                 Some(&mesh_globals_bg_layout),
                 Some(&texture_set_bg_layout),
                 Some(&lights_bg_layout),
+                Some(lightgrid.result_bind_group_layout()),
             ],
             immediate_size: 0,
         });
@@ -1604,6 +1615,7 @@ impl Renderer {
                     Some(&skinned_mesh_globals_bg_layout),
                     Some(&texture_set_bg_layout),
                     Some(&lights_bg_layout),
+                    Some(lightgrid.result_bind_group_layout()),
                 ],
                 immediate_size: 0,
             });
@@ -1984,6 +1996,7 @@ impl Renderer {
             map_texture: None,
 
             particles,
+            lightgrid,
             sprite_texture,
             sprite_atlas_size: SPRITE_ATLAS_MIN_SIZE,
             atlas: HashMap::new(),
@@ -2174,6 +2187,42 @@ impl Renderer {
     /// (`frame_ring.rs`) is indexed by it. Advanced by `encode_compose`.
     pub(crate) fn frame_ring(&self) -> usize {
         usize::from(self.frame_ring_slot)
+    }
+
+    /// Apply a client light grid export (and the live `r_lightgrid` gate) to
+    /// the GPU grid, once per frame before encoding. Returns whether the GPU
+    /// grid is active (enabled and holding data). `export` is `None` on frames
+    /// with no client change.
+    pub fn lightgrid_sync(
+        &mut self,
+        export: Option<&deerpunk_engine_common::lightgrid_gpu::LightGridGpuExport>,
+        enabled: bool,
+    ) -> bool {
+        self.lightgrid.sync(&self.gpu.queue, export, enabled)
+    }
+
+    /// Read access to the GPU light grid (consumers outside this crate, e.g.
+    /// the client particle sim, submit/reserve through it).
+    pub fn lightgrid(&self) -> &crate::lightgrid_gpu::LightGridGpu {
+        &self.lightgrid
+    }
+
+    /// Mutable access to the GPU light grid: submit/reserve requests before the
+    /// frame is encoded.
+    pub fn lightgrid_mut(&mut self) -> &mut crate::lightgrid_gpu::LightGridGpu {
+        &mut self.lightgrid
+    }
+
+    /// The persistent scene and the GPU light grid as disjoint borrows, so a
+    /// scene sync can hand an entity's world position to
+    /// [`crate::gpu_scene::GpuScene::sync_grid`] without a second `&mut self`.
+    pub fn scene_and_lightgrid_mut(
+        &mut self,
+    ) -> (
+        &mut crate::gpu_scene::GpuScene,
+        &mut crate::lightgrid_gpu::LightGridGpu,
+    ) {
+        (&mut self.scene, &mut self.lightgrid)
     }
 
     /// Ensure (and return a clone of) the depth view of the current ring slot

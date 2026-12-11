@@ -1,7 +1,7 @@
 #@vertex none
 // Engine built-in instanced particle shader (native particle pass).
 // Drawn by `renderer/features/particles.rs`: one static corner quad
-// (vertex-step) + one `GpuParticle` per instance (instance-step, 56-byte
+// (vertex-step) + one `GpuParticle` per instance (instance-step, 72-byte
 // stride, see `engine-common/particle_gpu.rs`). Pipeline state is owned by
 // the pass: additive blend, depth test on / write off, 4x4 Bayer alpha cut.
 // The dither include is resolved by the renderer at module creation (the
@@ -22,13 +22,18 @@ struct ParticleView {
 @group(1) @binding(0) var u_tex: texture_2d<f32>;
 @group(1) @binding(1) var u_sampler: sampler;
 
+// GPU light grid results (particle pass group 2, binding 0): one vec4
+// (rgb + validity in a) per result slot. The instance carries the slot
+// reserved for its spawn batch, so the lookup is one fetch per instance.
+@group(2) @binding(0) var<storage, read> lightgrid_results: array<vec4<f32>>;
+
 #include "internal://shaders/inc/dither.wgsl"
 
 struct VsIn {
     // Static quad (vertex step).
     @location(0) corner: vec2<f32>,
     @location(1) quad_uv: vec2<f32>,
-    // GpuParticle instance (instance step, stride 56).
+    // GpuParticle instance (instance step, stride 72).
     @location(2) center: vec3<f32>,
     @location(3) normal: vec3<f32>,
     @location(4) size: f32,
@@ -37,6 +42,10 @@ struct VsIn {
     @location(7) tint: vec4<f32>,
     // 1.0 = shade by scene sun/ambient; 0.0 = unlit (default).
     @location(8) lit: f32,
+    // Light grid result slot reserved at the emitter on spawn (u32::MAX =
+    // none). The shader fetches the result once per instance; validity 0
+    // falls back to the scene ambient. Per-instance constant.
+    @location(9) ambient_index: u32,
 };
 
 struct VsOut {
@@ -48,6 +57,7 @@ struct VsOut {
     // or the camera-facing billboard normal. Used only when `lit` is set.
     @location(3) normal: vec3<f32>,
     @location(4) lit: f32,
+    @location(5) @interpolate(flat) ambient_index: u32,
 };
 
 @vertex
@@ -97,12 +107,21 @@ fn vs_main(in: VsIn) -> VsOut {
     out.tint = in.tint;
     out.normal = normal;
     out.lit = in.lit;
+    out.ambient_index = in.ambient_index;
     return out;
 }
 
-/// Scene lighting at quad normal `n`: flat ambient plus a Lambert sun term.
-fn particle_light(n: vec3<f32>) -> vec3<f32> {
+/// Scene lighting at quad normal `n`: ambient plus a Lambert sun term. The
+/// ambient is the particle's spawn-time light grid result when valid, else
+/// the scene ambient (a valid black grid stays black).
+fn particle_light(n: vec3<f32>, index: u32) -> vec3<f32> {
     var light = pv.ambient.rgb;
+    if (index != 0xFFFFFFFFu) {
+        let grid = lightgrid_results[index];
+        if (grid.a > 0.5) {
+            light = grid.rgb;
+        }
+    }
     let sun = pv.sun_dir;
     if (sun.w > 0.0) {
         light += vec3<f32>(sun.w) * max(dot(n, normalize(sun.xyz)), 0.0);
@@ -124,7 +143,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     var rgb = tex.rgb * in.tint.rgb;
     if (in.lit > 0.5) {
-        rgb *= particle_light(in.normal);
+        rgb *= particle_light(in.normal, in.ambient_index);
     }
     return vec4<f32>(rgb, 1.0);
 }

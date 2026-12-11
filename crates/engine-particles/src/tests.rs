@@ -69,6 +69,7 @@ fn test_particle() -> crate::Particle {
         tag: 0,
         state: ParticleState::Air,
         lit: false,
+        ambient_index: u32::MAX,
         ground_normal: Vec3::ZERO,
         phase: 0.0,
         affectors: Arc::from(Vec::new()),
@@ -293,6 +294,7 @@ fn burst_count_matches_template_and_quota() {
         Vec3::ZERO,
         &SpawnPayload::default(),
         0.0,
+        u32::MAX,
     );
     assert!(
         (10..=20).contains(&sim.live(&pool)),
@@ -306,6 +308,7 @@ fn burst_count_matches_template_and_quota() {
         Vec3::ZERO,
         &SpawnPayload::default(),
         0.0,
+        u32::MAX,
     );
     assert_eq!(sim.live(&pool), 12);
     assert_eq!(sim.spawned as usize, sim.live(&pool));
@@ -406,6 +409,7 @@ fn integrate_collides_and_rests() {
         Vec3::ZERO,
         &payload,
         0.0,
+        u32::MAX,
     );
     assert_eq!(sim.live(&pool), 1);
     // Step until the particle hits the floor and settles.
@@ -455,6 +459,7 @@ fn rest_stop_despawns_on_landing() {
         Vec3::ZERO,
         &payload,
         0.0,
+        u32::MAX,
     );
     for _ in 0..200 {
         pool.integrate(1.0 / 60.0);
@@ -489,6 +494,7 @@ fn collide_ground_align_orients_and_offsets_on_rest() {
         Vec3::ZERO,
         &payload,
         0.0,
+        u32::MAX,
     );
     // Airborne: still a billboard (zero normal) until real ground contact.
     assert_eq!(pool.particles()[0].ground_normal, Vec3::ZERO);
@@ -569,6 +575,7 @@ fn bouncy_floor_particle_settles_and_aligns() {
         Vec3::ZERO,
         &payload,
         0.0,
+        u32::MAX,
     );
     let mut settled = false;
     for _ in 0..239 {
@@ -608,7 +615,7 @@ fn payload_sprite_override_rides_on_particles() {
         ..Default::default()
     };
     let mut pool = ParticlePool::new(64);
-    sim.spawn_burst(&mut pool, Vec3::ZERO, Vec3::ZERO, &payload, 0.0);
+    sim.spawn_burst(&mut pool, Vec3::ZERO, Vec3::ZERO, &payload, 0.0, u32::MAX);
     assert_eq!(sim.live(&pool), 2);
     for p in pool.particles() {
         assert_eq!(p.uv_rect, [0.1, 0.2, 0.3, 0.4], "Rect override verbatim");
@@ -633,7 +640,7 @@ fn payload_sprite_override_rides_on_particles() {
         ..Default::default()
     };
     let mut pool2 = ParticlePool::new(64);
-    sim2.spawn_burst(&mut pool2, Vec3::ZERO, Vec3::ZERO, &payload, 0.0);
+    sim2.spawn_burst(&mut pool2, Vec3::ZERO, Vec3::ZERO, &payload, 0.0, u32::MAX);
     assert_eq!(pool2.particles()[0].uv_rect, atlas_uv_rect(2, 3));
     // No override, static texture → resolved to the full rect.
     let mut sim3 = ParticleSim::new(test_def(), &reg(), false).unwrap();
@@ -644,6 +651,7 @@ fn payload_sprite_override_rides_on_particles() {
         Vec3::ZERO,
         &SpawnPayload::default(),
         0.0,
+        u32::MAX,
     );
     assert_eq!(pool3.particles()[0].uv_rect, [0.0, 0.0, 1.0, 1.0]);
 }
@@ -671,7 +679,7 @@ fn payload_texture_override_replaces_bound_texture() {
         ..Default::default()
     };
     let mut pool = ParticlePool::new(64);
-    sim.spawn_burst(&mut pool, Vec3::ZERO, Vec3::ZERO, &payload, 0.0);
+    sim.spawn_burst(&mut pool, Vec3::ZERO, Vec3::ZERO, &payload, 0.0, u32::MAX);
     assert_eq!(sim.live(&pool), 1);
     let p = &pool.particles()[0];
     assert_eq!(p.tex_uri.as_ref(), "textures/particles/leaf_oak.png");
@@ -691,7 +699,7 @@ fn payload_texture_override_replaces_bound_texture() {
         ..Default::default()
     };
     let mut pool2 = ParticlePool::new(64);
-    sim.spawn_burst(&mut pool2, Vec3::ZERO, Vec3::ZERO, &payload, 0.0);
+    sim.spawn_burst(&mut pool2, Vec3::ZERO, Vec3::ZERO, &payload, 0.0, u32::MAX);
     let p = &pool2.particles()[0];
     assert_eq!(p.tex_uri.as_ref(), "textures/particles/leaf_oak.png");
     assert_eq!(p.uv_rect, [0.25, 0.25, 0.75, 0.75]);
@@ -717,6 +725,7 @@ fn payload_texture_override_replaces_bound_texture() {
         Vec3::ZERO,
         &SpawnPayload::default(),
         0.0,
+        u32::MAX,
     );
     assert_eq!(pool3.particles()[0].tex_uri.as_ref(), "atlas.png");
     // Per-particle frame is RNG-driven; any 2×2 atlas rect is valid.
@@ -741,10 +750,12 @@ fn gpu_particle_layout_matches_stride() {
         std::mem::size_of::<GpuParticle>() as u32,
         GPU_PARTICLE_STRIDE
     );
-    // center[12] normal[12] half[4] rot[4] uv_rect[16] tint[4] lit[4] — no padding.
+    // center[12] normal[12] half[4] rot[4] uv_rect[16] tint[4] lit[4]
+    // ambient_index[4] + pad[12] — no padding.
+    assert_eq!(std::mem::offset_of!(GpuParticle, lit) as u32, 52);
     assert_eq!(
-        std::mem::offset_of!(GpuParticle, lit) as u32,
-        GPU_PARTICLE_STRIDE - 4
+        std::mem::offset_of!(GpuParticle, ambient_index) as u32,
+        GPU_PARTICLE_STRIDE - 16
     );
     assert_eq!(std::mem::offset_of!(GpuParticle, tint) as u32, 48);
 }

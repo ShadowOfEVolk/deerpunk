@@ -13,6 +13,7 @@ pub mod renderer;
 pub use renderer::frame;
 pub use renderer::{TerrainFamilies, TerrainSplatKey};
 pub mod host_ui;
+pub mod lightgrid_gpu;
 pub mod material_allocator;
 pub mod material_store;
 pub mod mesh_alloc_debug;

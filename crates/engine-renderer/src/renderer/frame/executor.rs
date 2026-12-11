@@ -158,6 +158,7 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
     use crate::renderer::features::prelude::*;
     match id {
         FeatureId::Prep => {}
+        FeatureId::LightGrid => {}
         FeatureId::DepthTargets => DepthTargets::prepare(r, ctx),
         FeatureId::TextureSet => TextureSet::prepare(r, ctx),
         FeatureId::TerrainSplat => TerrainSplatFeature::prepare(r, ctx),
@@ -194,6 +195,7 @@ fn dispatch_enabled(
         // below do not (no declared pass → `run_pass` is never called for
         // them), their arm only keeps the match exhaustive.
         FeatureId::Prep => Prep::enabled(pass, r, ctx),
+        FeatureId::LightGrid => LightGrid::enabled(pass, r, ctx),
         FeatureId::DepthTargets
         | FeatureId::TextureSet
         | FeatureId::TerrainSplat
@@ -232,6 +234,7 @@ fn dispatch_encode(
         // below do not (no declared pass → `run_pass` is never called for
         // them), their arm only keeps the match exhaustive.
         FeatureId::Prep => Prep::encode(pass, r, ctx, enc, token),
+        FeatureId::LightGrid => LightGrid::encode(pass, r, ctx, enc, token),
         FeatureId::DepthTargets
         | FeatureId::TextureSet
         | FeatureId::TerrainSplat

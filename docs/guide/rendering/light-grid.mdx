@@ -1,0 +1,305 @@
+---
+description: "The client light grid: the centered probe lattice, sparse chunks, the adaptive constant/dense octree, independent slot layers with the reserved white slot, CPU and GPU sampling with trilinear seams, the v1:lightgrid typed API a game library bakes with, how engine shaders consume the sampled RGB and validity, and the debug cvars."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+import { Arrows, Fig } from '@/components/fig';
+import { LightGridViz } from '@/components/lightgridviz';
+
+# The light grid
+
+Baked spatial lighting the **game library** provides and the **engine** samples. A world that ships its lightmaps still needs light in places lightmaps cannot reach — a moving prop, a particle burst, a studio model, a player. A gamelib bakes probe colors on the client, pushes them through `v1:lightgrid:*`, and the engine samples that sparse 3D grid per fragment (surface shaders) or per emitter (particles). Static BSP geometry keeps its lightmaps; the grid is the second channel for everything that moves.
+
+The engine owns no baking policy: it defines a fixed probe lattice, a sparse chunk map and an adaptive storage format, and it copies whatever the gamelib sends. That split is why the whole feature is two things — a typed upload API on one side and one GPU sampler on the other.
+
+<Arrows />
+
+<Fig
+  label="LIGHT GRID GEOMETRY — LATTICE AND SPARSE CHUNKS"
+  caption="Chunk c spans [c · chunk_size, (c + 1) · chunk_size) on each axis, aligned to origin zero; probes sit at cell centers and index X fastest. Only chunks with data exist — an absent chunk samples as invalid, never as black."
+>
+  <svg
+    class="dp-svg"
+    viewBox="0 0 720 268"
+    role="img"
+    aria-label="Left: a chunk as a six-by-five probe lattice at cell centers, x indexed fastest. Right: a sparse map of chunk coordinates where most chunks are present and some are absent, with a legend that an absent chunk samples as invalid."
+  >
+    {/* left: probe lattice */}
+    <text x="48" y="30" class="dp-label">One chunk, one probe lattice</text>
+    <text x="48" y="47" class="dp-dim">probes at cell centers, spacing probe_spacing</text>
+    <g>
+      {Array.from({ length: 30 }, (_, k) => {
+        const i = k % 6;
+        const j = Math.floor(k / 6);
+        return <rect x={56 + i * 28} y={64 + j * 28} width="14" height="14" fill="var(--dp-ice-dim)" stroke="var(--dp-ice)" />;
+      })}
+    </g>
+    <path class="dp-arrow" d="M 56 214 L 214 214" />
+    <text x="112" y="208" class="dp-dim">x — fastest</text>
+    <path class="dp-arrow" d="M 42 64 L 42 190" />
+    <text x="24" y="132" class="dp-dim">y</text>
+    <text x="48" y="242" class="dp-mono">idx = x + y·n + z·n²</text>
+    <text x="48" y="260" class="dp-dim">n = chunk_size / probe_spacing</text>
+
+    {/* right: sparse chunks */}
+    <text x="400" y="30" class="dp-label">Chunks are sparse</text>
+    <text x="400" y="47" class="dp-dim">keyed by integer coord, origin zero</text>
+    <g>
+      {[
+        [1, 0, 1, 1, 0],
+        [1, 1, 1, 0, 0],
+        [0, 1, 1, 1, 0],
+      ].map((row, j) =>
+        row.map((present, i) =>
+          present ? (
+            <rect x={400 + i * 48} y={64 + j * 48} width="44" height="44" fill="var(--dp-ice-dim)" stroke="var(--dp-ice)" />
+          ) : (
+            <rect x={400 + i * 48} y={64 + j * 48} width="44" height="44" fill="none" stroke="var(--dp-danger)" stroke-dasharray="4 4" />
+          ),
+        ),
+      )}
+    </g>
+    <text x="419" y="92" class="dp-mono">(0,0)</text>
+    <rect x="400" y="218" width="14" height="14" fill="var(--dp-ice-dim)" stroke="var(--dp-ice)" />
+    <text x="422" y="230" class="dp-dim">present chunk</text>
+    <rect x="530" y="218" width="14" height="14" fill="none" stroke="var(--dp-danger)" stroke-dasharray="4 4" />
+    <text x="552" y="230" class="dp-dim">absent → valid = false</text>
+    <text x="400" y="252" class="dp-dim">a present chunk with no layer stays black</text>
+  </svg>
+</Fig>
+
+## Where the geometry comes from
+
+Three numbers define the grid, all from cvars read once at client init and scene reset — not per frame:
+
+| Field | Meaning |
+|---|---|
+| `chunk_size` | Chunk edge in world units. `r_lightgrid_chunk_size`, default `64`. |
+| `probe_spacing` | Distance between adjacent probes. `r_lightgrid_probe_spacing`, default `8`. |
+| `probes_per_axis` | **Derived**: `chunk_size / probe_spacing`. Default `8`, so a full chunk holds `8³ = 512` probes. |
+
+The rules that make the addressing exact (`crates/engine-client/lightgrid.rs`, `lightgrid/sample.rs`):
+
+- Chunk `c` spans `[c · chunk_size, (c + 1) · chunk_size)` on each axis, **aligned to origin zero**. A coordinate is an integer `LightGridChunkCoord { x, y, z: i32 }`; `chunk_at` floors (`(position / chunk_size).floor()`), and negative coordinates floor away from zero.
+- Probe index `g` on an axis sits at world `(g + 0.5) · probe_spacing` — **cell centers**, never chunk corners.
+- Inside a chunk the index is **X fastest**: `idx = x + y · n + z · n²` with `n = probes_per_axis`. Every upload array is laid out this way.
+- `probes_per_axis` is bounded by `MAX_PROBES_PER_AXIS = 256`, so untrusted gamelib geometry cannot ask for an unbounded `n³` allocation.
+
+Changing any of the three cvars (or `r_lightgrid_quantize`) **drops every chunk**; slot registrations survive. `apply_config` returns whether the grid reset.
+
+## Sparse chunks
+
+Chunks live in a `HashMap` keyed by coordinate — only chunks somebody uploaded exist. That gives the two states every sampler must respect:
+
+- **Absent chunk** — no data. A sample there has `valid == false`; consumers fall back.
+- **Present chunk with no layer** — a chunk uploaded with zero probes (or whose layers were all skipped) is still *present* and samples as **valid black** `(0,0,0)`. This is deliberate: "unlit here" is a different fact from "no data here".
+
+The chunk methods:
+
+| Call | Semantics |
+|---|---|
+| `upload_chunk(coord, &layers)` | **Create-only** — a duplicate coordinate is rejected. Validates every layer before mutating; a bad request leaves the grid untouched. |
+| `update_chunk(coord, &layers)` | Replaces the chunk **entirely**; omitted layers are removed. The chunk must already exist. |
+| `remove_chunk(coord)` | Drops one chunk; returns whether it existed. |
+| `clear()` | Drops every chunk **and** every slot registration; bumps the reset counter. |
+
+`upload_chunk` vs `update_chunk` is the only distinction between "first stream-in" and "restream this chunk": both rebuild the octree, one refuses to overwrite.
+
+## One adaptive octree per slot, per chunk
+
+Each chunk holds a map of **slot id → octree layer**. The octree is the compression that makes a 512-probe brick affordable and cheap to mirror on the GPU (`crates/engine-client/lightgrid.rs`, `Node`):
+
+- **`Node::Constant`** — a whole region is one color, collapsed to a single node. Lossless: if every probe in a region stores the same value, storing it once loses nothing. A uniform chunk is one node.
+- **`Node::Dense`** — a small genuinely non-uniform region kept inline, up to `DENSE_MAX_PROBES = 64` probes.
+- **`Node::Branch`** — eight children. The split is `ceil(n/2)` on the high half and `floor(n/2)` on the low half, so **non-power-of-two** grids (odd `probes_per_axis`) still round-trip.
+
+Probe values are stored **exactly as `f32`** by default, or as **bf16** — the upper 16 bits of the `f32` — when `r_lightgrid_quantize` is on. bf16 keeps HDR multipliers above `1` in range but with a reduced mantissa; it is a storage/bandwidth trade, not a semantic one. The octree is read back through `Layer::get`, and diagnostics walk it with `for_each_stored_chunk` / `StoredNode` (the `r_lightgridshow` overlay and the memory report read exactly this).
+
+## Slot layers and the reserved white slot
+
+A **slot** is a light group — the Light Styles analog. Every slot owns its own probe brick per chunk, and a live scalar/color **coefficient** that can change at any time:
+
+- **Slot 0 is reserved.** It is the white unit multiplier `(1,1,1)` and is always accepted as a layer, but it can never be registered with `set_slot` (that call rejects it). It is how a gamelib uploads plain baked light without naming a style.
+- **Every other slot must be registered first.** A layer targeting an unregistered, non-zero slot is rejected before anything is written. `set_slot(slot, rgb)` registers or updates in place (an existing slot reuses its entry, no allocation).
+
+The value the engine actually samples is the **sum over the chunk's layers**:
+
+```
+summed_probe_rgb(index) = Σ  layer.get(index) × slot_coefficient
+```
+
+where slot 0's coefficient is white and every other slot's is its registered color. That sum is what both the CPU sampler (`summed_probe_rgb`, `LightGrid::sample`) and the `r_lightgridshow` overlay return — the sampler never sees a raw layer in isolation.
+
+<LightGridViz />
+
+## CPU and GPU sampling
+
+`sample(position, filter)` returns the interpolated **summed** RGB. Two filters (`LIGHTGRID_FILTER_NEAREST` `0`, `LIGHTGRID_FILTER_TRILINEAR` `1`); anything else reads nearest:
+
+- **Nearest** rounds the continuous probe-lattice coordinate to the closest global probe index, splits it into its owning chunk and local index, and returns that probe's sum.
+- **Trilinear** floors to the base probe and blends the **eight** surrounding probes by their fractional weights. A corner whose chunk is absent **drops out and the remaining weights renormalize** — so a sample near a chunk seam interpolates only against the neighbors that exist and the seam never darkens toward black. That renormalization is the difference between a grid with holes and a grid with a visible lattice.
+
+Two facts every consumer must get right:
+
+- **The containing chunk must exist.** If it does not, `sample` returns `valid == false` (a miss) regardless of filter.
+- **A valid black is not a miss.** A probe that sums to `(0,0,0)` with its chunk present returns `valid == true` and `rgb == (0,0,0)`. Consumers must test validity, not brightness — a dark corner that is genuinely unlit reads as black, not as "use the fallback".
+
+`LightGridApi::sample` returns `Option<LightGridSample>`: `None` only when the host rejects the call; `Some(sample)` with `valid == false` is the ordinary miss.
+
+## Populating the grid: the typed `v1:lightgrid` API
+
+From a gamelib, the typed facade is `api.lightgrid` on `deerpunk_engine_sdk::EngineApi` (`crates/engine-api/src/lightgrid.rs`), one-to-one with the `v1:lightgrid:*` binds (`crates/engine-host/lightgrid_api.rs`). The `repr(C)` value types come from `deerpunk_engine_sdk::ffi::lightgrid` (`crates/engine-ffi/lightgrid.rs`).
+
+| Typed call | Bind | Notes |
+|---|---|---|
+| `get_config() -> Option<LightGridConfig>` | `get_config` | Current geometry; `None` if the host has no client. |
+| `set_slot(slot, rgb) -> bool` | `set_slot` | Register/update one slot. `slot 0` rejected. |
+| `set_slots(&[LightGridSlotUpdate]) -> bool` | `set_slots` | Batched in-place update; atomic; allocation-free. |
+| `upload_chunk(coord, &[LightGridLayer]) -> bool` | `upload_chunk` | Create a chunk from per-slot bricks. |
+| `update_chunk(coord, &[LightGridLayer]) -> bool` | `update_chunk` | Replace an existing chunk entirely. |
+| `remove_chunk(coord) -> bool` | `remove_chunk` | Drop a chunk. |
+| `clear() -> bool` | `clear` | Drop chunks **and** slots. |
+
+A **`LightGridLayer`** is `{ slot: u32, probes: *const LightGridRgb, probe_count: usize }` — one X-fastest brick of `probe_count` linear-light RGB values. The host **copies** `probes` before returning: it only has to stay alive for the call. A **`LightGridSlotUpdate`** is `{ slot: u32, rgb: LightGridRgb }`; RGB components must be finite and `>= 0`, and values above `1` are valid HDR.
+
+### Bake and upload a chunk
+
+```rust
+use deerpunk_engine_sdk::EngineApi;
+use deerpunk_engine_sdk::ffi::lightgrid::{
+    LightGridChunkCoord, LightGridLayer, LightGridRgb,
+};
+
+/// Bake one chunk of plain light and hand it to the client. The engine copies
+/// the brick, so `probes` may be dropped as soon as this returns.
+fn upload_baked_chunk(api: &EngineApi, cx: i32, cy: i32, cz: i32, probes: &[LightGridRgb]) {
+    // LightGridLayer points at the probe array; X is fastest: idx = x + y*n + z*n*n.
+    let layer = LightGridLayer {
+        slot: 0, // slot 0 is the reserved white layer — always accepted
+        probes: probes.as_ptr(),
+        probe_count: probes.len(),
+    };
+    let coord = LightGridChunkCoord { x: cx, y: cy, z: cz };
+    assert!(api.lightgrid.upload_chunk(coord, &[layer]), "upload rejected");
+}
+```
+
+### Light styles: register once, restyle in place
+
+A light style is a registered slot plus a coefficient the game animates. `set_slots` validates the **whole batch first** — one reserved, unregistered, or invalid entry rejects all of it — then writes in place. Duplicate ids are last-write-wins; an empty batch succeeds. Nothing is allocated and no chunk data is touched, so re-sending styles every frame is cheap.
+
+```rust
+use deerpunk_engine_sdk::EngineApi;
+use deerpunk_engine_sdk::ffi::lightgrid::{LightGridRgb, LightGridSlotUpdate};
+
+fn register_styles(api: &EngineApi, flicker: u32, warm: u32) {
+    // Registrations survive config changes; only a clear() drops them.
+    assert!(api.lightgrid.set_slot(flicker, LightGridRgb { r: 1.0, g: 1.0, b: 1.0 }));
+    assert!(api.lightgrid.set_slot(warm, LightGridRgb { r: 1.0, g: 0.78, b: 0.5 }));
+}
+
+/// Called every frame from the light-style tick; `level` is the style value.
+fn restyle(api: &EngineApi, flicker: u32, warm: u32, level: f32) -> bool {
+    api.lightgrid.set_slots(&[
+        LightGridSlotUpdate { slot: flicker, rgb: LightGridRgb { r: level, g: level, b: level } },
+        LightGridSlotUpdate { slot: warm, rgb: LightGridRgb { r: 0.6 + 0.4 * level, g: 0.5, b: 0.3 } },
+    ])
+}
+```
+
+### Batched upload across many slots
+
+One `upload_chunk` call takes every slot's brick at once; a chunk is validated as a unit, so a bad layer in the batch leaves the whole chunk unwritten. Layers with `probe_count == 0` are skipped; a chunk with nothing left stays present as black.
+
+```rust
+fn upload_lit_chunk(api: &EngineApi, coord: LightGridChunkCoord, layers: &[LightGridLayer]) {
+    // Create-only: reject a duplicate rather than silently replacing a live chunk.
+    assert!(api.lightgrid.upload_chunk(coord, layers));
+}
+
+fn restream_after_rebuild(api: &EngineApi, coord: LightGridChunkCoord, layers: &[LightGridLayer]) {
+    // update_chunk replaces the whole chunk; layers not listed are dropped.
+    assert!(api.lightgrid.update_chunk(coord, layers));
+}
+```
+
+### Ownership, lifecycle and teardown
+
+- **What the caller owns:** the `probes` arrays, and only for the duration of the call — the host copies them. The `layers` slice itself is likewise only borrowed for the call. No game memory is retained by the engine.
+- **What the engine owns:** the built octree per chunk+slot, keyed by coordinate, and the slot table. Chunks live until `remove_chunk`, `clear`, or a geometry/config cvar change (which drops chunks but keeps slots).
+- **Streaming:** upload chunks as they load; `remove_chunk` on unload; `clear` at map teardown (or let the scene reset handle it). A full re-bake of one chunk is one `update_chunk`; a light no longer present is simply omitted from the new layer set.
+
+<Aside type="caution">
+Slot ids are global, not per chunk: register a slot once and every chunk upload may target it. The engine rejects a layer for an unregistered slot — a typo'd id does not become a silent missing-light, it becomes a rejected upload. Check the return value of every call; a rejected `upload_chunk` wrote nothing.
+</Aside>
+
+## How the GPU and shaders consume it
+
+The CPU grid is renderer-independent; the renderer mirrors it and samples it in compute (`crates/engine-common/src/lightgrid_gpu.rs`, `crates/engine-renderer/src/lightgrid_gpu.rs`).
+
+**Client → renderer is a sparse export, not a copy.** The client keeps dirty tracking and hands the renderer one `LightGridGpuExport` per change:
+
+- `config`, plus `full_reset` (a `clear` or geometry change drops every GPU chunk first).
+- `slots` — the **complete live slot table**, applied only when `slots_changed`; slot 0 (white) is implicit and never listed.
+- `chunks` — only chunks created or updated since the last export; `removed` — only chunks dropped.
+
+The renderer's `LightGridGpu` mirrors each chunk+slot as a flattened octree: `LightGridGpuNode { kind, data, children[8] }` (`kind` `0` constant / `1` dense / `2` branch; children in `ox + 2·oy + 4·oz` order), plus dense-brick probe and constant colors. `Renderer::lightgrid_sync(&mut self, export: Option<&LightGridGpuExport>, enabled: bool)` applies one export; `enabled` is `r_lightgrid`, kept out of the export so the gate can flip without a re-export. The WGSL traversal in `internal://shaders/gpu_scene/lightgrid_sample.wgsl` mirrors the CPU `Node::get`, and a parity test compares the two samplers — the GPU can never drift from the CPU.
+
+**One request, one result.**
+
+- **Requests** — `LightGridGpu::submit(pos) -> Option<u32>` issues a per-frame request and returns its result index; the request list is cleared after the pass. `reserve(pos) -> Option<u32>` / `release(index)` hold a persistent slot (the particle path) across frames.
+- **Sampler pass** — `ForwardPass::LightGridSample`, feature `FeatureId::LightGrid`, on the **primary camera**, right after `UploadPrep` in the [forward pass list](./frame-pipeline.mdx#encode-the-forward-pass-list). It reads the requests and writes a fixed-capacity storage buffer of `vec4<f32>` — `rgb` in xyz, **validity in `.a`**. No readback.
+- **Consumers** — the mesh/surface shaders bind that buffer at **group 3, binding 0** (`var<storage, read> lightgrid_results: array<vec4<f32>>`); the particle billboard pass binds it at **group 2, binding 0**. A surface fragment reads its result index from `mesh_uniform_slots[slot].material_data.w` (`u32::MAX` means the slot issued no request).
+- **Fallback is the shader's, in one branch.** Use `lightgrid_results[i].rgb` only when `.a > 0.5`; otherwise fall back — the game-packed baked aux (`material_data.y`, the studio path) or the scene ambient (lit particles). A **valid black** (`a == 1`, `rgb == 0`) is used as black. The shared helper module is `internal://shaders/inc/lightgrid.wgsl`.
+
+The particle path already works this way: the client resolves one trilinear grid lookup per *emitter* (never per particle) into a packed `[r, g, b, valid]`, the effect keeps it for the particles' whole life, and `billboard_instanced.wgsl` does `select(pv.ambient.rgb, local.rgb, local.a > 0.5)` — a valid black stays black, `r_lightgrid 0` and a miss both fall back.
+
+## What it gives you
+
+- **Light for things lightmaps cannot carry** — moving entities, particles, studio models, players — without re-baking world surfaces.
+- **Light styles for free.** A slot coefficient is a live multiplier; animating it recolors every probe in every chunk at once with one `set_slots` batch and **no probe upload**. That is the flickering-light / power-outage / colored-light pattern.
+- **Sparse and compressed by construction.** Only occupied chunks exist; uniform regions collapse to one node; bf16 halves storage when a reduced mantissa is acceptable.
+- **A CPU and a GPU sampler that agree**, so a gamelib can bake against `api.lightgrid.sample` and know the shader sees the same value.
+
+## Limitations
+
+- **Baked, not dynamic.** The grid has no per-frame light solving; dynamic point lights still shade through the mesh pass's light uniform. A baked flash is a slot animation, not a re-bake.
+- **No incremental per-probe edit.** A chunk+slot is rebuilt whole (`upload_chunk` / `update_chunk`); there is no "set one probe" call. `set_slots` is the only in-place path, and it edits coefficients, not probes.
+- **Static BSP geometry is not a consumer.** Brushes keep lightmaps; the grid is the dynamic-object channel.
+- **Trilinear costs eight lookups**, and a seam sample with absent neighbors renormalizes — correct, but it means the grid has soft edges at the data boundary rather than a hard cutoff.
+- **Quantization is lossy.** `r_lightgrid_quantize 1` trades mantissa bits for bandwidth; HDR range survives, precision does not.
+
+## Debug controls
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `r_lightgrid` | `1` | Use the grid for baked spatial lighting. `0` = consumers fall back to their own sampler. |
+| `r_lightgrid_chunk_size` | `64` | Chunk edge in world units. Changing it clears the grid (slots stay). |
+| `r_lightgrid_probe_spacing` | `8` | Probe spacing; `probes_per_axis = chunk_size / spacing`. Changing it clears the grid. |
+| `r_lightgrid_quantize` | `0` | `0` exact `f32`, `1` bf16. Changing it clears the grid (slots survive). |
+| `r_lightgridspeeds` | `0` | Infobox block: `chunks`, `layers`, `probes`, `nodes` (constant/dense split) and exact-vs-quantized size. |
+| `r_lightgridinfo` | `0` | Adds the chunk under the active camera and the slots present in it. |
+| `r_lightgridshow` | `0` | Draws stored probes as debug boxes through the active camera: one box per probe, a collapsed uniform region as one box, near-black probes with a dark grey outline. Traverses only the camera's chunk, culls against the frustum, and stops at a per-frame box budget. |
+
+`r_lightgridspeeds` prints one line like `lightgrid: 42 chunks  87 layers  22272 probes  1310 nodes (1104 const/206 dense)  118.4 KiB (0 quant / 87 exact)`; `r_lightgridinfo` adds `cam chunk x y z  slots [0 3 7]  (x y z)`.
+
+## Where it lives
+
+- `crates/engine-ffi/lightgrid.rs` — the `repr(C)` ABI: `LightGridConfig`, `LightGridChunkCoord`, `LightGridRgb`, `LightGridLayer`, `LightGridSlotUpdate`, `LightGridSample`, the two filter constants.
+- `crates/engine-api/src/lightgrid.rs` — the typed `LightGridApi` facade (`api.lightgrid`).
+- `crates/engine-host/lightgrid_api.rs` — the `v1:lightgrid:*` host tramps.
+- `crates/engine-client/lightgrid.rs` — the CPU `LightGrid`, the adaptive octree (`Node`, `Layer`, `Chunk`), slots, stats and the diagnostic traversal.
+- `crates/engine-client/lightgrid/sample.rs` — nearest and trilinear sampling with seam renormalization.
+- `crates/engine-client/lightgrid_show.rs` — the `r_lightgridshow` probe overlay.
+- `crates/engine-common/src/lightgrid_gpu.rs` — the frozen GPU export/`LightGridGpuNode` layout.
+- `crates/engine-renderer/src/lightgrid_gpu.rs` and `internal://shaders/gpu_scene/lightgrid_sample.wgsl` — the renderer mirror and its compute sampler.
+- `crates/engine-client/cvars.rs` — the `r_lightgrid*` cvars; `crates/engine-host/lib.rs` — the infobox lines.
+
+## Related pages
+
+- [The frame on the GPU](./frame-pipeline.mdx) — where the `LightGridSample` pass sits in the forward pass list.
+- [The GPU scene](./gpu-scene.mdx) — slots, `scene_meta`/`scene_geo`, and the per-slot uniforms the shader reads its result index from.
+- [Light, tonemap and post FX](./lighting-and-post.mdx) — point lights, sun/ambient, and the scene lighting the grid complements.
+- [Writing shaders](../materials/shader-authoring.mdx) — how a surface shader binds a storage buffer and branches on validity.
+- [Particles](../world/particles.mdx) — the emitter-local ambient the grid feeds.
+- [MethodDB in depth](../gamelib/methoddb.mdx) — the `v1:*` method dispatch the typed facade rides on.

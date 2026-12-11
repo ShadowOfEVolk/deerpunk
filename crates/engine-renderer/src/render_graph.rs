@@ -14,6 +14,12 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardPass {
     UploadPrep,
+    /// Client light grid compute sample: one trilinear lookup per submitted
+    /// request (studio slots + reserved emitter slots) into the shared result
+    /// buffer the mesh and particle draws bind. Primary camera, right after
+    /// `UploadPrep`, before every consumer draw; no work when the grid is
+    /// disabled, empty, or has no live requests.
+    LightGridSample,
     Sky,
     Sprites3d,
     /// Transparent stream ordering: the active `r_transparent_sort` strategy
@@ -121,6 +127,7 @@ impl ForwardPass {
     pub fn name(self) -> &'static str {
         match self {
             ForwardPass::UploadPrep => "upload_prep",
+            ForwardPass::LightGridSample => "lightgrid_sample",
             ForwardPass::Sky => "sky",
             ForwardPass::Sprites3d => "sprites_3d",
             ForwardPass::TransparentSort => "transparent_sort",
@@ -157,10 +164,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 29] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 30] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 29] {
-    let mut out = [ForwardPass::UploadPrep; 29];
+const fn forward_passes() -> [ForwardPass; 30] {
+    let mut out = [ForwardPass::UploadPrep; 30];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

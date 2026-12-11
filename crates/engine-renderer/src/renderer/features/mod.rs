@@ -22,6 +22,7 @@ pub mod gpu_cull;
 pub mod hiz;
 pub mod hud;
 pub mod light_markers;
+pub mod lightgrid;
 pub mod mesh;
 pub mod particle_arena;
 pub mod particles;
@@ -48,6 +49,7 @@ pub(crate) mod prelude {
     pub(crate) use super::hiz::Hiz;
     pub(crate) use super::hud::Hud;
     pub(crate) use super::light_markers::LightMarkers;
+    pub(crate) use super::lightgrid::LightGrid;
     pub(crate) use super::mesh::MeshFeature;
     pub(crate) use super::particles::Particles;
     pub(crate) use super::post::Post;

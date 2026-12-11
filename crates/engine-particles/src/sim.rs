@@ -95,7 +95,10 @@ impl ParticleSim {
     }
 
     /// Spawn one burst at `pos` into `pool`. Payload `None` fields fall back
-    /// to the template. Honors the effect quota.
+    /// to the template. Honors the effect quota. `ambient_index` is the GPU
+    /// light grid result slot reserved for this spawn batch
+    /// (`u32::MAX` = none), shared by every spawned particle. Returns the
+    /// number of particles that entered the pool.
     pub fn spawn_burst(
         &mut self,
         pool: &mut ParticlePool,
@@ -103,10 +106,11 @@ impl ParticleSim {
         base_vel: Vec3,
         payload: &SpawnPayload,
         time: f32,
-    ) {
+        ambient_index: u32,
+    ) -> u32 {
         if self.def.emitter.kind != EmitterKind::Burst {
             // Streams ignore explicit bursts; use stream_owed() to drive them.
-            return;
+            return 0;
         }
         let count = Sample {
             emitter: &self.def.emitter,
@@ -114,7 +118,7 @@ impl ParticleSim {
             payload,
         }
         .count(self.rng.next_f32());
-        self.spawn_n(pool, count, pos, base_vel, payload, time);
+        self.spawn_n(pool, count, pos, base_vel, payload, time, ambient_index)
     }
 
     fn spawn_n(
@@ -125,7 +129,8 @@ impl ParticleSim {
         base_vel: Vec3,
         payload: &SpawnPayload,
         _time: f32,
-    ) {
+        ambient_index: u32,
+    ) -> u32 {
         // The pool resolves custom affectors at integrate time; adopt this
         // effect's registry if the pool has none yet.
         if pool.reg_is_empty() && !self.reg.is_empty() {
@@ -157,16 +162,17 @@ impl ParticleSim {
         {
             Some(uri) => uri,
             // Hard-errored in `new`; unreachable for a constructed sim.
-            None => return,
+            None => return 0,
         };
         let use_gradient = self.def.particle.color.start != self.def.particle.color.end;
+        let mut emitted = 0;
         for _ in 0..count {
             if pool.live_for_tag(self.tag) as usize >= self.def.quota {
                 log::debug!(
                     "particles: quota {} reached, dropping spawn",
                     self.def.quota
                 );
-                return;
+                return emitted;
             }
             let mut r = Rng(u64::from(self.rng.next_f32().to_bits()).max(1) | 1);
             let u = self.rng.next_f32();
@@ -220,16 +226,19 @@ impl ParticleSim {
                 tag: self.tag,
                 state: ParticleState::Air,
                 lit: self.def.particle.lit,
+                ambient_index,
                 ground_normal: Vec3::ZERO,
                 phase,
                 affectors: Arc::clone(&self.affectors_shared),
             });
             if !pushed {
                 log::debug!("particles: pool full, dropping spawn");
-                return;
+                return emitted;
             }
             self.spawned += 1;
+            emitted += 1;
         }
+        emitted
     }
 
     /// Stream spawn from an external position (the emitter entity's transform)
@@ -243,11 +252,12 @@ impl ParticleSim {
         count: u32,
         payload: &SpawnPayload,
         time: f32,
-    ) {
+        ambient_index: u32,
+    ) -> u32 {
         if self.def.emitter.kind != EmitterKind::Stream {
-            return;
+            return 0;
         }
-        self.spawn_n(pool, count, pos, base_vel, payload, time);
+        self.spawn_n(pool, count, pos, base_vel, payload, time, ambient_index)
     }
 
     /// How many particles a stream emitter owes for `dt` (for the system tick).

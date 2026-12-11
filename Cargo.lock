@@ -652,6 +652,7 @@ dependencies = [
 name = "deerpunk-engine-client"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "crossbeam-channel",
  "deerpunk-engine-animation",
  "deerpunk-engine-api",
@@ -666,6 +667,7 @@ dependencies = [
  "inventory",
  "libloading",
  "log",
+ "pollster",
  "rand 0.8.5",
  "raw-window-handle",
  "sdl2",

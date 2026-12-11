@@ -206,6 +206,7 @@ impl Renderer {
         pass.set_pipeline(&pipeline);
         ctx.draw_acc.note_bind();
         pass.set_bind_group(0, &self.particles.view_bg, &[]);
+        pass.set_bind_group(2, self.lightgrid.result_bind_group(), &[]);
         ctx.draw_acc.note_vertex_buffer();
         pass.set_vertex_buffer(0, self.particles.quad_vbuf.slice(..));
         // Instance-step vertex data (slot 1): the pipeline requires it on
@@ -343,6 +344,7 @@ impl Renderer {
                 bind_group_layouts: &[
                     Some(&self.particles.view_bg_layout),
                     Some(&self.tex_bg_layout),
+                    Some(self.lightgrid.result_bind_group_layout()),
                 ],
                 immediate_size: 0,
             });
@@ -364,7 +366,7 @@ impl Renderer {
         };
         // Mirrors `GpuParticle` exactly: center @2 off 0, normal @3 off 12,
         // half @4 off 24, rot @5 off 28, uv_rect @6 off 32, tint unorm8x4 @7 off 48,
-        // lit @8 off 52.
+        // lit @8 off 52, ambient_index u32 @9 off 56.
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: GPU_PARTICLE_STRIDE as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -403,6 +405,11 @@ impl Renderer {
                     format: wgpu::VertexFormat::Float32,
                     offset: 52,
                     shader_location: 8,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Uint32,
+                    offset: 56,
+                    shader_location: 9,
                 },
             ],
         };

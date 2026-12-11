@@ -24,6 +24,7 @@ pub struct NetHudInfo {
 /// adds the compass dial as a final image row (and keeps the overlay alive
 /// when there are no text lines).
 /// `systems` — server ECS-systems section lines (`sv_showsystems`).
+/// `lightgrid` — client light grid stats (`r_lightgridspeeds`).
 pub fn tick(
     show_fps: bool,
     show_pos: i32,
@@ -36,18 +37,21 @@ pub fn tick(
     render: Option<&[String]>,
     phys: Option<&[String]>,
     systems: Option<&[String]>,
+    lightgrid: Option<&[String]>,
     compass_frame: Option<usize>,
 ) {
     let net_lines = net.map(|n| n.lines.as_slice()).unwrap_or(&[]);
     let render_lines = render.unwrap_or(&[]);
     let phys_lines = phys.unwrap_or(&[]);
     let systems_lines = systems.unwrap_or(&[]);
+    let lightgrid_lines = lightgrid.unwrap_or(&[]);
     if !show_fps
         && show_pos <= 0
         && net_lines.is_empty()
         && render_lines.is_empty()
         && phys_lines.is_empty()
         && systems_lines.is_empty()
+        && lightgrid_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
@@ -116,45 +120,30 @@ pub fn tick(
         && render_lines.is_empty()
         && phys_lines.is_empty()
         && systems_lines.is_empty()
+        && lightgrid_lines.is_empty()
         && compass_frame.is_none()
     {
         return;
     }
 
-    let lines = fps_lines.len()
-        + pos_lines.len()
-        + net_lines.len()
-        + render_lines.len()
-        + phys_lines.len()
-        + systems_lines.len();
+    // Sections top to bottom; a separator follows a section when any later
+    // section is non-empty.
+    let sections: [&[String]; 7] = [
+        &fps_lines,
+        &pos_lines,
+        net_lines,
+        render_lines,
+        phys_lines,
+        systems_lines,
+        lightgrid_lines,
+    ];
+    let filled: Vec<bool> = sections.iter().map(|s| !s.is_empty()).collect();
+    let lines: usize = sections.iter().map(|s| s.len()).sum();
     let mut seps = 0;
-    if !fps_lines.is_empty()
-        && (!pos_lines.is_empty()
-            || !net_lines.is_empty()
-            || !render_lines.is_empty()
-            || !phys_lines.is_empty()
-            || !systems_lines.is_empty())
-    {
-        seps += 1;
-    }
-    if !pos_lines.is_empty()
-        && (!net_lines.is_empty()
-            || !render_lines.is_empty()
-            || !phys_lines.is_empty()
-            || !systems_lines.is_empty())
-    {
-        seps += 1;
-    }
-    if !net_lines.is_empty()
-        && (!render_lines.is_empty() || !phys_lines.is_empty() || !systems_lines.is_empty())
-    {
-        seps += 1;
-    }
-    if !render_lines.is_empty() && (!phys_lines.is_empty() || !systems_lines.is_empty()) {
-        seps += 1;
-    }
-    if !phys_lines.is_empty() && !systems_lines.is_empty() {
-        seps += 1;
+    for i in 0..sections.len() {
+        if filled[i] && filled[i + 1..].iter().any(|&f| f) {
+            seps += 1;
+        }
     }
     // The compass dial rides below the text lines as its own image row.
     let dial_h = compass_frame.map(|_| compass::DIAL_ROW).unwrap_or(0.0);
@@ -172,45 +161,13 @@ pub fn tick(
     if !begin_overlay("##infobox", 8.0, 8.0, w, h) {
         return;
     }
-    for line in &fps_lines {
-        text(line);
-    }
-    if !fps_lines.is_empty()
-        && (!pos_lines.is_empty()
-            || !net_lines.is_empty()
-            || !render_lines.is_empty()
-            || !phys_lines.is_empty())
-    {
-        separator();
-    }
-    for line in &pos_lines {
-        text(line);
-    }
-    if !pos_lines.is_empty()
-        && (!net_lines.is_empty() || !render_lines.is_empty() || !phys_lines.is_empty())
-    {
-        separator();
-    }
-    for line in net_lines {
-        text(line);
-    }
-    if !net_lines.is_empty() && (!render_lines.is_empty() || !phys_lines.is_empty()) {
-        separator();
-    }
-    for line in render_lines {
-        text(line);
-    }
-    if !render_lines.is_empty() && !phys_lines.is_empty() {
-        separator();
-    }
-    for line in phys_lines {
-        text(line);
-    }
-    if !phys_lines.is_empty() && !systems_lines.is_empty() {
-        separator();
-    }
-    for line in systems_lines {
-        text(line);
+    for (i, section) in sections.iter().enumerate() {
+        for line in *section {
+            text(line);
+        }
+        if filled[i] && filled[i + 1..].iter().any(|&f| f) {
+            separator();
+        }
     }
     if let Some(frame) = compass_frame {
         if lines > 0 {

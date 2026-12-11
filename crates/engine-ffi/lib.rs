@@ -6,6 +6,7 @@ mod component;
 mod gamelib_ui;
 mod heap;
 mod init;
+pub mod lightgrid;
 mod nuklear_host;
 
 pub mod audio_provider;
