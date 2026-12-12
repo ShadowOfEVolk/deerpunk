@@ -524,6 +524,8 @@ pub struct GpuScene {
     /// Freed geo ranges by record count, reused by later inserts.
     free_geo: HashMap<u32, Vec<u32>>,
     allocator: SlotAllocator,
+    /// Removed ids stay dead until upload, after extraction drops its stale slot references.
+    retired_slots: Vec<SceneSlot>,
     dirty_meta: DirtyRanges,
     dirty_geo: DirtyRanges,
     /// Changes whenever anything the cull reads (bounds, layers, geos, slot set) moved.
@@ -766,7 +768,7 @@ impl GpuScene {
     }
 
     /// Allocate a contiguous geo range of `count` records (freed ranges by
-    /// count are reused, like slot ids).
+    /// count can be reused immediately; submitters don't hold geo indices).
     fn alloc_geo_range(&mut self, count: u32) -> u32 {
         match self.free_geo.get_mut(&count).and_then(Vec::pop) {
             Some(start) => start,
@@ -1502,11 +1504,10 @@ impl GpuScene {
         self.dirty_meta.mark(0, high_water);
     }
 
-    /// Remove a slot. Its id and geo range are reused by later inserts. The
-    /// mirror's geo rows are emptied right away (and queued for the GPU): the
-    /// GPU cull walks the arena by index, so a dead range must hold no command
-    /// until a later insert refills it. A multimesh slot's carrier rows and
-    /// draw list go with it.
+    /// Remove a slot. Its id can be reused after the next upload. Its geo
+    /// rows are emptied immediately (and queued for the GPU): the cull walks
+    /// the arena by index, so a dead range must hold no command until a later
+    /// insert refills it. A multimesh slot's carriers and draw list go with it.
     pub fn remove(&mut self, slot: SceneSlot) -> bool {
         if !self.is_live(slot) {
             return false;
@@ -1533,7 +1534,7 @@ impl GpuScene {
                         self.skinned_live = self.skinned_live.saturating_sub(1);
                     }
                     self.dirty_meta.mark(carrier, 1);
-                    self.allocator.free(carrier);
+                    self.retired_slots.push(carrier);
                 }
             }
         }
@@ -1541,7 +1542,7 @@ impl GpuScene {
         // shadow schedule reads dirty meta ranges to attribute changes and
         // must see the removal.
         self.dirty_meta.mark(slot, 1);
-        self.allocator.free(slot);
+        self.retired_slots.push(slot);
         self.epoch += 1;
         true
     }
@@ -1552,6 +1553,7 @@ impl GpuScene {
         self.geos.clear();
         self.free_geo.clear();
         self.allocator = SlotAllocator::default();
+        self.retired_slots.clear();
         self.dirty_meta.clear();
         self.dirty_geo.clear();
         self.skinned_live = 0;
@@ -1711,6 +1713,7 @@ impl GpuScene {
         // syncs. Meta ranges only matter with an epoch change (the consumer
         // keys attribution on it), so a quiet scene accumulates nothing.
         self.fold_sync_changes();
+        self.allocator.free.append(&mut self.retired_slots);
         self.dirty_meta.clear();
         self.dirty_geo.clear();
     }
@@ -1974,8 +1977,7 @@ mod tests {
         assert!(!scene.update_aux(b, 1));
         assert!(!scene.remove(b));
         assert_eq!(scene.slot_count(), 1);
-        // Freed ids come back before new ones are handed out.
-        assert_eq!(scene.insert(record(&[])), Some(b));
+        assert_ne!(scene.insert(record(&[])), Some(b));
 
         let before = scene.clear_epoch();
         scene.clear();
@@ -2155,7 +2157,7 @@ mod tests {
         // Three records: takes the freed range instead of growing the arena.
         let c = scene.insert(record(&three_bins())).unwrap();
         assert_eq!(scene.entry(c).meta.face_geo_start, start);
-        assert_eq!(c, a);
+        assert!(!scene.is_live(a));
         assert_eq!(scene.persistent_geos()[start as usize].gpu.slot, c);
         assert_eq!(scene.persistent_geo_count(), 6);
     }
@@ -2445,6 +2447,31 @@ mod tests {
             groups,
             mask_words,
         }
+    }
+
+    #[test]
+    fn extraction_cannot_remove_a_replacement_multimesh_carrier() {
+        use crate::renderer::features::gpu_cull::CommandGroups;
+
+        let mut scene = GpuScene::new();
+        let old = scene.insert(record(&[])).unwrap();
+        let submitted = scene.insert(record(&[])).unwrap();
+        scene.remove(old); // Pre-extract sweep; the ECS cache still remembers `old`.
+        scene.remove(submitted); // An explicit submission with no ECS cache.
+
+        let groups = [multimesh_group(0, 10, 3, 7)];
+        let replacement = scene
+            .insert_multimesh(multimesh_record(&groups, &[1]))
+            .unwrap();
+        // With immediate reuse, `old` would now be the replacement's carrier.
+        scene.remove(old); // Final ECS cache prune.
+        scene.resolve(replacement, gpu_handle(500, 30));
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene, 0, |_| 0);
+        assert_eq!(plan.groups()[0].cmd_count, 1);
+        let carrier = scene.geos(replacement)[0].gpu.slot;
+        assert_eq!(scene.entry(carrier).group_of, Some(replacement));
     }
 
     /// The slot: ONE logical slot (union bounds, no meta material of its own)

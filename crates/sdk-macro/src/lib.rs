@@ -2,8 +2,56 @@
 
 mod game_component;
 mod game_system;
+mod user_message;
 
 use proc_macro::TokenStream;
+
+/// Define a typed server-to-client UserMessage, named after the type by default.
+///
+/// With no options, the payload contains the struct's fields in declaration order with no
+/// padding. Use fixed-width integer primitives (`u8` through `u128`, `i8` through `i128`),
+/// `f32`, `f64`, or fixed-size arrays of these types (including nested arrays). Numbers are
+/// encoded in little-endian order; floating-point bit patterns are preserved. Both sides
+/// must use the same schema.
+///
+/// The derived codec provides `encode(&self) -> [u8; N]` and `decode(&[u8]) -> Option<Self>`.
+/// `name = "WireName"` overrides the name. `size = -1` registers a variable-size
+/// message without relaxing the derived codec's exact-length validation.
+///
+/// Use `#[user_message(custom, size = -1)]` for a struct or enum with a hand-written
+/// codec, including a type borrowing from its payload. Supply `decode(&[u8]) -> Option<Self>`
+/// (tying the slice lifetime to `Self` for borrowed messages) and `encode(&self)`
+/// returning bytes implementing `AsRef<[u8]>`. With `fallible`, wrap the encoded bytes
+/// in `Option`; a failed encode returns an error without sending. A nonnegative `size`
+/// can be used for fixed registration metadata; the custom decoder owns validation.
+///
+/// Both forms provide `register(api)`, `send_to(api, slot)` and `broadcast(api)`.
+/// Custom messages also provide `send_encoded_to(api, slot, bytes)` and
+/// `broadcast_encoded(api, bytes)` for already-encoded slices. Register on the server
+/// before sending. On the client, use `hook_user_message!`.
+///
+/// ```ignore
+/// use deerpunk_engine_sdk::{user_message, EngineApi};
+///
+/// #[user_message]
+/// pub struct Ping {
+///     pub origin: [f32; 3],
+/// }
+///
+/// fn send_ping(api: &EngineApi) -> Result<(), String> {
+///     Ping::register(api)?;
+///     Ping { origin: [1.0, 2.0, 3.0] }.broadcast(api)
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn user_message(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let options = syn::parse_macro_input!(attr as user_message::Options);
+    let item = syn::parse_macro_input!(item as syn::Item);
+    match user_message::expand(options, item) {
+        Ok(ts) => ts.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
 
 /// Register an ECS component type on the server or client world.
 ///

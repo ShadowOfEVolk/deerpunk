@@ -42,10 +42,6 @@ pub fn read_field(world: &World, entity: EntityId, field: PropertyId) -> Option<
     }
 }
 
-pub fn cold_field_value(world: &World, entity: EntityId, field: PropertyId) -> FieldValue {
-    read_field(world, entity, field).unwrap_or(FieldValue::PrefabDefault)
-}
-
 /// Build `StreamIn` cold/hot lists: prefab `NetworkEntity` paths plus transform baseline on **cold**
 /// when not listed in `hot` (map-placed pose for `env_sprite`, doors, etc.).
 pub fn stream_in_field_snapshot(
@@ -57,7 +53,9 @@ pub fn stream_in_field_snapshot(
 
     let mut cold: Vec<(PropertyId, FieldValue)> = net
         .cold_paths()
-        .map(|p| (p, cold_field_value(world, entity, p)))
+        // PrefabDefault has no bytes. Emitting it for a missing scalar would
+        // consume the next property's ID as that scalar and corrupt the packet.
+        .filter_map(|p| read_field(world, entity, p).map(|v| (p, v)))
         .collect();
     let mut cold_paths: HashSet<u32> = cold.iter().map(|(p, _)| p.as_u32()).collect();
 
@@ -181,9 +179,10 @@ fn read_memory_field(
     }
     let p = unsafe { base.add(offset as usize) };
     match wire {
-        WireKind::U32 => Some(FieldValue::U32(unsafe { *(p as *const u32) })),
+        // Scalar floats use the same bit-preserving lane as property writes.
+        WireKind::F32 | WireKind::U32 => Some(FieldValue::U32(unsafe { *(p as *const u32) })),
         WireKind::U16 => Some(FieldValue::U32(unsafe { *(p as *const u16) as u32 })),
-        WireKind::U8 => Some(FieldValue::U32(unsafe { *(p as *const u8) as u32 })),
+        WireKind::U8 | WireKind::Bool => Some(FieldValue::U32(unsafe { *p.cast::<u8>() as u32 })),
         WireKind::Vec3 => {
             let x = unsafe { *(p as *const f32) };
             let y = unsafe { *(p.add(4) as *const f32) };
@@ -265,7 +264,7 @@ fn apply_memory_field(
             }
             false
         }
-        WireKind::U32 => {
+        WireKind::F32 | WireKind::U32 => {
             let FieldValue::U32(v) = value else {
                 return false;
             };
@@ -276,6 +275,12 @@ fn apply_memory_field(
                 return false;
             };
             write_pod_u16(world, entity, component_id, offset, *v as u16)
+        }
+        WireKind::Bool => {
+            let FieldValue::U32(v @ 0..=1) = value else {
+                return false;
+            };
+            write_pod_u8(world, entity, component_id, offset, *v as u8)
         }
         WireKind::U8 => {
             let FieldValue::U32(v) = value else {
@@ -592,6 +597,63 @@ mod tests {
         );
         assert!(ok);
         assert!(changed_entities(&world, q_mesh).is_empty());
+    }
+
+    #[test]
+    fn absent_cold_scalar_does_not_corrupt_the_following_transform() {
+        use crate::network::{PrefabNetId, StreamInRpc};
+
+        let world = World::new();
+        let ent = world.spawn();
+        let tid = world.component_init::<TransformComponent>();
+        world.set(ent, tid, TransformComponent::default());
+        let net = NetworkEntity::from_paths(&[], &[PropertyId::CHARACTER_CONTROLLER_GROUNDED]);
+        let (cold, hot) = stream_in_field_snapshot(&world, ent, &net);
+        let rpc = StreamInRpc {
+            net_id: 1,
+            generation: 0,
+            prefab_id: PrefabNetId(2),
+            cold,
+            hot,
+        };
+        let decoded = StreamInRpc::decode(&rpc.encode()).unwrap();
+        assert!(decoded
+            .cold
+            .iter()
+            .any(|(id, _)| *id == PropertyId::TRANSFORM_POSITION));
+        assert!(!decoded
+            .cold
+            .iter()
+            .any(|(id, _)| *id == PropertyId::CHARACTER_CONTROLLER_GROUNDED));
+    }
+
+    #[test]
+    fn scalar_float_replication_preserves_fractional_bits() {
+        use crate::physics::CharacterController;
+
+        let world = World::new();
+        let cid = world.component_init::<CharacterController>();
+        let ent = world.spawn();
+        world.set(ent, cid, CharacterController::default());
+        let offset = offset_of!(CharacterController, radius) as u32;
+        let value = FieldValue::U32(3.125_f32.to_bits());
+        assert!(apply_memory_field(
+            &world,
+            ent,
+            cid,
+            offset,
+            4,
+            WireKind::F32,
+            &value
+        ));
+        assert_eq!(
+            world.get::<CharacterController>(ent, cid).unwrap().radius,
+            3.125
+        );
+        let field = read_memory_field(&world, ent, cid, offset, 4, WireKind::F32).unwrap();
+        let mut encoded = Vec::new();
+        field.encode(&mut encoded);
+        assert_eq!(encoded, 3.125_f32.to_le_bytes());
     }
 
     /// CharacterController hot fields flow through the generic memory path:

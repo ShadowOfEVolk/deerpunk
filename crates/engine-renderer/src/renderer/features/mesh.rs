@@ -440,12 +440,12 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
-                // Same occluder bias as the depth-only pipelines: this pass IS
-                // the occluder prepass, the mesh pass draws over it.
+                // Keep the Metal coplanar margin, but not a slope bias: screen-space
+                // passes reconstruct positions from this depth. A slope bias moves
+                // grazing surfaces outside thin projectors at low resolutions.
                 bias: wgpu::DepthBiasState {
                     constant: 8,
-                    slope_scale: 8.0,
-                    clamp: 0.0,
+                    ..Default::default()
                 },
             }),
             multisample: wgpu::MultisampleState::default(),

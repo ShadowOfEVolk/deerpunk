@@ -79,7 +79,7 @@ fn decode_wire(wire: crate::layout_meta::WireKind, data: &mut Cursor<'_>) -> Opt
             data.f32()?,
             data.f32()?,
         ])),
-        WireKind::U32 | WireKind::U16 | WireKind::U8 => {
+        WireKind::F32 | WireKind::U32 | WireKind::U16 | WireKind::U8 | WireKind::Bool => {
             let s = data.take(4)?;
             Some(FieldValue::U32(u32::from_le_bytes([
                 s[0], s[1], s[2], s[3],
@@ -93,6 +93,22 @@ fn decode_wire(wire: crate::layout_meta::WireKind, data: &mut Cursor<'_>) -> Opt
         WireKind::Void => Some(FieldValue::PrefabDefault),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn float_leaves_following_field_aligned() {
+    use crate::layout_meta::WireKind;
+    let mut data = [0u8; 5];
+    data[..4].copy_from_slice(&0.625_f32.to_le_bytes());
+    data[4] = 7;
+    let mut cursor = Cursor::new(&data);
+    let Some(FieldValue::U32(bits)) = decode_wire(WireKind::F32, &mut cursor) else {
+        panic!("expected a scalar float");
+    };
+    assert_eq!(f32::from_bits(bits), 0.625);
+    assert_eq!(cursor.u8(), Some(7));
+    assert!(decode_wire(WireKind::F32, &mut Cursor::new(&data[..3])).is_none());
 }
 
 pub struct Cursor<'a> {
