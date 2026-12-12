@@ -1215,11 +1215,7 @@ impl SceneLoad {
                 // palette = bind pose.
                 let skin_index = node.skin.expect("skinned primitive implies a node skin");
                 let bone_buffer = engine.skin_bone_buffers[skin_index];
-                w.set(
-                    target,
-                    skinned_id,
-                    SkinnedMesh3D::new(bone_buffer),
-                );
+                w.set(target, skinned_id, SkinnedMesh3D::new(bone_buffer));
                 // Animation resources for this skin exist only when
                 // `animations_dir` was set and the archives loaded; the
                 // player starts paused on the first clip (bind pose).

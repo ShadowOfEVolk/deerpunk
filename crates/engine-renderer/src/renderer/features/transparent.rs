@@ -33,14 +33,14 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneSlot};
+use crate::gpu_scene::{GpuScene, SceneSlot, SCENE_FLAG_TRANSPARENT};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::PassDecl;
 use crate::renderer::feature::RenderFeature;
 use crate::renderer::features::gpu_cull::{
-    CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT, ring_index,
+    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT,
 };
-use crate::renderer::{FRAME_RING_SLOTS, Renderer};
+use crate::renderer::{Renderer, FRAME_RING_SLOTS};
 
 /// `internal://shaders/gpu_scene/transparent_sort.wgsl`, embedded for the
 /// pipelines and the parse test.

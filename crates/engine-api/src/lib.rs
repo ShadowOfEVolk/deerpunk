@@ -63,6 +63,7 @@ pub struct EngineApi {
     /// (all methods report [`signal::SignalError::Unsupported`] there).
     pub signal: signal::SignalApi,
     pub input: input::InputApi,
+    pub haptic: input::HapticApi,
     pub particles: particles::ParticlesApi,
     pub physics: physics::PhysicsApiResolved,
     pub renderer: renderer::RendererApiResolved,
@@ -116,6 +117,7 @@ impl EngineApi {
             server: server::ServerApi::new(ctx, resolver),
             signal: signal::SignalApi::new(ctx, resolver),
             input: input::InputApi::new(ctx, resolver),
+            haptic: input::HapticApi::new(ctx, resolver),
             particles: particles::ParticlesApi::new(ctx, resolver),
             physics: physics::PhysicsApiResolved::new(ctx, resolver),
             renderer: renderer::RendererApiResolved::new(ctx, resolver),

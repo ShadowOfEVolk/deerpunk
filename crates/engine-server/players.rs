@@ -24,6 +24,12 @@ impl PlayerConnections {
         self.players.clear();
     }
 
+    pub(crate) fn retain_entities(&mut self, keep: impl Fn(EntityId) -> bool) {
+        for player in &mut self.players {
+            player.entity = player.entity.filter(|&entity| keep(entity));
+        }
+    }
+
     pub fn list(&self) -> &[PlayerConnection] {
         &self.players
     }

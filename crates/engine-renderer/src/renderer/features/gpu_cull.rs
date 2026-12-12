@@ -34,12 +34,12 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SCENE_FLAG_TRANSPARENT, SceneGeoGpu, SceneMetaGpu};
+use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
 use crate::render_graph::ForwardPass;
-use crate::renderer::FRAME_RING_SLOTS;
-use crate::renderer::Renderer;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
+use crate::renderer::Renderer;
+use crate::renderer::FRAME_RING_SLOTS;
 
 /// `internal://shaders/gpu_scene/cull.wgsl`, embedded for the pipeline and the
 /// parse test.
@@ -757,10 +757,7 @@ impl GpuCull {
                         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                         mapped_at_creation: false,
                     }),
-                    commands_staging: Self::create_commands_staging(
-                        device,
-                        MIN_ARENA_COMMANDS,
-                    ),
+                    commands_staging: Self::create_commands_staging(device, MIN_ARENA_COMMANDS),
                     commands_copy_commands: 0,
                     drawn_image: Vec::new(),
                     drawn_plan_epoch: None,
@@ -1139,10 +1136,7 @@ impl GpuCull {
     /// Map/poll every arena's pending commands copy; returns the primary
     /// camera arena (slot `0`'s ring) that completed this call, if any. Shadow
     /// arenas copy nothing; stacking cameras' copies are unmapped and dropped.
-    fn pump_commands_arenas(
-        device: &wgpu::Device,
-        arenas: &mut [CullArena],
-    ) -> Option<usize> {
+    fn pump_commands_arenas(device: &wgpu::Device, arenas: &mut [CullArena]) -> Option<usize> {
         let mut mapped = false;
         for arena in arenas.iter_mut() {
             if !arena.commands_copy_pending || arena.commands_map_rx.is_some() {

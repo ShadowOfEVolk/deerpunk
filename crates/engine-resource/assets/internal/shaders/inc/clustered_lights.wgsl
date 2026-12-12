@@ -5,8 +5,9 @@
 // renderer/features/clustered_lights.rs`) buckets the frame's lights once
 // per frame and uploads, per frame-ring slot:
 //
-//   5 `cluster_lights`   the frame's lights, 32 B each (`LightsUniform`
-//                        layout, `range` pre-maxed at 1.0)
+//   5 `cluster_lights`   the frame's lights, 64 B each (`GpuLight` /
+//                        `ClusterLightGpu` layout, `range` pre-maxed at 1.0;
+//                        points first, then spots)
 //   6 `cluster_indices`  global list of light indices
 //   7 `cluster_ranges`   per cluster `(offset, count)` into the index list
 //   8 `cluster_grid`     grid + slice parameters and the `enabled` flag
@@ -24,19 +25,32 @@
 // entries the module does not declare. With `enabled == 0` (a frame with no
 // lights) the accessors read zero lights without touching storage.
 
+// 64 B: a point light (`kind = 0`) or a spot (`kind = 1`) with its cone.
+// Layout must match `engine-renderer` `GpuLight` and `inc/spot_lights.wgsl`.
 struct ClusterLightGpu {
     position: vec3<f32>,
     range: f32,
     color: vec3<f32>,
     intensity: f32,
+    direction: vec3<f32>,
+    cos_outer: f32,
+    cos_inner: f32,
+    kind: u32,
+    cookie: u32,
+    _pad: f32,
 };
 
-/// One point light for shading (the `cluster_lights` fields unpacked).
+/// One light for shading (the `cluster_lights` fields unpacked).
 struct ClusteredLight {
     position: vec3<f32>,
     range: f32,
     color: vec3<f32>,
     intensity: f32,
+    direction: vec3<f32>,
+    cos_outer: f32,
+    cos_inner: f32,
+    kind: u32,
+    cookie: u32,
 };
 
 struct ClusterGridUniform {
@@ -96,5 +110,15 @@ fn clustered_light(cluster: u32, i: u32) -> ClusteredLight {
     let c = min(cluster, last);
     let light_idx = cluster_indices[cluster_ranges[c].x + i];
     let l = cluster_lights[light_idx];
-    return ClusteredLight(l.position, l.range, l.color, l.intensity);
+    return ClusteredLight(
+        l.position,
+        l.range,
+        l.color,
+        l.intensity,
+        l.direction,
+        l.cos_outer,
+        l.cos_inner,
+        l.kind,
+        l.cookie,
+    );
 }

@@ -67,6 +67,12 @@ fn write_config_cfg(cvar: &CvarSystem, fs: &FileSystem) -> std::io::Result<()> {
             escape_cfg(&command)
         ));
     }
+    for (device, action, scale) in binds::global().list_axis() {
+        body.push_str(&format!(
+            "bindaxis \"joy_axis{device}\" \"{}\" {scale}\n",
+            action.name()
+        ));
+    }
     body.push('\n');
     for (name, value) in cvar.dump_flagged(cvar::ARCHIVE) {
         push_cvar_line(&mut body, &name, &value);

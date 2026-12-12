@@ -58,7 +58,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
-use crate::renderer::{FRAME_RING_SLOTS, Renderer, per_slot};
+use crate::renderer::{per_slot, Renderer, FRAME_RING_SLOTS};
 
 /// `gpu_scene/ddgi_trace.wgsl`, embedded for the pipeline and the parse
 /// test.
@@ -365,7 +365,11 @@ impl DdgiPipelines {
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Storage { read_only: true },
                             has_dynamic_offset: false,
-                            min_binding_size: wgpu::BufferSize::new(32),
+                            // One `ClusterLightGpu`/`GpuLight` (64 B), not the
+                            // old 32-byte point element.
+                            min_binding_size: wgpu::BufferSize::new(
+                                std::mem::size_of::<crate::renderer::GpuLight>() as u64,
+                            ),
                         },
                         count: None,
                     },

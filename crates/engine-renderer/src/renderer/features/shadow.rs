@@ -13,7 +13,7 @@
 //! of shimmering.
 
 use bytemuck::Zeroable;
-use glam::{Vec3, vec3};
+use glam::{vec3, Vec3};
 
 /// `shadow_debug.wgsl`, embedded for the pipeline and the parse test.
 pub(crate) const SHADOW_DEBUG_WGSL: &str =

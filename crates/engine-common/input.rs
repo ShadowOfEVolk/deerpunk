@@ -51,6 +51,58 @@ pub fn mouse_button_index(vk: VirtualKey) -> Option<u8> {
     }
 }
 
+/// Device that produced the latest real input activity, for auto-switching
+/// (e.g. HUD prompts / look source). Updated by the platform poll, never
+/// derived from the bind table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum InputDevice {
+    #[default]
+    Keyboard,
+    Mouse,
+    Gamepad,
+}
+
+/// SDL `SDL_GameControllerAxis` order; the same order `set_joy_axis` expects.
+pub const JOY_AXIS_COUNT: usize = 6;
+pub const JOY_AXIS_LEFT_X: usize = 0;
+pub const JOY_AXIS_LEFT_Y: usize = 1;
+pub const JOY_AXIS_RIGHT_X: usize = 2;
+pub const JOY_AXIS_RIGHT_Y: usize = 3;
+pub const JOY_AXIS_TRIGGER_LEFT: usize = 4;
+pub const JOY_AXIS_TRIGGER_RIGHT: usize = 5;
+
+/// A trigger axis counts as a pressed button above this magnitude
+/// (SDL reports triggers as 0..1, sticks as -1..1).
+pub const JOY_TRIGGER_THRESHOLD: f32 = 0.5;
+
+/// Bindable gamepad buttons. Bit order in [`Input`]'s mask follows this list
+/// (LT/RT included as trigger-derived bits).
+pub const VK_JOY_A: VirtualKey = 0xF100;
+pub const VK_JOY_B: VirtualKey = 0xF101;
+pub const VK_JOY_X: VirtualKey = 0xF102;
+pub const VK_JOY_Y: VirtualKey = 0xF103;
+pub const VK_JOY_BACK: VirtualKey = 0xF104;
+pub const VK_JOY_START: VirtualKey = 0xF105;
+pub const VK_JOY_L3: VirtualKey = 0xF106;
+pub const VK_JOY_R3: VirtualKey = 0xF107;
+pub const VK_JOY_LB: VirtualKey = 0xF108;
+pub const VK_JOY_RB: VirtualKey = 0xF109;
+pub const VK_JOY_UP: VirtualKey = 0xF10A;
+pub const VK_JOY_DOWN: VirtualKey = 0xF10B;
+pub const VK_JOY_LEFT: VirtualKey = 0xF10C;
+pub const VK_JOY_RIGHT: VirtualKey = 0xF10D;
+pub const VK_JOY_LT: VirtualKey = 0xF10E;
+pub const VK_JOY_RT: VirtualKey = 0xF10F;
+
+/// One bit per gamepad virtual key (16).
+pub const JOY_BUTTON_COUNT: usize = 16;
+
+/// Bit index for a gamepad virtual key, if it is one (`VK_JOY_A`..`VK_JOY_RT`).
+pub fn joy_button_index(vk: VirtualKey) -> Option<u8> {
+    let i = vk.checked_sub(VK_JOY_A)?;
+    (i < JOY_BUTTON_COUNT as VirtualKey).then_some(i as u8)
+}
+
 const TEXT_RING_CAP: usize = 64;
 
 pub struct Input {
@@ -69,6 +121,15 @@ pub struct Input {
     /// SDL keycodes for RmlUi (`push_ui_key` / `drain_ui_keys`), same frame as poll.
     ui_keys: [(i32, bool); 16],
     ui_key_count: u8,
+    /// Gamepad buttons, one bit per [`JOY_BUTTON_COUNT`] virtual key.
+    joy_buttons: u16,
+    /// Raw stick/trigger axes in [`JOY_AXIS_COUNT`] order (-1..1, triggers 0..1).
+    joy_axes: [f32; JOY_AXIS_COUNT],
+    /// Look channel resolved from `bindaxis look_*` bindings (raw value per frame).
+    joy_look_yaw: f32,
+    joy_look_pitch: f32,
+    /// Device of the latest real activity.
+    last_device: InputDevice,
 }
 
 impl Default for Input {
@@ -86,6 +147,11 @@ impl Default for Input {
             text_len: 0,
             ui_keys: [(0, false); 16],
             ui_key_count: 0,
+            joy_buttons: 0,
+            joy_axes: [0.0; JOY_AXIS_COUNT],
+            joy_look_yaw: 0.0,
+            joy_look_pitch: 0.0,
+            last_device: InputDevice::Keyboard,
         }
     }
 }
@@ -110,6 +176,11 @@ impl Input {
         if let Some(btn) = mouse_button_index(vk) {
             let bit = 1u8 << btn;
             return self.mouse_buttons & bit != 0;
+        }
+        // Gamepad keys live above the HID keymap and share one byte with it,
+        // so they must be resolved here, not through `key_bit`.
+        if let Some(btn) = joy_button_index(vk) {
+            return self.joy_buttons & (1u16 << btn) != 0;
         }
         let (byte, bit) = key_bit(vk);
         byte < KEYMAP_SIZE && self.keymap[byte] & bit != 0
@@ -192,6 +263,75 @@ impl Input {
         self.mouse_buttons & 2 != 0
     }
 
+    /// Feed one gamepad button bit (`0..JOY_BUTTON_COUNT`, see [`joy_button_index`]).
+    pub fn set_joy_button(&mut self, index: u8, down: bool) {
+        if index as usize >= JOY_BUTTON_COUNT {
+            return;
+        }
+        let bit = 1u16 << index;
+        if down {
+            self.joy_buttons |= bit;
+        } else {
+            self.joy_buttons &= !bit;
+        }
+    }
+
+    /// Feed one gamepad axis in [`JOY_AXIS_COUNT`] order. Trigger axes also
+    /// drive their LT/RT button bits across [`JOY_TRIGGER_THRESHOLD`].
+    pub fn set_joy_axis(&mut self, index: u8, value: f32) {
+        if (index as usize) >= JOY_AXIS_COUNT {
+            return;
+        }
+        self.joy_axes[index as usize] = value;
+        let trigger_vk = match index as usize {
+            JOY_AXIS_TRIGGER_LEFT => Some(VK_JOY_LT),
+            JOY_AXIS_TRIGGER_RIGHT => Some(VK_JOY_RT),
+            _ => None,
+        };
+        if let Some(vk) = trigger_vk {
+            let pressed = value > JOY_TRIGGER_THRESHOLD;
+            self.set_joy_button(
+                joy_button_index(vk).expect("trigger vk is a joy key"),
+                pressed,
+            );
+        }
+    }
+
+    pub fn joy_axis(&self, index: u8) -> f32 {
+        self.joy_axes.get(index as usize).copied().unwrap_or(0.0)
+    }
+
+    /// Store the resolved `bindaxis look_*` channel: a raw stick value per
+    /// frame, scaled by the binding sign. The game applies deadzone + curve.
+    pub fn set_joy_look(&mut self, yaw: f32, pitch: f32) {
+        self.joy_look_yaw = yaw;
+        self.joy_look_pitch = pitch;
+    }
+
+    pub fn joy_look_yaw(&self) -> f32 {
+        self.joy_look_yaw
+    }
+
+    pub fn joy_look_pitch(&self) -> f32 {
+        self.joy_look_pitch
+    }
+
+    /// Drop all gamepad state (disabled by `in_joystick 0`, or unplugged).
+    pub fn clear_joy(&mut self) {
+        self.joy_buttons = 0;
+        self.joy_axes = [0.0; JOY_AXIS_COUNT];
+        self.joy_look_yaw = 0.0;
+        self.joy_look_pitch = 0.0;
+    }
+
+    pub fn mark_device(&mut self, device: InputDevice) {
+        self.last_device = device;
+    }
+
+    pub fn last_device(&self) -> InputDevice {
+        self.last_device
+    }
+
     pub fn reset(&mut self) {
         self.keymap = [0u8; KEYMAP_SIZE];
         self.mouse_dx = 0.0;
@@ -203,6 +343,7 @@ impl Input {
         self.mouse_wheel = 0.0;
         self.text_len = 0;
         self.ui_key_count = 0;
+        self.clear_joy();
     }
 
     pub fn push_ui_key(&mut self, sdl_keycode: i32, down: bool) {

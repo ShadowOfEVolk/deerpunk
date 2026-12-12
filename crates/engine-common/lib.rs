@@ -42,9 +42,9 @@ pub use deadline::{sleep_until, Ticker};
 
 pub use components::{
     CameraComponent, MeshRenderer, MeshTexture, NetReplicatedComponent, NetworkEntity,
-    PendingAlbedoAtlas, PointLight, SimpleEntity, Terrain, TerrainCollider, TerrainNeedRebuild,
-    TerrainRenderer, TerrainSplatMaterial, TransformComponent, UiDocumentComponent, NET_FIELDS_MAX,
-    NET_PREFAB_MAX,
+    PendingAlbedoAtlas, PointLight, SimpleEntity, SpotLight, Terrain, TerrainCollider,
+    TerrainNeedRebuild, TerrainRenderer, TerrainSplatMaterial, TransformComponent,
+    UiDocumentComponent, NET_FIELDS_MAX, NET_PREFAB_MAX,
 };
 pub use network::replication::{NetworkComponent, NetworkField};
 

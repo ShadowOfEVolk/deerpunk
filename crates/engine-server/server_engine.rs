@@ -134,7 +134,7 @@ pub struct ServerEngine {
     /// Accumulated simulation time while the server is enabled (seconds).
     pub sim_time_secs: f64,
     /// Queued `CLC::ClientCommand` lines per player slot (drained by server gamelib).
-    pub pending_client_commands: Vec<(u32, String)>,
+    pub pending_client_commands: std::collections::VecDeque<(u32, String)>,
 }
 
 impl ServerEngine {
@@ -154,7 +154,7 @@ impl ServerEngine {
             network: ServerNet::default(),
             sim_tick: 0,
             sim_time_secs: 0.0,
-            pending_client_commands: Vec::new(),
+            pending_client_commands: Default::default(),
         }
     }
 
@@ -176,6 +176,7 @@ impl ServerEngine {
         self.enabled = on;
         if !on {
             self.sim_time_secs = 0.0;
+            self.pending_client_commands.clear();
         }
         log::info!("[server] world enabled={on}");
     }
@@ -228,6 +229,7 @@ impl ServerEngine {
     }
 
     pub fn on_udp_player_disconnected(&mut self, slot: u32) {
+        self.pending_client_commands.retain(|(owner, _)| *owner != slot);
         self.slots_play.remove(slot);
         self.players.disconnect_slot(slot);
     }
@@ -242,6 +244,8 @@ impl ServerEngine {
         {
             let _g = profile::Scope::new("server.ecs");
             self.world.simulate(delta_time);
+            // Deferred pawn destruction can precede respawn by one tick.
+            self.players.retain_entities(|id| self.world.is_alive(id));
         }
         {
             let _g = profile::Scope::new("server.physics");
@@ -262,5 +266,39 @@ impl ServerEngine {
 impl Default for ServerEngine {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_commands_never_follow_a_reused_slot_or_map() {
+        let mut server = ServerEngine::new();
+        server.on_udp_player_connected(1);
+        server.pending_client_commands.extend([(1, "drop".into()), (2, "use".into())]);
+        server.on_udp_player_disconnected(1);
+        server.on_udp_player_connected(1);
+        assert_eq!(server.pending_client_commands.front(), Some(&(2, "use".into())));
+        server.set_enabled(false);
+        assert!(server.pending_client_commands.is_empty());
+    }
+
+    #[test]
+    fn deferred_despawn_unbinds_only_the_dead_pawn_before_replication() {
+        let mut server = ServerEngine::new();
+        server.initialized = true;
+        server.enabled = true;
+        let pawn = server.world.spawn();
+        let other = server.world.spawn();
+        server.players.connect_local("local");
+        server.players.connect_remote(1, "remote");
+        server.players.set_entity(0, pawn);
+        server.players.set_entity(1, other);
+        server.world.destroy_deferred(pawn);
+        server.frame(1.0 / 30.0).unwrap();
+        assert_eq!(server.players.get(0).unwrap().entity, None);
+        assert_eq!(server.players.get(1).unwrap().entity, Some(other));
     }
 }

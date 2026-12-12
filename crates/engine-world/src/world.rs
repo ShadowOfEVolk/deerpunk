@@ -1434,15 +1434,28 @@ impl World {
 
     /// Prepare a query from a list of component IDs. Returns QueryId for later execution.
     pub fn query_prepare_ids(&mut self, component_ids: &[ComponentId]) -> QueryId {
+        self.query_prepare_filtered(component_ids, &[])
+    }
+
+    /// Required and excluded terms are evaluated together by Flecs, before
+    /// any output limit is applied by the caller.
+    pub fn query_prepare_filtered(
+        &mut self,
+        component_ids: &[ComponentId],
+        exclude: &[ComponentId],
+    ) -> QueryId {
         unsafe {
             let mut desc: sys::ecs_query_desc_t = std::mem::zeroed();
-            for (i, &comp_id) in component_ids.iter().enumerate() {
-                if i >= 32 {
-                    break;
-                }
-                desc.terms[i].id = comp_id;
-                desc.terms[i].src.id = 0;
-                desc.terms[i].src.name = core::ptr::null();
+            if component_ids.len() + exclude.len() > desc.terms.len() {
+                log::error!("Too many terms in component query");
+                return usize::MAX;
+            }
+            for (term, &id) in desc.terms.iter_mut().zip(component_ids) {
+                term.id = id;
+            }
+            for (term, &id) in desc.terms[component_ids.len()..].iter_mut().zip(exclude) {
+                term.id = id;
+                term.oper = sys::ecs_oper_kind_t_EcsNot as i16;
             }
             let q = sys::ecs_query_init(self.inner, &desc);
             if q.is_null() {
@@ -1623,6 +1636,7 @@ fn is_game_component_token(token: &str) -> bool {
             | "DrawMaterial"
             | "CameraComponent"
             | "PointLight"
+            | "SpotLight"
             | "SoundEmitter"
             | "EntityName"
             | "LuaScript"
@@ -1938,6 +1952,35 @@ mod stage_tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn filtered_query_excludes_each_role_independently() {
+        let mut world = World::new();
+        #[derive(Clone, Copy)]
+        struct Script { _id: u32 }
+        #[derive(Clone, Copy)]
+        struct Attached { _id: u16 }
+        #[derive(Clone, Copy)]
+        struct Emitter { _id: u8 }
+        let script = world.component_init::<Script>();
+        let attached = world.component_init::<Attached>();
+        let emitter = world.component_init::<Emitter>();
+        let plain = world.spawn();
+        let sound = world.spawn();
+        let ready = world.spawn();
+        for entity in [plain, sound, ready] {
+            world.set(entity, script, Script { _id: 1 });
+        }
+        world.set(sound, emitter, Emitter { _id: 1 });
+        world.set(ready, attached, Attached { _id: 1 });
+        let query = world.query_prepare_filtered(&[script], &[attached, emitter]);
+        let mut ids = Vec::new();
+        for batch in world.query_batches(query).unwrap() {
+            ids.extend_from_slice(unsafe { std::slice::from_raw_parts(batch.entities, batch.count) });
+        }
+        world.query_release(query);
+        assert_eq!(ids, [plain]);
     }
 
     /// Detect-changes queries: per-table changed flags, cascade ordering,
@@ -2581,7 +2624,6 @@ mod read_only_tests {
         assert!(world.get_raw(0xdead_beef, tid).is_null());
     }
 
-
     /// `memory_usage` reports the flecs heap the world owns and live counts.
     #[test]
     fn memory_usage_reports_live_world() {
@@ -2609,4 +2651,3 @@ mod read_only_tests {
         );
     }
 }
-

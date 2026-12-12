@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use crate::component_inspect::NativeInspectDumpFn;
 use crate::components::{
     CameraComponent, EntityName, LuaScript, Mesh3D, MultiMesh3D, NetworkBaseline, NetworkEntity,
-    PointLight, PrefabId, SkinnedMesh3D, SoundEmitter, TransformComponent, UiDocumentComponent,
-    MULTIMESH_INLINE_MASK_WORDS,
+    PointLight, PrefabId, SkinnedMesh3D, SoundEmitter, SpotLight, TransformComponent,
+    UiDocumentComponent, MULTIMESH_INLINE_MASK_WORDS,
 };
 use crate::material::DrawMaterial;
 use crate::physics::{
@@ -92,6 +92,20 @@ fn dump_point_light(world: &World, entity: EntityId, comp: ComponentId) -> Resul
         "color": l.color,
         "intensity": l.intensity,
         "range": l.range,
+    }))
+}
+
+fn dump_spot_light(world: &World, entity: EntityId, comp: ComponentId) -> Result<Value, String> {
+    let l = world
+        .get::<SpotLight>(entity, comp)
+        .ok_or("SpotLight missing")?;
+    Ok(json!({
+        "color": l.color,
+        "intensity": l.intensity,
+        "range": l.range,
+        "inner_angle": l.inner_angle,
+        "outer_angle": l.outer_angle,
+        "cookie": l.cookie,
     }))
 }
 
@@ -504,6 +518,15 @@ pub fn register_engine_component_inspect(world: &World) {
         id,
         json!({ "type": "object" }),
         dump_point_light,
+    );
+
+    let id = world.component_init::<SpotLight>();
+    reg(
+        world,
+        "SpotLight",
+        id,
+        json!({ "type": "object" }),
+        dump_spot_light,
     );
 
     let id = world.component_init::<SoundEmitter>();

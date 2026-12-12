@@ -28,8 +28,8 @@
 //! declares a cap — for textures whose shaders sample at an explicit LOD
 //! (the BSP lightmap atlas), where unsampled levels are pure VRAM.
 
-use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
+use deerpunk_engine_common::MeshTexture;
 
 /// Entries one pool holds. Mirrors the `binding_array` length in
 /// `internal://shaders/inc/texture_set.wgsl`; `shader_literal_matches_pool_capacity`
@@ -253,7 +253,15 @@ impl TexturePool {
             .expect("default textures cannot exhaust the pool");
         debug_assert_eq!(slot, DEFAULT_EMISSIVE);
         let slot = pool
-            .upload(device, queue, DATA_TEX_FORMAT, 1, 1, &[128, 128, 255, 255], None)
+            .upload(
+                device,
+                queue,
+                DATA_TEX_FORMAT,
+                1,
+                1,
+                &[128, 128, 255, 255],
+                None,
+            )
             .expect("default textures cannot exhaust the pool");
         debug_assert_eq!(slot, DEFAULT_NORMAL);
         let slot = pool
@@ -609,7 +617,10 @@ impl TexturePool {
         levels: &[Vec<u8>],
     ) -> Result<(), TexturePoolError> {
         validate_compressed_levels(format, width, height, levels)?;
-        if !device.features().contains(Self::compression_feature(format)) {
+        if !device
+            .features()
+            .contains(Self::compression_feature(format))
+        {
             return Err(TexturePoolError::UnsupportedFormat { format });
         }
         let raw = slot.0 & !FILTER_LINEAR_BIT;
@@ -709,8 +720,7 @@ impl TexturePool {
         if self.entries.len() >= MAX_TEXTURE_SET_ENTRIES as usize {
             return Err(TexturePoolError::PoolFull { width, height });
         }
-        let (texture, view) =
-            Self::create_texture(device, self.label, format, width, height, mips);
+        let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
         self.entries.push(TextureEntry {
             compressed,
             format,
@@ -755,8 +765,7 @@ impl TexturePool {
         if same_shape {
             return;
         }
-        let (texture, view) =
-            Self::create_texture(device, self.label, format, width, height, mips);
+        let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
         *entry = TextureEntry {
             compressed,
             format,
@@ -947,13 +956,13 @@ fn uncompressed_chain_bytes(width: u32, height: u32, mips: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
+        chain_bytes, compressed_mip_levels, is_default_slot, pack_slot, slot_index,
+        validate_compressed_levels, with_linear_filter, TexturePool, TexturePoolError,
         COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO, DEFAULT_EMISSIVE, DEFAULT_ENTRY_COUNT,
-        DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT, MAX_TEXTURE_SET_ENTRIES, TexturePool,
-        TexturePoolError, chain_bytes, compressed_mip_levels, is_default_slot, pack_slot,
-        slot_index, validate_compressed_levels, with_linear_filter,
+        DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT, MAX_TEXTURE_SET_ENTRIES,
     };
-    use deerpunk_engine_common::MeshTexture;
     use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
+    use deerpunk_engine_common::MeshTexture;
 
     #[test]
     fn slot_round_trips_index_and_filter() {
@@ -1035,7 +1044,8 @@ mod tests {
         };
         // Full chain of a 4×4 image: three 16-byte levels.
         let chain = vec![level(4, 4), level(2, 2), level(1, 1)];
-        validate_compressed_levels(CompressedFormat::Bc7, 4, 4, &chain).expect("full chain is valid");
+        validate_compressed_levels(CompressedFormat::Bc7, 4, 4, &chain)
+            .expect("full chain is valid");
 
         let short: Vec<Vec<u8>> = chain[..2].to_vec();
         assert_eq!(
@@ -1070,12 +1080,7 @@ mod tests {
         // The upload path rejects sizes that are not whole blocks before any
         // GPU call (wgpu copies address whole blocks only).
         assert_eq!(
-            validate_compressed_levels(
-                CompressedFormat::Bc7,
-                1024,
-                683,
-                &[level(1024, 683)]
-            ),
+            validate_compressed_levels(CompressedFormat::Bc7, 1024, 683, &[level(1024, 683)]),
             Err(TexturePoolError::BlockAlignment {
                 width: 1024,
                 height: 683
@@ -1189,13 +1194,37 @@ mod tests {
         };
         let mut pool = TexturePool::new(&device, &queue, "test");
         let a = pool
-            .upload(&device, &queue, COLOR_TEX_FORMAT, 4, 4, &[1; 4 * 4 * 4], None)
+            .upload(
+                &device,
+                &queue,
+                COLOR_TEX_FORMAT,
+                4,
+                4,
+                &[1; 4 * 4 * 4],
+                None,
+            )
             .expect("upload");
         let b = pool
-            .upload(&device, &queue, DATA_TEX_FORMAT, 16, 8, &[2; 16 * 8 * 4], None)
+            .upload(
+                &device,
+                &queue,
+                DATA_TEX_FORMAT,
+                16,
+                8,
+                &[2; 16 * 8 * 4],
+                None,
+            )
             .expect("upload");
         let c = pool
-            .upload(&device, &queue, COLOR_TEX_FORMAT, 7, 7, &[3; 7 * 7 * 4], None)
+            .upload(
+                &device,
+                &queue,
+                COLOR_TEX_FORMAT,
+                7,
+                7,
+                &[3; 7 * 7 * 4],
+                None,
+            )
             .expect("upload");
         assert_eq!(
             (slot_index(a.0), slot_index(b.0), slot_index(c.0)),
@@ -1207,7 +1236,15 @@ mod tests {
         assert!(pool.release(b));
         let generation = pool.generation();
         let b2 = pool
-            .upload(&device, &queue, DATA_TEX_FORMAT, 16, 8, &[4; 16 * 8 * 4], None)
+            .upload(
+                &device,
+                &queue,
+                DATA_TEX_FORMAT,
+                16,
+                8,
+                &[4; 16 * 8 * 4],
+                None,
+            )
             .expect("reuse");
         assert_eq!(b2, pack_slot(5), "released slot index is reused");
         assert_eq!(pool.generation(), generation, "same shape: no rebuild");
@@ -1215,7 +1252,15 @@ mod tests {
         // Reuse with a different shape: slot identity, rebuilt texture.
         assert!(pool.release(a));
         let a2 = pool
-            .upload(&device, &queue, COLOR_TEX_FORMAT, 2, 3, &[5; 2 * 3 * 4], None)
+            .upload(
+                &device,
+                &queue,
+                COLOR_TEX_FORMAT,
+                2,
+                3,
+                &[5; 2 * 3 * 4],
+                None,
+            )
             .expect("reuse with a new size");
         assert_eq!(a2, pack_slot(4), "released slot index is reused");
         assert_ne!(
@@ -1264,7 +1309,9 @@ mod tests {
     #[test]
     fn upload_mip_cap_limits_chain_and_bytes() {
         let Some((device, queue)) = headless_device() else {
-            eprintln!("texture_pool::upload_mip_cap_limits_chain_and_bytes: no GPU adapter, skipped");
+            eprintln!(
+                "texture_pool::upload_mip_cap_limits_chain_and_bytes: no GPU adapter, skipped"
+            );
             return;
         };
         let mut pool = TexturePool::new(&device, &queue, "test");
@@ -1383,11 +1430,9 @@ mod tests {
             "the sRGB colour space stores compressed colour blocks in the sRGB format"
         );
         assert_eq!(compressed_entry.texture.mip_level_count(), 1);
-        assert!(
-            pool.entries[slot_index(rgba_slot.0) as usize]
-                .compressed
-                .is_none()
-        );
+        assert!(pool.entries[slot_index(rgba_slot.0) as usize]
+            .compressed
+            .is_none());
         // Slots stay stable: compressed uploads pack in upload order.
         for (i, slot) in slots.iter().enumerate() {
             assert_eq!(slot_index(slot.0), 4 + i as u32);
@@ -1509,8 +1554,8 @@ mod tests {
             let _ = device.poll(wgpu::PollType::wait_indefinitely());
             rx.try_recv().expect("map done").expect("map ok");
             let bytes = slice.get_mapped_range().expect("mapped");
-            let tight_pitch = ((SIZE >> level) / CompressedFormat::BLOCK_TEXELS) as usize
-                * format.block_bytes();
+            let tight_pitch =
+                ((SIZE >> level) / CompressedFormat::BLOCK_TEXELS) as usize * format.block_bytes();
             for (row, source) in data.chunks_exact(tight_pitch).enumerate() {
                 let got = &bytes[row * pitch as usize..row * pitch as usize + tight_pitch];
                 assert_eq!(got, source, "level {level} row {row}");

@@ -34,8 +34,8 @@ pub use sound_event::{
     SoundPlayRpc, SoundStopRpc, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY,
 };
 pub use user_message::{
-    decode_map_name, decode_set_view, encode_map_name,
-    encode_set_view, UserMessageRpc, UM_DEST_BROADCAST,
+    decode_map_name, decode_set_view, encode_map_name, encode_set_view, UserMessageRpc,
+    UM_DEST_BROADCAST,
 };
 pub use usercmd::{
     UserCmd, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP, BUTTON_ATTACK,

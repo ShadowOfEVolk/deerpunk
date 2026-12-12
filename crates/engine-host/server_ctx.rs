@@ -620,9 +620,9 @@ impl ServerThreadCtx {
                     log::warn!("[sv] bad ClientCommand from slot={slot}");
                     return;
                 };
-                engine
-                    .pending_client_commands
-                    .push((slot, line.to_string()));
+                if !line.is_empty() {
+                    engine.pending_client_commands.push_back((slot, line.to_owned()));
+                }
             }
         }
     }
@@ -1187,6 +1187,12 @@ impl ServerThreadCtx {
 
 impl ServerThreadCtx {
     pub fn clear_server_world(&mut self) {
+        // Connections survive map changes, but their AOI anchors belong to the old world.
+        for slot in self.engine.players.slots() {
+            if let Some(player) = self.engine.players.get_mut(slot) {
+                player.entity = None;
+            }
+        }
         let world = &mut self.engine.world;
         world.clear_deferred_destroy();
         let ids: Vec<u64> = world.inspect_entities().into_iter().map(|e| e.id).collect();
@@ -1428,8 +1434,7 @@ impl ServerThreadCtx {
         out: *mut u64,
         max: usize,
     ) -> usize {
-        let _ = exclude;
-        let qid = self.engine.world.query_prepare_ids(require);
+        let qid = self.engine.world.query_prepare_filtered(require, exclude);
         let mut written = 0usize;
         // Stream directly into the caller's buffer: no intermediate allocation.
         if !out.is_null() {
@@ -1455,8 +1460,7 @@ impl ServerThreadCtx {
 
     #[methoddb::bind(name = "query_count")]
     pub fn api_world_query_count(&mut self, require: &[u64], exclude: &[u64]) -> usize {
-        let _ = exclude;
-        let qid = self.engine.world.query_prepare_ids(require);
+        let qid = self.engine.world.query_prepare_filtered(require, exclude);
         let mut count = 0usize;
         if let Some(batches) = self.engine.world.query_batches(qid) {
             for batch in batches {
@@ -1849,19 +1853,20 @@ impl ServerThreadCtx {
             return -1;
         }
         let engine = &mut self.engine;
-        let Some((slot, line)) = engine.pending_client_commands.first().cloned() else {
+        let Some((slot, line)) = engine.pending_client_commands.front() else {
             return 0;
         };
         let bytes = line.as_bytes();
         if bytes.len() > out_buf_len {
             return -2;
         }
-        engine.pending_client_commands.remove(0);
+        let len = bytes.len();
         unsafe {
-            *out_slot = slot as f32;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, bytes.len());
+            *out_slot = *slot as f32;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, len);
         }
-        bytes.len() as i32
+        engine.pending_client_commands.pop_front();
+        len as i32
     }
 
     #[methoddb::bind(name = "player_net_id")]
@@ -2085,7 +2090,8 @@ impl ServerThreadCtx {
         align: usize,
         new_size: usize,
     ) -> usize {
-        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size) as usize
+        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size)
+            as usize
     }
 
     #[methoddb::bind(name = "dealloc")]

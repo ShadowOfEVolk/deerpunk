@@ -36,6 +36,9 @@ pub struct InputApi {
     mouse_dy_fn: extern "C" fn(*mut u8) -> f32,
     take_mouse_wheel_fn: extern "C" fn(*mut u8) -> f32,
     set_relative_mouse_fn: extern "C" fn(*mut u8, i32) -> i32,
+    joy_look_yaw_fn: extern "C" fn(*mut u8) -> f32,
+    joy_look_pitch_fn: extern "C" fn(*mut u8) -> f32,
+    last_device_fn: extern "C" fn(*mut u8) -> i32,
 }
 
 unsafe impl Send for InputApi {}
@@ -54,6 +57,11 @@ impl InputApi {
             set_relative_mouse_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:input:set_relative_mouse"))
             },
+            joy_look_yaw_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:joy_look_yaw")) },
+            joy_look_pitch_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:input:joy_look_pitch"))
+            },
+            last_device_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:last_device")) },
         }
     }
 
@@ -76,5 +84,101 @@ impl InputApi {
 
     pub fn set_relative_mouse(&self, on: bool) {
         (self.set_relative_mouse_fn)(self.ctx, if on { 1 } else { 0 });
+    }
+
+    /// `bindaxis look_yaw` value for this frame: raw right-stick deflection
+    /// times the binding sign. The game applies deadzone, curve and sensitivity
+    /// (multiply by `dt` itself where it wants a per-second rate).
+    pub fn joy_look_yaw(&self) -> f32 {
+        (self.joy_look_yaw_fn)(self.ctx)
+    }
+
+    /// `bindaxis look_pitch` value for this frame; see [`Self::joy_look_yaw`].
+    pub fn joy_look_pitch(&self) -> f32 {
+        (self.joy_look_pitch_fn)(self.ctx)
+    }
+
+    /// Device of the latest real input activity: 0=keyboard, 1=mouse, 2=gamepad.
+    pub fn last_device(&self) -> i32 {
+        (self.last_device_fn)(self.ctx)
+    }
+}
+
+/// Which haptic motors the open gamepad exposes ([`HapticApi::supported`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HapticSupport {
+    /// Low/high-frequency body motors.
+    pub body: bool,
+    /// Left/right trigger motors.
+    pub triggers: bool,
+}
+
+/// Longest accepted rumble `duration_ms` (SDL's duration field, milliseconds).
+pub const MAX_RUMBLE_MS: u32 = 10_000;
+
+/// Gamepad haptic API (`v1:input:haptic_*`). All calls no-op when no pad is
+/// open; a headless or dedicated host reports no support.
+pub struct HapticApi {
+    ctx: *mut u8,
+    support_fn: extern "C" fn(*mut u8) -> u32,
+    rumble_fn: extern "C" fn(*mut u8, f32, f32, f32, f32, u32) -> i32,
+    stop_fn: extern "C" fn(*mut u8) -> i32,
+}
+
+unsafe impl Send for HapticApi {}
+unsafe impl Sync for HapticApi {}
+
+impl HapticApi {
+    pub fn new(ctx: *mut u8, r: Resolver) -> Self {
+        Self {
+            ctx,
+            support_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:haptic_support")) },
+            rumble_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:rumble")) },
+            stop_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:rumble_stop")) },
+        }
+    }
+
+    /// Motors the open pad exposes; all-false when no pad is open.
+    pub fn supported(&self) -> HapticSupport {
+        let bits = (self.support_fn)(self.ctx);
+        HapticSupport {
+            body: bits & 1 != 0,
+            triggers: bits & 2 != 0,
+        }
+    }
+
+    /// Drive the open pad's motors. Each strength is 0..1 (clamped; 0 leaves
+    /// that motor idle). `duration_ms` must not exceed [`MAX_RUMBLE_MS`].
+    pub fn rumble(
+        &self,
+        low: f32,
+        high: f32,
+        left_trigger: f32,
+        right_trigger: f32,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        if duration_ms > MAX_RUMBLE_MS {
+            return Err(format!(
+                "rumble duration {duration_ms}ms exceeds {MAX_RUMBLE_MS}ms"
+            ));
+        }
+        let rc = (self.rumble_fn)(
+            self.ctx,
+            low,
+            high,
+            left_trigger,
+            right_trigger,
+            duration_ms,
+        );
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("rumble failed".to_string())
+        }
+    }
+
+    /// Stop all motors immediately.
+    pub fn stop(&self) {
+        let _ = (self.stop_fn)(self.ctx);
     }
 }

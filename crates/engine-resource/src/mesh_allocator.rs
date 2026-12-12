@@ -81,12 +81,9 @@ pub trait MeshAllocator: Send + Sync {
     /// FFI-registered ones) supports it without extra vtable entries.
     /// Allocators may override with a tighter packing policy.
     fn allocate_slab(&mut self, layout: &[(u32, u32)], stride: u32) -> Vec<MeshAllocHandle> {
-        let (total_v, total_i) =
-            layout
-                .iter()
-                .fold((0u32, 0u32), |(v, i), &(dv, di)| {
-                    (v.saturating_add(dv), i.saturating_add(di))
-                });
+        let (total_v, total_i) = layout.iter().fold((0u32, 0u32), |(v, i), &(dv, di)| {
+            (v.saturating_add(dv), i.saturating_add(di))
+        });
         let block = self.allocate(total_v, total_i, stride);
         if !block.is_valid() && total_v + total_i > 0 {
             return vec![MeshAllocHandle::INVALID; layout.len()];

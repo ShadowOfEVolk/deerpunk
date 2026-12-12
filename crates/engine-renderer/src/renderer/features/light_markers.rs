@@ -15,8 +15,8 @@ use crate::debug_draw::LightMarkerGpu;
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
-use crate::renderer::Renderer;
 use crate::renderer::feature::{PassDecl, RenderFeature};
+use crate::renderer::Renderer;
 
 /// Embedded built-in shader, compiled directly (no includes to preprocess).
 const LIGHT_MARKER_SHADER_WGSL: &str =

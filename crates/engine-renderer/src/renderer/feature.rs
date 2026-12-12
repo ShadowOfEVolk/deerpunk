@@ -510,7 +510,7 @@ pub(crate) fn validate_registry() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render_graph::{FORWARD_PASSES, ForwardPass};
+    use crate::render_graph::{ForwardPass, FORWARD_PASSES};
     use std::collections::BTreeMap;
 
     /// The static frame order must satisfy every declared `needs` edge —

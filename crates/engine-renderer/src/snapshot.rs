@@ -204,6 +204,8 @@ pub struct RenderSnapshot {
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
     /// Forward point lights (capped by renderer).
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
+    /// Forward spot lights (own slot array, capped like the point list).
+    pub spot_lights: std::sync::Arc<[SpotLightDraw]>,
     /// Фоновое небо (если задано — рисуется перед 3D-сценой).
     pub sky: Option<SkyDraw>,
     /// Debug-примитивы (линии, сферы, текст) — рисуются поверх 3D-сцены.
@@ -231,6 +233,7 @@ impl RenderSnapshot {
             layer_mask: RENDER_LAYER_WORLD,
             bone_palettes: Vec::new().into(),
             point_lights: Vec::new().into(),
+            spot_lights: Vec::new().into(),
             sky: None,
             debug_draw: Vec::new(),
             game_time: 0.0,
@@ -377,6 +380,22 @@ pub struct PointLightDraw {
     pub range: f32,
 }
 
+/// One forward spot light for the frame. `direction` is the world-space cone
+/// axis (entity local +Y through its rotation quaternion); `inner_angle` /
+/// `outer_angle` are half-angles in radians; `cookie` is a texture-pool slot
+/// (`0` = no cookie, sampled as white).
+#[derive(Clone, Copy, Debug)]
+pub struct SpotLightDraw {
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_angle: f32,
+    pub outer_angle: f32,
+    pub cookie: u32,
+}
+
 /// Собранный снапшот одной камеры: матрицы + per-frame shared data.
 #[derive(Clone)]
 pub struct CameraRenderSnapshot {
@@ -389,6 +408,7 @@ pub struct CameraRenderSnapshot {
     pub camera_pos: [f32; 3],
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
+    pub spot_lights: std::sync::Arc<[SpotLightDraw]>,
     pub sky: Option<SkyDraw>,
     /// Scene-level clear color (driven by sky compositor). Used when
     /// [`color_load`] is [`ColorLoad::Clear`].
@@ -410,6 +430,7 @@ pub struct RenderScene {
     pub bone_palettes: Vec<BonePaletteUpload>,
     pub sky: Option<SkyDraw>,
     pub point_lights: Vec<PointLightDraw>,
+    pub spot_lights: Vec<SpotLightDraw>,
     pub clear: [f32; 4],
     pub game_time: f32,
 }
@@ -421,6 +442,7 @@ impl RenderScene {
             bone_palettes: Vec::new(),
             sky: None,
             point_lights: Vec::new(),
+            spot_lights: Vec::new(),
             // Void за камерой: чёрный по умолчанию (студийный серо-голубой
             // [0.1, 0.1, 0.15] читался как «серый фон» в играх без скайбокса).
             clear: [0.0, 0.0, 0.0, 1.0],
@@ -448,6 +470,8 @@ impl RenderScene {
             std::sync::Arc::from(self.bone_palettes.as_slice());
         let point_lights: std::sync::Arc<[PointLightDraw]> =
             std::sync::Arc::from(self.point_lights.as_slice());
+        let spot_lights: std::sync::Arc<[SpotLightDraw]> =
+            std::sync::Arc::from(self.spot_lights.as_slice());
         for cam in &self.cameras {
             let view = cam.view_matrix();
             let projection = cam.projection_matrix(aspect);
@@ -467,6 +491,7 @@ impl RenderScene {
                 camera_pos: cam.position,
                 bone_palettes: bone_palettes.clone(),
                 point_lights: point_lights.clone(),
+                spot_lights: spot_lights.clone(),
                 sky: self.sky,
                 clear: self.clear,
                 color_load: cam.color_load,

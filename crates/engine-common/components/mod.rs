@@ -16,6 +16,7 @@ pub mod particles;
 pub mod pending_albedo_atlas;
 pub mod point_light;
 pub mod pose_override;
+pub mod spot_light;
 pub mod prefab_id;
 pub mod render_layer;
 pub mod simple_entity;
@@ -52,6 +53,7 @@ pub use particles::ParticleEmitter;
 pub use pending_albedo_atlas::PendingAlbedoAtlas;
 pub use point_light::PointLight;
 pub use pose_override::{PoseOverride, PoseOverrideEntry, POSE_OVERRIDE_MAX};
+pub use spot_light::SpotLight;
 pub use prefab_id::{prefab_id_for, PrefabId};
 pub use render_layer::{
     render_layer_visible, RenderLayer, RENDER_LAYER_DEFAULT, RENDER_LAYER_DEFAULT_CAMERA,

@@ -278,12 +278,15 @@ mod tests {
             height,
             levels: (0..CompressedImage::level_count(width, height))
                 .map(|level| {
-                    vec![0u8; CompressedImage::level_bytes(
-                        CompressedFormat::Astc4x4,
-                        width,
-                        height,
-                        level,
-                    )]
+                    vec![
+                        0u8;
+                        CompressedImage::level_bytes(
+                            CompressedFormat::Astc4x4,
+                            width,
+                            height,
+                            level,
+                        )
+                    ]
                 })
                 .collect(),
         };

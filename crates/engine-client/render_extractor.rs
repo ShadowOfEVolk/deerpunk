@@ -1,6 +1,8 @@
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::WorldTransformComponent;
-use deerpunk_engine_common::components::{CameraComponent, PointLight, TransformComponent};
+use deerpunk_engine_common::components::{
+    CameraComponent, PointLight, SpotLight, TransformComponent,
+};
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::transform_hierarchy::camera_world_pose;
 
@@ -12,7 +14,7 @@ use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
-    CameraDefinition, PointLightDraw, RenderScene, RenderTarget,
+    CameraDefinition, PointLightDraw, RenderScene, RenderTarget, SpotLightDraw,
 };
 use deerpunk_engine_renderer::SceneExtractGpuStats;
 use deerpunk_engine_renderer::TerrainFamilies;
@@ -20,6 +22,7 @@ use deerpunk_engine_renderer::TerrainFamilies;
 pub struct RenderExtractor {
     q_cameras: QueryId,
     q_lights: QueryId,
+    q_spots: QueryId,
     world_transform_id: ComponentId,
     q_world_sync_roots: QueryId,
     q_world_sync_parented: QueryId,
@@ -37,6 +40,7 @@ impl RenderExtractor {
         let _ = world.component_init::<CameraComponent>();
         let _ = world.component_init::<SkinnedMesh3D>();
         let _ = world.component_init::<PointLight>();
+        let _ = world.component_init::<SpotLight>();
         let world_transform_id =
             world.component_init::<deerpunk_engine_common::components::WorldTransformComponent>();
         // Registers `Mesh3D`, `SkinnedMesh3D`, `DrawMaterial`, `MeshDrawHidden`,
@@ -54,6 +58,7 @@ impl RenderExtractor {
         Self {
             q_cameras: world.query_prepare("TransformComponent, CameraComponent"),
             q_lights: world.query_prepare("WorldTransformComponent, PointLight"),
+            q_spots: world.query_prepare("WorldTransformComponent, SpotLight"),
             world_transform_id,
             q_world_sync_roots,
             q_world_sync_parented,
@@ -206,6 +211,35 @@ impl RenderExtractor {
                         color: l.color,
                         intensity: l.intensity,
                         range: l.range,
+                    });
+                }
+            }
+        }
+        if let Some(mut batches) = world.query_batches(self.q_spots) {
+            batches.read_only();
+            for batch in batches {
+                let transforms = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const WorldTransformComponent,
+                        batch.count,
+                    )
+                };
+                let lights = unsafe {
+                    std::slice::from_raw_parts(batch.columns[1] as *const SpotLight, batch.count)
+                };
+                for (t, l) in transforms.iter().zip(lights.iter()) {
+                    // Cone axis is the entity's local +Y forward basis
+                    // (same convention as the camera view matrix).
+                    let dir = t.rotation * glam::Vec3::Y;
+                    scene.spot_lights.push(SpotLightDraw {
+                        position: [t.position.x, t.position.y, t.position.z],
+                        direction: [dir.x, dir.y, dir.z],
+                        color: l.color,
+                        intensity: l.intensity,
+                        range: l.range,
+                        inner_angle: l.inner_angle,
+                        outer_angle: l.outer_angle,
+                        cookie: l.cookie,
                     });
                 }
             }

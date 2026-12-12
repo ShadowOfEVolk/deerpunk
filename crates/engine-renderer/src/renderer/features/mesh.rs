@@ -6,10 +6,10 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::material::{ShaderId, VertexLayoutSpec, shader_meta::CullMode};
+use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
-use crate::asset_inventory::{ASSET_ID_MESH, AssetEntry, AssetKind};
-use crate::bone_gpu::{GPU_BONE_BLOCK_SIZE, GpuBoneBlock};
+use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
+use crate::bone_gpu::{GpuBoneBlock, GPU_BONE_BLOCK_SIZE};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
 use crate::gpu_scene::{family_key, family_kind};
@@ -24,13 +24,13 @@ use crate::renderer::features::gpu_cull::{
     PARAM_SLOT_TRANSPARENT, STREAM_OPAQUE, STREAM_TRANSPARENT,
 };
 use crate::renderer::features::shadow::{
-    CascadeDecision, LightFrame, MAX_SHADOW_CASCADES, SunShadowUniform, bounds_reach_light_frame,
-    cascade_radii, sun_light_frame,
+    bounds_reach_light_frame, cascade_radii, sun_light_frame, CascadeDecision, LightFrame,
+    SunShadowUniform, MAX_SHADOW_CASCADES,
 };
 use crate::renderer::{
-    COLOR_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, GpuPointLight, LightsUniform,
-    MAX_POINT_LIGHTS, Renderer, SHADOW_VIEW_SLOTS, ShadowMap, build_rgba_mipmap_chain,
-    texture_mip_levels,
+    build_rgba_mipmap_chain, texture_mip_levels, GpuLight, GpuPointLight, LightsUniform, Renderer,
+    ShadowMap, COLOR_TEX_FORMAT, DEPTH_FORMAT, FRAME_RING_SLOTS, MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS,
+    SHADOW_VIEW_SLOTS,
 };
 use crate::shader_registry::ShaderRegistry;
 use crate::snapshot::PointLightDraw;
@@ -1129,6 +1129,24 @@ impl Renderer {
                 range: pl.range.max(1.0),
                 color: pl.color,
                 intensity: pl.intensity,
+            };
+        }
+        // Spots keep their extract order (few per frame; the fixed array is
+        // not distance-sorted like the points).
+        let spot_count = ctx.snapshot.spot_lights.len().min(MAX_SPOT_LIGHTS);
+        lights.spot_header[0] = spot_count as u32;
+        for (i, s) in ctx.snapshot.spot_lights[..spot_count].iter().enumerate() {
+            lights.spots[i] = GpuLight {
+                position: s.position,
+                range: s.range.max(1.0),
+                color: s.color,
+                intensity: s.intensity,
+                direction: s.direction,
+                cos_outer: s.outer_angle.cos(),
+                cos_inner: s.inner_angle.cos(),
+                kind: 1,
+                cookie: s.cookie,
+                _pad: 0.0,
             };
         }
         self.gpu
@@ -2761,9 +2779,10 @@ impl Renderer {
         width: u32,
         height: u32,
     ) {
-        for (level, (w, h, data)) in build_rgba_mipmap_chain(pixels, width, height, texture.mip_level_count())
-            .iter()
-            .enumerate()
+        for (level, (w, h, data)) in
+            build_rgba_mipmap_chain(pixels, width, height, texture.mip_level_count())
+                .iter()
+                .enumerate()
         {
             self.gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {

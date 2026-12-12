@@ -1,23 +1,8 @@
 //! Client-side physics backend (query-only prediction support).
 //!
-//! The client world has no dynamic bodies: the client gamelib creates one
-//! static map collider (`PhysCollider` + identity transform) and runs shared
-//! pmove capsule casts against it (`v1:physics:cast_capsule`). The backend
-//! therefore never integrates:
-//!
-//! - [`attach_client_physics`] mirrors `ServerEngine::initialize`: a real
-//!   [`RapierPhysicsBackend`], `init()` + `attach_ecs(&client.world)`. The
-//!   observers do all the work — `PhysCollider` OnSet inserts the static
-//!   body immediately, OnRemove destroys it (map-change entity flushes stay
-//!   clean, same mechanism the server's `clear_server_world` relies on).
-//! - [`flush_client_physics`] runs a **zero-dt** step once per frame. That
-//!   is the minimum needed for queries: Rapier registers colliders in its
-//!   query BVH only during the broad-phase update, which runs inside
-//!   `step`; a `dt = 0` step updates the BVH without integrating anything.
-//!   No `prepare`/writeback systems are run — those bridge the
-//!   `RigidBody`/`CharacterController` components the client never creates
-//!   (see `ecs_sync.rs`; `attach_ecs` still registers them, harmlessly
-//!   unmatched).
+//! Static and kinematic colliders are inserted by ECS observers. After
+//! replication, prepare copies transformed bodies into Rapier before the
+//! zero-dt step refreshes the query BVH. No simulation or writeback.
 //!
 //! Lifecycle: attached once the client engine exists (`Host::start_client`,
 //! after the Host has been placed so the world's address is final), shut

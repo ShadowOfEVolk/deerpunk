@@ -7,17 +7,17 @@
 
 use std::collections::HashMap;
 
-use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_common::material::{
     MaterialAsset, MaterialHandle, PropertyValueSer, RenderPass, ShaderId, ShaderMeta,
     TextureFilter,
 };
+use deerpunk_engine_common::MeshTexture;
 
-use crate::material_allocator::{MATERIAL_WHITE_ID, MaterialAllocator, MaterialGpuEntry};
+use crate::material_allocator::{MaterialAllocator, MaterialGpuEntry, MATERIAL_WHITE_ID};
 use crate::shader_registry::ShaderRegistry;
 use crate::texture_pool::{
-    COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM,
-    FILTER_LINEAR_BIT, is_default_slot, with_linear_filter,
+    is_default_slot, with_linear_filter, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_EMISSIVE,
+    DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT,
 };
 
 /// Resolved property value — textures resolved to GPU slots, scalars inline.
@@ -1076,9 +1076,13 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
                 slot
             }
             TextureImage::Rgba(img) | TextureImage::RgbaLinear(img) => {
-                let slot = self
-                    .renderer
-                    .upload_texture(format, &img.pixels, img.width, img.height, img.max_mips);
+                let slot = self.renderer.upload_texture(
+                    format,
+                    &img.pixels,
+                    img.width,
+                    img.height,
+                    img.max_mips,
+                );
                 crate::upload_log::texture(
                     &format!("`{uri}`"),
                     img.width,

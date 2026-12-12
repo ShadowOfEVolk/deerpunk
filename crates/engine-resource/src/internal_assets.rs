@@ -30,6 +30,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../assets/internal/shaders/inc/clustered_lights.wgsl"),
     ),
     (
+        "shaders/inc/spot_lights.wgsl",
+        include_str!("../assets/internal/shaders/inc/spot_lights.wgsl"),
+    ),
+    (
         "shaders/inc/ddgi.wgsl",
         include_str!("../assets/internal/shaders/inc/ddgi.wgsl"),
     ),

@@ -890,8 +890,7 @@ impl GpuScene {
         for (group, bounds) in rec.groups.iter().zip(&world_bounds) {
             let carrier = self.allocator.alloc();
             if self.slots.len() <= carrier as usize {
-                self.slots
-                    .resize_with(carrier as usize + 1, || None);
+                self.slots.resize_with(carrier as usize + 1, || None);
             }
             self.slots[carrier as usize] = Some(self.build_carrier_entry(
                 &rec,
@@ -2332,8 +2331,16 @@ mod tests {
         // Union of the group boxes, baked to world by MODEL (translation).
         let model = glam::Mat4::from_cols_array_2d(&MODEL);
         let union = Aabb::EMPTY
-            .merge(transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model))
-            .merge(transform_aabb(groups[2].bounds_min, groups[2].bounds_max, &model));
+            .merge(transform_aabb(
+                groups[0].bounds_min,
+                groups[0].bounds_max,
+                &model,
+            ))
+            .merge(transform_aabb(
+                groups[2].bounds_min,
+                groups[2].bounds_max,
+                &model,
+            ));
         assert_eq!(entry.meta.bounds_min, union.min.to_array());
         assert_eq!(entry.meta.bounds_max, union.max.to_array());
         let state = entry.multimesh.as_ref().unwrap();
@@ -2361,7 +2368,10 @@ mod tests {
         assert_eq!(rows[1].index_count, 10);
         assert_eq!(rows[1].first_index, 10);
         assert_eq!(rows[2].index_count, 0);
-        assert_eq!(rows[1].gpu.slot, carriers[1], "commands address the carrier");
+        assert_eq!(
+            rows[1].gpu.slot, carriers[1],
+            "commands address the carrier"
+        );
     }
 
     /// Mask change semantics: identical words are a no-op; changed words
@@ -2370,10 +2380,7 @@ mod tests {
     #[test]
     fn mask_change_rewrites_the_list_in_place() {
         let mut scene = GpuScene::new();
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(10, 10, 4, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(10, 10, 4, 7)];
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[0b11]))
             .unwrap();
@@ -2457,10 +2464,7 @@ mod tests {
         let mut scene = GpuScene::new();
         // Group 0 visible, group 1 hidden: the whole-mesh bait is group 1
         // starting at index 0.
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(0, 10, 4, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(0, 10, 4, 7)];
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[0b01]))
             .unwrap();
@@ -2485,10 +2489,7 @@ mod tests {
     #[test]
     fn multimesh_remove_cascades() {
         let mut scene = GpuScene::new();
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(10, 10, 4, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(10, 10, 4, 7)];
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[1]))
             .unwrap();
@@ -2537,7 +2538,9 @@ mod tests {
         assert!(scene
             .insert_multimesh(multimesh_record(&groups, &[]))
             .is_none());
-        assert!(scene.insert_multimesh(multimesh_record(&groups, &[0])).is_some());
+        assert!(scene
+            .insert_multimesh(multimesh_record(&groups, &[0]))
+            .is_some());
         let mut rec = multimesh_record(&groups, &[1]);
         rec.mesh = MeshHandle::INVALID;
         assert!(scene.insert_multimesh(rec).is_none());
@@ -2550,10 +2553,7 @@ mod tests {
     #[test]
     fn multimesh_bounds_follow_the_transform() {
         let mut scene = GpuScene::new();
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(10, 10, 4, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(10, 10, 4, 7)];
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[1]))
             .unwrap();
@@ -2604,12 +2604,7 @@ mod tests {
         rec.family = FAMILY_SKINNED | 5;
         rec.aux = 0x1234;
         let slot = scene.insert_multimesh(rec).unwrap();
-        let carrier = scene
-            .entry(slot)
-            .multimesh
-            .as_ref()
-            .unwrap()
-            .group_carriers[0];
+        let carrier = scene.entry(slot).multimesh.as_ref().unwrap().group_carriers[0];
         assert_eq!(scene.skinned_slot_count(), 2, "parent + one carrier");
         for row in [slot, carrier] {
             assert_ne!(scene.entry(row).meta.flags & SCENE_FLAG_SKINNED, 0);
@@ -2743,9 +2738,8 @@ mod tests {
     /// is the union of the run's ranges.
     #[test]
     fn merge_cvar_coalesces_visible_multimesh_runs() {
-        let groups: Vec<MultimeshGroup> = (0..5)
-            .map(|g| multimesh_group(g * 10, 10, 3, 7))
-            .collect();
+        let groups: Vec<MultimeshGroup> =
+            (0..5).map(|g| multimesh_group(g * 10, 10, 3, 7)).collect();
         let mut scene = GpuScene::new();
         scene.set_merge_bins(true);
         let slot = scene
@@ -2806,10 +2800,7 @@ mod tests {
     /// come back.
     #[test]
     fn merge_cvar_recomputes_on_a_mask_flip() {
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(10, 10, 3, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(10, 10, 3, 7)];
         let mut scene = GpuScene::new();
         scene.set_merge_bins(true);
         let slot = scene
@@ -2875,28 +2866,17 @@ mod tests {
     /// view); an unmerged row keeps its group's own box.
     #[test]
     fn merge_cvar_widens_the_run_head_carrier_box() {
-        let groups = [
-            multimesh_group(0, 10, 3, 7),
-            multimesh_group(10, 10, 3, 7),
-        ];
+        let groups = [multimesh_group(0, 10, 3, 7), multimesh_group(10, 10, 3, 7)];
         let mut scene = GpuScene::new();
         scene.set_merge_bins(true);
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[0b11]))
             .unwrap();
         let model = glam::Mat4::from_cols_array_2d(&MODEL);
-        let union = transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model)
-            .merge(transform_aabb(
-                groups[1].bounds_min,
-                groups[1].bounds_max,
-                &model,
-            ));
-        let carrier = scene
-            .entry(slot)
-            .multimesh
-            .as_ref()
-            .unwrap()
-            .group_carriers[0];
+        let union = transform_aabb(groups[0].bounds_min, groups[0].bounds_max, &model).merge(
+            transform_aabb(groups[1].bounds_min, groups[1].bounds_max, &model),
+        );
+        let carrier = scene.entry(slot).multimesh.as_ref().unwrap().group_carriers[0];
         let entry = scene.entry(carrier);
         assert_eq!(entry.meta.bounds_min, union.min.to_array());
         assert_eq!(entry.meta.bounds_max, union.max.to_array());

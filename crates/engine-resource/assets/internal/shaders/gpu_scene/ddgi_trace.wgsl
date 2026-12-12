@@ -56,6 +56,12 @@ struct ClusterLightGpu {
     range: f32,
     color: vec3<f32>,
     intensity: f32,
+    direction: vec3<f32>,
+    cos_outer: f32,
+    cos_inner: f32,
+    kind: u32,
+    cookie: u32,
+    _pad: f32,
 };
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
@@ -307,7 +313,13 @@ fn ddgi_direct_irradiance(pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         }
         let x = dist / l.range;
         let window = max(1.0 - x * x * x * x, 0.0);
-        e += l.color * (l.intensity * 0.35) * window * window * max(dot(n, to_light / dist), 0.0);
+        // Spots (`kind = 1`) add the cone factor; probes carry no cookie.
+        var cone = 1.0;
+        if (l.kind == 1u) {
+            cone = smoothstep(l.cos_outer, l.cos_inner, dot(l.direction, -to_light / dist));
+        }
+        e += l.color * (l.intensity * 0.35) * window * window * cone
+            * max(dot(n, to_light / dist), 0.0);
     }
     return e;
 }

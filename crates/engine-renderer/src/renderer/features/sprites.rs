@@ -9,8 +9,8 @@ use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{
-    Globals, GpuInstance, Renderer, SPRITE_ATLAS_MAX_SIZE, SPRITE_ATLAS_MIN_SIZE, SPRITE_CELL,
-    SpriteSlot, TEX_FORMAT, fit_sprite, sprite_cells, sprite_cols, sprite_slot_uv,
+    fit_sprite, sprite_cells, sprite_cols, sprite_slot_uv, Globals, GpuInstance, Renderer,
+    SpriteSlot, SPRITE_ATLAS_MAX_SIZE, SPRITE_ATLAS_MIN_SIZE, SPRITE_CELL, TEX_FORMAT,
 };
 use crate::snapshot::{Instance, RenderSnapshot, TexSel};
 
@@ -160,9 +160,11 @@ impl Renderer {
         });
         if !self.atlas.is_empty() {
             let mut encoder =
-                self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("sprite atlas grow"),
-                });
+                self.gpu
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("sprite atlas grow"),
+                    });
             for slot in self.atlas.values() {
                 let (sx, sy) = Self::sprite_cell_origin(slot.cell, old_size);
                 let (dx, dy) = Self::sprite_cell_origin(slot.cell, new_size);
@@ -190,20 +192,23 @@ impl Renderer {
             self.gpu.queue.submit(Some(command));
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let sprite_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sprite bg"),
-            layout: &self.tex_bg_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                },
-            ],
-        });
+        let sprite_bg = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sprite bg"),
+                layout: &self.tex_bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                    },
+                ],
+            });
         self.sprite_bg = sprite_bg;
         self.sprite_texture = texture;
         self.sprite_atlas_size = new_size;
@@ -241,20 +246,23 @@ impl Renderer {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let sprite_bg = self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("sprite bg"),
-                layout: &self.tex_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
-                    },
-                ],
-            });
+            let sprite_bg = self
+                .gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("sprite bg"),
+                    layout: &self.tex_bg_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&self.nearest_sampler),
+                        },
+                    ],
+                });
             self.sprite_bg = sprite_bg;
             self.sprite_texture = texture;
             self.sprite_atlas_size = SPRITE_ATLAS_MIN_SIZE;
@@ -458,12 +466,7 @@ mod tests {
             w: 149,
             h: 118,
         };
-        for size in [
-            SPRITE_ATLAS_MIN_SIZE,
-            1024,
-            2048,
-            SPRITE_ATLAS_MAX_SIZE,
-        ] {
+        for size in [SPRITE_ATLAS_MIN_SIZE, 1024, 2048, SPRITE_ATLAS_MAX_SIZE] {
             let uv = sprite_slot_uv(&slot, size);
             let (px, py) = Renderer::sprite_cell_origin(slot.cell, size);
             let s = size as f32;

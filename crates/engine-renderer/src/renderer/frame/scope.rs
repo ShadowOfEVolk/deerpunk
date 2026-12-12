@@ -10,8 +10,8 @@
 //! these tests pin the camera-mask semantics through it.
 
 use crate::render_graph::ForwardPass;
-use crate::renderer::feature::FeatureId;
 use crate::renderer::feature::decls_of;
+use crate::renderer::feature::FeatureId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {

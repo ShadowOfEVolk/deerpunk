@@ -11,7 +11,7 @@ use crate::frame::context::FrameCtx;
 use crate::frame::scope::Phase;
 use crate::gpu_timing::GpuFrameTimer;
 use crate::render_graph::ForwardPass;
-use crate::render_profile::{GraphNodeTiming, lap_ms};
+use crate::render_profile::{lap_ms, GraphNodeTiming};
 use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
 
 /// `r_speeds` GPU group of a pass, in profile order: prepass, Hi-Z, AO, mesh,

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::components::{
     CameraComponent, LuaScript, Mesh3D, NetworkEntity, PendingAlbedoAtlas, PointLight,
-    SimpleEntity, SoundEmitter, Sprite3D, SpriteDepth, SpriteSizeMode, TransformComponent,
-    UiDocumentComponent,
+    SimpleEntity, SoundEmitter, SpotLight, Sprite3D, SpriteDepth, SpriteSizeMode,
+    TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
 use crate::network::net_field::register_engine_layout_net_fields;
@@ -442,6 +442,42 @@ fn apply_point_light(
     Ok(())
 }
 
+fn apply_spot_light(
+    world: &World,
+    _meshes: &mut MeshRegistry,
+    _gamedir: &Path,
+    _resources: &ResourceManager,
+    entity: EntityId,
+    comp: ComponentId,
+    value: &Value,
+) -> Result<(), String> {
+    let mut light = SpotLight::default();
+    if let Some(c) = value.get("color").and_then(|v| v.as_array()) {
+        if c.len() >= 3 {
+            light.color = [
+                c[0].as_f64().unwrap_or(1.0) as f32,
+                c[1].as_f64().unwrap_or(0.95) as f32,
+                c[2].as_f64().unwrap_or(0.85) as f32,
+            ];
+        }
+    }
+    if let Some(i) = value.get("intensity").and_then(|v| v.as_f64()) {
+        light.intensity = i as f32;
+    }
+    if let Some(r) = value.get("range").and_then(|v| v.as_f64()) {
+        light.range = (r as f32).max(1.0);
+    }
+    // Prefab cone angles are authored in degrees; the component stores radians.
+    if let Some(a) = value.get("inner_angle").and_then(|v| v.as_f64()) {
+        light.inner_angle = (a as f32).to_radians();
+    }
+    if let Some(a) = value.get("outer_angle").and_then(|v| v.as_f64()) {
+        light.outer_angle = (a as f32).to_radians();
+    }
+    world.set(entity, comp, light);
+    Ok(())
+}
+
 /// `Sprite3D` prefab key: строка URI (`"Sprite3D": "sprite://cursor.spr"`)
 /// или объект `{"uri": …, "tint": [r,g,b,a], "uv_rect": [u0,v0,u1,v1]}`.
 /// Размер спрайта задаёт scale энтити; материализация в `Mesh3D`+`DrawMaterial`
@@ -548,6 +584,7 @@ pub fn register_engine_prefab_appliers(world: &World) {
     attach::<LuaScript>(world, "lua", apply_lua_script);
     attach::<Mesh3D>(world, "Mesh3D", apply_mesh3d);
     attach::<PointLight>(world, "PointLight", apply_point_light);
+    attach::<SpotLight>(world, "SpotLight", apply_spot_light);
     attach::<Sprite3D>(world, "Sprite3D", apply_sprite3d);
     attach::<NetworkEntity>(world, "NetworkEntity", apply_network_entity);
 

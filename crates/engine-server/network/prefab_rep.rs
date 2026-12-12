@@ -306,7 +306,9 @@ impl ServerPrefabReplication {
         // the OnRemove observer, including during map teardown — `clear()`
         // drops them again before the next snapshot).
         for net_id in std::mem::take(&mut self.pending_stream_out) {
-            self.output.broadcast.push(StreamOutRpc { net_id }.to_packet());
+            self.output
+                .broadcast
+                .push(StreamOutRpc { net_id }.to_packet());
         }
         let (gate, delta) = (self.sys_gate, self.sys_delta);
         world.run_system(gate, 0.0);
@@ -543,10 +545,17 @@ impl ServerPrefabReplication {
         // for the next [`Self::run_systems`]. The observer reads only the
         // rep-owned reverse map — the component may already be freed.
         if world
-            .register_observer("NetworkEntity", &[WatchEvent::OnRemove], ctx_ptr, on_net_entity_removed)
+            .register_observer(
+                "NetworkEntity",
+                &[WatchEvent::OnRemove],
+                ctx_ptr,
+                on_net_entity_removed,
+            )
             .is_err()
         {
-            log::warn!("[prefab_rep] NetworkEntity OnRemove observer failed — destroys stay unannounced");
+            log::warn!(
+                "[prefab_rep] NetworkEntity OnRemove observer failed — destroys stay unannounced"
+            );
         }
         // Only entities written since the last emit (O(dirty), not O(all)).
         self.sys_gate = world.register_system(
@@ -563,7 +572,9 @@ impl ServerPrefabReplication {
             ctx_ptr,
             rep_hot_delta_system,
         );
-        log::info!("[prefab_rep] OnSet/OnRemove observers + rep.spawn_gate/rep.hot_delta registered");
+        log::info!(
+            "[prefab_rep] OnSet/OnRemove observers + rep.spawn_gate/rep.hot_delta registered"
+        );
     }
 }
 
@@ -1135,11 +1146,7 @@ mod dirty_delta_tests {
             .find(|(s, _)| *s == 1)
             .expect("slot 1 gets packets")
             .1;
-        assert_eq!(
-            pkts.len(),
-            1,
-            "only the stream.out for the far entity"
-        );
+        assert_eq!(pkts.len(), 1, "only the stream.out for the far entity");
         assert_eq!(
             StreamOutRpc::decode(&pkts[0][1..])
                 .expect("decode stream.out")

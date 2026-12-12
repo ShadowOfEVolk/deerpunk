@@ -446,7 +446,10 @@ impl RapierPhysicsBackend {
             }
             Self::shared_shape(geom)?
         };
-        Some((Pose::from_parts(Vec3::from_array(part.local_pos), rot), shape))
+        Some((
+            Pose::from_parts(Vec3::from_array(part.local_pos), rot),
+            shape,
+        ))
     }
 
     fn build_shared_shape(&self, parts_handle: PartsHandle) -> Option<SharedShape> {
@@ -1414,37 +1417,33 @@ impl PhysicsBackend for RapierPhysicsBackend {
         }
         if (units.contact_natural_frequency - self.units.contact_natural_frequency).abs()
             > f32::EPSILON
-            || (units.contact_damping_ratio - self.units.contact_damping_ratio).abs()
-                > f32::EPSILON
+            || (units.contact_damping_ratio - self.units.contact_damping_ratio).abs() > f32::EPSILON
         {
-            self.world.inner.integration_parameters.contact_softness =
-                SpringCoefficients::new(
-                    units.contact_natural_frequency,
-                    units.contact_damping_ratio,
-                );
+            self.world.inner.integration_parameters.contact_softness = SpringCoefficients::new(
+                units.contact_natural_frequency,
+                units.contact_damping_ratio,
+            );
         }
-        if (units.static_contact_natural_frequency
-            - self.units.static_contact_natural_frequency)
+        if (units.static_contact_natural_frequency - self.units.static_contact_natural_frequency)
             .abs()
             > f32::EPSILON
-            || (units.static_contact_damping_ratio - self.units.static_contact_damping_ratio)
-                .abs()
+            || (units.static_contact_damping_ratio - self.units.static_contact_damping_ratio).abs()
                 > f32::EPSILON
         {
-            self.world.inner.integration_parameters.static_contact_softness =
-                SpringCoefficients::new(
-                    units.static_contact_natural_frequency,
-                    units.static_contact_damping_ratio,
-                );
+            self.world
+                .inner
+                .integration_parameters
+                .static_contact_softness = SpringCoefficients::new(
+                units.static_contact_natural_frequency,
+                units.static_contact_damping_ratio,
+            );
         }
         // The three length-scaled tolerances live normalized in Rapier: a set
         // cvar (engine units) divides by length_unit, a length_unit change
         // re-scales values that were set in engine units, and the 0 sentinel
         // re-resolves to Rapier's own normalized default every time.
-        let allowed_error_changed = (units.allowed_linear_error
-            - self.units.allowed_linear_error)
-            .abs()
-            > f32::EPSILON;
+        let allowed_error_changed =
+            (units.allowed_linear_error - self.units.allowed_linear_error).abs() > f32::EPSILON;
         if allowed_error_changed || (length_unit_changed && units.allowed_linear_error > 0.0) {
             self.world
                 .inner
@@ -2486,6 +2485,41 @@ mod tests {
             position: p.into(),
             rotation: Quat::IDENTITY,
             scale: Vec3::ONE,
+        }
+    }
+
+    #[test]
+    fn zero_dt_queries_follow_kinematic_rotation() {
+        let (mut backend, world) = attached_backend();
+        let entity = world.spawn();
+        let shape = backend.create_shape(&encode_shape_box([32.0, 2.0, 48.0]));
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let mut collider = Collider::static_parts(parts, categories::TERRAIN, 0xFFFF);
+        collider.body_type = BODY_TYPE_KINEMATIC;
+        let mut pose = transform_at([100.0, 100.0, 48.0]);
+        world.set(entity, backend.transform_id, pose);
+        world.set(
+            entity,
+            backend.rigid_body_id,
+            RigidBody {
+                body_type: BODY_TYPE_KINEMATIC,
+                ..dynamic_body(0.0)
+            },
+        );
+        world.set(entity, backend.collider_id, collider);
+
+        for (angle, closed) in [(0.0, true), (std::f32::consts::FRAC_PI_2, false), (0.0, true)] {
+            pose.rotation = Quat::from_rotation_z(angle);
+            world.set(entity, backend.transform_id, pose);
+            backend.prepare(&world, 0.0);
+            backend.step(0.0);
+            let mut blocked = |x, y| {
+                backend
+                    .cast_capsule([x, y, 120.0], 4.0, 2.0, [0.0, 0.0, -1.0], 100.0, 0)
+                    .is_some()
+            };
+            assert_eq!(blocked(120.0, 100.0), closed);
+            assert_eq!(blocked(100.0, 120.0), !closed);
         }
     }
 

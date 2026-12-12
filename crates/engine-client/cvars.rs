@@ -98,3 +98,9 @@ deerpunk_engine_common::cvar_def!(
     "Draw stored light grid probes as debug boxes through the active camera's frustum: 0=off, 1=probe boxes colored by stored (live-slot) RGB. Uniform octree regions collapse to one region box; near-black probes keep a dark grey outline.",
     RENDERINFO
 );
+deerpunk_engine_common::cvar_def!(
+    "in_joystick",
+    "1",
+    "Native game controller input: 0=off (pad ignored), 1=on. The first connected pad is active; buttons bind as joy_a…joy_rt, sticks via bindaxis.",
+    ARCHIVE
+);

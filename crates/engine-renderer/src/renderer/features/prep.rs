@@ -6,7 +6,7 @@ use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{SHADER_TERRAIN_SPLAT, SceneSlot};
+use crate::gpu_scene::{SceneSlot, SHADER_TERRAIN_SPLAT};
 use crate::render_graph::ForwardPass;
 use crate::render_profile::lap_ms;
 use crate::renderer::feature::{PassDecl, RenderFeature};

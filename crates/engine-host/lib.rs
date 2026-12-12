@@ -971,6 +971,7 @@ impl Host {
             if !on {
                 if let Some(client) = self.client_engine.as_mut() {
                     client.join_phase = ClientSessionPhase::Idle;
+                    client.stop_haptics();
                 }
                 deerpunk_ui::set_client_in_game(false);
                 self.flush_client_scene();
@@ -1127,6 +1128,18 @@ impl Host {
                 let fp_open = deerpunk_engine_client::fastpanel::Fastpanel::visible(&self.cvar);
                 client.set_fastpanel_open(fp_open);
                 binds::global().tick(&client.input, &self.cmd, cons_open);
+                // Feed the analog move/look channels: the `bindaxis` bindings
+                // are resolved here, once per frame, from the current pad state.
+                client.set_joystick_enabled(self.cvar.get_bool_or("in_joystick", true));
+                if cons_open {
+                    // `tick` already cleared the held keys; keep the analog
+                    // contribution at zero too.
+                    client.input.set_joy_look(0.0, 0.0);
+                } else {
+                    let ax = binds::global().axis_values(&client.input);
+                    move_state::set_analog_axes([ax.move_forward, ax.move_side, ax.move_up]);
+                    client.input.set_joy_look(ax.look_yaw, ax.look_pitch);
+                }
             }
         }
 
@@ -1155,6 +1168,9 @@ impl Host {
         #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.physics_flush_replicate");
+            if let Some(client) = self.client_engine.as_ref() {
+                self.client_physics.prepare(&client.world, 0.0);
+            }
             client_physics::flush_client_physics(self);
         }
 
@@ -1299,10 +1315,9 @@ impl Host {
             local_client_ent,
         );
         let compass_frame = if self.cvar.get_usize_or("cl_showcompass", 0) != 0 {
-            view_pose
-                .and_then(|(_, rotation)| {
-                    deerpunk_engine_client::compass::prepare(rotation, client.renderer_mut())
-                })
+            view_pose.and_then(|(_, rotation)| {
+                deerpunk_engine_client::compass::prepare(rotation, client.renderer_mut())
+            })
         } else {
             None
         };
@@ -2628,6 +2643,7 @@ impl Host {
             self.client_engine.as_mut().unwrap().dll = None;
             // Documents → context → Rml::Shutdown before window/renderer die.
             if let Some(client) = self.client_engine.as_mut() {
+                client.stop_haptics();
                 client.shutdown_render_pipeline();
                 client.shutdown_ui();
             }

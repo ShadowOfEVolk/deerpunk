@@ -230,9 +230,27 @@ mod tests {
         assert_eq!(
             calls,
             vec![
-                Call { kind: 0, ptr: 0xABCD, size: 100, align: 32, new_size: 0 },
-                Call { kind: 1, ptr: 0x1000, size: 100, align: 32, new_size: 200 },
-                Call { kind: 2, ptr: 0x1001, size: 200, align: 32, new_size: 0 },
+                Call {
+                    kind: 0,
+                    ptr: 0xABCD,
+                    size: 100,
+                    align: 32,
+                    new_size: 0
+                },
+                Call {
+                    kind: 1,
+                    ptr: 0x1000,
+                    size: 100,
+                    align: 32,
+                    new_size: 200
+                },
+                Call {
+                    kind: 2,
+                    ptr: 0x1001,
+                    size: 200,
+                    align: 32,
+                    new_size: 0
+                },
             ]
         );
     }
@@ -259,7 +277,10 @@ mod tests {
         assert_eq!(out.live_bytes, 0);
         assert_eq!(out.peak_bytes, 0);
         assert_eq!(out.allocs, 0);
-        assert_eq!(out.struct_bytes, std::mem::size_of::<GamelibHeapStats>() as u32);
+        assert_eq!(
+            out.struct_bytes,
+            std::mem::size_of::<GamelibHeapStats>() as u32
+        );
         assert_eq!(out.version, GAMELIB_HEAP_STATS_VERSION);
         assert_eq!(deerpunk_gamelib_heap_stats(std::ptr::null_mut()), -1);
     }

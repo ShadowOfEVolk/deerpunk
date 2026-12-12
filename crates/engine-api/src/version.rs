@@ -115,6 +115,7 @@ pub fn gamelib_abi_fingerprint() -> u64 {
         common::components::NetworkEntity
     );
     abi_type!(&mut hash, "PointLight", common::components::PointLight);
+    abi_type!(&mut hash, "SpotLight", common::components::SpotLight);
     abi_type!(&mut hash, "RigidBody", common::physics::RigidBody);
     abi_type!(&mut hash, "Collider", common::physics::Collider);
     abi_type!(&mut hash, "Velocity", common::physics::Velocity);

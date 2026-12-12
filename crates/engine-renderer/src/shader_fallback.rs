@@ -16,13 +16,29 @@ struct PointLight {
     intensity: f32,
 };
 
+struct SpotLight {
+    position: vec3<f32>,
+    range: f32,
+    color: vec3<f32>,
+    intensity: f32,
+    direction: vec3<f32>,
+    cos_outer: f32,
+    cos_inner: f32,
+    kind: u32,
+    cookie: u32,
+    _pad: f32,
+};
+
 struct LightsUniform {
     count: u32,
     scene_time_bits: u32,
+    _pad: vec2<u32>,
     zenith: vec4<f32>,
     sun_dir: vec4<f32>,
     ambient: vec4<f32>,
     lights: array<PointLight, 32>,
+    spot_header: vec4<u32>,
+    spots: array<SpotLight, 32>,
 };
 
 #@shader pass=mesh_opaque queue=1000

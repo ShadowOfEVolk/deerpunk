@@ -149,8 +149,7 @@ fn main() {
         .ok()
         .and_then(|v| v.parse::<LevelFilter>().ok())
         .unwrap_or(LevelFilter::Info);
-    deerpunk_engine_common::logger::init(console_level, &log_dir)
-        .expect("failed to init logger");
+    deerpunk_engine_common::logger::init(console_level, &log_dir).expect("failed to init logger");
 
     for problem in &arg_problems {
         log::warn!("{}", problem);

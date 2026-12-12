@@ -28,4 +28,3 @@ pub fn set_mesh3d_raw(
     let new = unsafe { std::ptr::read_unaligned(data as *const Mesh3D) };
     world.set(entity, comp, new);
 }
-

@@ -1317,8 +1317,11 @@ pub(crate) struct ClusteredLights {
     /// steady-state allocation.
     assign: ClusterAssignment,
     /// Light storage upload scratch (the capped light prefix, `write_buffer`
-    /// takes a byte slice of it).
-    light_scratch: Vec<crate::renderer::GpuPointLight>,
+    /// takes a byte slice of it): points first, then spots.
+    light_scratch: Vec<crate::renderer::GpuLight>,
+    /// Bounding-sphere inputs for [`assign`] (points then spots, same order
+    /// as [`Self::light_scratch`]); position/range only.
+    bounds_scratch: Vec<PointLightDraw>,
     /// Last `truncated` warning time: one per second, not one per frame.
     last_warn: Option<std::time::Instant>,
 }
@@ -1331,8 +1334,7 @@ impl ClusteredLights {
         let lights_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster lights {slot}")),
-                size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuPointLight>())
-                    as u64,
+                size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuLight>()) as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
@@ -1371,6 +1373,7 @@ impl ClusteredLights {
             buffers_version: 0,
             assign: ClusterAssignment::default(),
             light_scratch: Vec::new(),
+            bounds_scratch: Vec::new(),
             last_warn: None,
         }
     }
@@ -1435,7 +1438,7 @@ impl ClusteredLights {
 
     /// One `truncated` warning per second, with the numbers that hit the
     /// caps and the uncapped pair the cap is sized against.
-    fn warn_overflow(&mut self, indices: usize, lights: &[PointLightDraw]) {
+    fn warn_overflow(&mut self, indices: usize, lights_len: usize, report: &[String]) {
         let now = std::time::Instant::now();
         if self
             .last_warn
@@ -1446,12 +1449,12 @@ impl ClusteredLights {
         self.last_warn = Some(now);
         log::warn!(
             "clustered lights truncated: {} lights, {} indices against caps {}/{} — the frame shades a prefix of its lights",
-            lights.len(),
+            lights_len,
             indices,
             MAX_CLUSTER_LIGHTS,
             MAX_CLUSTER_INDICES,
         );
-        for line in overflow_report(&self.assign, lights) {
+        for line in report {
             log::warn!("{}", line);
         }
     }
@@ -1478,8 +1481,53 @@ impl RenderFeature for ClusteredLights {
             let device = &r.gpu.device;
             cluster.ensure_buffers(device, (scene_w, scene_h));
         }
+        // One cluster light list: points (kind 0) then spots (kind 1). The
+        // cluster index space addresses this order; a spot is bounded by its
+        // range sphere and the cone is applied in the shader.
+        cluster.bounds_scratch.clear();
+        cluster.light_scratch.clear();
+        for pl in ctx.snapshot.point_lights.iter() {
+            cluster.bounds_scratch.push(PointLightDraw {
+                position: pl.position,
+                color: pl.color,
+                intensity: pl.intensity,
+                range: pl.range,
+            });
+            cluster.light_scratch.push(crate::renderer::GpuLight {
+                position: pl.position,
+                range: pl.range.max(1.0),
+                color: pl.color,
+                intensity: pl.intensity,
+                direction: [0.0; 3],
+                cos_outer: 0.0,
+                cos_inner: 0.0,
+                kind: 0,
+                cookie: 0,
+                _pad: 0.0,
+            });
+        }
+        for s in ctx.snapshot.spot_lights.iter() {
+            cluster.bounds_scratch.push(PointLightDraw {
+                position: s.position,
+                color: s.color,
+                intensity: s.intensity,
+                range: s.range,
+            });
+            cluster.light_scratch.push(crate::renderer::GpuLight {
+                position: s.position,
+                range: s.range.max(1.0),
+                color: s.color,
+                intensity: s.intensity,
+                direction: s.direction,
+                cos_outer: s.outer_angle.cos(),
+                cos_inner: s.inner_angle.cos(),
+                kind: 1,
+                cookie: s.cookie,
+                _pad: 0.0,
+            });
+        }
         assign(
-            &ctx.snapshot.point_lights,
+            &cluster.bounds_scratch,
             &ctx.snapshot.view_proj,
             ctx.snapshot.camera_pos,
             [scene_w, scene_h],
@@ -1496,7 +1544,8 @@ impl RenderFeature for ClusteredLights {
         ctx.prof.cluster_lights = uploaded_lights;
         ctx.prof.cluster_indices = indices_len as u32;
         if truncated {
-            cluster.warn_overflow(indices_len, &ctx.snapshot.point_lights);
+            let report = overflow_report(&cluster.assign, &cluster.bounds_scratch);
+            cluster.warn_overflow(indices_len, cluster.bounds_scratch.len(), &report);
         }
 
         // The grid uniform always goes up (it carries `enabled`); with no
@@ -1517,15 +1566,7 @@ impl RenderFeature for ClusteredLights {
         if !enabled {
             return;
         }
-        cluster.light_scratch.clear();
-        for light in &ctx.snapshot.point_lights[..uploaded_lights as usize] {
-            cluster.light_scratch.push(crate::renderer::GpuPointLight {
-                position: light.position,
-                range: light.range.max(1.0),
-                color: light.color,
-                intensity: light.intensity,
-            });
-        }
+        cluster.light_scratch.truncate(uploaded_lights as usize);
         r.gpu.queue.write_buffer(
             &cluster.lights_bufs[slot],
             0,

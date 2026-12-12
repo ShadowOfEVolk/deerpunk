@@ -102,6 +102,7 @@ native_components! {
     deerpunk_engine_common::components::AnimParams = "AnimParams",
     deerpunk_engine_common::components::PoseOverride = "PoseOverride",
     deerpunk_engine_common::components::PointLight = "PointLight",
+    deerpunk_engine_common::components::SpotLight = "SpotLight",
     deerpunk_engine_common::material::DrawMaterial = "DrawMaterial",
     deerpunk_engine_common::components::MeshDrawHidden = "MeshDrawHidden",
     deerpunk_engine_common::components::MultiMesh3D = "MultiMesh3D",

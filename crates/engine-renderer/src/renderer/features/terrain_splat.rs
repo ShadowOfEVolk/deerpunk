@@ -13,7 +13,7 @@ use deerpunk_engine_common::MeshTexture;
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{FAMILY_TERRAIN, family_key};
+use crate::gpu_scene::{family_key, FAMILY_TERRAIN};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 

@@ -19,15 +19,15 @@ use crate::shader_registry::ShaderRegistry;
 use tiny_skia::Pixmap;
 use wgpu::util::DeviceExt;
 
-use crate::asset_inventory::{ASSET_ID_MATERIAL, AssetEntry, AssetKind};
+use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
-use crate::font::{ATLAS_H, ATLAS_W, build_font_atlas};
+use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
 use crate::frame::context::{FrameCtx, FrameResources};
 use crate::gpu_timing::{GpuFrameTimer, GpuTimer};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
 use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_pool::{COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES, TextureInfoRow, TexturePool};
+use crate::texture_pool::{TextureInfoRow, TexturePool, COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES};
 
 pub(crate) mod feature;
 pub(crate) mod features;
@@ -38,7 +38,7 @@ pub use features::terrain_splat::{TerrainFamilies, TerrainSplatKey};
 mod capture;
 mod frame_ring;
 
-pub(crate) use frame_ring::{FRAME_RING_SLOTS, per_slot};
+pub(crate) use frame_ring::{per_slot, FRAME_RING_SLOTS};
 pub mod frame;
 mod hdr;
 
@@ -304,6 +304,10 @@ const _: () = assert!(std::mem::size_of::<MeshViewUniform>() == 80);
 
 pub(crate) const MAX_POINT_LIGHTS: usize = 32;
 
+/// Forward spot-light slots in the fixed `lights_u` array (own array, sized
+/// like [`MAX_POINT_LIGHTS`]).
+pub(crate) const MAX_SPOT_LIGHTS: usize = 32;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct GpuPointLight {
@@ -312,6 +316,27 @@ pub(crate) struct GpuPointLight {
     color: [f32; 3],
     intensity: f32,
 }
+
+/// A point light with the spot cone packed in (`kind = 1`; `kind = 0` leaves
+/// the direction/cone fields unread). Layout must match the WGSL `SpotLight`
+/// (`internal://shaders/inc/spot_lights.wgsl`) and `ClusterLightGpu`
+/// (`internal://shaders/inc/clustered_lights.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct GpuLight {
+    position: [f32; 3],
+    range: f32,
+    color: [f32; 3],
+    intensity: f32,
+    direction: [f32; 3],
+    cos_outer: f32,
+    cos_inner: f32,
+    kind: u32,
+    cookie: u32,
+    _pad: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
 
 /// Layout must match WGSL `LightsUniform` (uniform address space).
 /// Header is four `u32`s — do **not** use `vec3` in WGSL here (align-16 gap → 1056 vs 1040).
@@ -331,10 +356,18 @@ pub(crate) struct LightsUniform {
     /// rgb = horizon haze (linear), w = sun-side glow for fog.
     ambient: [f32; 4],
     lights: [GpuPointLight; MAX_POINT_LIGHTS],
+    /// `x` = live spot count in `spots` (rest reserved for alignment; WGSL
+    /// reads it through a `vec4<u32>` so the array lands at the same offset
+    /// on both sides).
+    spot_header: [u32; 4],
+    spots: [GpuLight; MAX_SPOT_LIGHTS],
 }
 
-const _: () = assert!(std::mem::size_of::<LightsUniform>() == 64 + 32 * MAX_POINT_LIGHTS);
 const _: () = assert!(std::mem::size_of::<GpuPointLight>() == 32);
+const _: () = assert!(
+    std::mem::size_of::<LightsUniform>()
+        == 64 + 32 * MAX_POINT_LIGHTS + 16 + 64 * MAX_SPOT_LIGHTS
+);
 
 /// GPU mirror of WGSL `ClusterGridUniform`
 /// (`internal://shaders/inc/clustered_lights.wgsl`): the cluster grid the
@@ -1222,7 +1255,7 @@ impl Renderer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: std::num::NonZeroU64::new(
-                            std::mem::size_of::<GpuPointLight>() as u64,
+                            std::mem::size_of::<GpuLight>() as u64,
                         ),
                     },
                     count: None,

@@ -902,7 +902,8 @@ impl crate::Host {
         align: usize,
         new_size: usize,
     ) -> usize {
-        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size) as usize
+        deerpunk_engine_common::mem::host_realloc(ptr as *mut u8, old_size, align, new_size)
+            as usize
     }
 
     #[methoddb::bind(name = "dealloc")]
@@ -993,6 +994,33 @@ impl crate::Host {
             .unwrap_or(0.0)
     }
 
+    /// Resolved `bindaxis look_yaw` value (raw stick × binding sign, per frame).
+    #[methoddb::bind(name = "joy_look_yaw")]
+    pub fn api_input_joy_look_yaw(&self) -> f32 {
+        self.client_engine
+            .as_ref()
+            .map(|ce| ce.input.joy_look_yaw())
+            .unwrap_or(0.0)
+    }
+
+    /// Resolved `bindaxis look_pitch` value (raw stick × binding sign, per frame).
+    #[methoddb::bind(name = "joy_look_pitch")]
+    pub fn api_input_joy_look_pitch(&self) -> f32 {
+        self.client_engine
+            .as_ref()
+            .map(|ce| ce.input.joy_look_pitch())
+            .unwrap_or(0.0)
+    }
+
+    /// Device of the latest real input activity: 0=keyboard, 1=mouse, 2=gamepad.
+    #[methoddb::bind(name = "last_device")]
+    pub fn api_input_last_device(&self) -> i32 {
+        self.client_engine
+            .as_ref()
+            .map(|ce| ce.input.last_device() as i32)
+            .unwrap_or(0)
+    }
+
     #[methoddb::bind(name = "take_mouse_wheel")]
     pub fn api_input_take_mouse_wheel(&mut self) -> f32 {
         self.client_engine
@@ -1005,6 +1033,60 @@ impl crate::Host {
     pub fn api_input_set_relative_mouse(&mut self, on: bool) -> i32 {
         if let Some(ce) = self.client_engine.as_mut() {
             ce.set_relative_mouse(on);
+        }
+        0
+    }
+
+    /// Motor support of the open pad: bit 0 body, bit 1 triggers.
+    #[methoddb::bind(name = "haptic_support")]
+    pub fn api_input_haptic_support(&self) -> u32 {
+        self.client_engine
+            .as_ref()
+            .map(|ce| ce.haptic_caps() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Drive the open pad's motors; each strength is 0..1 (clamped). Non-finite
+    /// strengths are treated as 0 — validated here, at the FFI boundary.
+    #[methoddb::bind(name = "rumble")]
+    pub fn api_input_rumble(
+        &mut self,
+        low: f32,
+        high: f32,
+        left_trigger: f32,
+        right_trigger: f32,
+        duration_ms: u32,
+    ) -> i32 {
+        let sanitize = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        match ce.rumble(
+            sanitize(low),
+            sanitize(high),
+            sanitize(left_trigger),
+            sanitize(right_trigger),
+            duration_ms,
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                log::warn!("[input] rumble: {e}");
+                -1
+            }
+        }
+    }
+
+    /// Stop the open pad's motors.
+    #[methoddb::bind(name = "rumble_stop")]
+    pub fn api_input_rumble_stop(&mut self) -> i32 {
+        if let Some(ce) = self.client_engine.as_mut() {
+            ce.stop_haptics();
         }
         0
     }
@@ -1028,6 +1110,21 @@ impl crate::Host {
         0.0
     }
 
+    #[methoddb::bind(name = "joy_look_yaw")]
+    pub fn api_input_joy_look_yaw(&self) -> f32 {
+        0.0
+    }
+
+    #[methoddb::bind(name = "joy_look_pitch")]
+    pub fn api_input_joy_look_pitch(&self) -> f32 {
+        0.0
+    }
+
+    #[methoddb::bind(name = "last_device")]
+    pub fn api_input_last_device(&self) -> i32 {
+        0
+    }
+
     #[methoddb::bind(name = "take_mouse_wheel")]
     pub fn api_input_take_mouse_wheel(&self) -> f32 {
         0.0
@@ -1035,6 +1132,28 @@ impl crate::Host {
 
     #[methoddb::bind(name = "set_relative_mouse")]
     pub fn api_input_set_relative_mouse(&mut self, _on: bool) -> i32 {
+        0
+    }
+
+    #[methoddb::bind(name = "haptic_support")]
+    pub fn api_input_haptic_support(&self) -> u32 {
+        0
+    }
+
+    #[methoddb::bind(name = "rumble")]
+    pub fn api_input_rumble(
+        &mut self,
+        _low: f32,
+        _high: f32,
+        _left_trigger: f32,
+        _right_trigger: f32,
+        _duration_ms: u32,
+    ) -> i32 {
+        0
+    }
+
+    #[methoddb::bind(name = "rumble_stop")]
+    pub fn api_input_rumble_stop(&mut self) -> i32 {
         0
     }
 }
@@ -1495,11 +1614,10 @@ impl crate::Host {
         out: *mut u64,
         max: usize,
     ) -> usize {
-        let _ = exclude;
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
-        let qid = ce.world.query_prepare_ids(require);
+        let qid = ce.world.query_prepare_filtered(require, exclude);
         let mut ids = Vec::new();
         if let Some(batches) = ce.world.query_batches(qid) {
             for batch in batches {

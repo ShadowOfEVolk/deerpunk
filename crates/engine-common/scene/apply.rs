@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use crate::components::{
-    CameraComponent, LuaScript, NetworkEntity, PointLight, SoundEmitter, TransformComponent,
-    UiDocumentComponent,
+    CameraComponent, LuaScript, NetworkEntity, PointLight, SoundEmitter, SpotLight,
+    TransformComponent, UiDocumentComponent,
 };
 use crate::network::field_path::NetFieldId;
 use crate::physics::CharacterController;
@@ -161,6 +161,35 @@ pub fn apply_component(
                 light.range = (r as f32).max(1.0);
             }
             let id = world.component_init::<PointLight>();
+            world.set(entity, id, light);
+            Ok(())
+        }
+        "SpotLight" => {
+            let mut light = SpotLight::default();
+            if let Some(c) = value.get("color").and_then(|v| v.as_array()) {
+                if c.len() >= 3 {
+                    light.color = [
+                        c[0].as_f64().unwrap_or(1.0) as f32,
+                        c[1].as_f64().unwrap_or(0.95) as f32,
+                        c[2].as_f64().unwrap_or(0.85) as f32,
+                    ];
+                }
+            }
+            if let Some(i) = value.get("intensity").and_then(|v| v.as_f64()) {
+                light.intensity = i as f32;
+            }
+            if let Some(r) = value.get("range").and_then(|v| v.as_f64()) {
+                light.range = (r as f32).max(1.0);
+            }
+            // Prefab cone angles are authored in degrees (screen-facing value);
+            // the component stores radians.
+            if let Some(a) = value.get("inner_angle").and_then(|v| v.as_f64()) {
+                light.inner_angle = (a as f32).to_radians();
+            }
+            if let Some(a) = value.get("outer_angle").and_then(|v| v.as_f64()) {
+                light.outer_angle = (a as f32).to_radians();
+            }
+            let id = world.component_init::<SpotLight>();
             world.set(entity, id, light);
             Ok(())
         }

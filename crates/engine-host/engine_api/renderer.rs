@@ -299,5 +299,4 @@ impl crate::Host {
     ) -> i32 {
         0
     }
-
 }

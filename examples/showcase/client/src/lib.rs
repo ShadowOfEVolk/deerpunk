@@ -1165,7 +1165,10 @@ pub extern "C" fn client_frame(delta_time: f32) {
                 }
             } else {
                 let _ = api.ui.hide(LOADING_DOC);
-                run_lua(api, "if LoadingScreen then LoadingScreen.end_load() end".to_owned());
+                run_lua(
+                    api,
+                    "if LoadingScreen then LoadingScreen.end_load() end".to_owned(),
+                );
                 set_menu(api, st, true);
             }
         }

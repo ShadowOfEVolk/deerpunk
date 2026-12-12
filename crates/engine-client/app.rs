@@ -1,11 +1,13 @@
 use std::path::Path;
 
-use deerpunk_engine_common::input::Input;
+use deerpunk_engine_common::input::{self, Input, InputDevice, VirtualKey};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::Event;
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::surface::Surface;
 use sdl2::video::Window;
+use sdl2::GameControllerSubsystem;
 
 pub struct SendableWindowHandle {
     raw_window: RawWindowHandle,
@@ -36,11 +38,88 @@ impl HasDisplayHandle for SendableWindowHandle {
 
 pub struct App {
     window: Window,
+    /// The active pad. Declared before `_sdl` so it closes while SDL is alive.
+    gamepad: Option<GameController>,
+    /// `None` when SDL's controller subsystem failed to init (warning logged).
+    game_controller: Option<GameControllerSubsystem>,
     _sdl: sdl2::Sdl,
     video: sdl2::VideoSubsystem,
     event_pump: sdl2::EventPump,
+    joystick_enabled: bool,
+    /// SDL-reported motor support of the open pad (see [`HAPTIC_BODY`]).
+    haptic_caps: u8,
     text_input_active: bool,
     pending_resize: Option<(u32, u32)>,
+}
+
+/// `App::haptic_caps` bit: the pad has low/high-frequency body motors.
+const HAPTIC_BODY: u8 = 1 << 0;
+/// `App::haptic_caps` bit: the pad has left/right trigger motors.
+const HAPTIC_TRIGGERS: u8 = 1 << 1;
+
+/// Normalized 0..1 motor strength → SDL's 0..=0xFFFF range.
+fn motor_u16(strength: f32) -> u16 {
+    (strength.clamp(0.0, 1.0) * u16::MAX as f32) as u16
+}
+
+/// Query a pad's motor support and log it (one INFO line per pad open).
+fn pad_haptic_caps(pad: &GameController) -> u8 {
+    let caps = (pad.has_rumble() as u8) * HAPTIC_BODY
+        | (pad.has_rumble_triggers() as u8) * HAPTIC_TRIGGERS;
+    log::info!(
+        "[app] gamepad haptics: body={} triggers={}",
+        caps & HAPTIC_BODY != 0,
+        caps & HAPTIC_TRIGGERS != 0
+    );
+    caps
+}
+
+/// Zero a pad's motors; SDL errors are ignored because the pad is going away.
+fn stop_pad_rumble(pad: &mut GameController) {
+    let _ = pad.set_rumble(0, 0, 0);
+    let _ = pad.set_rumble_triggers(0, 0, 0);
+}
+
+/// Gamepad buttons fed into [`Input`] every poll, in `joy_button_index` bit order.
+const PAD_BUTTONS: [(Button, VirtualKey); 14] = [
+    (Button::A, input::VK_JOY_A),
+    (Button::B, input::VK_JOY_B),
+    (Button::X, input::VK_JOY_X),
+    (Button::Y, input::VK_JOY_Y),
+    (Button::Back, input::VK_JOY_BACK),
+    (Button::Start, input::VK_JOY_START),
+    (Button::LeftStick, input::VK_JOY_L3),
+    (Button::RightStick, input::VK_JOY_R3),
+    (Button::LeftShoulder, input::VK_JOY_LB),
+    (Button::RightShoulder, input::VK_JOY_RB),
+    (Button::DPadUp, input::VK_JOY_UP),
+    (Button::DPadDown, input::VK_JOY_DOWN),
+    (Button::DPadLeft, input::VK_JOY_LEFT),
+    (Button::DPadRight, input::VK_JOY_RIGHT),
+];
+
+/// SDL controller axes → `Input` axis index (LX, LY, RX, RY, LT, RT).
+const PAD_AXES: [(Axis, u8); 6] = [
+    (Axis::LeftX, input::JOY_AXIS_LEFT_X as u8),
+    (Axis::LeftY, input::JOY_AXIS_LEFT_Y as u8),
+    (Axis::RightX, input::JOY_AXIS_RIGHT_X as u8),
+    (Axis::RightY, input::JOY_AXIS_RIGHT_Y as u8),
+    (Axis::TriggerLeft, input::JOY_AXIS_TRIGGER_LEFT as u8),
+    (Axis::TriggerRight, input::JOY_AXIS_TRIGGER_RIGHT as u8),
+];
+
+/// Open a specific SDL joystick index as a game controller, if it is one.
+fn open_controller(subsystem: &GameControllerSubsystem, index: u32) -> Option<GameController> {
+    if !subsystem.is_game_controller(index) {
+        return None;
+    }
+    match subsystem.open(index) {
+        Ok(pad) => Some(pad),
+        Err(e) => {
+            log::warn!("[app] gamepad open({index}) failed: {e}");
+            None
+        }
+    }
 }
 
 /// Headless capture helper: `DEERPUNK_WINDOW_SIZE=<points>x<points>` overrides
@@ -73,6 +152,14 @@ impl App {
         let _mouse = sdl.mouse();
         // mouse.enable_relative_mouse_mode(true);
 
+        let game_controller = match sdl.game_controller() {
+            Ok(sub) => Some(sub),
+            Err(e) => {
+                log::warn!("[app] SDL game controller subsystem unavailable: {e}");
+                None
+            }
+        };
+
         // macOS + wgpu/Metal: need SDL_WINDOW_METAL + SDL_Metal_CreateView (see WindowBuilder::metal_view).
         // If `SDL_Metal_CreateView` returns NULL (e.g. Homebrew `sdl2-compat` shim), raw_window_handle panics.
         // `--headless` (`DEERPUNK_HEADLESS=1`): hidden window — the surface
@@ -100,13 +187,128 @@ impl App {
 
         // let _ = window.set_mouse_grab(true);
 
-        Self {
+        let mut app = Self {
             window,
+            gamepad: None,
+            game_controller,
             _sdl: sdl,
             video,
             event_pump,
+            joystick_enabled: true,
+            haptic_caps: 0,
             text_input_active: false,
             pending_resize: None,
+        };
+        app.try_open_first();
+        app
+    }
+
+    /// `in_joystick`: open the first pad when enabled, close the active one when not.
+    pub fn set_joystick_enabled(&mut self, on: bool) {
+        if on == self.joystick_enabled {
+            return;
+        }
+        self.joystick_enabled = on;
+        if on {
+            self.try_open_first();
+        } else {
+            self.stop_rumble();
+            self.haptic_caps = 0;
+            self.gamepad = None;
+        }
+    }
+
+    /// Motor support of the open pad (bit 0 body, bit 1 triggers); 0 = no pad.
+    pub fn haptic_caps(&self) -> u8 {
+        self.haptic_caps
+    }
+
+    /// Drive the open pad's motors. Strengths are 0..1 (0 leaves a motor idle);
+    /// motors the pad does not expose are skipped. No-op when no pad is open.
+    pub fn rumble(
+        &mut self,
+        low: f32,
+        high: f32,
+        left_trigger: f32,
+        right_trigger: f32,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        let Some(pad) = self.gamepad.as_mut() else {
+            return Ok(());
+        };
+        if (low > 0.0 || high > 0.0) && self.haptic_caps & HAPTIC_BODY != 0 {
+            pad.set_rumble(motor_u16(low), motor_u16(high), duration_ms)
+                .map_err(|e| format!("body rumble: {e}"))?;
+        }
+        if (left_trigger > 0.0 || right_trigger > 0.0) && self.haptic_caps & HAPTIC_TRIGGERS != 0 {
+            pad.set_rumble_triggers(
+                motor_u16(left_trigger),
+                motor_u16(right_trigger),
+                duration_ms,
+            )
+            .map_err(|e| format!("trigger rumble: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Zero every motor immediately (disconnect, `in_joystick 0`, shutdown).
+    /// SDL errors are ignored: the pad is going away anyway.
+    pub fn stop_rumble(&mut self) {
+        let Some(pad) = self.gamepad.as_mut() else {
+            return;
+        };
+        stop_pad_rumble(pad);
+    }
+
+    /// Open the first connected SDL game controller. Only called when no pad is
+    /// active, so the first pad wins and later hotplugs are ignored.
+    fn try_open_first(&mut self) {
+        if self.gamepad.is_some() || !self.joystick_enabled {
+            return;
+        }
+        let mut opened = None;
+        if let Some(subsystem) = self.game_controller.as_ref() {
+            let count = subsystem.num_joysticks().unwrap_or(0);
+            for index in 0..count {
+                if let Some(pad) = open_controller(subsystem, index) {
+                    log::info!("[app] gamepad opened: {}", pad.name());
+                    opened = Some(pad);
+                    break;
+                }
+            }
+        }
+        if let Some(pad) = opened {
+            self.haptic_caps = pad_haptic_caps(&pad);
+            self.gamepad = Some(pad);
+        }
+    }
+
+    /// Push every button/axis of the active pad into `input`; a disabled
+    /// (`in_joystick 0`) or absent pad clears the gamepad state instead.
+    fn pump_gamepad(&self, input: &mut Input) {
+        if !self.joystick_enabled {
+            input.clear_joy();
+            return;
+        }
+        let Some(pad) = self.gamepad.as_ref() else {
+            input.clear_joy();
+            return;
+        };
+        let mut active = false;
+        for (button, vk) in PAD_BUTTONS {
+            let down = pad.button(button);
+            active |= down;
+            if let Some(bit) = input::joy_button_index(vk) {
+                input.set_joy_button(bit, down);
+            }
+        }
+        for (axis, index) in PAD_AXES {
+            let value = (pad.axis(axis) as f32 / i16::MAX as f32).clamp(-1.0, 1.0);
+            active |= value.abs() > 0.5;
+            input.set_joy_axis(index, value);
+        }
+        if active {
+            input.mark_device(InputDevice::Gamepad);
         }
     }
 
@@ -165,6 +367,7 @@ impl App {
                 } => {
                     input.set_key(scancode as u16, true);
                     input.push_ui_key(scancode as i32, true);
+                    input.mark_device(InputDevice::Keyboard);
                 }
                 Event::KeyUp {
                     scancode: Some(scancode),
@@ -173,9 +376,11 @@ impl App {
                 } => {
                     input.set_key(scancode as u16, false);
                     input.push_ui_key(scancode as i32, false);
+                    input.mark_device(InputDevice::Keyboard);
                 }
                 Event::TextInput { text, .. } => {
                     input.push_text(&text);
+                    input.mark_device(InputDevice::Keyboard);
                 }
                 Event::MouseMotion {
                     x, y, xrel, yrel, ..
@@ -186,6 +391,7 @@ impl App {
                     let sx = dw as f32 / lw.max(1) as f32;
                     let sy = dh as f32 / lh.max(1) as f32;
                     input.set_mouse_position(x as f32 * sx, y as f32 * sy);
+                    input.mark_device(InputDevice::Mouse);
                 }
                 Event::MouseButtonDown { mouse_btn, .. } => {
                     let bit = match mouse_btn {
@@ -195,6 +401,7 @@ impl App {
                         _ => 0,
                     };
                     input.set_mouse_buttons(input.mouse_buttons() | bit);
+                    input.mark_device(InputDevice::Mouse);
                 }
                 Event::MouseButtonUp { mouse_btn, .. } => {
                     let bit = match mouse_btn {
@@ -204,6 +411,7 @@ impl App {
                         _ => 0,
                     };
                     input.set_mouse_buttons(input.mouse_buttons() & !bit);
+                    input.mark_device(InputDevice::Mouse);
                 }
                 Event::MouseWheel { y, direction, .. } => {
                     let mut delta = y as f32;
@@ -211,10 +419,43 @@ impl App {
                         delta = -delta;
                     }
                     input.add_mouse_wheel(delta);
+                    input.mark_device(InputDevice::Mouse);
+                }
+                Event::ControllerDeviceAdded { which, .. } => {
+                    // `which` is a joystick index; open only if no pad is active.
+                    if self.joystick_enabled && self.gamepad.is_none() {
+                        let mut opened = None;
+                        if let Some(subsystem) = self.game_controller.as_ref() {
+                            if let Some(pad) = open_controller(subsystem, which) {
+                                log::info!("[app] gamepad connected: {}", pad.name());
+                                opened = Some(pad);
+                            }
+                        }
+                        if let Some(pad) = opened {
+                            self.haptic_caps = pad_haptic_caps(&pad);
+                            self.gamepad = Some(pad);
+                        }
+                    }
+                }
+                Event::ControllerDeviceRemoved { which, .. } => {
+                    // `which` is the instance id of the removed controller.
+                    if self.gamepad.as_ref().map(|p| p.instance_id()) == Some(which) {
+                        log::info!("[app] gamepad disconnected");
+                        if let Some(pad) = self.gamepad.as_mut() {
+                            stop_pad_rumble(pad);
+                        }
+                        self.haptic_caps = 0;
+                        self.gamepad = None;
+                        input.clear_joy();
+                    }
                 }
                 _ => {}
             }
         }
+        // Controller state is polled from the (single) SDL_GameController each
+        // frame rather than tracked per event: hotplug stays event-driven, state
+        // cannot drift when events are dropped.
+        self.pump_gamepad(input);
         true
     }
 

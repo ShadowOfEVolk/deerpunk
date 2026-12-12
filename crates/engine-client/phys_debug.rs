@@ -579,10 +579,7 @@ mod tests {
         const ORANGE: (f32, f32, f32) = (1.0, 0.55, 0.1);
         const MAGENTA: (f32, f32, f32) = (1.0, 0.1, 1.0);
         // Map brush: terrain category, all masks → coarse.
-        assert_eq!(
-            rgb(color_for_collision(categories::TERRAIN, 0xFFFF)),
-            CYAN
-        );
+        assert_eq!(rgb(color_for_collision(categories::TERRAIN, 0xFFFF)), CYAN);
         // Prop world entry: prop category, terrain mask → coarse.
         assert_eq!(
             rgb(color_for_collision(

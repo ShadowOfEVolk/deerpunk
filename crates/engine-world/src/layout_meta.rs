@@ -437,7 +437,9 @@ fn wire_to_json_schema(f: &FieldMeta) -> Value {
             json!({ "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 })
         }
         WireKind::Indirect => json!({ "type": "string", "description": "indirect / handle" }),
-        WireKind::Bytes => json!({ "type": "string", "description": "inline byte array (fixed size)" }),
+        WireKind::Bytes => {
+            json!({ "type": "string", "description": "inline byte array (fixed size)" })
+        }
         WireKind::Void => json!({}),
     };
     if let Some(o) = ty.as_object() {

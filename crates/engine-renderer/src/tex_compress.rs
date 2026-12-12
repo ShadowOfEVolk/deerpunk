@@ -79,13 +79,18 @@ pub(crate) fn compress_rgba_mips(
     };
     let settings = Settings::new(encoder_format, Effort::Fast);
 
-    let chain = crate::renderer::build_rgba_mipmap_chain(pixels, width, height, crate::renderer::texture_mip_levels(width, height));
+    let chain = crate::renderer::build_rgba_mipmap_chain(
+        pixels,
+        width,
+        height,
+        crate::renderer::texture_mip_levels(width, height),
+    );
     let mut levels = Vec::with_capacity(chain.len());
     for (level, (lw, lh, data)) in chain.iter().enumerate() {
         let view = ImageView::rgba8(data, *lw, *lh, *lw as usize * 4)
             .map_err(|e| format!("mip level {level} ({lw}x{lh}): {e:?}"))?;
-        let blocks = encode(view, &settings)
-            .map_err(|e| format!("mip level {level} ({lw}x{lh}): {e:?}"))?;
+        let blocks =
+            encode(view, &settings).map_err(|e| format!("mip level {level} ({lw}x{lh}): {e:?}"))?;
         levels.push(blocks);
     }
     Ok((bc, levels))

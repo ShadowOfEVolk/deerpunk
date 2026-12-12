@@ -5,8 +5,8 @@
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
 //! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..3).
 
-use deerpunk_engine_common::MeshTexture;
 use deerpunk_engine_common::texture_image::CompressedFormat;
+use deerpunk_engine_common::MeshTexture;
 
 use super::super::Renderer;
 use crate::asset_inventory::{AssetEntry, AssetKind};
@@ -48,7 +48,11 @@ impl Renderer {
     ) -> MeshTexture {
         let compressible = max_mips.is_none()
             && format == COLOR_TEX_FORMAT
-            && self.gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+            && self
+                .gpu
+                .device
+                .features()
+                .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let upload = if compressible {
             match tex_compress::compression_format(format, pixels, w, h) {
                 Ok(_) => {
@@ -80,21 +84,31 @@ impl Renderer {
             None
         };
         let result = match &upload {
-            Some((bc, levels, payload)) => self.texture_pool.upload_compressed(
-                &self.gpu.device,
-                &self.gpu.queue,
-                *bc,
-                // The policy only compresses sRGB colour textures: colour
-                // blocks go into the sRGB variant of the family.
-                true,
-                w,
-                h,
-                levels,
-            )
-            .map(|slot| ((*payload) as u64, slot)),
+            Some((bc, levels, payload)) => self
+                .texture_pool
+                .upload_compressed(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    *bc,
+                    // The policy only compresses sRGB colour textures: colour
+                    // blocks go into the sRGB variant of the family.
+                    true,
+                    w,
+                    h,
+                    levels,
+                )
+                .map(|slot| ((*payload) as u64, slot)),
             None => self
                 .texture_pool
-                .upload(&self.gpu.device, &self.gpu.queue, format, w, h, pixels, max_mips)
+                .upload(
+                    &self.gpu.device,
+                    &self.gpu.queue,
+                    format,
+                    w,
+                    h,
+                    pixels,
+                    max_mips,
+                )
                 .map(|slot| (pixels.len() as u64, slot)),
         };
         match result {

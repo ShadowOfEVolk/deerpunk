@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use bytemuck::Zeroable;
 
-use deerpunk_engine_common::particle_gpu::{GPU_PARTICLE_STRIDE, GpuParticle, ParticleFrame};
+use deerpunk_engine_common::particle_gpu::{GpuParticle, ParticleFrame, GPU_PARTICLE_STRIDE};
 
 use crate::gpu_scene::DirtyRanges;
 

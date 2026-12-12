@@ -21,6 +21,7 @@ pub fn pack_surface_camera(cam: &CameraRenderSnapshot, out: &mut RenderSnapshot)
     };
     out.bone_palettes = cam.bone_palettes.clone();
     out.point_lights = cam.point_lights.clone();
+    out.spot_lights = cam.spot_lights.clone();
     out.instances.clear();
     out.hud.clear();
 }

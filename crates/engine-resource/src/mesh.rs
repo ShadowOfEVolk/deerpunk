@@ -155,12 +155,7 @@ impl Mesh {
     /// the texture, the billboard shader uses the uv attribute as-is).
     pub fn quad_uv(rect: [f32; 4]) -> Self {
         let [u0, v0, u1, v1] = rect;
-        Self::quad_with_uvs([
-            [u0, v0],
-            [u1, v0],
-            [u1, v1],
-            [u0, v1],
-        ])
+        Self::quad_with_uvs([[u0, v0], [u1, v0], [u1, v1], [u0, v1]])
     }
 
     /// Full-texture quad (see [`Self::quad_uv`]).

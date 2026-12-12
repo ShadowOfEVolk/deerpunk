@@ -298,10 +298,7 @@ impl ClientEngine {
             wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             startup.indirect_validation,
         );
-        instance_flags.set(
-            wgpu::InstanceFlags::DISCARD_HAL_LABELS,
-            !startup.hal_labels,
-        );
+        instance_flags.set(wgpu::InstanceFlags::DISCARD_HAL_LABELS, !startup.hal_labels);
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_desc.flags = instance_flags.with_env();
         log::info!(
@@ -925,6 +922,34 @@ impl ClientEngine {
 
     pub fn set_relative_mouse(&mut self, on: bool) {
         self.app.set_relative_mouse(on);
+    }
+
+    /// `in_joystick`: enable/disable the native game controller.
+    pub fn set_joystick_enabled(&mut self, on: bool) {
+        self.app.set_joystick_enabled(on);
+    }
+
+    /// Motor support of the open pad (bit 0 body, bit 1 triggers); 0 = none.
+    pub fn haptic_caps(&self) -> u8 {
+        self.app.haptic_caps()
+    }
+
+    /// Forward a haptic request to the open pad (see [`App::rumble`]).
+    pub fn rumble(
+        &mut self,
+        low: f32,
+        high: f32,
+        left_trigger: f32,
+        right_trigger: f32,
+        duration_ms: u32,
+    ) -> Result<(), String> {
+        self.app
+            .rumble(low, high, left_trigger, right_trigger, duration_ms)
+    }
+
+    /// Stop the pad's motors (level shutdown / disconnect).
+    pub fn stop_haptics(&mut self) {
+        self.app.stop_rumble();
     }
 
     /// Poll OS events into [`Self::input`]. Returns `false` on quit.

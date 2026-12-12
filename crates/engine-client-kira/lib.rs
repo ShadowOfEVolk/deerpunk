@@ -1,6 +1,8 @@
 //! Kira audio backend — datapack `sound_events` / `sound_banks` + clips via [`ResourceManager`].
 
-use deerpunk_engine_client::audio::{AudioBackend, AudioInitContext, AudioListener, AudioEventInfo};
+use deerpunk_engine_client::audio::{
+    AudioBackend, AudioEventInfo, AudioInitContext, AudioListener,
+};
 use deerpunk_engine_client::audio_output::{AudioOutputHandle, SampleSource};
 use deerpunk_engine_common::resource::{path_to_file_uri, AudioClip, ResourceManager};
 use deerpunk_engine_common::sound_event::{
