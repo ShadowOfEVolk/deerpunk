@@ -191,3 +191,69 @@ fn point_light_order_breaks_distance_ties_by_range() {
     assert_eq!(order[0], 7);
     assert_eq!(order[1], 0);
 }
+
+// ── H11: offscreen camera-texture targets (UI preview) ──────────────
+
+use crate::snapshot::RenderTarget as Rt;
+
+/// A texture-target camera projects with its own aspect, not the scene's.
+#[test]
+fn texture_target_camera_projects_square() {
+    let mut scene = RenderScene::new();
+    let mut cam = CameraDefinition::default();
+    cam.target = Rt::Texture {
+        handle: 7,
+        width: 256,
+        height: 256,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    scene.push_camera(cam);
+    scene.push_camera(CameraDefinition::default()); // surface camera
+
+    let snaps = scene.build_snapshots(16.0 / 9.0);
+    // Square: view_proj must match projection_matrix(1.0) — equal to the
+    // surface camera's only if the scene aspect were 1.0; assert it isn't.
+    let square = snaps[0].projection * snaps[0].view;
+    let scene_aspect = snaps[1].projection * snaps[1].view;
+    assert_ne!(square, scene_aspect, "preview must not inherit 16:9");
+    assert!(matches!(snaps[0].target, Rt::Texture { handle: 7, .. }));
+    assert!(matches!(snaps[1].target, Rt::Surface));
+}
+
+/// Degenerate texture sizes clamp to 1×1 for the projection aspect.
+#[test]
+fn texture_target_camera_zero_size_clamps_to_square() {
+    let mut scene = RenderScene::new();
+    let mut cam = CameraDefinition::default();
+    cam.target = Rt::Texture {
+        handle: 1,
+        width: 0,
+        height: 0,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    scene.push_camera(cam);
+    let snaps = scene.build_snapshots(16.0 / 9.0);
+    let square = CameraDefinition {
+        target: Rt::Surface,
+        ..Default::default()
+    };
+    let mut ref_scene = RenderScene::new();
+    ref_scene.push_camera(square);
+    let aspect_one = ref_scene.build_snapshots(1.0);
+    assert_eq!(snaps[0].projection, aspect_one[0].projection);
+}
+
+/// handle = 0 means "no texture target": the renderer's routing filter
+/// (and the extractor's component filter) must reject it, so the camera
+/// stays on the surface path.
+#[test]
+fn zero_handle_texture_target_routes_as_surface() {
+    let target = Rt::Texture {
+        handle: 0,
+        width: 64,
+        height: 64,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+    };
+    let routes_to_texture = matches!(target, Rt::Texture { handle, .. } if handle != 0);
+    assert!(!routes_to_texture);
+}

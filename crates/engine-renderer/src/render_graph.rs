@@ -59,6 +59,11 @@ pub enum ForwardPass {
     /// chain, visibility bitmasks, denoise) into the texture the mesh pass's
     /// lit shaders read through the lights bind group.
     AmbientOcclusion,
+    /// Projector decals: one instanced box per snapshot decal composited
+    /// into the camera's premultiplied DBuffer (the lit mesh shaders sample
+    /// it before lighting). Camera phase, between the AO pass and the mesh
+    /// draw.
+    Decals,
     Mesh,
     /// Screen-space indirect lighting with visibility bitmask (`r_ssil 1`,
     /// primary camera only): one compute dispatch over the lit HDR frame +
@@ -137,6 +142,7 @@ impl ForwardPass {
             ForwardPass::HizBuild => "hiz_build",
             ForwardPass::CullOcclusion => "cull_occlusion",
             ForwardPass::AmbientOcclusion => "ambient_occlusion",
+            ForwardPass::Decals => "decals",
             ForwardPass::Mesh => "mesh",
             ForwardPass::SsilTrace => "ssil_trace",
             ForwardPass::SsilDenoise => "ssil_denoise",
@@ -164,10 +170,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 30] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 31] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 30] {
-    let mut out = [ForwardPass::UploadPrep; 30];
+const fn forward_passes() -> [ForwardPass; 31] {
+    let mut out = [ForwardPass::UploadPrep; 31];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

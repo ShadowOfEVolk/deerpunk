@@ -310,6 +310,11 @@ fn sanitize_ident(name: &str) -> String {
     s
 }
 
+/// 16³ LUT geometry (`postfx_lut`): one RGBA8 texel per entry, packed RGB
+/// along the texture's XYZ axes respectively.
+pub(crate) const LUT_SIZE: u32 = 16;
+const LUT_TEXELS: usize = (LUT_SIZE * LUT_SIZE * LUT_SIZE) as usize;
+
 /// One named post-fx variable slot. `field` is the sanitized WGSL member name
 /// the generated `FxVars` struct exposes (`fx.vars.<field>` in effect code).
 #[derive(Debug)]
@@ -382,15 +387,16 @@ pub(crate) struct PostFxChain {
     /// small uniform carrying its `(screen, decay)` parameters.
     accum_pipeline: Option<wgpu::RenderPipeline>,
     decay_buf: wgpu::Buffer,
+    /// 16³ color-grading LUT view (`gamelib postfx_lut`).
+    lut_view: Option<wgpu::TextureView>,
+    /// Neutral LUT used when grading is unloaded.
+    identity_lut_view: wgpu::TextureView,
 }
 
 impl PostFxChain {
-    pub fn new(device: &wgpu::Device) -> Self {
-        // The chain binds only what its generated shader declares: source
-        // texture, sampler, uniform block. The shared tonemap layout has a
-        // fourth (bloom) binding that this pass never uses — a bind group
-        // built against it would have to supply a dummy bloom view, so the
-        // chain owns a minimal layout instead.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        // The chain has its own layout: unlike tonemap it needs history and
+        // LUT bindings, but never samples bloom.
         let bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post fx bg layout"),
             entries: &[
@@ -432,8 +438,61 @@ impl PostFxChain {
                     },
                     count: None,
                 },
+                // `t_lut` — 16³ color-grading LUT (gamelib `postfx_lut`).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
+        // Effects can reference `t_lut` before an asset is loaded; use a
+        // neutral LUT so unloading never changes colors or invalidates WGSL.
+        let lut_size = wgpu::Extent3d {
+            width: LUT_SIZE,
+            height: LUT_SIZE,
+            depth_or_array_layers: LUT_SIZE,
+        };
+        let identity_lut = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("post fx identity lut"),
+            size: lut_size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let size = LUT_SIZE as usize;
+        let texels: [[u8; 4]; LUT_TEXELS] = std::array::from_fn(|i| {
+            let channel = |n: usize| (n * 255 / (size - 1)) as u8;
+            [
+                channel(i % size),
+                channel(i / size % size),
+                channel(i / (size * size)),
+                255,
+            ]
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &identity_lut,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(LUT_SIZE * 4),
+                rows_per_image: Some(LUT_SIZE),
+            },
+            lut_size,
+        );
         let dummy_view = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("post fx history dummy"),
@@ -494,6 +553,71 @@ impl PostFxChain {
             history_size: (0, 0),
             accum_pipeline: None,
             decay_buf,
+            lut_view: None,
+            identity_lut_view: identity_lut
+                .create_view(&wgpu::TextureViewDescriptor::default()),
+        }
+    }
+
+    /// Install a 16³ RGBA8 LUT (`16³·4` bytes in RGB axis order).
+    /// `None` restores the neutral LUT without rebuilding the shader.
+    pub fn set_lut_data(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rgba: Option<&[u8]>,
+    ) -> Result<(), String> {
+        match rgba {
+            None => {
+                if self.lut_view.take().is_some() {
+                    self.bind = None;
+                }
+                Ok(())
+            }
+            Some(data) => {
+                if data.len() != LUT_TEXELS * 4 {
+                    return Err(format!(
+                        "postfx: lut payload {} bytes, expected {LUT_TEXELS}·4",
+                        data.len()
+                    ));
+                }
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("post fx lut"),
+                    size: wgpu::Extent3d {
+                        width: LUT_SIZE,
+                        height: LUT_SIZE,
+                        depth_or_array_layers: LUT_SIZE,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(LUT_SIZE * 4),
+                        rows_per_image: Some(LUT_SIZE),
+                    },
+                    wgpu::Extent3d {
+                        width: LUT_SIZE,
+                        height: LUT_SIZE,
+                        depth_or_array_layers: LUT_SIZE,
+                    },
+                );
+                self.lut_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+                self.bind = None;
+                Ok(())
+            }
         }
     }
 
@@ -823,6 +947,7 @@ impl PostFxChain {
         sampler: &wgpu::Sampler,
         uniform_buf: &wgpu::Buffer,
         history: &wgpu::TextureView,
+        lut: &wgpu::TextureView,
         label: &str,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -844,6 +969,10 @@ impl PostFxChain {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(history),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(lut),
                 },
             ],
         })
@@ -890,6 +1019,7 @@ impl PostFxChain {
                 &self.linear_sampler,
                 &self.uniform_buf,
                 history,
+                self.lut_view.as_ref().unwrap_or(&self.identity_lut_view),
                 "post fx bg",
             ));
         }
@@ -973,6 +1103,10 @@ impl PostFxChain {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(read_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.identity_lut_view),
                 },
             ],
         });
@@ -1119,6 +1253,7 @@ fn generate_chain_source(vars: &[PostFxVar], effects: &[PostFxEffect]) -> String
     // Previous frame's LDR target: an effect may sample it for temporal
     // effects (the pass keeps/copies it only when one does).
     src.push_str("@group(0) @binding(3) var t_history: texture_2d<f32>;\n");
+    src.push_str("@group(0) @binding(4) var t_lut: texture_3d<f32>;\n");
     for effect in effects.iter().filter(|e| e.enabled) {
         src.push_str(&effect.wgsl);
         if !effect.wgsl.ends_with('\n') {
@@ -1227,7 +1362,7 @@ mod tests {
         }];
         let effects = vec![PostFxEffect {
             name: "grain".to_string(),
-            wgsl: "fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32> {\n    let uv = frag_coord.xy / E.screen;\n    return vec4<f32>(color.rgb * fx.vars.grain_amount.x, color.a);\n}\n"
+            wgsl: "fn fx_grain(color: vec4<f32>, frag_coord: vec4<f32>, E: FxEnv) -> vec4<f32> {\n    let graded = textureSampleLevel(t_lut, s_lin, color.rgb, 0.0).rgb;\n    return vec4<f32>(mix(color.rgb, graded, fx.vars.grain_amount.x), color.a);\n}\n"
                 .to_string(),
             gate_field: Some("grain_amount".to_string()),
             enabled: true,

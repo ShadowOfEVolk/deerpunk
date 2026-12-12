@@ -19,6 +19,7 @@ pub mod cvar;
 #[cfg(feature = "client")]
 mod demo_console;
 mod engine_methoddb;
+mod voice_api;
 #[cfg(feature = "client")]
 mod fastpanel;
 pub mod fs;
@@ -505,13 +506,16 @@ impl Host {
             log::error!("[host] start_listen_map: no server thread");
             return -1;
         };
+        let Some(start) = server_thread::MapStart::new(&self.cvar, world, seed) else {
+            log::error!(
+                "[host] start_listen_map '{world}': maxplayers must be an integer from 1 to 16"
+            );
+            return -1;
+        };
         log::info!("[host] start_listen_map '{world}' (main → server thread)");
         if let Err(e) = st
             .cmd_sender()
-            .send(server_thread::ServerThreadCmd::StartMap {
-                world: world.to_string(),
-                seed,
-            })
+            .send(server_thread::ServerThreadCmd::StartMap(start))
         {
             log::error!("[host] start_listen_map send failed: {e}");
             return -1;
@@ -1187,6 +1191,26 @@ impl Host {
             }
         }
 
+        // Apply PTT release and menu suppression before encoding or sending.
+        #[cfg(feature = "client")]
+        {
+            let frames = self
+                .client_engine
+                .as_mut()
+                .map(|c| {
+                    c.voice.pump();
+                    c.voice.take_outbox()
+                })
+                .unwrap_or_default();
+            for (sequence, pkt) in frames {
+                if let Some(packet) =
+                    deerpunk_engine_common::network::encode_clc_voice_packet(sequence, &pkt)
+                {
+                    self.send_clc_packet(packet);
+                }
+            }
+        }
+
         #[cfg(feature = "client")]
         {
             let _g = system_profiler::scope("client.ecs");
@@ -1542,6 +1566,11 @@ impl Host {
             "cmds pass {} bind {} vb {} ib {} indirect {}",
             s.render_passes, s.bind_groups, s.vertex_binds, s.index_binds, s.indirect_draws
         ));
+        let t = s.texture_pages;
+        lines.push(format!(
+            "tex pages {}  slots {}/{}  switches {}  rebuilds {}",
+            t.pages, t.used, t.capacity, t.switches, t.rebuilds
+        ));
         // Post-cull truth (GPU readback, one frame late): what the indirect
         // draws actually emitted — `batches` counts multi-draws with ≥ 1
         // command (the shader bins that drew) — vs the plan-level counters
@@ -1895,6 +1924,16 @@ impl Host {
                 log::info!("[net] init done → play");
             }
             SVC::ParticlesEmit => self.apply_particles_emit_packet(packet),
+            SVC::Voice => {
+                let Some(client) = self.client_engine.as_mut() else {
+                    return;
+                };
+                let Some(body) = deerpunk_engine_client::voice::svc_voice_body(packet) else {
+                    log::warn!("[cl] bad SVC::Voice len={}", packet.len());
+                    return;
+                };
+                client.voice.push_svc_voice_body(body);
+            }
         }
     }
 

@@ -120,8 +120,8 @@ struct SpriteMatState {
     uv_rect: [f32; 4],
     size_screen: bool,
     no_depth: bool,
-    #[allow(dead_code)]
-    quad: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+    additive: bool,
+    material: MaterialHandle,
 }
 
 #[derive(Default)]
@@ -191,6 +191,9 @@ pub struct ClientEngine {
     audio_started: HashSet<u64>,
     /// Server `sound_id` → loop instance (provider key = sound_id).
     server_sound_loops: HashMap<u32, ServerLoopSound>,
+    /// Voice capture/encode/playback state (`pub mod voice`); host binds and
+    /// the SVC dispatcher drive it.
+    pub voice: crate::voice::VoiceState,
     audio_query: Option<QueryId>,
     /// Prepared `NetworkEntity + TransformComponent` query for the
     /// snapshot-interpolation sampling pass (see `network::interp`).
@@ -205,9 +208,9 @@ pub struct ClientEngine {
     pub shader_registry: ShaderRegistry,
     /// Material store — loaded .mat assets, dedup by path/hash, GPU SSBO.
     pub material_store: MaterialStore,
-    /// `Sprite3D` materialization cache: entity → (uri hash, tint, uv rect,
-    /// quad handle). Entities missing from the sprite query get the
-    /// materialized pair stripped and their mesh refs released.
+    /// Handles acquired by resolving an entity's URI/asset; explicit handles are borrowed.
+    pub(crate) resolved_draw_materials: HashMap<u64, MaterialHandle>,
+    /// Owns the material handle for each materialized `Sprite3D`.
     sprite_sync_cache: HashMap<u64, SpriteMatState>,
     mesh_lifecycle: MeshGpuLifecycle,
     pub bone_buffers: BoneBufferPool,
@@ -354,6 +357,7 @@ impl ClientEngine {
             audio_assets: std::ptr::null(),
             audio_started: HashSet::new(),
             server_sound_loops: HashMap::new(),
+            voice: crate::voice::VoiceState::default(),
             audio_query: None,
             net_interp_query: None,
             audio_volume: 1.0,
@@ -361,6 +365,7 @@ impl ClientEngine {
             pending_debug_draw: DebugDraw::new(),
             shader_registry,
             material_store,
+            resolved_draw_materials: HashMap::new(),
             sprite_sync_cache: HashMap::new(),
             mesh_lifecycle: MeshGpuLifecycle::new(),
             bone_buffers,
@@ -628,6 +633,8 @@ impl ClientEngine {
 
     /// Client-side prediction/render state (materials, mesh GPU refs). ECS cleared separately.
     pub fn reset_render_resources(&mut self) {
+        self.sprite_sync_cache.clear();
+        self.resolved_draw_materials.clear();
         let reclaim = self.material_store.reset_reclaim();
         self.renderer.scene.clear();
         self.mesh_lifecycle_reset();
@@ -637,6 +644,27 @@ impl ClientEngine {
         }
         for slot in reclaim.textures {
             self.renderer.release_texture_slot(slot);
+        }
+    }
+
+    /// Release an entity's URI-resolved material, not a gamelib-owned handle.
+    pub fn release_resolved_draw_material(&mut self, entity: u64) {
+        if let Some(handle) = self.resolved_draw_materials.remove(&entity) {
+            self.release_material(handle);
+        }
+    }
+
+    /// Flecs destroys `ChildOf` descendants with their parent.
+    pub fn release_resolved_draw_material_tree(&mut self, entity: u64) {
+        self.release_resolved_draw_material(entity);
+        if self.resolved_draw_materials.is_empty() {
+            return;
+        }
+        let mut pending = Vec::new();
+        self.world.for_each_child(entity, |child| pending.push(child));
+        while let Some(child) = pending.pop() {
+            self.release_resolved_draw_material(child);
+            self.world.for_each_child(child, |descendant| pending.push(descendant));
         }
     }
 
@@ -766,55 +794,59 @@ impl ClientEngine {
         let wt_id = self
             .world
             .component_init::<deerpunk_engine_common::components::WorldTransformComponent>();
-        let q = self.world.query_prepare_ids(&[t_id, c_id]);
         let mut best: Option<(u8, u64, glam::Vec3)> = None;
-        if let Some(batches) = self.world.query_batches(q) {
-            for batch in batches {
-                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                let ts = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.columns[0] as *const TransformComponent,
-                        batch.count,
-                    )
-                };
-                let cs = unsafe {
-                    std::slice::from_raw_parts(
-                        batch.columns[1] as *const CameraComponent,
-                        batch.count,
-                    )
-                };
-                for i in 0..batch.count {
-                    let ent = entities[i];
-                    if !crate::camera_util::camera_entity_in_view(&self.world, view_entity, ent) {
-                        continue;
-                    }
-                    let pos = self
-                        .world
-                        .get::<deerpunk_engine_common::components::WorldTransformComponent>(
-                            ent, wt_id,
+        // Transient query: collect candidates inside the scoped call, resolve
+        // world poses after it (the closure cannot borrow `self.world`).
+        let mut candidates: Vec<(u8, u64, TransformComponent)> = Vec::new();
+        self.world.query_scoped_filtered(&[t_id, c_id], &[], |batches| {
+            if let Some(batches) = batches {
+                for batch in batches {
+                    let entities =
+                        unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                    let ts = unsafe {
+                        std::slice::from_raw_parts(
+                            batch.columns[0] as *const TransformComponent,
+                            batch.count,
                         )
-                        .map(|w| w.position)
-                        .unwrap_or_else(|| {
-                            // Same fallback as the extractor: parent-chain
-                            // world pose, not the raw local transform.
-                            deerpunk_engine_common::transform_hierarchy::camera_world_pose(
-                                &self.world,
-                                ent,
-                                &ts[i],
-                            )
-                            .0
-                        });
-                    let better = match &best {
-                        None => true,
-                        Some((order, e, _)) => (cs[i].order, ent) < (*order, *e),
                     };
-                    if better {
-                        best = Some((cs[i].order, ent, pos));
+                    let cs = unsafe {
+                        std::slice::from_raw_parts(
+                            batch.columns[1] as *const CameraComponent,
+                            batch.count,
+                        )
+                    };
+                    for i in 0..batch.count {
+                        candidates.push((cs[i].order, entities[i], ts[i]));
                     }
                 }
             }
+        });
+        for (order, ent, t) in candidates {
+            if !crate::camera_util::camera_entity_in_view(&self.world, view_entity, ent) {
+                continue;
+            }
+            let pos = self
+                .world
+                .get::<deerpunk_engine_common::components::WorldTransformComponent>(ent, wt_id)
+                .map(|w| w.position)
+                .unwrap_or_else(|| {
+                    // Same fallback as the extractor: parent-chain
+                    // world pose, not the raw local transform.
+                    deerpunk_engine_common::transform_hierarchy::camera_world_pose(
+                        &self.world,
+                        ent,
+                        &t,
+                    )
+                    .0
+                });
+            let better = match &best {
+                None => true,
+                Some((best_order, e, _)) => (order, ent) < (*best_order, *e),
+            };
+            if better {
+                best = Some((order, ent, pos));
+            }
         }
-        self.world.query_release(q);
         best.map(|(_, _, pos)| pos).unwrap_or(glam::Vec3::ZERO)
     }
 
@@ -960,6 +992,12 @@ impl ClientEngine {
         if let Some((w, h)) = self.app.take_pending_resize() {
             self.resize_window(w, h);
         }
+        // Focus loss must never leave the microphone open — and an explicit
+        // reopen stays refused until focus returns.
+        if self.app.take_pending_focus_lost() {
+            self.voice.capture_stop();
+        }
+        self.voice.set_window_focused(self.app.window_focused());
         true
     }
 
@@ -1449,6 +1487,10 @@ impl ClientEngine {
             })
             .unwrap_or_else(RenderScene::new);
         let post_start = std::time::Instant::now();
+        // Decals can force the receiver prepass independently of r_gbuffer.
+        if !scene.decals.is_empty() && !self.renderer.gbuffer_enabled() {
+            self.shader_registry.ensure_gbuffer_variants(&root);
+        }
         scene.game_time = self.time;
         {
             // One GPU light grid request per eligible model (game-provided
@@ -1937,6 +1979,13 @@ impl ClientEngine {
         });
     }
 
+    /// Gamelib `v1:ui:alloc_texture`: claim a UI texture id without uploading
+    /// bytes; a camera-texture preview instead uses its own handle as the
+    /// UI texture id (engine links `preview://<handle>` automatically).
+    pub fn ui_alloc_texture(&mut self) -> u32 {
+        deerpunk_ui::alloc_texture_id()
+    }
+
     /// Drain the frame's accumulated screen sprites into the renderer
     /// (replaces its list; the sprite pass consumes + clears after drawing).
     /// Runs every render frame — outside the `r_ui_fps` throttle — and again
@@ -2254,6 +2303,32 @@ impl ClientEngine {
             (s.order, s.camera_pos[0].to_bits())
         });
 
+        // Offscreen camera→UI targets (e.g. inventory 3D preview): rendered
+        // only while a camera entity carries `CameraTextureTarget` ("only
+        // when shown" — no entity, no snapshot, no pass). Submitted before the
+        // surface frame so the UI pass reads the RT after it is written.
+        if self
+            .camera_build_scratch
+            .iter()
+            .any(|s| matches!(s.target, RenderTarget::Texture { .. }))
+        {
+            self.camera_compose_scratch.clear();
+            for cam in self
+                .camera_build_scratch
+                .iter()
+                .filter(|s| matches!(s.target, RenderTarget::Texture { .. }))
+            {
+                let mut snap = RenderSnapshot::new(cam.color_load);
+                pack_surface_camera(cam, &mut snap);
+                snap.particles = self.particles.packed_frame();
+                self.camera_compose_scratch.push(snap);
+            }
+            let cameras = std::mem::take(&mut self.camera_compose_scratch);
+            self.renderer
+                .render_camera_textures(&cameras, &self.shader_registry);
+            self.camera_compose_scratch = cameras;
+        }
+
         // Primary surface camera's world view-projection + eye for debug
         // overlays: this is the same camera `pack_surface_camera`/the debug pass
         // use (`surface_indices.first()` = cameras[0]). `projection * view` is
@@ -2517,7 +2592,9 @@ impl ClientEngine {
             .filter(|e| !alive.contains(e))
             .collect();
         for e in stale {
-            self.sprite_sync_cache.remove(&e);
+            if let Some(st) = self.sprite_sync_cache.remove(&e) {
+                self.release_material(st.material);
+            }
             // Dead entities were already released by the engine's destroy
             // path; `release_entity` reads their components and would assert
             // in flecs (`ecs_has_id`) — release live entities only.
@@ -2535,12 +2612,14 @@ impl ClientEngine {
             let uri_hash = std::hash::Hasher::finish(&hasher);
             let size_screen = sprite.size_mode == SpriteSizeMode::Screen;
             let no_depth = sprite.depth == SpriteDepth::NoDepth;
+            let additive = sprite.additive == 1;
             if let Some(st) = self.sprite_sync_cache.get(&entity) {
                 if st.uri_hash == uri_hash
                     && st.tint == sprite.tint
                     && st.uv_rect == sprite.uv_rect
                     && st.size_screen == size_screen
                     && st.no_depth == no_depth
+                    && st.additive == additive
                 {
                     continue;
                 }
@@ -2548,12 +2627,12 @@ impl ClientEngine {
             // Material: builtin internal billboard shader (a separate
             // `depth=none` variant ignores the depth buffer), texture URI,
             // tint and the screen-size flag as properties.
-            // `create_runtime` dedupes by content, so a re-materialization
-            // after a flush reuses the same handle.
-            let shader = if no_depth {
-                "internal://shaders/sprite3d_nodepth.wgsl"
-            } else {
-                "internal://shaders/sprite3d.wgsl"
+            // `create_runtime` acquires an owner even if the handle is shared.
+            let shader = match (additive, no_depth) {
+                (false, false) => "internal://shaders/sprite3d.wgsl",
+                (false, true) => "internal://shaders/sprite3d_nodepth.wgsl",
+                (true, false) => "internal://shaders/sprite3d_additive.wgsl",
+                (true, true) => "internal://shaders/sprite3d_additive_nodepth.wgsl",
             };
             let json = format!(
                 r#"{{"shader":"{}","properties":{{"_BaseMap":{},"_BaseColor":[{},{},{},{}],"_SpriteScreen":{}}}}}"#,
@@ -2582,20 +2661,30 @@ impl ClientEngine {
             // Quad primitive with UVs mapped into the sprite's uv_rect
             // (sprite sheets: the mesh geometry samples the piece), ±0.5 in
             // XY, scaled by the entity transform (the shader billboards it).
-            // Re-materializing replaces the previous mesh+material; the
-            // lifecycle refs for the entity are released first so the old
-            // quad slot is reclaimed by the sweep.
-            if self.sprite_sync_cache.contains_key(&entity) {
-                self.mesh_release_entity(meshes, entity);
+            // Frame URI changes only replace the material. The camera mask belongs
+            // to the entity, even before its first quad or when the UVs change.
+            let previous = self.sprite_sync_cache.remove(&entity);
+            if previous.as_ref().is_none_or(|s| s.uv_rect != sprite.uv_rect) {
+                let layer = self
+                    .world
+                    .get::<Mesh3D>(entity, mesh3d_id)
+                    .map(|m| m.layer_mask);
+                if previous.is_some() {
+                    self.mesh_release_entity(meshes, entity);
+                }
+                let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad_uv(
+                    sprite.uv_rect,
+                ));
+                let mut mesh = Mesh3D::with_handle(quad).set_local_bounds([-0.5; 3], [0.5; 3]);
+                if let Some(layer) = layer {
+                    mesh.layer_mask = layer;
+                }
+                self.world.set(entity, mesh3d_id, mesh);
+                self.mesh_adopt_entity(meshes, entity);
             }
-            let quad = meshes.insert(deerpunk_engine_common::resource::mesh::Mesh::quad_uv(
-                sprite.uv_rect,
-            ));
-            self.world.set(
-                entity,
-                mesh3d_id,
-                Mesh3D::with_handle(quad).set_local_bounds([-0.5; 3], [0.5; 3]),
-            );
+            if let Some(previous) = previous {
+                self.release_material(previous.material);
+            }
             self.world
                 .set(entity, draw_mat_id, DrawMaterial::with_handle(handle));
             self.sprite_sync_cache.insert(
@@ -2606,13 +2695,10 @@ impl ClientEngine {
                     uv_rect: sprite.uv_rect,
                     size_screen,
                     no_depth,
-                    quad,
+                    additive,
+                    material: handle,
                 },
             );
-            // Late-set mesh/material on an existing entity: register the
-            // refs with the lifecycle explicitly (adopt on spawn only sees
-            // entities that already had meshes).
-            self.mesh_adopt_entity(meshes, entity);
         }
     }
 
@@ -2707,6 +2793,32 @@ impl ClientEngine {
         self.renderer.postfx_set_history_decay(decay);
     }
 
+    /// Load the 16³ color-grading LUT for the post-fx compositor: `uri` is a
+    /// `.cube` table or a Godot-style PNG strip (`width = size²`), no scheme
+    /// resolves against the content root; an empty URI unloads. A file that
+    /// fails to parse is an error — never a synthetic stand-in.
+    pub fn postfx_set_lut_uri(
+        &mut self,
+        resources: &ResourceManager,
+        uri: &str,
+    ) -> Result<(), String> {
+        if uri.is_empty() {
+            return self.renderer.postfx_set_lut(None);
+        }
+        // `file://` is the resource scheme's absolute form; a bare path
+        // resolves against the content root like other gamelib URIs.
+        let path = uri
+            .strip_prefix("file://")
+            .unwrap_or(uri);
+        let path = deerpunk_engine_common::resource::resolve_content_path(
+            &resources.base_dir(),
+            path,
+        );
+        let data = std::fs::read(&path).map_err(|e| format!("lut '{}': {e}", path.display()))?;
+        let lut = crate::lut::parse_lut(&data)?;
+        self.renderer.postfx_set_lut(Some(&lut.rgba))
+    }
+
     /// Create a GPU material from a loaded [`MaterialAsset`] that came from
     /// `path` (a resource URI): keyed by that path first.
     pub fn load_material_from_file(
@@ -2770,7 +2882,8 @@ impl ClientEngine {
                 .reload(&path, &defines, &source.wgsl, &content_root)?;
         }
 
-        self.material_store.bump_shader_generations();
+        self.material_store
+            .bump_shader_generations(&mut self.renderer.material_allocator);
         let sources = load_shader_sources(resources, screen_dither_mode);
         self.renderer.reload_shader_sources(sources);
         log::info!("[shaders] hot-reload OK ({variant_count} material shader variants)");

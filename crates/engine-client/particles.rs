@@ -503,47 +503,51 @@ fn drain_stream_emitters(
 ) {
     let t_id = world.component_init::<TransformComponent>();
     let pe_id = world.component_init::<ParticleEmitter>();
-    let q = world.query_prepare_ids(&[t_id, pe_id]);
     let mut to_spawn: Vec<(String, [f32; 3], f32, u32)> = Vec::new();
     let mut acc_updates: Vec<(deerpunk_engine_common::world::EntityId, f32)> = Vec::new();
-    if let Some(batches) = world.query_batches(q) {
-        for batch in batches {
-            let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-            let ts = unsafe {
-                std::slice::from_raw_parts(
-                    batch.columns[0] as *const TransformComponent,
-                    batch.count,
-                )
-            };
-            let pes = unsafe {
-                std::slice::from_raw_parts(batch.columns[1] as *const ParticleEmitter, batch.count)
-            };
-            for i in 0..batch.count {
-                let pe = &pes[i];
-                let effect = pe.effect_str().to_string();
-                if effect.is_empty() || !catalog.contains_key(&effect) {
-                    continue;
-                }
-                let rate = if pe.rate > 0.0 {
-                    pe.rate
-                } else {
-                    catalog.get(&effect).map(|d| d.emitter.rate).unwrap_or(0.0)
+    // Transient query: lives only for this call, nothing registered in the world.
+    world.query_scoped_filtered(&[t_id, pe_id], &[], |batches| {
+        if let Some(batches) = batches {
+            for batch in batches {
+                let ents = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                let ts = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const TransformComponent,
+                        batch.count,
+                    )
                 };
-                if rate <= 0.0 || !pe.enabled {
-                    continue;
+                let pes = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[1] as *const ParticleEmitter,
+                        batch.count,
+                    )
+                };
+                for i in 0..batch.count {
+                    let pe = &pes[i];
+                    let effect = pe.effect_str().to_string();
+                    if effect.is_empty() || !catalog.contains_key(&effect) {
+                        continue;
+                    }
+                    let rate = if pe.rate > 0.0 {
+                        pe.rate
+                    } else {
+                        catalog.get(&effect).map(|d| d.emitter.rate).unwrap_or(0.0)
+                    };
+                    if rate <= 0.0 || !pe.enabled {
+                        continue;
+                    }
+                    // Per-entity fractional accumulator (client-side runtime state).
+                    let mut acc = pe.acc + rate * dt;
+                    let owed = acc as u32;
+                    acc -= owed as f32;
+                    if owed > 0 {
+                        to_spawn.push((effect, ts[i].position.to_array(), pe.inherit_velocity, owed));
+                    }
+                    acc_updates.push((ents[i], acc));
                 }
-                // Per-entity fractional accumulator (client-side runtime state).
-                let mut acc = pe.acc + rate * dt;
-                let owed = acc as u32;
-                acc -= owed as f32;
-                if owed > 0 {
-                    to_spawn.push((effect, ts[i].position.to_array(), pe.inherit_velocity, owed));
-                }
-                acc_updates.push((ents[i], acc));
             }
         }
-    }
-    world.query_release(q);
+    });
     for (entity, acc) in acc_updates {
         let pe_id = world.component_init::<ParticleEmitter>();
         if let Some(mut pe) = world.get::<ParticleEmitter>(entity, pe_id) {

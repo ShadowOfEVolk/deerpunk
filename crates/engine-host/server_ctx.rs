@@ -169,7 +169,9 @@ pub struct ServerThreadCtx {
     pub entities_delta: crate::inspector::CollectionDelta,
     pub players_delta: crate::inspector::CollectionDelta,
     /// Start-map request that arrived before the gamelib loaded.
-    pub pending_start_map: Option<(String, i64)>,
+    pub(crate) pending_start_map: Option<crate::server_thread::MapStart>,
+    /// Once a map starts, server cvar reads use its latched slot count.
+    pub(crate) map_started: bool,
     /// Overload-warning throttle state (5s, shared by both warning kinds).
     pub last_overload_warn: Option<Instant>,
 }
@@ -203,6 +205,10 @@ impl ServerThreadCtx {
         if let Err(e) = self.engine.initialize(&self.gamedir) {
             log::error!("[host] server_engine.initialize: {e}");
         }
+        self.engine.configure_player_slots(
+            crate::cvar::DEFAULT_MAX_PLAYERS,
+            crate::cvar::RESERVE_LOCAL_PLAYER,
+        );
         let world = &self.engine.world;
         Self::register_server_world_components(world);
     }
@@ -244,36 +250,55 @@ impl ServerThreadCtx {
             }
         }
         let _ = self.server_to_host.send(ServerToMain::ServerDllStarted);
-        if let Some((world, seed)) = self.pending_start_map.take() {
-            self.apply_gamelib_start_map(&world, seed);
+        if let Some(start) = self.pending_start_map.take() {
+            self.apply_gamelib_start_map(start);
         }
     }
 
-    pub fn apply_gamelib_start_map(&mut self, world: &str, seed: i64) {
-        let Some(dll) = self.engine.dll.as_ref() else {
+    pub(crate) fn apply_gamelib_start_map(&mut self, start: crate::server_thread::MapStart) {
+        let crate::server_thread::MapStart {
+            world,
+            seed,
+            max_players,
+        } = start;
+        if self.engine.dll.is_none() {
             log::error!("[host] StartMap '{world}': server DLL not loaded");
             return;
-        };
+        }
+        let restart_listener =
+            self.engine.network.is_listening() && self.engine.max_players() != max_players;
+        if restart_listener {
+            self.disconnect_udp_players();
+            self.engine.lan_advertiser = None;
+        }
+        self.engine
+            .configure_player_slots(max_players, crate::cvar::RESERVE_LOCAL_PLAYER);
+        self.map_started = true;
         // Same DLL identity, new map: drop queued events from the old world
         // so none of them reach the new one. Topic registrations and the
         // drain callback are DLL-owned and survive.
         self.signal_bus.reset_map();
+        let dll = self
+            .engine
+            .dll
+            .as_ref()
+            .expect("DLL checked before map setup");
         unsafe {
-            dll.start_map(world, seed);
+            dll.start_map(&world, seed);
+        }
+        if restart_listener && self.engine.enabled && !self.engine.network.is_listening() {
+            self.apply_set_server_enabled(true);
         }
         // The server world exists now — inspector publishes may answer.
         self.inspect_world_ready = true;
     }
 
-    /// Queue a start map until the gamelib is loaded (old thread behavior).
-    pub fn queue_start_map(&mut self, world: String, seed: i64) {
-        self.pending_start_map = Some((world, seed));
-    }
-
     /// Apply enable/disable on this thread's engine (listen / dedicated):
     /// enable flag, auto-listen, LAN advertise/teardown.
     pub fn apply_set_server_enabled(&mut self, on: bool) {
-        let was = self.engine.enabled;
+        if !on && self.engine.network.is_listening() {
+            self.disconnect_udp_players();
+        }
         self.engine.set_enabled(on);
         if !on {
             self.engine.slots_play.clear();
@@ -307,9 +332,6 @@ impl ServerThreadCtx {
                 }
             }
         } else {
-            if was && self.engine.network.is_listening() {
-                self.engine.network.disconnect();
-            }
             self.engine.lan_advertiser = None;
             self.engine.lan_map.clear();
         }
@@ -624,6 +646,26 @@ impl ServerThreadCtx {
                     engine.pending_client_commands.push_back((slot, line.to_owned()));
                 }
             }
+            CLC::Voice => {
+                let engine = &mut self.engine;
+                if engine.enabled && !engine.slots_play.accepts_usercmd(slot) {
+                    return;
+                }
+                let Some((sequence, opus)) =
+                    deerpunk_engine_common::network::decode_clc_voice_body(&packet[1..])
+                else {
+                    // Malformed voice is dropped silently: it is unreliable
+                    // and the sender has no retransmit path.
+                    return;
+                };
+                const MAX_VOICE_INCOMING: usize = 32;
+                if engine.voice_incoming.len() >= MAX_VOICE_INCOMING {
+                    engine.voice_incoming.pop_front();
+                }
+                engine
+                    .voice_incoming
+                    .push_back((slot, sequence, opus.to_vec()));
+            }
         }
     }
 
@@ -691,13 +733,24 @@ impl ServerThreadCtx {
     /// `net_disconnect`, loopback stop): every attached slot leaves for real
     /// and the gamelib is told once, while the world is still enabled.
     /// Deliberately NOT part of [`Self::apply_set_server_enabled`]: game map
-    /// transitions call that synchronously over MethodDB and retain players.
+    /// transitions call that synchronously over MethodDB and retain the local player.
     /// Idempotent — loopback stop sends the disable twice; the second pass
     /// finds no attached slots and notifies nothing.
     pub fn detach_all_players_for_disable(&mut self) {
         for slot in self.engine.players.slots() {
             self.on_player_left(slot);
         }
+    }
+
+    fn drain_udp_disconnects(&mut self) {
+        for slot in std::mem::take(&mut self.engine.network.pending_player_disconnect) {
+            self.on_player_left(slot);
+        }
+    }
+
+    fn disconnect_udp_players(&mut self) {
+        self.engine.network.disconnect();
+        self.drain_udp_disconnects();
     }
 
     /// Server simulation net tick: listen socket + LAN + C2S.
@@ -716,21 +769,20 @@ impl ServerThreadCtx {
             .engine
             .network
             .poll(duration, &slots, lan_reply.as_ref());
-        if let Some(addr) = need_public {
-            self.engine.network.apply_need_public_addr(addr);
-        }
+        let rebound =
+            need_public.is_some_and(|addr| self.engine.network.apply_need_public_addr(addr));
 
+        // A freed slot can be reused in the same poll.
+        self.drain_udp_disconnects();
+        if rebound {
+            return;
+        }
         let udp_connects = std::mem::take(&mut self.engine.network.pending_player_connect);
         for &slot in &udp_connects {
             self.engine.on_udp_player_connected(slot);
         }
         if !udp_connects.is_empty() {
             self.finish_client_join(&udp_connects);
-        }
-
-        let disconnects = std::mem::take(&mut self.engine.network.pending_player_disconnect);
-        for slot in disconnects {
-            self.on_player_left(slot);
         }
 
         for (slot, packet) in c2s {
@@ -769,7 +821,7 @@ impl ServerThreadCtx {
             map,
             port,
             players,
-            max_players: 16,
+            max_players: self.engine.max_players() as u8,
         }
     }
 
@@ -1434,11 +1486,13 @@ impl ServerThreadCtx {
         out: *mut u64,
         max: usize,
     ) -> usize {
-        let qid = self.engine.world.query_prepare_filtered(require, exclude);
+        if out.is_null() {
+            return 0;
+        }
         let mut written = 0usize;
         // Stream directly into the caller's buffer: no intermediate allocation.
-        if !out.is_null() {
-            if let Some(batches) = self.engine.world.query_batches(qid) {
+        self.engine.world.query_scoped_filtered(require, exclude, |batches| {
+            if let Some(batches) = batches {
                 'batches: for batch in batches {
                     let entities =
                         unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
@@ -1453,21 +1507,20 @@ impl ServerThreadCtx {
                     }
                 }
             }
-        }
-        self.engine.world.query_release(qid);
+        });
         written
     }
 
     #[methoddb::bind(name = "query_count")]
     pub fn api_world_query_count(&mut self, require: &[u64], exclude: &[u64]) -> usize {
-        let qid = self.engine.world.query_prepare_filtered(require, exclude);
         let mut count = 0usize;
-        if let Some(batches) = self.engine.world.query_batches(qid) {
-            for batch in batches {
-                count += batch.count;
+        self.engine.world.query_scoped_filtered(require, exclude, |batches| {
+            if let Some(batches) = batches {
+                for batch in batches {
+                    count += batch.count;
+                }
             }
-        }
-        self.engine.world.query_release(qid);
+        });
         count
     }
 
@@ -1880,6 +1933,71 @@ impl ServerThreadCtx {
     }
 }
 
+/// `v1:voice:*` — server relay: gamelib pulls validated client frames and
+/// pushes routed packets. The route byte is opaque to the engine; one
+/// decoder per sender on the client, so route is metadata only. Slots are
+/// engine-internal (0-based, same as `pop_client_command`).
+#[methoddb::namespace(name = "v1:voice", on_host, ctx = "server", scope = ["server"])]
+impl ServerThreadCtx {
+    /// Poll one validated `CLC::Voice` frame. Writes the sender slot to
+    /// `out_sender` and the frame to `out_buf` as `[u32 LE sequence][opus]`;
+    /// returns the byte count, `0` when empty, negative on invalid args.
+    #[methoddb::bind(name = "receive")]
+    pub fn api_voice_receive(
+        &mut self,
+        out_sender: *mut f32,
+        out_buf: *mut u8,
+        out_buf_len: usize,
+    ) -> i32 {
+        if out_sender.is_null() || out_buf.is_null() {
+            return -1;
+        }
+        let engine = &mut self.engine;
+        let Some((slot, sequence, opus)) = engine.voice_incoming.front() else {
+            return 0;
+        };
+        let frame_len = 4 + opus.len();
+        if frame_len > out_buf_len {
+            return -2;
+        }
+        unsafe {
+            *out_sender = *slot as f32;
+            let bytes = sequence.to_le_bytes();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf, 4);
+            std::ptr::copy_nonoverlapping(opus.as_ptr(), out_buf.add(4), opus.len());
+        }
+        engine.voice_incoming.pop_front();
+        frame_len as i32
+    }
+
+    /// Send one frame to `recipient` as `SVC::Voice`. The engine does not
+    /// decode; delivery is best-effort (a full connection queue drops the
+    /// packet like any lossy transport). Returns `0` on send, negative on
+    /// invalid slot or oversized payload.
+    #[methoddb::bind(name = "send")]
+    pub fn api_voice_send(
+        &mut self,
+        sender: u8,
+        recipient: u8,
+        route: u8,
+        sequence: u32,
+        payload: &[u8],
+    ) -> i32 {
+        let engine = &mut self.engine;
+        let slot = recipient as u32;
+        if !engine.players.get(slot).is_some() {
+            return -1;
+        }
+        let Some(pkt) = deerpunk_engine_common::network::encode_svc_voice_packet(
+            sender, route, sequence, payload,
+        ) else {
+            return -2;
+        };
+        self.deliver_s2c_to_slot(slot, &[pkt]);
+        0
+    }
+}
+
 #[methoddb::namespace(name = "v1:cmd", on_host, ctx = "server", scope = ["server", "client"])]
 impl ServerThreadCtx {
     /// Register the real handler in the facade's thread-side registry and
@@ -1945,7 +2063,7 @@ impl ServerThreadCtx {
         }
         if !args.is_empty() {
             // GoldSrc / Xash: `name value` sets the cvar silently.
-            self.cvar.set_or_create(name, &args.join(" "));
+            crate::cvar::set_cvar(&self.cvar, name, &args.join(" "));
         } else if !self.cvar.print_query(name) {
             log::info!("Unknown command: {name}");
         }
@@ -2104,10 +2222,9 @@ impl ServerThreadCtx {
 impl ServerThreadCtx {
     #[methoddb::bind(name = "set")]
     pub fn api_cvar_set(&self, name: &str, value: &str) -> i32 {
-        if name.is_empty() {
+        if name.is_empty() || !crate::cvar::set_cvar(&self.cvar, name, value) {
             return -1;
         }
-        self.cvar.set_or_create(name, value);
         0
     }
 
@@ -2127,6 +2244,10 @@ impl ServerThreadCtx {
 
     #[methoddb::bind(name = "get_f32")]
     pub fn api_cvar_get_f32(&self, name: &str, out: &mut f32) -> i32 {
+        if name == crate::cvar::MAX_PLAYERS && self.map_started {
+            *out = self.engine.max_players() as f32;
+            return 0;
+        }
         if name.is_empty() {
             return -1;
         }

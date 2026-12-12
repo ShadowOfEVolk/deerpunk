@@ -67,6 +67,20 @@ pub struct MeshEncodeStats {
     pub draw_encode_ms: f32,
 }
 
+/// Material page occupancy and CPU-encoded work across the frame's cameras.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TexturePageStats {
+    pub pages: u32,
+    /// Occupied material slots, counting shared views once per page.
+    pub used: u32,
+    /// Material slots only, excluding defaults and the spotlight reserve.
+    pub capacity: u32,
+    /// Changes of page within a pass, excluding first binds and same-page rebinds.
+    pub switches: u32,
+    /// Texture bind groups created this frame, including initial creation.
+    pub rebuilds: u32,
+}
+
 /// GoldSrc-style `r_speeds` block (DIP / binds / lights / cull).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameSpeedsHud {
@@ -76,6 +90,7 @@ pub struct FrameSpeedsHud {
     pub render_passes: u32,
     /// `set_bind_group` calls.
     pub bind_groups: u32,
+    pub texture_pages: TexturePageStats,
     pub vertex_binds: u32,
     pub index_binds: u32,
     /// `multi_draw_indexed_indirect` calls (each is one encoded draw).
@@ -104,6 +119,7 @@ pub struct FrameDrawAccum {
     pub index_count: u64,
     pub render_passes: u32,
     pub bind_groups: u32,
+    pub texture_pages: TexturePageStats,
     pub vertex_binds: u32,
     pub index_binds: u32,
     pub indirect_draws: u32,

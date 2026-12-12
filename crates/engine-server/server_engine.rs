@@ -135,6 +135,10 @@ pub struct ServerEngine {
     pub sim_time_secs: f64,
     /// Queued `CLC::ClientCommand` lines per player slot (drained by server gamelib).
     pub pending_client_commands: std::collections::VecDeque<(u32, String)>,
+    /// Validated `CLC::Voice` frames `(slot, sequence, opus)` bounded here,
+    /// routed by the gamelib via `v1:voice:receive`. Oldest dropped when the
+    /// game falls behind — voice is lossy by design.
+    pub voice_incoming: std::collections::VecDeque<(u32, u32, Vec<u8>)>,
 }
 
 impl ServerEngine {
@@ -155,6 +159,7 @@ impl ServerEngine {
             sim_tick: 0,
             sim_time_secs: 0.0,
             pending_client_commands: Default::default(),
+            voice_incoming: Default::default(),
         }
     }
 
@@ -172,11 +177,23 @@ impl ServerEngine {
         Ok(())
     }
 
+    /// Latch a map's player capacity before listening. Listen maps reserve slot 0
+    /// for the in-process client even before it joins; dedicated maps do not.
+    pub fn configure_player_slots(&mut self, max_players: u32, reserve_local: bool) {
+        self.network.configure_player_slots(max_players, reserve_local);
+    }
+
+    /// Total slots on this map, including the local seat on a listen map.
+    pub fn max_players(&self) -> u32 {
+        self.network.max_players()
+    }
+
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
         if !on {
             self.sim_time_secs = 0.0;
             self.pending_client_commands.clear();
+            self.voice_incoming.clear();
         }
         log::info!("[server] world enabled={on}");
     }
@@ -230,6 +247,7 @@ impl ServerEngine {
 
     pub fn on_udp_player_disconnected(&mut self, slot: u32) {
         self.pending_client_commands.retain(|(owner, _)| *owner != slot);
+        self.voice_incoming.retain(|(owner, _, _)| *owner != slot);
         self.slots_play.remove(slot);
         self.players.disconnect_slot(slot);
     }

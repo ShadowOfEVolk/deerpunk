@@ -2,8 +2,9 @@
 
 use deerpunk_engine_renderer::snapshot::{cam_features, CameraRenderSnapshot, RenderSnapshot};
 
-/// Build one surface [`RenderSnapshot`] from a culled [`CameraRenderSnapshot`].
+/// Build one [`RenderSnapshot`] from a culled [`CameraRenderSnapshot`].
 pub fn pack_surface_camera(cam: &CameraRenderSnapshot, out: &mut RenderSnapshot) {
+    out.target = cam.target.clone();
     out.clear = cam.clear;
     out.color_load = cam.color_load;
     out.depth = cam.depth;
@@ -22,6 +23,7 @@ pub fn pack_surface_camera(cam: &CameraRenderSnapshot, out: &mut RenderSnapshot)
     out.bone_palettes = cam.bone_palettes.clone();
     out.point_lights = cam.point_lights.clone();
     out.spot_lights = cam.spot_lights.clone();
+    out.decals = cam.decals.clone();
     out.instances.clear();
     out.hud.clear();
 }

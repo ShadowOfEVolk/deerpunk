@@ -167,7 +167,8 @@ fn materials_set_texture(host: &mut crate::Host, handle: u32, prop_name: &str, s
         .material_store
         .set_texture(MaterialHandle(handle), prop_name, MeshTexture(slot))
     {
-        SetTextureOutcome::Updated { freed } => {
+        SetTextureOutcome::Updated { row, freed } => {
+            ce.renderer_mut().material_allocator.free_row(row);
             if let Some(old) = freed {
                 ce.renderer_mut().release_texture_slot(old);
             }

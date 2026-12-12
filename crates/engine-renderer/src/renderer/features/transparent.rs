@@ -5,9 +5,10 @@
 //! its command position inside its group's run of the camera's arena, and
 //! lands the per-geo table in the slot's positions buffer (`u32` per geo,
 //! one per (camera, ring) slot — the cull reads it at binding 8 for the
-//! transparent stream). Groups stay intact either way: a geo only ever
-//! takes a position inside its own group's command range, so each
-//! `(shader, buffer)` group remains one `multi_draw_indexed_indirect`.
+//! transparent stream). Back-to-front order applies within each
+//! `(shader, buffer, family)` group. If that group spans texture pages, the
+//! CPU makes one indirect batch for each consecutive run of the same page
+//! in depth order, rather than sorting the pages independently.
 //!
 //! The depth key is the view-space distance of the slot's world AABB centre
 //! ([`depth_bits`]), farthest first; ties keep arena order (the geo index
@@ -22,11 +23,13 @@
 //!   The group rank rides in the key's top bits, so one global network keeps
 //!   the groups contiguous in sorted order — the plan lays the groups out in
 //!   the same order, which makes the sorted index directly the command
-//!   position.
+//!   position. The CPU strategy handles split pages in either mode because
+//!   the draw loop needs their bind order before submission.
 //!
 //! `ForwardPass::TransparentSort` runs this pass per camera, before
 //! `CullCompute`; a camera with an empty transparent run skips it entirely.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
@@ -38,7 +41,7 @@ use crate::render_graph::ForwardPass;
 use crate::renderer::feature::PassDecl;
 use crate::renderer::feature::RenderFeature;
 use crate::renderer::features::gpu_cull::{
-    ring_index, CommandGroup, CommandGroups, MAX_CAMERAS, STREAM_TRANSPARENT,
+    ring_index, CommandGroup, CommandGroups, INDIRECT_CMD_SIZE, MAX_CAMERAS, STREAM_TRANSPARENT,
 };
 use crate::renderer::{Renderer, FRAME_RING_SLOTS};
 
@@ -137,8 +140,7 @@ pub struct SortArgs<'a> {
     pub scene: &'a GpuScene,
     /// Camera the depth is measured from.
     pub camera_pos: [f32; 3],
-    /// The transparent run of this frame's plan, sorted by `(shader,
-    /// buffer)`; item group `g` is `groups[g]`.
+    /// Transparent groups in plan order; item group `g` is `groups[g]`.
     pub groups: &'a [CommandGroup],
     /// First command index of the run (`CommandGroups::run_base`).
     pub run_base: u32,
@@ -157,7 +159,7 @@ pub struct SortArgs<'a> {
 }
 
 /// A transparent sort strategy: assign one (camera, ring) slot's transparent
-/// geos their command positions, back-to-front, inside their groups.
+/// geos their command positions, back-to-front, inside their logical groups.
 pub trait TransparentSortStrategy: Send {
     fn sort(&mut self, args: &mut SortArgs<'_>);
 }
@@ -168,14 +170,13 @@ pub trait TransparentSortStrategy: Send {
 pub struct CpuDepthSort {
     /// Positions table scratch (`geo_count` entries).
     table: Vec<u32>,
-    /// Per-group write cursors scratch.
-    cursors: Vec<u32>,
+    /// Draw groups in depth order, needed only when a logical group spans pages.
+    page_runs: Vec<CommandGroup>,
 }
 
 impl CpuDepthSort {
-    /// The CPU half of [`Self::sort`]: fill the items' depth keys, order them
-    /// back-to-front per group (stable ties by arena order) and build the
-    /// positions table. Split out so tests run it without a GPU.
+    /// Sort back-to-front per logical group (ties by arena order), then
+    /// build the positions table and, if needed, its page-aligned draw runs.
     fn order(
         &mut self,
         items: &mut [TransparentItem],
@@ -189,24 +190,52 @@ impl CpuDepthSort {
             let meta = &scene.entry(item.slot).meta;
             item.depth = depth_bits(meta.bounds_min, meta.bounds_max, camera_pos);
         }
-        items.sort_by(|a, b| {
-            a.group
-                .cmp(&b.group)
-                .then(b.depth.cmp(&a.depth))
-                .then(a.position.cmp(&b.position))
+        items.sort_unstable_by_key(|item| {
+            (
+                logical_group(&groups[item.group as usize]),
+                Reverse(item.depth),
+                item.geo,
+            )
         });
         self.table.clear();
         self.table.resize(geo_count as usize, 0);
-        self.cursors.clear();
-        self.cursors
-            .extend(groups.iter().map(|group| group.cmd_offset - run_base));
-        for item in items.iter() {
-            let cursor = &mut self.cursors[item.group as usize];
-            self.table[item.geo as usize] = *cursor;
-            *cursor += 1;
+        for (pos, item) in items.iter().enumerate() {
+            self.table[item.geo as usize] = pos as u32;
+        }
+
+        self.page_runs.clear();
+        if has_split_pages(groups) {
+            let mut previous_group = None;
+            for (pos, item) in items.iter().enumerate() {
+                if previous_group != Some(item.group) {
+                    let cmd_offset = run_base + pos as u32;
+                    self.page_runs.push(CommandGroup {
+                        cmd_offset,
+                        cmd_count: 0,
+                        index_count: 0,
+                        byte_offset: u64::from(cmd_offset) * INDIRECT_CMD_SIZE,
+                        ..groups[item.group as usize]
+                    });
+                    previous_group = Some(item.group);
+                }
+                let run = self.page_runs.last_mut().expect("first item starts a run");
+                run.cmd_count += 1;
+                run.index_count +=
+                    u64::from(scene.persistent_geos()[item.geo as usize].gpu.index_count);
+            }
         }
         &self.table
     }
+}
+
+fn logical_group(group: &CommandGroup) -> (u32, u32, u32) {
+    (group.shader, group.buffer_id, group.family)
+}
+
+fn has_split_pages(groups: &[CommandGroup]) -> bool {
+    groups
+        .windows(2)
+        .any(|pair| logical_group(&pair[0]) == logical_group(&pair[1]))
 }
 
 impl TransparentSortStrategy for CpuDepthSort {
@@ -733,10 +762,10 @@ fn normalize_mode(value: &str) -> &'static str {
 /// once per camera per frame, before the cull dispatch.
 pub struct TransparentSort {
     device: wgpu::Device,
-    /// Requested mode (`normalize_mode` of the cvar); the strategy is built
-    /// lazily, so an unused `gpu` selection costs no pipelines.
+    /// Requested mode (`normalize_mode` of the cvar). GPU pipelines are lazy.
     mode: &'static str,
-    strategy: Option<Box<dyn TransparentSortStrategy>>,
+    gpu: Option<GpuBitonicSort>,
+    cpu: CpuDepthSort,
     /// Gathered items of the current sort (arena order).
     items: Vec<TransparentItem>,
 }
@@ -746,7 +775,8 @@ impl TransparentSort {
         Self {
             device: device.clone(),
             mode: normalize_mode("cpu"),
-            strategy: None,
+            gpu: None,
+            cpu: CpuDepthSort::default(),
             items: Vec::new(),
         }
     }
@@ -758,12 +788,17 @@ impl TransparentSort {
             return;
         }
         self.mode = mode;
-        self.strategy = None;
+        self.gpu = None;
     }
 
     /// Active strategy name (mirror of the cvar, for `r_speeds`).
     pub fn mode(&self) -> &'static str {
         self.mode
+    }
+
+    /// Page runs for the current camera, or empty if it can draw the static plan.
+    pub(super) fn page_runs(&self) -> &[CommandGroup] {
+        &self.cpu.page_runs
     }
 
     /// Order the transparent run of one (camera, ring) slot. Returns
@@ -786,16 +821,16 @@ impl TransparentSort {
         let run_base = plan.run_base(STREAM_TRANSPARENT);
         gather_items(scene, plan, &mut self.items);
         let sorted = self.items.len() as u32;
+        self.cpu.page_runs.clear();
         if sorted > 0 {
-            // Build the strategy first (a field borrow), then the args
-            // (different fields): the borrow checker sees disjoint fields.
-            if self.strategy.is_none() {
-                self.strategy = Some(match self.mode {
-                    "gpu" => Box::new(GpuBitonicSort::new(&self.device)),
-                    _ => Box::new(CpuDepthSort::default()),
-                });
-            }
-            let strategy = self.strategy.as_mut().expect("built above").as_mut();
+            // GPU positions alone cannot tell the CPU where to change bind pages.
+            let strategy: &mut dyn TransparentSortStrategy =
+                if self.mode == "gpu" && !has_split_pages(run) {
+                    self.gpu
+                        .get_or_insert_with(|| GpuBitonicSort::new(&self.device))
+                } else {
+                    &mut self.cpu
+                };
             let mut args = SortArgs {
                 items: &mut self.items,
                 scene,
@@ -876,7 +911,11 @@ impl Renderer {
         );
         ctx.prof.transparent_sort_ms += ms;
         ctx.prof.transparent_sorted = sorted;
-        ctx.prof.transparent_sort_mode = self.transparent_sort.mode();
+        ctx.prof.transparent_sort_mode = if self.transparent_sort.page_runs().is_empty() {
+            self.transparent_sort.mode()
+        } else {
+            "cpu"
+        };
     }
 
     /// `r_transparent_sort` — transparent sort strategy (`cpu` / `gpu`).
@@ -1051,7 +1090,7 @@ mod tests {
         let mid = insert(&mut scene, 7, SCENE_FLAG_TRANSPARENT, [0.0, 0.0, 20.0], 2);
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(plan.run(STREAM_TRANSPARENT).len(), 1);
         assert_eq!(plan.run_base(STREAM_TRANSPARENT), 1);
 
@@ -1091,7 +1130,7 @@ mod tests {
         let g1_far = insert(&mut scene, 7, SCENE_FLAG_TRANSPARENT, [0.0, 0.0, 50.0], 3);
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         let run = plan.run(STREAM_TRANSPARENT);
         assert_eq!(run.len(), 2);
         assert_eq!(plan.run_base(STREAM_TRANSPARENT), 0);
@@ -1114,6 +1153,48 @@ mod tests {
         assert_eq!((table[pos(g1_far)], table[pos(g1_near)]), (2, 3));
     }
 
+    #[test]
+    fn depth_order_interleaves_page_runs_within_the_original_group() {
+        let mut scene = GpuScene::new();
+        insert(&mut scene, 7, 0, [0.0; 3], 2);
+        for (row, depth) in [(2, 10.0), (1, 30.0), (1, 40.0), (2, 20.0), (1, 10.0)] {
+            let bins = one_bin();
+            let mut rec = record(7, SCENE_FLAG_TRANSPARENT, [0.0, 0.0, depth], &bins);
+            rec.material_id = row;
+            let slot = scene.insert(rec).unwrap();
+            scene.resolve(slot, handle(2, 0, 100));
+        }
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene, 0, |row| row);
+        let run = plan.run(STREAM_TRANSPARENT);
+        let mut items = items_of(&scene, &plan);
+        let mut sort = CpuDepthSort::default();
+        let positions = sort.order(
+            &mut items,
+            &scene,
+            [0.0; 3],
+            run,
+            plan.run_base(STREAM_TRANSPARENT),
+            scene.persistent_geo_count() as u32,
+        );
+        // Relative to the transparent base: far-to-near, with the tied
+        // page-2 draw before the later page-1 draw in scene order.
+        assert_eq!(&positions[1..], &[3, 1, 0, 2, 4]);
+        assert_eq!(
+            sort.page_runs
+                .iter()
+                .map(|group| (
+                    group.page,
+                    group.cmd_offset,
+                    group.cmd_count,
+                    group.index_count,
+                ))
+                .collect::<Vec<_>>(),
+            [(1, 1, 2, 200), (2, 3, 2, 200), (1, 5, 1, 100)]
+        );
+    }
+
     /// Equal depths keep arena order: the lower geo takes the lower position.
     #[test]
     fn ties_keep_arena_order() {
@@ -1121,7 +1202,7 @@ mod tests {
         let first = insert(&mut scene, 7, SCENE_FLAG_TRANSPARENT, [0.0, 0.0, 10.0], 2);
         let second = insert(&mut scene, 7, SCENE_FLAG_TRANSPARENT, [10.0, 0.0, 0.0], 2);
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         let mut items = items_of(&scene, &plan);
         assert_eq!(items.len(), 2);
@@ -1153,7 +1234,7 @@ mod tests {
         // Never resolved: no GPU range, no command.
         let transparent = insert(&mut scene, 7, SCENE_FLAG_TRANSPARENT, [0.0, 0.0, 4.0], 3);
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         let mut items = Vec::new();
         gather_items(&scene, &plan, &mut items);

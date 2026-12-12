@@ -12,6 +12,7 @@ deerpunk-engine-api = { path = "../engine-api" }
 deerpunk-engine-common = { path = "../engine-common" }
 deerpunk-engine-particles = { path = "../engine-particles" }
 deerpunk-engine-server = { path = "../engine-server" }
+deerpunk-engine-voice = { path = "../engine-voice" }
 deerpunk-engine-ffi = { path = "../engine-ffi" }
 deerpunk-engine-renderer = { path = "../engine-renderer" }
 deerpunk-ui = { path = "../engine-ui" }

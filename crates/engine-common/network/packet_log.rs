@@ -67,6 +67,7 @@ pub fn svc_label(cmd: u8) -> &'static str {
         Some(SVC::StreamUpdate) => "SVC::StreamUpdate",
         Some(SVC::UserCmdAck) => "SVC::UserCmdAck",
         Some(SVC::ParticlesEmit) => "SVC::ParticlesEmit",
+        Some(SVC::Voice) => "SVC::Voice",
         None => "SVC::?",
     }
 }
@@ -77,6 +78,7 @@ pub fn clc_label(cmd: u8) -> &'static str {
         Some(CLC::Bad) => "CLC::Bad",
         Some(CLC::UserCmd) => "CLC::UserCmd",
         Some(CLC::ClientCommand) => "CLC::ClientCommand",
+        Some(CLC::Voice) => "CLC::Voice",
         None => "CLC::?",
     }
 }
@@ -110,6 +112,8 @@ pub fn describe_svc_payload(packet: &[u8]) -> String {
             }
         }
         Some(SVC::InitDone) => String::new(),
+        // Never describe voice bytes: log lines must not contain speech data.
+        Some(SVC::Voice) => format!("payload={}", payload.len()),
         Some(SVC::NetDelta) | Some(SVC::StreamUpdate) | Some(SVC::NetDestroy) => {
             format!("payload={}", payload.len())
         }

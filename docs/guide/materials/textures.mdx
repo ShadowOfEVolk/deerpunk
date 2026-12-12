@@ -8,13 +8,13 @@ import { Fig } from '@/components/fig';
 
 # Textures
 
-Every mesh texture is its own `texture_2d` in one flat binding array (bindless-style). This page covers the pool layout and the slot encoding, the upload paths (raw RGBA, KTX2), atlases, and how lightmaps are referenced. A material only ever sees a `slot:N`-shaped number — see [Materials](./materials.mdx).
+Every mesh texture is its own `texture_2d` in one renderer-wide pool. Materials refer to textures with stable `slot:N` handles, and each draw binds a GPU page containing its material's textures. This page covers the pool, the upload paths (raw RGBA, KTX2), atlases, and lightmaps. See also [Materials](./materials.mdx).
 
 ## The texture pool
 
-The renderer owns one texture pool (`TexturePool` in `crates/engine-renderer/src/texture_pool.rs`), format-agnostic: a texture is `(gpu format, size, pixels)` and its format travels with it — sRGB colour (`Rgba8UnormSrgb`, decoded by the sampler) and linear data (`Rgba8Unorm`, returned as stored) coexist in the same pool, and which format a texture property gets is material-schema knowledge (see [Materials](./materials.mdx)). There is no size-class concept: every slot is an independent texture of any size and format, one entry of the shader's single `binding_array` (96 entries — Metal's per-stage floor; the whole array travels as one bindless argument buffer). Mixed-format float-filterable views bind in one array — the hardware decodes sRGB per view, so no shader-side decode is needed. Texture semantics (which material property is albedo, normal or ORM) stay in the material store.
+Every slot holds an independent texture of any size. sRGB colour and linear data coexist in the same pool: the GPU decodes sRGB per view, and the material schema decides which format a property uses. The renderer groups a material's albedo, normal, ORM, and emissive textures on the same page. Page capacity depends on the GPU; it does not limit how many textures the pool can hold.
 
-<Fig label="TEXTURE SET" caption="One pool feeds one binding array; a slot names the texture.">
+<Fig label="TEXTURE SET" caption="One pool feeds multiple GPU pages. A public slot names a pool texture, not its position on a page.">
   <svg class="dp-svg" viewBox="0 0 960 440" role="img" aria-label="The texture pool with independent textures (sRGB colour and linear data side by side), plus the slot bit layout">
     <g class="dp-zone--gpu">
       {/* the pool */}
@@ -46,12 +46,10 @@ The renderer owns one texture pool (`TexturePool` in `crates/engine-renderer/src
         <text class="dp-mono" x="596" y="96">{'binding 1 u_textures'}</text>
         <text class="dp-mono" x="596" y="118">binding 2 u_sampler</text>
         <text class="dp-mono" x="596" y="140">binding 3 u_sampler_linear</text>
-        <text class="dp-dim" x="596" y="162">{'binding_array<texture_2d> length 96'}</text>
-        <text class="dp-dim" x="596" y="180">{'= MAX_TEXTURE_SET_ENTRIES;'}</text>
-        <text class="dp-dim" x="596" y="198">empty slots get an</text>
-        <text class="dp-dim" x="596" y="216">unused 1×1 view; the sample helpers</text>
-        <text class="dp-dim" x="596" y="234">(sample_albedo/normal/orm/emissive)</text>
-        <text class="dp-dim" x="596" y="252">all index this one array</text>
+        <text class="dp-dim" x="596" y="162">{'binding_array<texture_2d>'}</text>
+        <text class="dp-dim" x="596" y="180">device-sized page</text>
+        <text class="dp-dim" x="596" y="198">materials keep all four maps together</text>
+        <text class="dp-dim" x="596" y="216">sampling helpers use page-local slots</text>
       </g>
 
       {/* slot bits */}
@@ -71,12 +69,14 @@ The renderer owns one texture pool (`TexturePool` in `crates/engine-renderer/src
 
 Rules the pool lives by:
 
-- The pool holds at most `MAX_TEXTURE_SET_ENTRIES` (96) textures; an upload beyond that is a typed error, not a panic, until a slot is released.
+- The pool holds up to 65,536 textures including the four defaults. Uploads fail with a typed error when no slot is available.
 - **Slots are never released implicitly** — a slot stays valid for the renderer's lifetime unless its owner releases it, so a texture can be dropped without invalidating anyone.
 - Slots 0..4 are the defaults (white albedo, white emissive, flat normal `128,128,255`, white ORM) and are what the `slot:0` default means everywhere.
 - A shader's `#@prop _Name texture2d <name>` default resolves through the `texgen` presets — one meaning per name (`white`, `black`, `normal`, `orm`), so an absent `_NormalMap` declares `texture2d normal` (the flat normal) rather than `white`: a white normal map would tilt every normal through the derivative-built TBN frame.
 - The linear-filter flag rides in bit 15 of the slot, set per material by `#@shader filter=linear`; the pool index stays readable beneath it.
 - Shaders index the binding array non-uniformly (the slot index is per-draw data), so the shipped helpers use explicit-LOD or derivative sampling — sample through `sample_albedo` / `sample_normal` / `sample_orm` / `sample_emissive` from `texture_set.wgsl` instead of raw `textureSample`.
+
+Use `r_speeds 1` to inspect `tex pages`. `slots` shows occupied versus available material slots across all pages, excluding defaults and the spotlight reserve. A texture shared across pages occupies a slot on each but still uses one GPU texture. `switches` counts changes between different pages within each pass, not the first bind or a rebind of the same page. `rebuilds` counts texture bind groups created this frame, including new pages.
 
 ## Uploading
 

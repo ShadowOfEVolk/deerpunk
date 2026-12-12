@@ -64,6 +64,7 @@ mod tests {
             (ForwardPass::HizBuild, FeatureId::Hiz),
             (ForwardPass::CullOcclusion, FeatureId::Mesh),
             (ForwardPass::AmbientOcclusion, FeatureId::Ao),
+            (ForwardPass::Decals, FeatureId::Decals),
             (ForwardPass::Mesh, FeatureId::Mesh),
             (ForwardPass::Particles, FeatureId::Particles),
         ] {

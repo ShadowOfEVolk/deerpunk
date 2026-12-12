@@ -50,6 +50,11 @@ pub struct App {
     haptic_caps: u8,
     text_input_active: bool,
     pending_resize: Option<(u32, u32)>,
+    /// A `FocusLost` window event arrived since the last poll; voice capture
+    /// must stop when the window loses focus.
+    pending_focus_lost: bool,
+    /// Current focus state (SDL keeps `FocusGained`/`FocusLost` in pairs).
+    window_focused: bool,
 }
 
 /// `App::haptic_caps` bit: the pad has low/high-frequency body motors.
@@ -198,6 +203,8 @@ impl App {
             haptic_caps: 0,
             text_input_active: false,
             pending_resize: None,
+            pending_focus_lost: false,
+            window_focused: true,
         };
         app.try_open_first();
         app
@@ -317,6 +324,16 @@ impl App {
         self.pending_resize.take()
     }
 
+    /// Consumes the focus-lost flag (voice capture stop trigger).
+    pub fn take_pending_focus_lost(&mut self) -> bool {
+        std::mem::take(&mut self.pending_focus_lost)
+    }
+
+    /// Current window focus (voice capture must not (re)open while `false`).
+    pub fn window_focused(&self) -> bool {
+        self.window_focused
+    }
+
     pub fn set_text_input_active(&mut self, active: bool) {
         if active == self.text_input_active {
             return;
@@ -357,6 +374,13 @@ impl App {
                     | sdl2::event::WindowEvent::SizeChanged(_, _) => {
                         let (w, h) = self.window.drawable_size();
                         self.pending_resize = Some((w.max(1), h.max(1)));
+                    }
+                    sdl2::event::WindowEvent::FocusLost => {
+                        self.pending_focus_lost = true;
+                        self.window_focused = false;
+                    }
+                    sdl2::event::WindowEvent::FocusGained => {
+                        self.window_focused = true;
                     }
                     _ => {}
                 },

@@ -1,6 +1,5 @@
-//! Texture set: group 1 shared by every mesh draw of a pass (material SSBO +
-//! one flat binding array of pool textures, two samplers), and uploads into
-//! the pool behind it.
+//! Group 1: one bind group per material page, sharing the material SSBO,
+//! samplers and the global pool's texture views.
 //!
 //! Layout contract: `internal://shaders/inc/material_data.wgsl` (binding 0)
 //! and `internal://shaders/inc/texture_set.wgsl` (bindings 1..3).
@@ -12,10 +11,11 @@ use super::super::Renderer;
 use crate::asset_inventory::{AssetEntry, AssetKind};
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
+use crate::gpu::{texture_page_size, COOKIE_SLOTS};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::tex_compress;
-use crate::texture_pool::COLOR_TEX_FORMAT;
+use crate::texture_pool::{COLOR_TEX_FORMAT, FILTER_LINEAR_BIT};
 
 /// Group 1 bindings, in `internal://shaders/inc/texture_set.wgsl` order.
 const TEXTURE_SET_TEXTURES_BINDING: u32 = 1;
@@ -274,22 +274,90 @@ impl Renderer {
     }
 }
 
-/// The texture-set provider: the group-1 mesh bind group (material SSBO +
-/// one flat binding array of pool textures + samplers) and the generation
-/// key it was built at. The provider's `prepare` refreshes it after upload
-/// prep and publishes it into `FrameCtx::res.texture_set` for the mesh
-/// passes.
+struct BoundPage {
+    group: wgpu::BindGroup,
+    views: Vec<wgpu::TextureView>,
+}
+
+#[derive(Default)]
 pub(crate) struct TextureSet {
-    bg: Option<wgpu::BindGroup>,
-    key: Option<(u64, u64)>,
+    pages: Vec<BoundPage>,
+    key: Option<(u64, u64, u64)>,
+    occupancy: (u32, u32, u32),
+    cookies: [u32; COOKIE_SLOTS as usize],
+    cookie_base: u32,
+    overflow: bool,
 }
 
 impl TextureSet {
     pub(crate) fn new() -> Self {
-        Self {
-            bg: None,
-            key: None,
+        Self::default()
+    }
+
+    pub(crate) fn group(&self, page: u32) -> &wgpu::BindGroup {
+        &self.pages[page as usize].group
+    }
+
+    // A light can affect any material, so its index must agree on every page.
+    pub(crate) fn cookie(&self, slot: u32) -> u32 {
+        if slot == 0 {
+            return 0;
         }
+        self.cookies
+            .iter()
+            .position(|&raw| raw == slot & !FILTER_LINEAR_BIT)
+            .map_or(0, |i| {
+                ((self.cookie_base + i as u32) << 16) | (slot & FILTER_LINEAR_BIT)
+            })
+    }
+
+    fn collect_cookies(&mut self, lights: impl Iterator<Item = u32>) -> bool {
+        let mut cookies = [0; COOKIE_SLOTS as usize];
+        let mut used = 0;
+        let mut overflow = false;
+        for slot in lights {
+            let raw = slot & !FILTER_LINEAR_BIT;
+            if raw == 0 || cookies[..used].contains(&raw) {
+                continue;
+            }
+            if used == cookies.len() {
+                overflow = true;
+                break;
+            }
+            cookies[used] = raw;
+            used += 1;
+        }
+        if overflow && !self.overflow {
+            log::warn!("[renderer] more than {COOKIE_SLOTS} distinct spotlight cookies; excess lights use white");
+        }
+        self.overflow = overflow;
+        let changed = self.cookies != cookies;
+        self.cookies = cookies;
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spotlight_slots_follow_the_camera_and_share_the_page_tail() {
+        let mut set = TextureSet {
+            cookie_base: 64,
+            ..TextureSet::default()
+        };
+        let a = 200 << 16;
+        let b = 1000 << 16;
+        let filtered = a | FILTER_LINEAR_BIT;
+        assert!(set.collect_cookies([0, a, filtered, b].into_iter()));
+        assert_eq!(set.cookie(0), 0);
+        assert_eq!(set.cookie(filtered), (64 << 16) | FILTER_LINEAR_BIT);
+        assert_eq!(set.cookie(b), 65 << 16);
+        assert!(!set.collect_cookies([filtered, b].into_iter()));
+        assert!(set.collect_cookies([b].into_iter()));
+        assert_eq!(set.cookie(a), 0);
+        assert_eq!(set.cookie(b), 64 << 16);
     }
 }
 
@@ -297,11 +365,50 @@ impl RenderFeature for TextureSet {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TEXTURE_SET;
 
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
-        let key = (r.texture_pool.generation(), r.material_allocator.generation);
-        if r.texture_set.key != Some(key) {
-            // A binding array is one entry whose resource lists every pool view.
-            let slot_views: Vec<&wgpu::TextureView> =
-                r.texture_pool.array_views(&r.texture_unused_view).collect();
+        let set = &mut r.texture_set;
+        let cookies_changed = set.collect_cookies(ctx.snapshot.spot_lights.iter().map(|s| s.cookie));
+        let key = (
+            r.texture_pool.generation(),
+            r.material_allocator.generation,
+            r.material_allocator.pages_generation(),
+        );
+        if set.key.is_none_or(|old| old.2 != key.2) {
+            set.occupancy = r.material_allocator.page_occupancy();
+        }
+        let stats = &mut ctx.draw_acc.texture_pages;
+        (stats.pages, stats.used, stats.capacity) = set.occupancy;
+        if set.key == Some(key) && !cookies_changed {
+            return;
+        }
+        let buffer_changed = set.key.is_none_or(|old| old.1 != key.1);
+        let size = texture_page_size(&r.gpu.device);
+        set.cookie_base = size - COOKIE_SLOTS;
+        let white = r
+            .texture_pool
+            .texture_view(MeshTexture::WHITE.0)
+            .expect("the pool owns the white default for its lifetime");
+        let view = |slot| r.texture_pool.texture_view(slot).unwrap_or(white);
+        let cookie_views = set.cookies.map(view);
+        let mut slot_views = Vec::with_capacity(size as usize);
+        let mut count = 0;
+        for (id, slots) in r.material_allocator.page_slots().enumerate() {
+            count += 1;
+            slot_views.clear();
+            slot_views.extend(slots.iter().copied().map(view));
+            debug_assert!(slot_views.len() <= set.cookie_base as usize);
+            // Compare actual views, not just slot numbers: a resize replaces a view
+            // in place. Do not retain thousands of padding handles on large adapters.
+            let live_views = slot_views.iter().copied().chain(cookie_views);
+            if !buffer_changed
+                && set.pages.get(id).is_some_and(|page| {
+                    page.views.iter().eq(live_views.clone())
+                })
+            {
+                continue;
+            }
+            let views = live_views.cloned().collect();
+            slot_views.resize(set.cookie_base as usize, white);
+            slot_views.extend(cookie_views);
             let entries = [
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -320,18 +427,21 @@ impl RenderFeature for TextureSet {
                     resource: wgpu::BindingResource::Sampler(&r.linear_sampler),
                 },
             ];
-            r.texture_set.bg = Some(r.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("texture set bg"),
+            let group = r.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("material texture page"),
                 layout: &r.texture_set_bg_layout,
                 entries: &entries,
-            }));
-            r.texture_set.key = Some(key);
-            // Recreated pool textures dropped the views those bind groups
-            // hold (the particle feature consumes this through the frame
-            // slots and clears its cache).
-            ctx.res.texture_pool_rebuilt = true;
+            });
+            stats.rebuilds += 1;
+            let page = BoundPage { group, views };
+            if id == set.pages.len() {
+                set.pages.push(page);
+            } else {
+                set.pages[id] = page;
+            }
         }
-        ctx.res.texture_set = r.texture_set.bg.clone();
+        set.pages.truncate(count);
+        set.key = Some(key);
     }
 
     fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {

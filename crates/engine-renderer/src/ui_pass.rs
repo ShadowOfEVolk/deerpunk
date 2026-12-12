@@ -687,6 +687,22 @@ impl UiPass {
         self.surfaces.remove(&surface_id);
     }
 
+    /// Links an already-GPU-owned texture (e.g. a camera-texture RT view)
+    /// into the UI texture map under `id` — no CPU upload; the RmlUi document
+    /// references it by that id. Idempotent per frame; `release_texture` of
+    /// the id after [`Self::unlink_texture`] clears it as usual.
+    pub(crate) fn link_texture(&mut self, device: &wgpu::Device, id: u32, texture: &wgpu::Texture) {
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg = self.create_texture_bind_group(device, &view);
+        self.textures.insert(id, (texture.clone(), bg));
+    }
+
+    /// Removes a [`Self::link_texture`] alias (the RT itself lives in the
+    /// renderer's camera-texture registry and is dropped separately).
+    pub(crate) fn unlink_texture(&mut self, id: u32) {
+        self.textures.remove(&id);
+    }
+
     /// Replaces the screen-sprite list drawn topmost after the UI composite.
     pub fn set_screen_sprites(&mut self, sprites: Vec<ScreenSprite>) {
         self.screen_sprites = sprites;

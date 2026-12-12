@@ -14,13 +14,21 @@ pub fn resolve_draw_material_uri(
 ) -> Result<(), String> {
     let id = client.world.component_init::<DrawMaterial>();
     if !client.world.has(entity, id) {
+        client.release_resolved_draw_material(entity);
         return Ok(());
     }
     let mut dm = client
         .world
         .get::<DrawMaterial>(entity, id)
         .ok_or_else(|| "DrawMaterial missing".to_string())?;
-    if dm.handle.0 != 0 && !force {
+    if !dm.handle.is_none() && !force {
+        if client
+            .resolved_draw_materials
+            .get(&entity)
+            .is_some_and(|h| *h != dm.handle)
+        {
+            client.release_resolved_draw_material(entity);
+        }
         return Ok(());
     }
 
@@ -29,6 +37,7 @@ pub fn resolve_draw_material_uri(
     } else {
         let uri = dm.uri_str();
         if uri.is_empty() {
+            client.release_resolved_draw_material(entity);
             return Ok(());
         }
         let handle = resources.load::<MaterialAsset>(uri);
@@ -36,16 +45,24 @@ pub fn resolve_draw_material_uri(
         handle.id().0
     };
 
-    let rh = resources
-        .handle::<MaterialAsset>(deerpunk_engine_common::resource::AssetId(asset_id_raw))
-        .ok_or_else(|| format!("DrawMaterial unknown asset {asset_id_raw}"))?;
-    let asset = rh
-        .try_get()
-        .ok_or_else(|| format!("DrawMaterial asset {asset_id_raw} not loaded"))?;
-    let path = resources
-        .uri_for(deerpunk_engine_common::resource::AssetId(asset_id_raw))
-        .unwrap_or_else(|| format!("asset:{asset_id_raw}"));
-    let mat = client.load_material_from_file(&path, &asset, resources)?;
+    let result = (|| {
+        let id = deerpunk_engine_common::resource::AssetId(asset_id_raw);
+        let rh = resources
+            .handle::<MaterialAsset>(id)
+            .ok_or_else(|| format!("DrawMaterial unknown asset {asset_id_raw}"))?;
+        let asset = rh
+            .try_get()
+            .ok_or_else(|| format!("DrawMaterial asset {asset_id_raw} not loaded"))?;
+        let path = resources
+            .uri_for(id)
+            .unwrap_or_else(|| format!("asset:{asset_id_raw}"));
+        client.load_material_from_file(&path, &asset, resources)
+    })();
+    if result.is_ok() || dm.handle.is_none() {
+        client.release_resolved_draw_material(entity);
+    }
+    let mat = result?;
+    client.resolved_draw_materials.insert(entity, mat);
     dm.handle = mat;
     client.world.set(entity, id, dm);
     Ok(())

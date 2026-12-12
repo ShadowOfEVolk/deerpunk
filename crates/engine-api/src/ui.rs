@@ -66,6 +66,7 @@ pub struct UiApi {
     data_model_set_number_fn: DocFieldF32Fn,
     data_model_set_string_fn: DocFieldStrFn,
     data_model_apply_fn: DataModelApplyFn,
+    alloc_texture_fn: extern "C" fn(*mut u8) -> u32,
 }
 
 unsafe impl Send for UiApi {}
@@ -92,7 +93,16 @@ impl UiApi {
             data_model_apply_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:ui:data_model_apply"))
             },
+            alloc_texture_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:alloc_texture")) },
         }
+    }
+
+    /// Claims a UI texture id without an upload. A camera-texture preview
+    /// does not need this: its handle doubles as the UI texture id (the
+    /// renderer links `preview://<handle>` automatically). Returns 1 (white
+    /// fallback) when the UI runtime is down.
+    pub fn alloc_texture(&self) -> u32 {
+        (self.alloc_texture_fn)(self.ctx)
     }
 
     fn doc_field_call_bool(

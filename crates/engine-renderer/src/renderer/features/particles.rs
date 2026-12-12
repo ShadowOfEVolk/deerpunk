@@ -102,10 +102,9 @@ pub(crate) struct Particles {
     pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     /// Particle `tex_uri` → texture slot (`None` = known unresolvable).
     pub(crate) tex_slots: HashMap<Arc<str>, Option<crate::MeshTexture>>,
-    /// Per-slot `texture_2d` bind groups; cleared when a pool texture is
-    /// rebuilt (the texture-set provider publishes that through
-    /// `FrameResources::texture_pool_rebuilt`).
+    /// Per-slot `texture_2d` bind groups for the last observed pool generation.
     texture_bgs: HashMap<crate::MeshTexture, wgpu::BindGroup>,
+    texture_generation: u64,
 }
 
 impl Particles {
@@ -158,6 +157,7 @@ impl Particles {
             pipelines: HashMap::new(),
             tex_slots: HashMap::new(),
             texture_bgs: HashMap::new(),
+            texture_generation: 0,
         }
     }
 }
@@ -274,11 +274,8 @@ impl Renderer {
 
     /// Bind group for a particle texture URI: the URI resolves to a mesh
     /// texture slot, whose pool texture is bound. Bind groups are cached per
-    /// slot in `Particles::texture_bgs` and dropped when a pool texture was
-    /// rebuilt (the texture-set provider publishes that through
-    /// `FrameResources::texture_pool_rebuilt`, consumed at the top of the
-    /// pass). Unresolvable textures are remembered as failed so a bad URI
-    /// skips its ranges without repeated warnings.
+    /// slot in `Particles::texture_bgs`. Unresolvable textures are remembered
+    /// as failed so a bad URI skips its ranges without repeated warnings.
     fn particle_texture_bg(&mut self, uri: &Arc<str>) -> Option<wgpu::BindGroup> {
         if !self.particles.tex_slots.contains_key(uri) {
             let slot = resolve_particle_slot(uri.as_ref());
@@ -496,11 +493,10 @@ impl RenderFeature for Particles {
         _token: PassToken,
     ) {
         debug_assert_eq!(pass, ForwardPass::Particles);
-        // A rebuilt pool texture dropped the view the cached bind groups
-        // hold: start the cache over (the texture-set provider sets the
-        // flag when its rebuild happened).
-        if std::mem::take(&mut ctx.res.texture_pool_rebuilt) {
+        let generation = r.texture_pool.generation();
+        if r.particles.texture_generation != generation {
             r.particles.texture_bgs.clear();
+            r.particles.texture_generation = generation;
         }
         r.particles_pass(ctx, enc);
     }

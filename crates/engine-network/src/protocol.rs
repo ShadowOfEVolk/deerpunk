@@ -35,6 +35,9 @@ pub enum SVC {
     UserCmdAck = 13,
     /// One-shot particle burst (`ParticlesEmitRpc`, host `particles_emit`).
     ParticlesEmit = 14,
+    /// Unreliable voice relay packet (`super::voice`): server → client.
+    /// Body: `[u8 sender_slot][u8 route][u32 LE sequence][opus ≤ MAX_OPUS_BYTES]`.
+    Voice = 15,
 }
 
 impl SVC {
@@ -55,6 +58,7 @@ impl SVC {
             12 => Some(Self::StreamUpdate),
             13 => Some(Self::UserCmdAck),
             14 => Some(Self::ParticlesEmit),
+            15 => Some(Self::Voice),
             _ => None,
         }
     }
@@ -73,6 +77,10 @@ pub enum CLC {
     UserCmd = 2,
     /// UTF-8 command line for the server gamelib (see [`super::client_command`]).
     ClientCommand = 3,
+    /// Unreliable voice frame (see [`super::voice`]): client → server.
+    /// Body: `[u32 LE sequence][opus ≤ MAX_OPUS_BYTES]` (no route — routing
+    /// and the route byte are server-gamelib decisions).
+    Voice = 4,
 }
 
 impl CLC {
@@ -82,6 +90,7 @@ impl CLC {
             1 => Some(Self::Bad),
             2 => Some(Self::UserCmd),
             3 => Some(Self::ClientCommand),
+            4 => Some(Self::Voice),
             _ => None,
         }
     }

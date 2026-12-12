@@ -4,7 +4,7 @@
 //! The frame flow (wired by the mesh pass):
 //!
 //! 1. [`CommandGroups::build`] groups the persistent geos of the CPU mirror by
-//!    `(stream, shader, buffer, family)`, assigns every geo its command index and
+//!    `(stream, shader, buffer, family, page)`, assigns every geo its command index and
 //!    queues moved mirror rows through [`GpuScene::set_geo_cmd_index`].
 //! 2. `GpuScene::sync_gpu` uploads the dirty rows, so the GPU `scene_geo`
 //!    array carries the same `slot` / `cmd_index` the plan assigned.
@@ -34,7 +34,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::frame::context::FrameCtx;
 use crate::frame::executor::{PassEncoder, PassToken};
-use crate::gpu_scene::{GpuScene, SceneGeoGpu, SceneMetaGpu, SCENE_FLAG_TRANSPARENT};
+use crate::gpu_scene::{
+    family_kind, GpuScene, SceneGeoGpu, SceneMetaGpu, FAMILY_TERRAIN, SCENE_FLAG_TRANSPARENT,
+};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::features::shadow::MAX_SHADOW_CASCADES;
@@ -77,7 +79,8 @@ pub const STREAM_TRANSPARENT: u32 = 1;
 /// Initial command capacity of an arena; doubles (as a power of two) on growth.
 const MIN_ARENA_COMMANDS: u32 = 1024;
 /// Stride of one `DrawIndexedIndirectArgs` command in an arena.
-const INDIRECT_CMD_SIZE: u64 = std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
+pub(super) const INDIRECT_CMD_SIZE: u64 =
+    std::mem::size_of::<wgpu::util::DrawIndexedIndirectArgs>() as u64;
 /// Bytes of the four atomic counters the cull accumulates into
 /// (candidates, visible, hiz-occluded, provisional frustum-visible).
 const STATS_BYTES: u64 = 16;
@@ -137,12 +140,10 @@ pub const PARAM_SLOT_TRANSPARENT: usize = 1;
 pub const PARAM_SLOT_OPAQUE_RECHECK: usize = 2;
 pub const PARAM_SLOTS: usize = 3;
 
-/// One `(stream, shader, buffer, family)` batch of the plan: a contiguous
+/// One `(stream, shader, buffer, family, page)` batch of the plan: a contiguous
 /// command run in the arena the mesh pass draws with one
-/// `multi_draw_indexed_indirect`. The family is the per-slot bind a draw needs
-/// beyond the pass-constant groups ([`crate::gpu_scene::FAMILY_STATIC`] and
-/// friends); the mesh pass binds the family's group before the group's
-/// multi-draw.
+/// `multi_draw_indexed_indirect`. The family and page select that draw's
+/// group 0 and group 1 bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommandGroup {
     /// Shader id the group's geos batch under (`SceneGeoGpu::batch_key`).
@@ -151,6 +152,8 @@ pub struct CommandGroup {
     pub buffer_id: u32,
     /// Packed per-slot bind family (palette / splat material).
     pub family: u32,
+    /// Texture page bound at group 1 (ignored by terrain splats).
+    pub page: u32,
     /// First command index of the group in the arena.
     pub cmd_offset: u32,
     /// Commands of the group; the GPU zeroes the culled ones.
@@ -166,22 +169,22 @@ pub struct CommandGroup {
 
 /// Per-frame draw plan over the persistent geos of the CPU mirror.
 ///
-/// Groups are sorted by `(stream, shader, buffer, family)`: the opaque groups
+/// Groups are sorted by `(stream, shader, buffer, family, page)`: the opaque groups
 /// are one contiguous prefix (a run), the transparent groups the suffix run.
 /// A geo's command index is its offset inside its stream's run, assigned in
 /// the geo's arena order — stable while group membership is. Rebuilt only
-/// when the scene's [`GpuScene::epoch`] moved; every frame otherwise reuses
-/// the plan with no allocation.
+/// when the scene's [`GpuScene::epoch`] or the texture pages generation moved;
+/// every frame otherwise reuses the plan with no allocation.
 #[derive(Debug, Default)]
 pub struct CommandGroups {
-    /// Sorted by `(stream, shader, buffer, family)`; see [`Self::run`].
+    /// Sorted by `(stream, shader, buffer, family, page)`; see [`Self::run`].
     groups: Vec<CommandGroup>,
     /// Groups before the transparent run.
     opaque_groups: usize,
     /// Command index per persistent geo, arena-indexed; `u32::MAX` = no command.
     cmd_indices: Vec<u32>,
-    /// `(stream, shader, buffer, family)` → first-touch group index (build scratch).
-    keys: HashMap<(u32, u32, u32, u32), u32>,
+    /// `(stream, shader, buffer, family, page)` → first-touch group index (build scratch).
+    keys: HashMap<GroupKey, u32>,
     /// Group records in first-touch order; `order` holds their sorted view
     /// (build scratch).
     scratch: Vec<GroupScratch>,
@@ -189,13 +192,15 @@ pub struct CommandGroups {
     order: Vec<usize>,
     /// Per-geo first-touch group index (build scratch).
     per_geo_group: Vec<u32>,
-    /// `(scene epoch)` the current plan was built for.
-    built_for: Option<u64>,
+    /// `(scene epoch, texture pages generation)` of the current plan.
+    built_for: Option<(u64, u64)>,
 }
+
+type GroupKey = (u32, u32, u32, u32, u32);
 
 #[derive(Debug)]
 struct GroupScratch {
-    key: (u32, u32, u32, u32),
+    key: GroupKey,
     cmd_count: u32,
     /// Sum of the group's geos' index ranges (candidate indices).
     index_count: u64,
@@ -207,13 +212,18 @@ struct GroupScratch {
 impl CommandGroups {
     /// Build the plan from the persistent geos of `scene`, writing each geo's
     /// command index back into the mirror (queued rows upload with the next
-    /// [`GpuScene::sync_gpu`]). A no-op while the scene epoch is unchanged.
-    pub fn build(&mut self, scene: &mut GpuScene) {
-        let epoch = scene.epoch();
-        if self.built_for == Some(epoch) {
+    /// [`GpuScene::sync_gpu`]). A no-op while the scene and pages are unchanged.
+    pub fn build(
+        &mut self,
+        scene: &mut GpuScene,
+        pages_generation: u64,
+        page_for: impl Fn(u32) -> u32,
+    ) {
+        let revision = (scene.epoch(), pages_generation);
+        if self.built_for == Some(revision) {
             return;
         }
-        self.built_for = Some(epoch);
+        self.built_for = Some(revision);
 
         // Pass 1: group membership and counts, geos in arena order — the
         // assignment order the command indices keep.
@@ -228,13 +238,19 @@ impl CommandGroups {
             if geo.gpu.index_count == 0 {
                 continue;
             }
-            let slot = geo.gpu.slot;
-            let stream = u32::from(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT != 0);
+            let entry = scene.entry(geo.gpu.slot);
+            let stream = u32::from(entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0);
+            let page = if family_kind(entry.family) == family_kind(FAMILY_TERRAIN) {
+                0
+            } else {
+                page_for(entry.meta.material_data[0])
+            };
             let key = (
                 stream,
                 geo.gpu.batch_key,
                 geo.gpu.buffer_id,
-                scene.entry(slot).family,
+                entry.family,
+                page,
             );
             let next = self.scratch.len() as u32;
             let group = *self.keys.entry(key).or_insert(next);
@@ -252,7 +268,7 @@ impl CommandGroups {
             self.per_geo_group[gi] = group;
         }
 
-        // The runs sort by (stream, shader, buffer, family); offsets are prefix sums.
+        // The runs sort by group key; offsets are prefix sums.
         self.order.clear();
         self.order.extend(0..self.scratch.len());
         self.order.sort_unstable_by_key(|&i| self.scratch[i].key);
@@ -286,6 +302,7 @@ impl CommandGroups {
                 shader: key.1,
                 buffer_id: key.2,
                 family: key.3,
+                page: key.4,
                 cmd_offset,
                 cmd_count,
                 index_count,
@@ -318,7 +335,7 @@ impl CommandGroups {
         }
     }
 
-    /// The full plan, sorted by `(stream, shader, buffer, family)`.
+    /// The full plan, sorted by `(stream, shader, buffer, family, page)`.
     pub fn groups(&self) -> &[CommandGroup] {
         &self.groups
     }
@@ -372,9 +389,10 @@ pub struct CullArena {
     /// `index_count` of each copied command, valid after a completed
     /// `commands_staging` map (stride `INDIRECT_CMD_SIZE / 4` words).
     drawn_image: Vec<u32>,
-    /// Scene epoch the pending commands copy was produced under (the plan's
-    /// group ranges must match at compute time).
-    drawn_plan_epoch: Option<u64>,
+    /// Plan revision the pending command copy was produced under.
+    drawn_plan_revision: Option<(u64, u64)>,
+    /// Camera-specific transparent page runs, if the sort changed the ranges.
+    drawn_transparent_runs: Vec<CommandGroup>,
     /// Uniforms for the frame's dispatches (`PARAM_SLOT_*`), addressed by
     /// dynamic offset.
     params: wgpu::Buffer,
@@ -632,9 +650,14 @@ pub struct DrawnFrame {
 /// Count the emitted commands of every plan group over the arena's
 /// `index_count` column (the cull zeroes culled commands completely).
 /// `image` holds one `index_count` per copied command slot, arena order.
-fn drawn_frame(image: &[u32], plan: &CommandGroups) -> DrawnFrame {
+fn drawn_frame(image: &[u32], plan: &CommandGroups, transparent_runs: &[CommandGroup]) -> DrawnFrame {
     let mut frame = DrawnFrame::default();
-    for group in plan.groups() {
+    let transparent = if transparent_runs.is_empty() {
+        plan.run(STREAM_TRANSPARENT)
+    } else {
+        transparent_runs
+    };
+    for group in plan.run(STREAM_OPAQUE).iter().chain(transparent) {
         let start = group.cmd_offset as usize;
         let end = (start + group.cmd_count as usize).min(image.len());
         let mut emitted = 0u32;
@@ -679,8 +702,8 @@ pub struct GpuCull {
     /// Same, per shadow cascade (`shadow_ring_index` slots): cascades
     /// overwrite each other otherwise, and `r_speeds` sums them.
     last_shadow_stats: [Option<(u32, u32, u32)>; MAX_SHADOW_CASCADES],
-    /// Per-frame draw plan over the persistent geos (rebuilt when the scene
-    /// epoch moved; consumed by the transparent sort and every mesh pass).
+    /// Draw plan over the persistent geos (consumed by the transparent sort
+    /// and every mesh pass).
     plan: CommandGroups,
     /// Consecutive camera-arena readbacks with candidates but zero visible and
     /// zero occluded — the cull-everything signature of the render-death bug.
@@ -760,7 +783,8 @@ impl GpuCull {
                     commands_staging: Self::create_commands_staging(device, MIN_ARENA_COMMANDS),
                     commands_copy_commands: 0,
                     drawn_image: Vec::new(),
-                    drawn_plan_epoch: None,
+                    drawn_plan_revision: None,
+                    drawn_transparent_runs: Vec::new(),
                     params: device.create_buffer(&wgpu::BufferDescriptor {
                         label: Some("gpu_scene_cull_params"),
                         size: u64::from(params_align) * PARAM_SLOTS as u64,
@@ -886,9 +910,10 @@ impl GpuCull {
 
     /// Record the cull of one stream run: fill `group_bases` and `params`
     /// at `param_slot` for the run, zero the stats, dispatch once over the
-    /// persistent geos. The caller gives the run's groups (see
-    /// [`CommandGroups::run`]) and a flat slot ([`ring_index`]); `scene`
-    /// must have had [`GpuScene::sync_gpu`]. `param_slot` selects the params
+    /// persistent geos. If depth order interleaves pages, `transparent_runs`
+    /// supplies the actual group ranges for stats. The caller supplies a flat
+    /// slot ([`ring_index`]); `scene` must have had [`GpuScene::sync_gpu`].
+    /// `param_slot` selects the params
     /// dynamic offset — dispatches of the same run that must not share a
     /// params slot (the opaque run's provisional and re-check dispatches)
     /// pass different slots. `hiz` binds this frame's pyramid when the
@@ -901,7 +926,7 @@ impl GpuCull {
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        groups: &[CommandGroup],
+        transparent_runs: &[CommandGroup],
         stream: u32,
         params: &CullParams,
         scene: &mut GpuScene,
@@ -913,7 +938,7 @@ impl GpuCull {
         let group_base = params.group_base;
         self.dispatch(
             encoder,
-            groups,
+            transparent_runs,
             stream,
             params,
             scene,
@@ -936,7 +961,6 @@ impl GpuCull {
     pub fn encode_shadow(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        groups: &[CommandGroup],
         params: &CullParams,
         scene: &mut GpuScene,
         ring_index: usize,
@@ -947,7 +971,7 @@ impl GpuCull {
         debug_assert_eq!(params.hiz_mips, 0, "shadow casters run frustum-only");
         self.dispatch(
             encoder,
-            groups,
+            &[],
             STREAM_OPAQUE,
             &params,
             scene,
@@ -965,7 +989,7 @@ impl GpuCull {
     fn dispatch(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        groups: &[CommandGroup],
+        transparent_runs: &[CommandGroup],
         stream: u32,
         params: &CullParams,
         scene: &mut GpuScene,
@@ -984,6 +1008,11 @@ impl GpuCull {
             "params buffer holds {PARAM_SLOTS} slots"
         );
         debug_assert_eq!(params.stream, stream);
+        let groups = if params.shadow != 0 {
+            self.plan.groups()
+        } else {
+            self.plan.run(stream)
+        };
         if groups.is_empty() || params.geo_count == 0 {
             return;
         }
@@ -1068,7 +1097,13 @@ impl GpuCull {
                 u64::from(copy_commands) * INDIRECT_CMD_SIZE,
             );
             arena.commands_copy_commands = copy_commands;
-            arena.drawn_plan_epoch = plan.built_for;
+            arena.drawn_plan_revision = plan.built_for;
+            // The opaque re-check copies the same arena after the transparent
+            // dispatch; keep the transparent ranges recorded by that dispatch.
+            if param_slot != PARAM_SLOT_OPAQUE_RECHECK {
+                arena.drawn_transparent_runs.clear();
+                arena.drawn_transparent_runs.extend_from_slice(transparent_runs);
+            }
             arena.commands_copy_pending = true;
         }
     }
@@ -1093,7 +1128,8 @@ impl GpuCull {
         arena.commands_map_rx = None;
         arena.commands_copy_pending = false;
         arena.drawn_image.clear();
-        arena.drawn_plan_epoch = None;
+        arena.drawn_plan_revision = None;
+        arena.drawn_transparent_runs.clear();
         arena.commands_staging = Self::create_commands_staging(&self.device, commands);
         arena.commands = commands;
         let old_generation = arena.generation;
@@ -1123,12 +1159,16 @@ impl GpuCull {
         }
         // Drawn counters: the camera arena whose command copy completed this
         // call, counted against the plan the copy was produced under.
-        let plan_epoch = self.plan.built_for;
+        let plan_revision = self.plan.built_for;
         let arena_idx = Self::pump_commands_arenas(&self.device, &mut self.arenas);
         if let Some(idx) = arena_idx {
             let arena = &self.arenas[idx];
-            if arena.drawn_plan_epoch.is_some() && arena.drawn_plan_epoch == plan_epoch {
-                self.last_drawn = Some(drawn_frame(&arena.drawn_image, &self.plan));
+            if arena.drawn_plan_revision.is_some() && arena.drawn_plan_revision == plan_revision {
+                self.last_drawn = Some(drawn_frame(
+                    &arena.drawn_image,
+                    &self.plan,
+                    &arena.drawn_transparent_runs,
+                ));
             }
         }
     }
@@ -1713,11 +1753,12 @@ fn view_proj_rows(bytes: &[u8]) -> [[f32; 4]; 4] {
 fn dump_plan_summary(plan: &CommandGroups) {
     for (i, group) in plan.groups().iter().enumerate() {
         log::error!(
-            "[cull-dump] plan group[{i}]: stream {} shader {} buffer {} family {:#x} cmds {}..+{}",
+            "[cull-dump] plan group[{i}]: stream {} shader {} buffer {} family {:#x} page {} cmds {}..+{}",
             u32::from(i >= plan.opaque_groups),
             group.shader,
             group.buffer_id,
             group.family,
+            group.page,
             group.cmd_offset,
             group.cmd_count,
         );
@@ -1940,7 +1981,7 @@ mod tests {
         scene.resolve(c, handle(2, 0, 100));
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         assert_eq!(
             plan.groups(),
@@ -1949,6 +1990,7 @@ mod tests {
                     shader: 7,
                     buffer_id: 2,
                     family: 0,
+                    page: 0,
                     cmd_offset: 0,
                     cmd_count: 2,
                     index_count: 130,
@@ -1958,6 +2000,7 @@ mod tests {
                     shader: 7,
                     buffer_id: 3,
                     family: 0,
+                    page: 0,
                     cmd_offset: 2,
                     cmd_count: 1,
                     index_count: 100,
@@ -1967,6 +2010,7 @@ mod tests {
                     shader: 7,
                     buffer_id: 2,
                     family: 0,
+                    page: 0,
                     cmd_offset: 3,
                     cmd_count: 1,
                     index_count: 100,
@@ -1985,8 +2029,45 @@ mod tests {
         // The first build's marks covered the same rows; a stable rebuild
         // queues nothing new.
         let dirty_after_first_build = scene.dirty_bytes();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(scene.dirty_bytes(), dirty_after_first_build);
+    }
+
+    #[test]
+    fn material_pages_partition_commands_and_invalidate_the_plan() {
+        let mut scene = GpuScene::new();
+        let bins = one_bin();
+        let mut rec = record(7, 0, &bins);
+        rec.material_id = 2;
+        let a = scene.insert(rec).unwrap();
+        rec.material_id = 1;
+        let b = scene.insert(rec).unwrap();
+        let c = scene.insert(rec).unwrap();
+        for slot in [a, b, c] {
+            scene.resolve(slot, handle(2, 0, 100));
+        }
+
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene, 1, |row| row);
+        let page_ranges = |plan: &CommandGroups| {
+            plan.run(STREAM_OPAQUE)
+                .iter()
+                .map(|group| (group.page, group.cmd_offset, group.cmd_count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(page_ranges(&plan), [(1, 0, 2), (2, 2, 1)]);
+        assert_eq!(plan.cmd_indices(), &[2, 0, 1]);
+
+        // Assigning another row of the same shader can change the bind page.
+        assert!(scene.update_material(c, 2, 7, false));
+        plan.build(&mut scene, 1, |row| row);
+        assert_eq!(page_ranges(&plan), [(1, 0, 1), (2, 1, 2)]);
+        assert_eq!(plan.cmd_indices(), &[1, 0, 2]);
+
+        // A new page mapping must invalidate the cache even at the same scene epoch.
+        plan.build(&mut scene, 2, |row| 3 - row);
+        assert_eq!(page_ranges(&plan), [(1, 0, 2), (2, 2, 1)]);
+        assert_eq!(plan.cmd_indices(), &[0, 2, 1]);
     }
 
     /// A transparent group touched FIRST (scratch order interleaves the
@@ -2007,7 +2088,7 @@ mod tests {
         scene.resolve(b, handle(3, 0, 100));
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         // Sorted groups: a (opaque, 2 cmds), b (opaque, 1), c (transparent, 1).
         assert_eq!(plan.run(STREAM_OPAQUE).len(), 2);
@@ -2026,15 +2107,15 @@ mod tests {
         let a = scene.insert(record(7, 0, &two_bins())).unwrap();
         scene.resolve(a, handle(2, 0, 100));
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         let first = plan.cmd_indices().to_vec();
         let dirty_after_first = scene.dirty_bytes();
 
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(plan.cmd_indices(), &first);
         assert_eq!(scene.dirty_bytes(), dirty_after_first);
         // Same epoch: the plan is not rebuilt at all.
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(scene.dirty_bytes(), dirty_after_first);
     }
 
@@ -2048,7 +2129,7 @@ mod tests {
         let b = scene.insert(record(7, 0, &one_bin())).unwrap();
         scene.resolve(b, handle(3, 0, 100));
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(plan.cmd_indices(), &[0, 1, 2]);
 
         // Same group as a, later in the arena: takes commands 2 and 3, b's
@@ -2065,7 +2146,7 @@ mod tests {
                 5 * std::mem::size_of::<SceneGeoGpu>()
             )
         );
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         assert_eq!(plan.cmd_indices(), &[0, 1, 4, 2, 3]);
         // No transparent slot in this scene: an empty run has base 0.
@@ -2084,7 +2165,7 @@ mod tests {
         let empty = scene.insert(record(9, 0, &one_bin())).unwrap();
         scene.resolve(empty, handle(4, 0, 0));
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         assert!(plan.groups().is_empty());
         assert!(plan.cmd_indices().iter().all(|&cmd| cmd == u32::MAX));
@@ -2093,7 +2174,7 @@ mod tests {
         // Visibility changes rebuild the plan but keep the (empty) membership.
         let dirty_before = scene.dirty_bytes();
         scene.set_hidden(empty, true);
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert!(plan.groups().is_empty());
         assert_eq!(scene.dirty_bytes(), dirty_before);
     }
@@ -2139,7 +2220,7 @@ mod tests {
         scene.resolve(ground, handle(2, 400, 100));
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         // Arena order a, b, mob, other_palette, ground; all opaque. Families
         // sort last: the shared statics take commands 0..2, each palette its
@@ -2168,14 +2249,14 @@ mod tests {
 
         // Stable rebuild: same plan, nothing queued.
         let dirty = scene.dirty_bytes();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(scene.dirty_bytes(), dirty);
 
         // A palette change re-keys the slot into the other palette's group.
         let epoch_before = scene.epoch();
         assert!(scene.update_family(mob, FAMILY_SKINNED | 4));
         assert!(scene.epoch() > epoch_before);
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         let groups = plan.groups();
         assert_eq!(groups.len(), 3, "palettes 3 and 4 merged with 3 gone");
         assert_eq!(
@@ -2212,7 +2293,7 @@ mod tests {
         scene.resolve(transparent, handle(3, 0, 100));
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
 
         let opaque_run = plan.run(STREAM_OPAQUE);
         let transparent_run = plan.run(STREAM_TRANSPARENT);
@@ -2237,13 +2318,13 @@ mod tests {
         let only = scene.insert(record(7, 0, &one_bin())).unwrap();
         scene.resolve(only, handle(2, 0, 100));
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert!(plan.run(STREAM_TRANSPARENT).is_empty());
         assert_eq!(plan.run_base(STREAM_TRANSPARENT), 0);
         // ... and an empty scene encodes nothing at all.
         let mut scene = GpuScene::new();
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert!(plan.run(STREAM_OPAQUE).is_empty() && plan.run(STREAM_TRANSPARENT).is_empty());
     }
 }
@@ -2256,7 +2337,12 @@ impl RenderFeature for GpuCull {
         // command index into the mirror; sync it so the GPU `scene_geo`
         // array matches the plan before this camera's cull dispatch. Stable
         // scenes reuse the plan and queue nothing (the sync is then a no-op).
-        r.gpu_cull.plan.build(&mut r.scene);
+        let materials = &r.material_allocator;
+        r.gpu_cull.plan.build(
+            &mut r.scene,
+            materials.pages_generation(),
+            |row| materials.page_for(row),
+        );
         {
             static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = r.gpu_cull.plan.run(STREAM_OPAQUE).len() as u32;

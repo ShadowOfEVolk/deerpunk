@@ -661,6 +661,7 @@ dependencies = [
  "deerpunk-engine-particles",
  "deerpunk-engine-renderer",
  "deerpunk-engine-server",
+ "deerpunk-engine-voice",
  "deerpunk-ui",
  "glam 0.33.3",
  "image",
@@ -753,6 +754,7 @@ dependencies = [
  "deerpunk-engine-particles",
  "deerpunk-engine-renderer",
  "deerpunk-engine-server",
+ "deerpunk-engine-voice",
  "deerpunk-inspector-protocol",
  "deerpunk-ui",
  "glam 0.33.3",
@@ -845,6 +847,13 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+]
+
+[[package]]
+name = "deerpunk-engine-voice"
+version = "0.1.0"
+dependencies = [
+ "opus",
 ]
 
 [[package]]
@@ -2160,6 +2169,25 @@ name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
+
+[[package]]
+name = "opus"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33718946cc77d4032911d4efe03a66dbcbfbd2bb16c3da06aaeadcc637c32216"
+dependencies = [
+ "opusic-sys",
+]
+
+[[package]]
+name = "opusic-sys"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c7b752cb64088a92cecccb3de3a6f23db8c237faa3ed2191f3ba4479af91532"
+dependencies = [
+ "cmake",
+ "pkg-config",
+]
 
 [[package]]
 name = "ordered-float"

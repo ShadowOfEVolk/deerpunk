@@ -459,6 +459,12 @@ fn render_facts(p: &deerpunk_engine_renderer::RenderFrameProfile) -> RenderFacts
     push_scalar(&mut scalars, "speeds_hud_shader_bind", h.shader_bind);
     push_scalar(&mut scalars, "speeds_hud_render_passes", h.render_passes);
     push_scalar(&mut scalars, "speeds_hud_bind_groups", h.bind_groups);
+    let pages = h.texture_pages;
+    push_scalar(&mut scalars, "speeds_hud_texture_pages", pages.pages);
+    push_scalar(&mut scalars, "speeds_hud_texture_slots_used", pages.used);
+    push_scalar(&mut scalars, "speeds_hud_texture_slots_total", pages.capacity);
+    push_scalar(&mut scalars, "speeds_hud_texture_switches", pages.switches);
+    push_scalar(&mut scalars, "speeds_hud_texture_rebuilds", pages.rebuilds);
     push_scalar(&mut scalars, "speeds_hud_vertex_binds", h.vertex_binds);
     push_scalar(&mut scalars, "speeds_hud_index_binds", h.index_binds);
     push_scalar(&mut scalars, "speeds_hud_indirect_draws", h.indirect_draws);

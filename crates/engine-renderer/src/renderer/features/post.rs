@@ -34,9 +34,9 @@ pub(crate) struct Post {
 }
 
 impl Post {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         Self {
-            chain: crate::postfx::PostFxChain::new(device),
+            chain: crate::postfx::PostFxChain::new(device, queue),
             chain_start: std::time::Instant::now(),
             gbuffer_debug: 0,
             shadow_debug: 0,

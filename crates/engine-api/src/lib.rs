@@ -29,6 +29,7 @@ pub mod signal;
 pub mod textures;
 pub mod ui;
 pub mod version;
+pub mod voice;
 pub mod world;
 
 pub use deerpunk_engine_ffi::{
@@ -84,6 +85,9 @@ pub struct EngineApi {
     pub log: log::LogApi,
     pub profile: profile::ProfileApi,
     pub postfx: postfx::PostFxApi,
+    /// Voice capture/relay primitives (context-dependent: client-only or
+    /// server-only methods report [`voice::VoiceError::Unsupported`]).
+    pub voice: voice::VoiceApi,
 
     pub frame: extern "C" fn(*mut u8, f32) -> i32,
     pub shutdown: extern "C" fn(*mut u8),
@@ -138,6 +142,7 @@ impl EngineApi {
             log: log::LogApi::new(ctx, resolver),
             profile: profile::ProfileApi::new(ctx, resolver),
             postfx: postfx::PostFxApi::new(ctx, resolver),
+            voice: voice::VoiceApi::new(ctx, resolver),
 
             frame: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:frame")) },
             shutdown: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:shutdown")) },

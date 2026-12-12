@@ -16,6 +16,7 @@ members = [
     "crates/engine-particles",
     "crates/engine-server",
     "crates/engine-ui",
+    "crates/engine-voice",
     "crates/sdk-client",
     "crates/sdk-common",
     "crates/sdk-macro",

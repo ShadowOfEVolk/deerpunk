@@ -1437,6 +1437,26 @@ impl World {
         self.query_prepare_filtered(component_ids, &[])
     }
 
+    fn filtered_query_desc(
+        component_ids: &[ComponentId],
+        exclude: &[ComponentId],
+    ) -> Option<sys::ecs_query_desc_t> {
+        // SAFETY: Flecs query descriptors use zero for all default fields.
+        let mut desc: sys::ecs_query_desc_t = unsafe { std::mem::zeroed() };
+        if component_ids.len() + exclude.len() > desc.terms.len() {
+            log::error!("Too many terms in component query");
+            return None;
+        }
+        for (term, &id) in desc.terms.iter_mut().zip(component_ids) {
+            term.id = id;
+        }
+        for (term, &id) in desc.terms[component_ids.len()..].iter_mut().zip(exclude) {
+            term.id = id;
+            term.oper = sys::ecs_oper_kind_t_EcsNot as i16;
+        }
+        Some(desc)
+    }
+
     /// Required and excluded terms are evaluated together by Flecs, before
     /// any output limit is applied by the caller.
     pub fn query_prepare_filtered(
@@ -1444,19 +1464,10 @@ impl World {
         component_ids: &[ComponentId],
         exclude: &[ComponentId],
     ) -> QueryId {
+        let Some(desc) = Self::filtered_query_desc(component_ids, exclude) else {
+            return usize::MAX;
+        };
         unsafe {
-            let mut desc: sys::ecs_query_desc_t = std::mem::zeroed();
-            if component_ids.len() + exclude.len() > desc.terms.len() {
-                log::error!("Too many terms in component query");
-                return usize::MAX;
-            }
-            for (term, &id) in desc.terms.iter_mut().zip(component_ids) {
-                term.id = id;
-            }
-            for (term, &id) in desc.terms[component_ids.len()..].iter_mut().zip(exclude) {
-                term.id = id;
-                term.oper = sys::ecs_oper_kind_t_EcsNot as i16;
-            }
             let q = sys::ecs_query_init(self.inner, &desc);
             if q.is_null() {
                 panic!(
@@ -1471,6 +1482,38 @@ impl World {
             });
             id
         }
+    }
+
+    /// Run a transient query that exists only for the duration of `f`.
+    ///
+    /// Unlike [`Self::query_prepare_filtered`], nothing is registered in the
+    /// world's query table, so per-call host queries (`world.query`,
+    /// `query_count`) cannot grow it without bound. No QueryId is handed out,
+    /// so a stale released public id can never alias a scoped call.
+    pub fn query_scoped_filtered<R>(
+        &mut self,
+        component_ids: &[ComponentId],
+        exclude: &[ComponentId],
+        f: impl FnOnce(Option<QueryBatches<'_>>) -> R,
+    ) -> R {
+        let Some(desc) = Self::filtered_query_desc(component_ids, exclude) else {
+            return f(None);
+        };
+        let q = unsafe { sys::ecs_query_init(self.inner, &desc) };
+        if q.is_null() {
+            panic!("ecs_query_init failed for component IDs: {:?}", component_ids);
+        }
+        // fini even if `f` panics: the host keeps running.
+        struct QueryFini(*mut sys::ecs_query_t);
+        impl Drop for QueryFini {
+            fn drop(&mut self) {
+                // SAFETY: the guard owns the live query and outlasts its iterator.
+                unsafe { sys::ecs_query_fini(self.0) };
+            }
+        }
+        let _fini = QueryFini(q);
+        let batches = unsafe { self.query_batches_raw(q, false) };
+        f(Some(batches))
     }
 
     /// Release a previously prepared query.
@@ -1492,18 +1535,29 @@ impl World {
         if q.query.is_null() {
             return None;
         }
-        unsafe {
-            // Inline (not boxed): `ecs_query_iter` returns a self-contained
-            // value and `ecs_query_next` mutates it in place, so a stack-owned
-            // iterator needs no heap allocation.
-            let it = sys::ecs_query_iter(self.inner, q.query);
-            Some(QueryBatches {
-                it,
-                detect_changes: q.detect_changes,
-                skip_marks: false,
-                done: false,
-                _marker: std::marker::PhantomData,
-            })
+        Some(unsafe { self.query_batches_raw(q.query, q.detect_changes) })
+    }
+
+    /// Build the batch iterator for an already-initialized flecs query.
+    ///
+    /// Inline (not boxed): `ecs_query_iter` returns a self-contained value and
+    /// `ecs_query_next` mutates it in place, so a stack-owned iterator needs no
+    /// heap allocation.
+    ///
+    /// # Safety
+    /// `q` must be a live flecs query on this world.
+    unsafe fn query_batches_raw(
+        &self,
+        q: *mut sys::ecs_query_t,
+        detect_changes: bool,
+    ) -> QueryBatches<'_> {
+        let it = unsafe { sys::ecs_query_iter(self.inner, q) };
+        QueryBatches {
+            it,
+            detect_changes,
+            skip_marks: false,
+            done: false,
+            _marker: std::marker::PhantomData,
         }
     }
 
@@ -1566,6 +1620,19 @@ impl<'a> QueryBatches<'a> {
     /// use this — their in-place writes rely on the automatic marking.
     pub fn read_only(&mut self) {
         self.skip_marks = true;
+    }
+}
+
+impl Drop for QueryBatches<'_> {
+    fn drop(&mut self) {
+        // Flecs finalizes the iterator itself when `ecs_query_next` returns false.
+        if !self.done {
+            if self.skip_marks {
+                self.it.flags |= sys::EcsIterSkip;
+            }
+            // SAFETY: the unfinished iterator still belongs to a live query.
+            unsafe { sys::ecs_iter_fini(&mut self.it) };
+        }
     }
 }
 
@@ -1981,6 +2048,67 @@ mod stage_tests {
         }
         world.query_release(query);
         assert_eq!(ids, [plain]);
+    }
+
+    /// A long burst of scoped transient queries must not grow the prepared-query
+    /// table, and a stale released public id must stay dead (never alias a new
+    /// prepared query).
+    #[test]
+    fn scoped_transient_queries_do_not_grow_table_or_revive_released_ids() {
+        let mut world = World::new();
+        #[derive(Clone, Copy)]
+        struct Script { _id: u32 }
+        #[derive(Clone, Copy)]
+        struct Attached { _id: u16 }
+        #[derive(Clone, Copy)]
+        struct Emitter { _id: u8 }
+        let script = world.component_init::<Script>();
+        let attached = world.component_init::<Attached>();
+        let emitter = world.component_init::<Emitter>();
+        let plain = world.spawn();
+        let sound = world.spawn();
+        let ready = world.spawn();
+        for entity in [plain, sound, ready] {
+            world.set(entity, script, Script { _id: 1 });
+        }
+        world.set(sound, emitter, Emitter { _id: 1 });
+        world.set(ready, attached, Attached { _id: 1 });
+
+        // Persistent handle prepared and released: the stale id under test.
+        let stale = world.query_prepare_filtered(&[script], &[]);
+        world.query_release(stale);
+
+        // Scoped call sees the same result as the persistent equivalent.
+        let mut scoped_ids = Vec::new();
+        world.query_scoped_filtered(&[script], &[attached, emitter], |batches| {
+            if let Some(batches) = batches {
+                for batch in batches {
+                    scoped_ids.extend_from_slice(unsafe {
+                        std::slice::from_raw_parts(batch.entities, batch.count)
+                    });
+                }
+            }
+        });
+        assert_eq!(scoped_ids, [plain]);
+
+        // Dropping a scoped iterator after its first batch must also release
+        // the Flecs iterator before the query itself is destroyed.
+        world.query_scoped_filtered(&[script], &[attached, emitter], |batches| {
+            let mut batches = batches.unwrap();
+            let first = batches.next().unwrap();
+            assert_eq!(first.count, 1);
+            assert_eq!(unsafe { *first.entities }, plain);
+        });
+
+        // Long burst of transient queries: table must not grow, even when the
+        // caller never starts iteration.
+        for _ in 0..10_000 {
+            world.query_scoped_filtered(&[script], &[], |_batches| ());
+        }
+        let after = world.query_prepare_filtered(&[script], &[]);
+        assert_eq!(after, stale + 1);
+        assert!(world.query_batches(stale).is_none());
+        world.query_release(after);
     }
 
     /// Detect-changes queries: per-table changed flags, cascade ordering,

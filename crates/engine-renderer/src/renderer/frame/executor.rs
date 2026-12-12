@@ -214,6 +214,7 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
         | FeatureId::Hud
         | FeatureId::Surfaces => {}
         FeatureId::Ddgi => Ddgi::prepare(r, ctx),
+        FeatureId::Decals => DecalsFeature::prepare(r, ctx),
     }
 }
 
@@ -242,6 +243,7 @@ fn dispatch_enabled(
         FeatureId::Mesh => MeshFeature::enabled(pass, r, ctx),
         FeatureId::Hiz => Hiz::enabled(pass, r, ctx),
         FeatureId::Ao => AmbientOcclusion::enabled(pass, r, ctx),
+        FeatureId::Decals => DecalsFeature::enabled(pass, r, ctx),
         FeatureId::Ssil => Ssilvb::enabled(pass, r, ctx),
         FeatureId::Ddgi => Ddgi::enabled(pass, r, ctx),
         FeatureId::Particles => Particles::enabled(pass, r, ctx),
@@ -281,6 +283,7 @@ fn dispatch_encode(
         FeatureId::Mesh => MeshFeature::encode(pass, r, ctx, enc, token),
         FeatureId::Hiz => Hiz::encode(pass, r, ctx, enc, token),
         FeatureId::Ao => AmbientOcclusion::encode(pass, r, ctx, enc, token),
+        FeatureId::Decals => DecalsFeature::encode(pass, r, ctx, enc, token),
         FeatureId::Ssil => Ssilvb::encode(pass, r, ctx, enc, token),
         FeatureId::Ddgi => Ddgi::encode(pass, r, ctx, enc, token),
         FeatureId::Particles => Particles::encode(pass, r, ctx, enc, token),

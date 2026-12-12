@@ -116,6 +116,23 @@ fn postfx_history_decay(host: &mut crate::Host, decay: f32) -> i32 {
     0
 }
 
+fn postfx_lut(host: &mut crate::Host, uri: &str) -> i32 {
+    let Some(ce) = host.client_engine.as_mut() else {
+        log::error!("[renderer] postfx_lut: no client engine");
+        return -1;
+    };
+    match ce.postfx_set_lut_uri(&host.resources, uri) {
+        Ok(()) => {
+            log::trace!("[renderer] postfx_lut '{uri}'");
+            0
+        }
+        Err(e) => {
+            log::error!("[renderer] postfx_lut '{uri}': {e}");
+            -1
+        }
+    }
+}
+
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     /// Register a named vec4 post-fx variable slot (`kind` must be 0; scalars
@@ -164,5 +181,13 @@ impl crate::Host {
     #[methoddb::bind(name = "postfx_history_decay")]
     pub fn api_renderer_postfx_history_decay(&mut self, decay: f32) -> i32 {
         postfx_history_decay(self, decay)
+    }
+
+    /// Load the 16³ color-grading LUT from a `.cube` or Godot-style PNG
+    /// strip at `uri` (empty string unloads; a file that does not parse is
+    /// an error) → 0 ok, -1 error.
+    #[methoddb::bind(name = "postfx_lut")]
+    pub fn api_renderer_postfx_lut(&mut self, uri: &str) -> i32 {
+        postfx_lut(self, uri)
     }
 }

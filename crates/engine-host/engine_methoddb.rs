@@ -698,6 +698,11 @@ impl crate::Host {
         })
     }
 
+    #[methoddb::bind(name = "alloc_texture")]
+    pub fn api_ui_alloc_texture(&mut self) -> u32 {
+        self.client_engine.as_mut().map_or(1, |c| c.ui_alloc_texture())
+    }
+
     #[methoddb::bind(name = "surface_create")]
     pub fn api_ui_surface_create(&mut self, id: u32, w: i32, h: i32) -> i32 {
         ui_client_op(self, |c| c.ui_surface_create(id, w, h))
@@ -1496,7 +1501,10 @@ impl crate::Host {
             return;
         }
         ce.world.set_raw(entity, comp, data, size);
-        if size == std::mem::size_of::<deerpunk_engine_common::material::DrawMaterial>() {
+        use deerpunk_engine_common::material::DrawMaterial;
+        if size == std::mem::size_of::<DrawMaterial>()
+            && comp == ce.world.component_init::<DrawMaterial>()
+        {
             let _ = deerpunk_engine_client::draw_material_resolve::resolve_draw_material_uri(
                 ce,
                 &self.resources,
@@ -1557,6 +1565,7 @@ impl crate::Host {
         if let Some(ce) = self.client_engine.as_mut() {
             ce.mesh_release_entity(&mut self.mesh_registry, entity);
             ce.drop_heap_mesh_components(&mut self.mesh_registry, entity);
+            ce.release_resolved_draw_material_tree(entity);
             ce.world.destroy(entity);
         }
     }
@@ -1573,6 +1582,9 @@ impl crate::Host {
             entity,
             "client_world::remove",
         );
+        if comp == ce.world.component_init::<deerpunk_engine_common::material::DrawMaterial>() {
+            ce.release_resolved_draw_material(entity);
+        }
         ce.world.remove(entity, comp);
     }
 
@@ -1617,15 +1629,15 @@ impl crate::Host {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
-        let qid = ce.world.query_prepare_filtered(require, exclude);
         let mut ids = Vec::new();
-        if let Some(batches) = ce.world.query_batches(qid) {
-            for batch in batches {
-                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                ids.extend_from_slice(entities);
+        ce.world.query_scoped_filtered(require, exclude, |batches| {
+            if let Some(batches) = batches {
+                for batch in batches {
+                    let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                    ids.extend_from_slice(entities);
+                }
             }
-        }
-        ce.world.query_release(qid);
+        });
         let mut written = 0usize;
         for &e in &ids {
             if written >= max || out.is_null() {

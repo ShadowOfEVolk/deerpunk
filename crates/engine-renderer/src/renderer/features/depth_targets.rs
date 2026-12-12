@@ -19,6 +19,7 @@ use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::{per_slot, Renderer, DEPTH_FORMAT, FRAME_RING_SLOTS, GBUFFER_FORMAT};
+use crate::snapshot::RenderTarget;
 
 /// One depth buffer in the per-target depth ring, with the view the mesh
 /// passes render into and the depth-only view the HiZ build samples.
@@ -91,11 +92,13 @@ struct GbufferTarget {
     normal_view: wgpu::TextureView,
     albedo_texture: wgpu::Texture,
     albedo_view: wgpu::TextureView,
+    receiver_texture: wgpu::Texture,
+    receiver_view: wgpu::TextureView,
 }
 
 impl GbufferTarget {
     fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
-        let make = |label: &str| {
+        let make = |label: &str, format| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -106,7 +109,7 @@ impl GbufferTarget {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: GBUFFER_FORMAT,
+                format,
                 // TEXTURE_BINDING: the AO pass and the `r_gbuffer_debug`
                 // view sample the same views the pass renders into.
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -116,13 +119,17 @@ impl GbufferTarget {
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             (texture, view)
         };
-        let (normal_texture, normal_view) = make("gbuffer normal");
-        let (albedo_texture, albedo_view) = make("gbuffer albedo");
+        let (normal_texture, normal_view) = make("gbuffer normal", GBUFFER_FORMAT);
+        let (albedo_texture, albedo_view) = make("gbuffer albedo", GBUFFER_FORMAT);
+        let (receiver_texture, receiver_view) =
+            make("gbuffer decal receivers", wgpu::TextureFormat::R8Uint);
         Self {
             normal_texture,
             normal_view,
             albedo_texture,
             albedo_view,
+            receiver_texture,
+            receiver_view,
         }
     }
 }
@@ -219,6 +226,7 @@ impl DepthTargets {
         GbufferViews {
             normal: slot.normal_view.clone(),
             albedo: slot.albedo_view.clone(),
+            receiver: slot.receiver_view.clone(),
         }
     }
 
@@ -226,7 +234,8 @@ impl DepthTargets {
     pub(crate) fn vram_targets_bytes(&self) -> u64 {
         let tex_bytes = |tex: &wgpu::Texture| -> u64 {
             let bpp = match tex.format() {
-                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm => 1,
+                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm
+                | wgpu::TextureFormat::R8Uint => 1,
                 wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => 2,
                 wgpu::TextureFormat::Rgba16Float => 8,
                 _ => 4,
@@ -244,6 +253,7 @@ impl DepthTargets {
             for slot in &ring.slots {
                 total += tex_bytes(&slot.normal_texture);
                 total += tex_bytes(&slot.albedo_texture);
+                total += tex_bytes(&slot.receiver_texture);
             }
         }
         total
@@ -262,8 +272,15 @@ impl RenderFeature for DepthTargets {
 
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
         // The depth of this camera's ring slot, ready before any pass runs.
+        // Texture-target cameras (UI preview) get an RT-sized ring slot — the
+        // preview's color attachment is the component-sized RT, and render
+        // passes need matching attachment sizes. The game gives the preview
+        // camera its own DepthTargetId so the scene rings are untouched.
         let target = ctx.snapshot.depth.target;
-        let (w, h) = r.scene_size();
+        let (w, h) = match &ctx.snapshot.target {
+            RenderTarget::Texture { width, height, .. } => ((*width).max(1), (*height).max(1)),
+            _ => r.scene_size(),
+        };
         let views = {
             let device = &r.gpu.device;
             let ring = r.frame_ring();

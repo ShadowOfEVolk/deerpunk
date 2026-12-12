@@ -40,12 +40,25 @@ pub enum ServerThreadCmd {
     /// Run a full console line — forwarded to the main-thread CmdSystem
     /// (single cmd system; server gamelib commands register there).
     ExecCmd(String),
-    /// Listen host: main thread chose a world; gamelib loads it on this thread.
-    StartMap {
-        world: String,
-        seed: i64,
-    },
+    /// Main thread chose a world; gamelib loads it on this thread.
+    StartMap(MapStart),
     Shutdown,
+}
+
+pub struct MapStart {
+    pub world: String,
+    pub seed: i64,
+    pub max_players: u32,
+}
+
+impl MapStart {
+    pub(crate) fn new(cvar: &CvarSystem, world: &str, seed: i64) -> Option<Self> {
+        Some(Self {
+            max_players: crate::cvar::configured_max_players(cvar)?,
+            world: world.to_owned(),
+            seed,
+        })
+    }
 }
 
 impl ServerThread {
@@ -169,6 +182,7 @@ fn server_main(
         entities_delta: crate::inspector::CollectionDelta::new(),
         players_delta: crate::inspector::CollectionDelta::new(),
         pending_start_map: None,
+        map_started: false,
         last_overload_warn: None,
     };
     ctx.setup();

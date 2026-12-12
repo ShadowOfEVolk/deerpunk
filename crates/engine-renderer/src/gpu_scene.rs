@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
+use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK, DrawFx};
 use deerpunk_engine_common::material::ShaderId;
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
@@ -32,6 +33,10 @@ pub const SCENE_FLAG_TRANSPARENT: u32 = 1 << 1;
 /// Slot is a skinned mesh: skinned vertex layout, bone palette in `aux`,
 /// one bind family per palette.
 pub const SCENE_FLAG_SKINNED: u32 = 1 << 2;
+/// Per-draw `DrawFx` override present (`draw_fx` word, bit 31 of the packed
+/// value): the shaders multiply the slot's `draw_fx` RGBA over the output and
+/// the batch key carries the blended bit.
+pub const SCENE_FLAG_DRAW_FX: u32 = 1 << 3;
 
 /// Scene slot shader sentinel: the built-in terrain splat pass
 /// (`ShaderSources.terrain_splat`, private group 1 per splat material).
@@ -41,8 +46,7 @@ pub const SHADER_TERRAIN_SPLAT: ShaderId = u32::MAX;
 /// Kind bits of a packed [`SceneRecord::family`]: what a group's draws need
 /// bound per slot beyond the pass-constant groups.
 pub const FAMILY_KIND_SHIFT: u32 = 30;
-/// Shared texture-set family: group 1/2 are pass-constant, nothing per slot.
-/// All static slots share it.
+/// Static family: uses the shared scene globals and the draw's texture page.
 pub const FAMILY_STATIC: u32 = 0;
 /// Skinned family: key = bone palette handle; the mesh pass binds that
 /// palette's skinned group 0 before the group's multi-draw.
@@ -127,7 +131,10 @@ pub struct SceneMetaGpu {
     pub layer_mask: u32,
     /// `SCENE_FLAG_*` bits.
     pub flags: u32,
-    pub _pad: u32,
+    /// Per-draw [`deerpunk_engine_common::components::DrawFx`] word (packed
+    /// RGBA; bit 31 = present). `0` = no override — the shaders draw as if
+    /// the component were absent.
+    pub draw_fx: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<SceneMetaGpu>() == 128);
@@ -279,6 +286,12 @@ pub struct SceneEntry {
     pub group_of: Option<SceneSlot>,
     /// Multimesh slot only (see [`MultimeshState`]).
     pub multimesh: Option<MultimeshState>,
+    /// The slot's shader draws blended WITHOUT the per-draw `DrawFx` (the
+    /// shader's own transparent metadata). `DrawFx` ORs into this: the
+    /// transparent stream flag is
+    /// `base_transparent || DrawFx::is_blended(draw_fx)`, and clearing the fx
+    /// restores the material's own routing.
+    pub base_transparent: bool,
 }
 
 /// Bookkeeping of ONE multimesh slot: its per-group material-carrier rows and
@@ -668,7 +681,7 @@ impl GpuScene {
                 face_geo_count: geo_count,
                 layer_mask: rec.layer_mask,
                 flags: rec.flags & !SCENE_FLAG_HIDDEN,
-                _pad: 0,
+                draw_fx: 0,
             },
             mesh: rec.mesh,
             shader_id: rec.shader_id,
@@ -678,6 +691,7 @@ impl GpuScene {
             gpu_handle: None,
             group_of: None,
             multimesh: None,
+            base_transparent: rec.flags & SCENE_FLAG_TRANSPARENT != 0,
         }
     }
 
@@ -693,8 +707,7 @@ impl GpuScene {
     fn build_carrier_entry(
         &self,
         rec: &MultimeshRecord<'_>,
-        material_row: u32,
-        shader_id: ShaderId,
+        group: &MultimeshGroup,
         owner: SceneSlot,
         bounds_min: [f32; 3],
         bounds_max: [f32; 3],
@@ -702,18 +715,19 @@ impl GpuScene {
         SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [material_row, rec.aux, self.fullbright, GRID_INDEX_NONE],
+                material_data: [group.material_row, rec.aux, self.fullbright, GRID_INDEX_NONE],
                 bounds_min,
                 aux: family_key_if_skinned(rec.family),
                 bounds_max,
                 face_geo_start: 0,
                 face_geo_count: 0,
                 layer_mask: rec.layer_mask,
-                flags: skinned_flag(rec.family),
-                _pad: 0,
+                flags: skinned_flag(rec.family)
+                    | if group.transparent { SCENE_FLAG_TRANSPARENT } else { 0 },
+                draw_fx: 0,
             },
             mesh: rec.mesh,
-            shader_id,
+            shader_id: group.shader_id,
             family: rec.family,
             grid_eligible: rec.grid_eligible,
             // Carriers are swept with their owner; the sweep's alive check
@@ -722,6 +736,9 @@ impl GpuScene {
             gpu_handle: None,
             group_of: Some(owner),
             multimesh: None,
+            // Carriers own no geos and no fx of their own — `update_draw_fx`
+            // mirrors the owner's word here.
+            base_transparent: group.transparent,
         }
     }
 
@@ -844,6 +861,7 @@ impl GpuScene {
             union = union.merge(bounds);
             world_bounds.push(bounds);
         }
+        let base_transparent = rec.groups.iter().any(|g| g.transparent);
         let parent = SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
@@ -854,8 +872,9 @@ impl GpuScene {
                 face_geo_start: list_start,
                 face_geo_count: rec.groups.len() as u32,
                 layer_mask: rec.layer_mask,
-                flags: skinned_flag(rec.family),
-                _pad: 0,
+                flags: skinned_flag(rec.family)
+                    | if base_transparent { SCENE_FLAG_TRANSPARENT } else { 0 },
+                draw_fx: 0,
             },
             mesh: rec.mesh,
             // Keys the vertex layout the mesh pass resolves the list's rows
@@ -872,6 +891,9 @@ impl GpuScene {
                 group_carriers: Vec::with_capacity(rec.groups.len()),
                 mask: rec.mask_words.to_vec(),
             }),
+            // The draw list's geos batch under the groups' shaders; any
+            // transparent group routes the slot blended even without fx.
+            base_transparent,
         };
         self.slots[slot as usize] = Some(parent);
         if is_skinned(rec.family) {
@@ -894,8 +916,7 @@ impl GpuScene {
             }
             self.slots[carrier as usize] = Some(self.build_carrier_entry(
                 &rec,
-                group.material_row,
-                group.shader_id,
+                group,
                 parent_slot,
                 bounds.min.to_array(),
                 bounds.max.to_array(),
@@ -1036,13 +1057,14 @@ impl GpuScene {
             .multimesh
             .take()
             .expect("multimesh");
-        let (model, geo_start) = {
+        let (model, geo_start, blended) = {
             let entry = self.slots[slot as usize]
                 .as_ref()
                 .expect("live multimesh slot");
             (
                 glam::Mat4::from_cols_array_2d(&entry.meta.model),
                 entry.meta.face_geo_start as usize,
+                DrawFx::is_blended(entry.meta.draw_fx),
             )
         };
         let merge = self.merge_bins;
@@ -1072,6 +1094,7 @@ impl GpuScene {
                         && cand.bin.index_count != 0
                         && cand.bin.first_index >= bin.first_index
                         && cand.bin.first_index <= end
+                        // One carrier serves the draw, so its material (and page) must match.
                         && head.material_row == cand.material_row
                         && head.shader_id == cand.shader_id
                         && head.transparent == cand.transparent;
@@ -1090,7 +1113,7 @@ impl GpuScene {
                 &mut self.geos[geo_start + g],
                 &merged,
                 carrier,
-                shader_id,
+                shader_id | if blended { BATCH_KEY_BLENDED } else { 0 },
                 handle,
             );
             for r in (g + 1)..next {
@@ -1193,6 +1216,89 @@ impl GpuScene {
         changed
     }
 
+    /// Per-draw [`DrawFx`] word for the slot and its multimesh carrier rows.
+    ///
+    /// Presence (bit 31) sets `SCENE_FLAG_DRAW_FX` — the mesh shaders multiply
+    /// the word's RGBA over the output. A blended fx (`alpha < 255`) routes
+    /// the slot into the transparent stream and re-keys its geos' batch keys
+    /// with [`BATCH_KEY_BLENDED`], so the mesh pass picks the alpha-blended
+    /// pipeline variant of the group's shader (an opaque shader drawn with
+    /// blending — GoldSrc `kRenderTransAlpha`-style). Clearing the fx restores
+    /// the material's own routing ([`SceneEntry::base_transparent`]) and plain
+    /// keys; a valid `alpha = 0` stays present (fully invisible, still
+    /// blended).
+    ///
+    /// Returns whether any row changed, even when the batch and stream did not.
+    pub fn update_draw_fx(&mut self, slot: SceneSlot, fx: u32) -> bool {
+        if !self.is_live(slot) {
+            return false;
+        }
+        let mut changed = self.apply_draw_fx(slot, fx);
+        let mut i = 0;
+        while let Some(&carrier) = self.entry(slot).multimesh.as_ref()
+            .and_then(|state| state.group_carriers.get(i))
+        {
+            changed |= self.apply_draw_fx(carrier, fx);
+            i += 1;
+        }
+        changed
+    }
+
+    /// One row's fx word: flags follow presence/blended, the row's geos
+    /// re-key when the blended state changed (the plan rebuilds on the epoch
+    /// bump). Carriers own no geos, so their re-key walk is empty.
+    fn apply_draw_fx(&mut self, slot: SceneSlot, fx: u32) -> bool {
+        let entry = self.entry(slot);
+        let old_fx = entry.meta.draw_fx;
+        if old_fx == fx {
+            return false;
+        }
+        let is_multimesh = entry.multimesh.is_some();
+        let blended = DrawFx::is_blended(fx);
+        let present = DrawFx::is_present(fx);
+        let Some((was_transparent, now_transparent, start, count)) =
+            self.edit_persistent(slot, |entry| {
+                let was_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
+                if present {
+                    entry.meta.flags |= SCENE_FLAG_DRAW_FX;
+                } else {
+                    entry.meta.flags &= !SCENE_FLAG_DRAW_FX;
+                }
+                entry.meta.flags = if entry.base_transparent || blended {
+                    entry.meta.flags | SCENE_FLAG_TRANSPARENT
+                } else {
+                    entry.meta.flags & !SCENE_FLAG_TRANSPARENT
+                };
+                let now_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
+                entry.meta.draw_fx = fx;
+                (was_transparent, now_transparent, entry.meta.face_geo_start, entry.meta.face_geo_count)
+            })
+        else {
+            return false;
+        };
+        let transparent_changed = was_transparent != now_transparent;
+        let mut rekeyed = false;
+        if blended != DrawFx::is_blended(old_fx) {
+            for geo in &mut self.geos[start as usize..(start + count) as usize] {
+                if is_multimesh && *geo == empty_geo() {
+                    continue;
+                }
+                geo.gpu.batch_key = (geo.gpu.batch_key & BATCH_KEY_SHADER_MASK)
+                    | if blended { BATCH_KEY_BLENDED } else { 0 };
+                rekeyed = true;
+            }
+            if rekeyed {
+                self.dirty_geo.mark(start, count);
+            }
+        }
+        if rekeyed || transparent_changed {
+            // The epoch bump re-groups re-keyed geos and rebuilds the plan's
+            // stream runs (stream membership is read from the flags).
+            self.epoch += 1;
+        }
+        true
+    }
+
     /// GPU light grid result index (`material_data.w`) for the slot and its
     /// multimesh carrier rows. Multimesh carriers share the owner's transform,
     /// so they inherit the owner's index; [`GRID_INDEX_NONE`] = no result.
@@ -1251,8 +1357,9 @@ impl GpuScene {
         }
     }
 
-    /// New material row (`material_data.x`). A different shader re-keys the geos
-    /// into that shader's batch and replaces the transparent flag with `transparent`.
+    /// New material row (`material_data.x`). A row change can move the draw
+    /// to another texture page. A shader change also re-keys its geos,
+    /// preserving the draw-fx blend override.
     pub fn update_material(
         &mut self,
         slot: SceneSlot,
@@ -1264,21 +1371,25 @@ impl GpuScene {
             return false;
         }
         let entry = self.entry_mut(slot);
+        let material_changed = entry.meta.material_data[0] != material_id;
         entry.meta.material_data[0] = material_id;
-        if entry.shader_id != shader_id {
+        entry.base_transparent = transparent;
+        let blended = DrawFx::is_blended(entry.meta.draw_fx);
+        let was_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
+        let now_transparent = transparent || blended;
+        entry.meta.flags = (entry.meta.flags & !SCENE_FLAG_TRANSPARENT)
+            | if now_transparent { SCENE_FLAG_TRANSPARENT } else { 0 };
+        let rekeyed = entry.shader_id != shader_id;
+        if rekeyed {
             entry.shader_id = shader_id;
-            entry.meta.flags = if transparent {
-                entry.meta.flags | SCENE_FLAG_TRANSPARENT
-            } else {
-                entry.meta.flags & !SCENE_FLAG_TRANSPARENT
-            };
             let (start, count) = (entry.meta.face_geo_start, entry.meta.face_geo_count);
             for geo in &mut self.geos[start as usize..(start + count) as usize] {
-                geo.gpu.batch_key = shader_id;
+                geo.gpu.batch_key = shader_id | if blended { BATCH_KEY_BLENDED } else { 0 };
             }
-            // The geos joined another batch: the cull's group membership moved.
-            self.epoch += 1;
             self.dirty_geo.mark(start, count);
+        }
+        if material_changed || rekeyed || was_transparent != now_transparent {
+            self.epoch += 1;
         }
         self.dirty_meta.mark(slot, 1);
         true
@@ -1512,7 +1623,6 @@ impl GpuScene {
         entry.gpu_handle = Some(handle);
         let start = entry.meta.face_geo_start as usize;
         let count = entry.meta.face_geo_count as usize;
-        let shader_id = entry.shader_id;
         let is_multimesh = entry.multimesh.is_some();
 
         // A zero ↔ non-zero count transition adds or drops a draw, and a
@@ -1520,72 +1630,24 @@ impl GpuScene {
         // the epoch follows.
         let mut drawable_changed = false;
         let mut buffer_moved = false;
-        if is_multimesh {
-            // The list's rows draw through their per-group material-carrier
-            // rows: each row resolves with its carrier's shader and the
-            // carrier as the command's `first_instance` (the shader reads
-            // the material there).
-            let mut carriers: Vec<(SceneSlot, ShaderId)> = Vec::new();
-            for geo in &self.geos[start..start + count] {
-                // Zeroed (hidden) rows address no carrier; they resolve to
-                // nothing drawable anyway.
-                if geo.index_count == 0 {
-                    continue;
-                }
-                let carrier = geo.gpu.slot;
-                if !carriers.iter().any(|&(s, _)| s == carrier) {
-                    carriers.push((carrier, self.entry(carrier).shader_id));
-                }
+        for geo in &mut self.geos[start..start + count] {
+            // A masked-out row's zero count would resolve as a whole-mesh draw.
+            if is_multimesh && *geo == empty_geo() {
+                continue;
             }
-            for geo in &mut self.geos[start..start + count] {
-                // Zeroed (hidden) rows stay zeroed: a hidden row's CPU span
-                // reads `index_count == 0`, which resolves as "rest of the
-                // mesh" — resolving it would turn every masked-out group
-                // into a whole-mesh command on slot 0.
-                if geo.index_count == 0 {
-                    continue;
-                }
-                let cmd_index = geo.gpu.cmd_index;
-                let old_buffer_id = geo.gpu.buffer_id;
-                let was_drawable = geo.gpu.index_count != 0;
-                let carrier = geo.gpu.slot;
-                let shader_id = carriers
-                    .iter()
-                    .find(|&&(s, _)| s == carrier)
-                    .map_or(shader_id, |&(_, s)| s);
-                let resolved = resolve_geo(
-                    geo.first_index,
-                    geo.index_count,
-                    geo.face,
-                    shader_id,
-                    handle,
-                    carrier,
-                );
-                drawable_changed |= was_drawable != (resolved.index_count != 0);
-                buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
-                let mut resolved = resolved;
-                resolved.cmd_index = cmd_index;
-                geo.gpu = resolved;
-            }
-        } else {
-            for geo in &mut self.geos[start..start + count] {
-                let cmd_index = geo.gpu.cmd_index;
-                let old_buffer_id = geo.gpu.buffer_id;
-                let was_drawable = geo.gpu.index_count != 0;
-                let resolved = resolve_geo(
-                    geo.first_index,
-                    geo.index_count,
-                    geo.face,
-                    shader_id,
-                    handle,
-                    slot,
-                );
-                drawable_changed |= was_drawable != (resolved.index_count != 0);
-                buffer_moved |= was_drawable && resolved.buffer_id != old_buffer_id;
-                let mut resolved = resolved;
-                resolved.cmd_index = cmd_index;
-                geo.gpu = resolved;
-            }
+            let was_drawable = geo.gpu.index_count != 0;
+            let mut resolved = resolve_geo(
+                geo.first_index,
+                geo.index_count,
+                geo.face,
+                geo.gpu.batch_key,
+                handle,
+                geo.gpu.slot,
+            );
+            drawable_changed |= was_drawable != (resolved.index_count != 0);
+            buffer_moved |= was_drawable && resolved.buffer_id != geo.gpu.buffer_id;
+            resolved.cmd_index = geo.gpu.cmd_index;
+            geo.gpu = resolved;
         }
         // Mark both arrays: the geo rows carry the new ranges; the meta mark
         // tells the shadow schedule a caster's bytes moved even when the
@@ -2131,13 +2193,13 @@ mod tests {
         scene.dirty_geo.clear();
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         // Only rows whose command index moved queue: a's first geo keeps
         // command 0 and queues nothing; a's other two geos and b's geo move.
         assert_eq!(scene.dirty_bytes(), (0, 3 * 32));
 
         // Same epoch: the plan is reused and queues nothing at all.
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(scene.dirty_bytes(), (0, 3 * 32));
 
         // A remove empties its rows and queues them for the GPU.
@@ -2151,7 +2213,7 @@ mod tests {
                 .any(|geo| geo.gpu.index_count == 0),
             "removed rows carry no command"
         );
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         assert_eq!(plan.groups().len(), 1, "only b's group is left");
     }
 
@@ -2164,7 +2226,7 @@ mod tests {
     }
 
     #[test]
-    fn update_material_rekeys_only_for_another_shader() {
+    fn update_material_only_rewrites_geos_for_another_shader() {
         let mut scene = GpuScene::new();
         let slot = scene.insert(record(&three_bins())).unwrap();
         scene.resolve(slot, gpu_handle(200, 12));
@@ -2188,6 +2250,82 @@ mod tests {
         assert_eq!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
         // The family is untouched by a material update.
         assert_eq!(scene.entry(slot).family, FAMILY_STATIC);
+    }
+
+    /// `DrawFx` application and removal: presence stores the word, alpha <
+    /// 255 routes the slot transparent and re-keys its geos with the blended
+    /// bit (valid `alpha = 0` stays blended); clearing the fx restores the
+    /// material's base routing and plain keys.
+    #[test]
+    fn draw_fx_update_and_removal_follow_base_routing() {
+        let mut scene = GpuScene::new();
+        let slot = scene.insert(record(&three_bins())).unwrap();
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+
+        // Opaque tint (alpha 255): present, no routing change.
+        let epoch = scene.epoch();
+        let tint = DrawFx::pack([255, 128, 0, 255]);
+        assert!(scene.update_draw_fx(slot, tint.packed));
+        assert_eq!(scene.entry(slot).meta.draw_fx, tint.packed);
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_DRAW_FX, 0);
+        assert_eq!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
+        assert_eq!(scene.dirty_bytes(), (128, 0));
+        assert_eq!(scene.epoch(), epoch);
+        scene.dirty_meta.clear();
+        assert!(!scene.update_draw_fx(slot, tint.packed));
+        assert_eq!(scene.dirty_bytes(), (0, 0));
+
+        // Alpha blend: the slot goes transparent, geos carry the blended bit.
+        let blended = DrawFx::pack([255, 255, 255, 128]);
+        assert!(scene.update_draw_fx(slot, blended.packed));
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| geo.gpu.batch_key & BATCH_KEY_BLENDED != 0));
+
+        assert_eq!(scene.dirty_bytes(), (128, 3 * 32));
+        assert!(scene.epoch() > epoch);
+
+        // Resolving and replacing the material must retain the active override.
+        scene.resolve(slot, gpu_handle(200, 12));
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| geo.gpu.batch_key == (7 | BATCH_KEY_BLENDED)));
+        assert!(scene.update_material(slot, 6, 11, false));
+        assert_eq!(
+            scene.entry(slot).meta.flags & (SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT),
+            SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT
+        );
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| geo.gpu.batch_key == (11 | BATCH_KEY_BLENDED)));
+
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+        let epoch = scene.epoch();
+        // A valid alpha = 0 stays present and blended (fully invisible).
+        let invisible = DrawFx::pack([255, 255, 255, 0]);
+        assert!(scene.update_draw_fx(slot, invisible.packed));
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
+        assert_eq!(scene.entry(slot).meta.draw_fx, invisible.packed);
+        assert_eq!(scene.dirty_bytes(), (128, 0));
+        assert_eq!(scene.epoch(), epoch);
+
+        // Removal: back to the opaque base routing, plain keys.
+        assert!(scene.update_draw_fx(slot, 0));
+        assert_eq!(scene.entry(slot).meta.draw_fx, 0);
+        assert_eq!(
+            scene.entry(slot).meta.flags & (SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT),
+            0
+        );
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| geo.gpu.batch_key & BATCH_KEY_BLENDED == 0));
     }
 
     #[test]
@@ -2216,7 +2354,7 @@ mod tests {
         scene.resolve(b, gpu_handle(300, 30));
 
         let mut plan = CommandGroups::default();
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         scene.dirty_geo.clear();
         scene.dirty_meta.clear();
         // Arena order: a's three geos, then b's — one contiguous command run.
@@ -2252,7 +2390,7 @@ mod tests {
             scene.epoch() > epoch,
             "a slab move re-keys groups: the epoch must advance"
         );
-        plan.build(&mut scene);
+        plan.build(&mut scene, 0, |_| 0);
         let (b_group, a_group) = (
             plan.groups().iter().position(|g| g.buffer_id == 2).unwrap(),
             plan.groups().iter().position(|g| g.buffer_id == 9).unwrap(),
@@ -2481,6 +2619,39 @@ mod tests {
             SceneGeoGpu::zeroed(),
             "hidden row must stay zeroed, not resolve to the rest of the mesh"
         );
+    }
+
+    #[test]
+    fn draw_fx_survives_multimesh_mask_rebatch() {
+        let mut scene = GpuScene::new();
+        let mut groups = [multimesh_group(0, 6, 3, 7), multimesh_group(6, 6, 4, 11)];
+        groups[1].transparent = true;
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b01]))
+            .unwrap();
+        let fx = DrawFx::pack([255, 255, 255, 128]);
+        assert!(scene.update_draw_fx(slot, fx.packed));
+        assert_eq!(scene.geos(slot)[1], empty_geo());
+        scene.resolve(slot, gpu_handle(200, 12));
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+
+        assert!(scene.update_mask(slot, &[0b11]));
+        assert_eq!(scene.dirty_bytes(), (0, 2 * 32));
+        for (geo, group) in scene.geos(slot).iter().zip(groups) {
+            assert_eq!(geo.gpu.batch_key, group.shader_id | BATCH_KEY_BLENDED);
+            assert_eq!(scene.entry(geo.gpu.slot).meta.draw_fx, fx.packed);
+        }
+
+        assert!(scene.update_draw_fx(slot, 0));
+        assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
+        for (geo, group) in scene.geos(slot).iter().zip(groups) {
+            assert_eq!(geo.gpu.batch_key, group.shader_id);
+            assert_eq!(
+                scene.entry(geo.gpu.slot).meta.flags & (SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT),
+                if group.transparent { SCENE_FLAG_TRANSPARENT } else { 0 }
+            );
+        }
     }
 
     /// The whole slot removes as one: carrier rows, the draw list and the
@@ -2781,6 +2952,8 @@ mod tests {
     /// the merge never draws geometry the groups did not submit.
     #[test]
     fn merge_cvar_keeps_material_and_gap_breaks() {
+        use crate::renderer::features::gpu_cull::CommandGroups;
+
         let groups = [
             multimesh_group(0, 10, 3, 7),
             multimesh_group(10, 10, 4, 7), // other material: breaks the run
@@ -2792,7 +2965,16 @@ mod tests {
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[0b1111]))
             .unwrap();
-        assert_eq!(commands(&scene, slot), 4);
+        scene.resolve(slot, gpu_handle(200, 50));
+        let mut plan = CommandGroups::default();
+        plan.build(&mut scene, 0, |row| row - 3);
+        assert_eq!(
+            plan.groups()
+                .iter()
+                .map(|group| (group.page, group.cmd_count, group.index_count))
+                .collect::<Vec<_>>(),
+            [(0, 3, 30), (1, 1, 10)]
+        );
     }
 
     /// Re-running with a flipped mask recomputes the runs from scratch: a

@@ -28,9 +28,9 @@ use crate::render_graph::ForwardPass;
 pub(crate) use self::ids::FeatureId;
 
 use crate::renderer::features::{
-    ao, bloom, clustered_lights, ddgi, debug, depth_targets, gpu_cull, hiz, hud, light_markers,
-    lightgrid, mesh, particles, post, prep, sky, sprites, ssil, surface, terrain_splat,
-    texture_set, transparent,
+    ao, bloom, clustered_lights, decals, ddgi, debug, depth_targets, gpu_cull, hiz, hud,
+    light_markers, lightgrid, mesh, particles, post, prep, sky, sprites, ssil, surface,
+    terrain_splat, texture_set, transparent,
 };
 
 pub mod ids {
@@ -51,6 +51,7 @@ pub mod ids {
         Mesh,
         Hiz,
         Ao,
+        Decals,
         Ssil,
         Ddgi,
         Particles,
@@ -269,6 +270,7 @@ pub(crate) mod decls {
             P::HizBuild,
             P::CullOcclusion,
             P::AmbientOcclusion,
+            P::Decals,
         ],
         "render/mesh",
     )];
@@ -295,6 +297,16 @@ pub(crate) mod decls {
         cam_pass::MESH,
         &[P::GeometryPrepass],
         "render/ambient_occlusion",
+    )];
+
+    /// Projector-decal DBuffer composite (per camera, between AO and the
+    /// mesh draw): reads the prepass depth (+ G-buffer normals when the
+    /// frame wrote them), the mesh pass reads the result.
+    pub(crate) const DECALS: &[PassDecl] = &[PassDecl::camera_primary(
+        P::Decals,
+        cam_pass::MESH,
+        &[P::GeometryPrepass],
+        "render/decals",
     )];
 
     /// SSILVB trace: consumes the lit HDR the mesh pass just wrote plus the
@@ -434,6 +446,7 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Hiz, decls::HIZ[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_OCCLUSION[0]),
     pass_entry(FeatureId::Ao, decls::AO[0]),
+    pass_entry(FeatureId::Decals, decls::DECALS[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_DRAW[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_TRACE[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_DENOISE[0]),
@@ -475,6 +488,7 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         FeatureId::Mesh => <mesh::MeshFeature as RenderFeature>::DECLS,
         FeatureId::Hiz => <hiz::Hiz as RenderFeature>::DECLS,
         FeatureId::Ao => <ao::AmbientOcclusion as RenderFeature>::DECLS,
+        FeatureId::Decals => <decals::DecalsFeature as RenderFeature>::DECLS,
         FeatureId::Ssil => <ssil::Ssilvb as RenderFeature>::DECLS,
         FeatureId::Ddgi => <ddgi::Ddgi as RenderFeature>::DECLS,
         FeatureId::Particles => <particles::Particles as RenderFeature>::DECLS,
@@ -524,7 +538,7 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 30] = [
+        let expected: [ForwardPass; 31] = [
             ForwardPass::UploadPrep,
             ForwardPass::LightGridSample,
             ForwardPass::Sky,
@@ -536,6 +550,7 @@ mod tests {
             ForwardPass::HizBuild,
             ForwardPass::CullOcclusion,
             ForwardPass::AmbientOcclusion,
+            ForwardPass::Decals,
             ForwardPass::Mesh,
             ForwardPass::SsilTrace,
             ForwardPass::SsilDenoise,

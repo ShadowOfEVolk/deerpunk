@@ -2,6 +2,8 @@
 
 pub use deerpunk_engine_network::{
     self, decode_client_command_payload, decode_map_name, decode_set_view,
+    decode_clc_voice_body, decode_svc_voice_body, encode_clc_voice_packet,
+    encode_svc_voice_packet, MAX_VOICE_OPUS_BYTES, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
     encode_client_command_clc, encode_map_name, encode_set_view, ClientSessionPhase, ComponentType,
     EntityState, FrameNumber, HostCommand, NetLoopback, SlotPlayGate, SoundPlayRpc, SoundStopRpc,
     UserCmd, UserCmdAckRpc, UserMessageRpc, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE,
@@ -40,3 +42,4 @@ pub use deerpunk_engine_network::session;
 pub use deerpunk_engine_network::sound_event;
 pub use deerpunk_engine_network::user_message;
 pub use deerpunk_engine_network::usercmd;
+pub use deerpunk_engine_network::voice;

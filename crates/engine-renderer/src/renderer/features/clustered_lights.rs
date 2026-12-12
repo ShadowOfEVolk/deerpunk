@@ -1522,7 +1522,7 @@ impl RenderFeature for ClusteredLights {
                 cos_outer: s.outer_angle.cos(),
                 cos_inner: s.inner_angle.cos(),
                 kind: 1,
-                cookie: s.cookie,
+                cookie: r.texture_set.cookie(s.cookie),
                 _pad: 0.0,
             });
         }

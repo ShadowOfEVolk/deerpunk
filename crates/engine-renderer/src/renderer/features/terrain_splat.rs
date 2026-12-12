@@ -4,8 +4,8 @@
 //! and a [`FAMILY_TERRAIN`] family whose key is an id interned from the slot's
 //! [`TerrainSplatMaterial`] textures. Each family draws with the built-in
 //! `terrain_splat` pass — its private group 1 binds the material's four layer
-//! textures + splat map (all plain `texture_2d` layer views of the albedo
-//! arrays, not the pass-constant texture set) + a linear sampler.
+//! textures + splat map (plain `texture_2d` views, not material texture
+//! pages) + a linear sampler.
 
 use std::collections::HashMap;
 
@@ -209,7 +209,15 @@ impl Renderer {
             blend: None,
             write_mask: wgpu::ColorWrites::empty(),
         });
-        let gbuffer_targets = [inert_target.clone(), inert_target];
+        let gbuffer_targets = [
+            inert_target.clone(),
+            inert_target,
+            Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::R8Uint,
+                blend: None,
+                write_mask: wgpu::ColorWrites::empty(),
+            }),
+        ];
         let targets: &[Option<wgpu::ColorTargetState>] =
             if gbuffer { &gbuffer_targets } else { &[] };
         // The fragment stage: the splat WGSL's own when it `discard`s (the
@@ -288,6 +296,18 @@ impl Renderer {
             })
     }
 
+    fn invalidate_terrain_splat_bgs(&mut self, generation: u64) {
+        // All cached families belong to a single pool generation.
+        if self
+            .terrain_splat_bgs
+            .keys()
+            .next()
+            .is_some_and(|&(_, cached)| cached != generation)
+        {
+            self.terrain_splat_bgs.clear();
+        }
+    }
+
     /// Group 1 of one terrain family: the material's five splat texture views
     /// (colour slots) + a linear sampler. Cached per (family, pool
     /// generation); a slot whose texture was never uploaded draws the pool's
@@ -299,6 +319,7 @@ impl Renderer {
         if let Some(bg) = self.terrain_splat_bgs.get(&cache_key) {
             return bg.clone();
         }
+        self.invalidate_terrain_splat_bgs(generation);
         let key = self.terrain_splat_keys.get(&key_id).copied();
         if key.is_none() {
             log::error!("[terrain] splat family {key_id} has no textures — drawing with defaults");
@@ -358,6 +379,7 @@ impl RenderFeature for TerrainSplatFeature {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::TERRAIN_SPLAT;
 
     fn prepare(r: &mut Renderer, _ctx: &mut FrameCtx<'_>) {
+        r.invalidate_terrain_splat_bgs(r.texture_pool.generation());
         r.absorb_terrain_families();
     }
 

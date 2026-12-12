@@ -65,6 +65,8 @@ pub struct MaterialEntry {
     /// Distinct raw slots this material references (see
     /// [`entry_texture_slots`]); drives the texture-slot refcounts.
     texture_slots: Vec<MeshTexture>,
+    /// Shader property indices for albedo, normal, ORM and emissive.
+    texture_props: [Option<usize>; 4],
 }
 
 impl MaterialEntry {
@@ -89,6 +91,7 @@ impl MaterialEntry {
             emission: [0.0; 4],
             render_pass: RenderPass::MeshOpaque,
             texture_slots: Vec::new(),
+            texture_props: [None; 4],
         }
     }
 }
@@ -114,19 +117,19 @@ pub struct MaterialStore {
     /// Live referencing-material count per raw slot; the slot may go back to
     /// the texture pool when it reaches zero.
     slot_refs: HashMap<u32, u32>,
+    row_revision: u64,
 }
 
-/// [`MaterialStore::set_texture`] result: why nothing was freed, or the slot
-/// the material no longer references (the caller frees it in the renderer,
-/// same as [`MaterialStore::release`]).
+/// [`MaterialStore::set_texture`] result. As with [`MaterialStore::release`],
+/// the caller frees returned GPU resources.
 #[derive(Debug, PartialEq, Eq)]
 pub enum SetTextureOutcome {
     /// Unknown handle (white / already released).
     InvalidHandle,
     /// `prop_name` is not one of the four texture slots.
     UnknownProp,
-    /// Updated; `Some` names the replaced slot to free.
-    Updated { freed: Option<MeshTexture> },
+    /// Updated; free `row` if nonzero and `freed` if present.
+    Updated { row: u32, freed: Option<MeshTexture> },
 }
 
 /// Occupancy snapshot ([`MaterialStore::stats`]) for `memreport`.
@@ -239,6 +242,7 @@ impl MaterialStore {
             texture_by_uri: HashMap::new(),
             refs: HashMap::new(),
             slot_refs: HashMap::new(),
+            row_revision: 0,
         }
     }
 
@@ -261,9 +265,11 @@ impl MaterialStore {
         // URI-cache slots without a referencing material (seeded by
         // `update_texture_uri`, or left behind by a failed create) are
         // freed too.
-        for slot in self.texture_by_uri.values() {
-            textures.push(*slot);
-        }
+        textures.extend(
+            self.texture_by_uri
+                .values()
+                .map(|&slot| MeshTexture(raw_slot(slot))),
+        );
         textures.sort_by_key(|slot| slot.0);
         textures.dedup();
         self.entries.clear();
@@ -272,18 +278,29 @@ impl MaterialStore {
         self.texture_by_uri.clear();
         self.refs.clear();
         self.slot_refs.clear();
+        if !rows.is_empty() {
+            self.row_revision = self.row_revision.wrapping_add(1);
+        }
         MaterialStoreReclaim { textures, rows }
     }
 
     /// After shader hot-reload: force GPU material rows to be re-uploaded.
-    pub fn bump_shader_generations(&mut self) {
+    pub fn bump_shader_generations(&mut self, allocator: &mut MaterialAllocator) {
         for entry in self.entries.iter_mut().filter_map(|e| e.as_mut()) {
             if entry.shader == 0 {
                 continue;
             }
             entry.generation += 1;
-            entry.gpu_index = 0;
+            if entry.gpu_index != 0 {
+                allocator.free_row(std::mem::take(&mut entry.gpu_index));
+                self.row_revision = self.row_revision.wrapping_add(1);
+            }
         }
+    }
+
+    /// Changes when a material still in use may move to another GPU row.
+    pub fn row_revision(&self) -> u64 {
+        self.row_revision
     }
 
     /// Already-loaded `.mat` path (no disk read).
@@ -336,9 +353,8 @@ impl MaterialStore {
         self.by_path.retain(|_, h| *h != handle);
         self.by_hash.retain(|_, h| *h != handle);
 
-        let owned_slots = entry.texture_slots.clone();
         let mut textures = Vec::new();
-        for slot in owned_slots {
+        for slot in entry.texture_slots {
             if let Some(count) = self.slot_refs.get_mut(&slot.0) {
                 *count -= 1;
                 if *count == 0 {
@@ -707,49 +723,59 @@ impl MaterialStore {
         prop_name: &str,
         slot: MeshTexture,
     ) -> SetTextureOutcome {
-        let Some(entry) = self
-            .entries
-            .get_mut(handle.0 as usize - 1)
-            .and_then(|e| e.as_mut())
+        let Some(entry) = handle
+            .0
+            .checked_sub(1)
+            .and_then(|i| self.entries.get_mut(i as usize))
+            .and_then(Option::as_mut)
         else {
             return SetTextureOutcome::InvalidHandle;
         };
-        // A replacement keeps the material's filtering: the flag lives in the slot.
-        let current = match prop_name {
-            "_BaseMap" => entry.albedo,
-            "_NormalMap" => entry.normal,
-            "_ORMMap" => entry.orm,
-            "_EmissionMap" => entry.emissive,
+        let (role, field) = match prop_name {
+            "_BaseMap" => (0, &mut entry.albedo),
+            "_NormalMap" => (1, &mut entry.normal),
+            "_ORMMap" => (2, &mut entry.orm),
+            "_EmissionMap" => (3, &mut entry.emissive),
             _ => return SetTextureOutcome::UnknownProp,
         };
-        let slot = if current.0 & FILTER_LINEAR_BIT != 0 {
+        // A replacement keeps the material's filtering: the flag lives in the slot.
+        let slot = if field.0 & FILTER_LINEAR_BIT != 0 {
             with_linear_filter(slot)
         } else {
             slot
         };
-        match prop_name {
-            "_BaseMap" => entry.albedo = slot,
-            "_NormalMap" => entry.normal = slot,
-            "_ORMMap" => entry.orm = slot,
-            "_EmissionMap" => entry.emissive = slot,
-            _ => return SetTextureOutcome::UnknownProp,
+        if *field == slot {
+            return SetTextureOutcome::Updated {
+                row: 0,
+                freed: None,
+            };
         }
-        // Invalidate GPU cache — next resolve_gpu re-uploads.
-        entry.gpu_index = 0;
+        let old_raw = raw_slot(*field);
+        *field = slot;
+        if let Some(i) = entry.texture_props[role] {
+            entry.props[i] = PropertyValue::Texture(slot);
+        }
+        let row = std::mem::take(&mut entry.gpu_index);
         entry.generation = entry.generation.wrapping_add(1);
+        if row != 0 {
+            self.row_revision = self.row_revision.wrapping_add(1);
+        }
+        // This handle no longer describes the original asset content.
+        self.by_hash.retain(|_, h| *h != handle);
 
-        let old_raw = raw_slot(current);
         let new_raw = raw_slot(slot);
         if old_raw == new_raw {
-            return SetTextureOutcome::Updated { freed: None };
+            return SetTextureOutcome::Updated { row, freed: None };
         }
-        // Swap the stored slot list and the refcounts with it.
-        let position = entry.texture_slots.iter().position(|s| s.0 == old_raw);
-        if let Some(position) = position {
-            entry.texture_slots.remove(position);
-        }
+        let still_referenced = [entry.albedo, entry.normal, entry.orm, entry.emissive]
+            .into_iter()
+            .any(|s| raw_slot(s) == old_raw)
+            || entry.props.iter().any(|p| {
+                matches!(p, PropertyValue::Texture(s) if raw_slot(*s) == old_raw)
+            });
         let mut freed = None;
-        if !is_default_slot(old_raw) {
+        if !is_default_slot(old_raw) && !still_referenced {
+            entry.texture_slots.retain(|s| s.0 != old_raw);
             if let Some(count) = self.slot_refs.get_mut(&old_raw) {
                 *count -= 1;
                 if *count == 0 {
@@ -766,7 +792,7 @@ impl MaterialStore {
                 *self.slot_refs.entry(new_raw).or_insert(0) += 1;
             }
         }
-        SetTextureOutcome::Updated { freed }
+        SetTextureOutcome::Updated { row, freed }
     }
 
     /// Texture URI cache entries as `(uri, slot)` pairs, for `memreport`'s
@@ -873,10 +899,22 @@ fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
             ("_Emission", PropertyValue::Color(v)) => entry.emission = *v,
             ("_Metallic", PropertyValue::Float(v)) => entry.metallic = *v,
             ("_Roughness", PropertyValue::Float(v)) => entry.roughness = *v,
-            ("_BaseMap", PropertyValue::Texture(slot)) => entry.albedo = *slot,
-            ("_NormalMap", PropertyValue::Texture(slot)) => entry.normal = *slot,
-            ("_ORMMap", PropertyValue::Texture(slot)) => entry.orm = *slot,
-            ("_EmissionMap", PropertyValue::Texture(slot)) => entry.emissive = *slot,
+            ("_BaseMap", PropertyValue::Texture(slot)) => {
+                entry.albedo = *slot;
+                entry.texture_props[0] = Some(i);
+            }
+            ("_NormalMap", PropertyValue::Texture(slot)) => {
+                entry.normal = *slot;
+                entry.texture_props[1] = Some(i);
+            }
+            ("_ORMMap", PropertyValue::Texture(slot)) => {
+                entry.orm = *slot;
+                entry.texture_props[2] = Some(i);
+            }
+            ("_EmissionMap", PropertyValue::Texture(slot)) => {
+                entry.emissive = *slot;
+                entry.texture_props[3] = Some(i);
+            }
             // Float props outside the PBR convention land in the free
             // `params.zw` slots of the GPU row, in declaration order
             // (shader-defined extras, e.g. the sprite's `_SpriteScreen`).
@@ -1030,7 +1068,8 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
         let uri =
             deerpunk_engine_common::resource::fallback_name_to_texgen_uri(path).unwrap_or(path);
 
-        if let Some(&slot) = self.uploaded.get(&(format, uri.to_string())) {
+        let mut key = (format, uri.to_owned());
+        if let Some(&slot) = self.uploaded.get(&key) {
             return Ok(slot);
         }
 
@@ -1057,10 +1096,14 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
         // rows) uploads linear even under a colour property. Undeclared
         // payloads keep the property-derived format (see
         // `prop_texture_format`).
-        let format = match &image {
-            TextureImage::RgbaLinear(_) => DATA_TEX_FORMAT,
-            _ => format,
-        };
+        if matches!(&image, TextureImage::RgbaLinear(_)) && format != DATA_TEX_FORMAT {
+            // A colour request can actually share an existing linear upload.
+            key.0 = DATA_TEX_FORMAT;
+            if let Some(&slot) = self.uploaded.get(&key) {
+                return Ok(slot);
+            }
+        }
+        let format = key.0;
         let slot = match &image {
             TextureImage::Compressed(img) => {
                 let srgb = is_srgb_rgba(format);
@@ -1092,7 +1135,9 @@ impl<'a> TextureResolver for GpuTextureResolver<'a> {
                 slot
             }
         };
-        self.uploaded.insert((format, uri.to_string()), slot);
+        if slot != MeshTexture::WHITE {
+            self.uploaded.insert(key, slot);
+        }
         Ok(slot)
     }
 
@@ -1362,7 +1407,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         // `nearest` still references the old slot: nothing is freed yet.
         assert!(matches!(
             store.set_texture(linear, "_BaseMap", MeshTexture(7)),
-            SetTextureOutcome::Updated { freed: None },
+            SetTextureOutcome::Updated { freed: None, .. },
         ));
         let slot = store.get(linear).unwrap().albedo.0;
         assert_ne!(slot & FILTER_LINEAR_BIT, 0, "set_texture keeps the mark");
@@ -1397,7 +1442,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         assert!(matches!(
             store.set_texture(handle, "_EmissionMap", MeshTexture(9)),
-            SetTextureOutcome::Updated { freed: Some(_) },
+            SetTextureOutcome::Updated { freed: Some(_), .. },
         ));
         assert_eq!(store.get(handle).unwrap().emissive, MeshTexture(9));
 
@@ -1409,6 +1454,45 @@ fn fs_main() -> @location(0) vec4<f32> {
             DEFAULT_EMISSIVE,
             "a material whose shader declares no emissive map keeps the emissive default"
         );
+    }
+
+    #[test]
+    fn replacing_a_texture_retires_the_row_but_keeps_other_roles_alive() {
+        let mut store = MaterialStore::new();
+        let mut shaders = ShaderRegistry::new();
+        let mut resolver = FakeResolver(HashMap::new());
+        let mut shared = asset("texgen://a");
+        shared.shader = "emissive.wgsl".to_owned();
+        shared.properties.push((
+            "_EmissionMap".to_owned(),
+            PropertyValueSer::Texture("texgen://a".to_owned()),
+        ));
+        let handle = store
+            .create_runtime(&shared, &mut shaders, &mut resolver)
+            .unwrap();
+        let old = store.get(handle).unwrap().albedo;
+        store.get_mut(handle).unwrap().gpu_index = 11;
+        assert_eq!(
+            store.set_texture(handle, "_BaseMap", old),
+            SetTextureOutcome::Updated { row: 0, freed: None },
+        );
+        assert_eq!(
+            store.set_texture(handle, "_BaseMap", MeshTexture::WHITE),
+            SetTextureOutcome::Updated { row: 11, freed: None },
+        );
+        assert_eq!(store.get(handle).unwrap().emissive, old);
+        assert_eq!(
+            store.set_texture(handle, "_EmissionMap", MeshTexture::WHITE),
+            SetTextureOutcome::Updated { row: 0, freed: Some(old) },
+        );
+        let loaded = store
+            .create_runtime(&shared, &mut shaders, &mut resolver)
+            .unwrap();
+        assert_ne!(
+            loaded, handle,
+            "original content must not dedup to the modified entry"
+        );
+        assert_eq!(store.get(loaded).unwrap().albedo, old);
     }
 
     /// A URI-cache slot no material references (seeded by
@@ -1426,6 +1510,11 @@ fn fs_main() -> @location(0) vec4<f32> {
             reclaim.textures,
             vec![MeshTexture(0x0005_0000)],
             "the cached slot is freed even though no material references it"
+        );
+        assert!(store.texture_uri_entries().next().is_none());
+        assert!(
+            store.reset_reclaim().textures.is_empty(),
+            "no slot is returned twice"
         );
     }
 }

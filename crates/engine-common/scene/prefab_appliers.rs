@@ -510,6 +510,13 @@ fn apply_sprite3d(
         }
         sprite.uv_rect = rect;
     }
+    if let Some(blend) = value.get("blend") {
+        sprite.additive = match blend.as_str() {
+            Some("alpha") => 0,
+            Some("additive") => 1,
+            _ => return Err(format!("Sprite3D: unknown blend mode {blend}")),
+        };
+    }
     match value.get("size_mode").and_then(|v| v.as_str()) {
         Some("screen") => sprite.size_mode = SpriteSizeMode::Screen,
         Some("world") | None => {}

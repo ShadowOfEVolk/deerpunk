@@ -101,7 +101,7 @@ impl ClientNet {
             return;
         }
         let cmd = packet.first().copied().unwrap_or(0);
-        let ch = if cmd == CLC::UserCmd as u8 {
+        let ch = if cmd == CLC::UserCmd as u8 || cmd == CLC::Voice as u8 {
             DefaultChannel::Unreliable
         } else {
             DefaultChannel::ReliableOrdered

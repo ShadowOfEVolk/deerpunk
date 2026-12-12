@@ -1,10 +1,10 @@
-// Texture set bound once per mesh pass (group 1): material rows plus ONE
-// flat binding array of individual `texture_2d`s (bindless-style). Every
+// Texture page bound for each mesh bin (group 1): material rows plus a
+// binding array of individual `texture_2d`s (bindless-style). Every
 // slot is its own texture of any size; mixed formats coexist (sRGB colour,
 // linear data, block-compressed — the hardware decodes sRGB per view).
 //
 // A texture slot (`MaterialData.albedo_idx` / `normal_idx` / `orm_idx` /
-// `emissive_idx`) packs the pool index and the filter flag:
+// `emissive_idx`) packs the page-local index and the filter flag:
 // `index = slot >> 16`. Bit 15 is the filter flag: a material whose shader
 // declares `filter=linear` samples with `u_sampler_linear` (trilinear,
 // anisotropic) instead of the nearest `u_sampler`. Slots 0/1 are the white
@@ -19,7 +19,9 @@
 // Files including this need `enable wgpu_binding_array;` before their first
 // declaration.
 
-@group(1) @binding(1) var u_textures: binding_array<texture_2d<f32>, 96>;
+// Replaced with the device page size when compiling the GPU shader.
+const TEXTURE_PAGE_SIZE: u32 = 40u;
+@group(1) @binding(1) var u_textures: binding_array<texture_2d<f32>, TEXTURE_PAGE_SIZE>;
 @group(1) @binding(2) var u_sampler: sampler;
 @group(1) @binding(3) var u_sampler_linear: sampler;
 

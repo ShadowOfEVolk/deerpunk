@@ -1,13 +1,8 @@
-//! Texture pool: every mesh texture is its own `texture_2d`, bound as one
-//! entry of a single flat `binding_array` (bindless-style — the whole set is
-//! bound once per mesh pass).
+//! Renderer-wide pool of independent `texture_2d` resources.
 //!
-//! A [`MeshTexture`] slot packs the texture's pool index (`slot >> 16`), so a
-//! material row alone tells the shader which entry of the binding array to
-//! sample — the mesh pass binds one texture set for the whole pass instead of
-//! one bind group per material. Every entry is an independent texture of any
-//! size; there is no size-class concept (the previous `texture_2d_array`
-//! -per-size design capped the pool at 8 distinct sizes).
+//! [`MeshTexture`] packs the global pool index in its high 16 bits. Materials
+//! translate these handles to page-local shader indices when writing GPU rows;
+//! GPU binding limits do not constrain the pool.
 //!
 //! The pool is format-agnostic: a texture is `(gpu format, size, pixels)` and
 //! its format travels with it, declared by whoever uploads it. sRGB colour
@@ -31,13 +26,6 @@
 use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 use deerpunk_engine_common::MeshTexture;
 
-/// Entries one pool holds. Mirrors the `binding_array` length in
-/// `internal://shaders/inc/texture_set.wgsl`; `shader_literal_matches_pool_capacity`
-/// keeps them in sync. The value is Metal's per-stage floor for Apple GPUs:
-/// wgpu binds the whole array as one argument-buffer pointer table, so the
-/// array length (not per-entry textures) is what the stage limit sees.
-pub const MAX_TEXTURE_SET_ENTRIES: u32 = 96;
-
 /// Uncompressed colour format of the pool: sRGB storage, decoded by the
 /// sampler (albedo, emissive and any other colour map).
 pub const COLOR_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -50,6 +38,7 @@ pub const DATA_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm
 /// 0..14 are unused (always 0 in a pool-issued slot).
 const INDEX_BITS: u32 = 16;
 const LOW_BITS_MASK: u32 = (1 << INDEX_BITS) - 1;
+const MAX_POOL_ENTRIES: u32 = 1 << INDEX_BITS;
 
 /// Bit 15 of a material's texture slot: sampled with the filtered sampler
 /// (trilinear, anisotropic) instead of the nearest one. Set per material by
@@ -77,7 +66,7 @@ pub fn is_default_slot(raw: u32) -> bool {
     raw & LOW_BITS_MASK == 0 && raw >> INDEX_BITS < DEFAULT_ENTRY_COUNT
 }
 
-/// Pool index of a slot: index into the pool and the shader binding array.
+/// Global pool index of a slot, ignoring its filter flag.
 #[inline]
 pub fn slot_index(slot: u32) -> u32 {
     slot >> INDEX_BITS
@@ -95,8 +84,7 @@ pub fn with_linear_filter(slot: MeshTexture) -> MeshTexture {
 /// Why a texture could not be uploaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TexturePoolError {
-    /// Every [`MAX_TEXTURE_SET_ENTRIES`] slot is taken and none is released
-    /// for reuse.
+    /// All 65,536 global slots are in use, including the fixed defaults.
     PoolFull { width: u32, height: u32 },
     /// A compressed payload's mip chain is not the full chain down to 1×1.
     LevelCount {
@@ -131,7 +119,7 @@ impl std::fmt::Display for TexturePoolError {
         match *self {
             Self::PoolFull { width, height } => write!(
                 f,
-                "{width}x{height}: all {MAX_TEXTURE_SET_ENTRIES} texture slots are in use"
+                "{width}x{height}: all {MAX_POOL_ENTRIES} texture slots are in use"
             ),
             Self::LevelCount {
                 width,
@@ -183,8 +171,8 @@ struct TextureEntry {
     /// upload declared a payload mip cap ([`TexturePool::upload`]).
     mips: u32,
     texture: wgpu::Texture,
-    /// The whole texture; one entry of the shader's binding array.
     view: wgpu::TextureView,
+    released: bool,
 }
 
 /// One row of `memreport`'s per-texture VRAM table: a pool entry (released
@@ -219,14 +207,12 @@ pub struct TextureInfoRow {
 /// variants.
 pub struct TexturePool {
     label: &'static str,
-    /// Live textures by slot index. Indices beyond the length were never
-    /// allocated; released indices wait in `free`.
+    /// Textures by global slot index, including retained allocations in `free`.
     entries: Vec<TextureEntry>,
     /// Released slot indices, reused by the next upload (any size or format
     /// — entries are independent textures and are retargeted on reuse).
     free: Vec<u32>,
-    /// Bumped whenever a texture (and its view) is created or recreated:
-    /// bind groups holding the old views must be rebuilt.
+    /// Bumped when an available view changes or a slot becomes unavailable.
     generation: u64,
 }
 
@@ -431,7 +417,7 @@ impl TexturePool {
         Ok(pack_slot(index))
     }
 
-    /// Textures in the pool (defaults included) — one binding-array entry each.
+    /// Allocated slots, including defaults and released slots awaiting reuse.
     pub fn texture_count(&self) -> usize {
         self.entries.len()
     }
@@ -462,7 +448,7 @@ impl TexturePool {
             .enumerate()
             .map(|(index, entry)| TextureInfoRow {
                 slot: Some(index as u32),
-                released: self.free.contains(&(index as u32)),
+                released: entry.released,
                 tag: None,
                 format: format!("{:?}", entry.texture.format()),
                 width: entry.texture.width(),
@@ -473,39 +459,18 @@ impl TexturePool {
             .collect()
     }
 
-    /// Entry views in slot order. Slots beyond [`Self::texture_count`] yield
-    /// `unused`, so a binding array is always filled to
-    /// [`MAX_TEXTURE_SET_ENTRIES`].
-    pub fn array_views<'a>(
-        &'a self,
-        unused: &'a wgpu::TextureView,
-    ) -> impl Iterator<Item = &'a wgpu::TextureView> + 'a {
-        (0..MAX_TEXTURE_SET_ENTRIES).map(move |index| {
-            self.entries
-                .get(index as usize)
-                .map(|e| &e.view)
-                .unwrap_or(unused)
-        })
-    }
-
-    /// View of one slot's texture, for pipelines that bind a single texture
-    /// (particles, terrain splat). `None` when the slot was never uploaded
-    /// or was released (its texture holds no live content).
+    /// View for a global slot. `None` for invalid, unknown or released slots.
     pub fn texture_view(&self, slot: u32) -> Option<&wgpu::TextureView> {
         let raw = slot & !FILTER_LINEAR_BIT;
         if raw & LOW_BITS_MASK != 0 {
             return None;
         }
-        let index = slot_index(raw) as usize;
-        if self.free.contains(&(index as u32)) {
-            return None;
-        }
-        self.entries.get(index).map(|e| &e.view)
+        let entry = self.entries.get(slot_index(raw) as usize)?;
+        (!entry.released).then_some(&entry.view)
     }
 
-    /// Release one slot for reuse. The fixed default slots
-    /// ([`is_default_slot`]) and unknown/stale slots are refused; a double
-    /// release is a caller bug (`debug_assert`).
+    /// Release a slot for reuse once no live owner references it. Returns
+    /// `false` for default, invalid, unknown or already-released slots.
     pub fn release(&mut self, slot: MeshTexture) -> bool {
         let raw = slot.0 & !FILTER_LINEAR_BIT;
         // Pool-issued slots carry nothing in the low bits; anything else was
@@ -514,18 +479,15 @@ impl TexturePool {
             return false;
         }
         let index = slot_index(raw);
-        if index as usize >= self.entries.len() {
+        let Some(entry) = self.entries.get_mut(index as usize) else {
+            return false;
+        };
+        if entry.released {
             return false;
         }
-        debug_assert!(
-            !self.free.contains(&index),
-            "{}: double release of slot {index}",
-            self.label
-        );
-        if self.free.contains(&index) {
-            return false;
-        }
+        entry.released = true;
         self.free.push(index);
+        self.generation += 1;
         true
     }
 
@@ -553,12 +515,11 @@ impl TexturePool {
         let Some(entry) = self.entries.get(index as usize) else {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         };
+        if entry.released {
+            return Err(TexturePoolError::UnknownSlot { slot: raw });
+        }
         if entry.compressed.is_some() {
             return Err(TexturePoolError::CompressedSlot { slot: raw });
-        }
-        // A released slot no longer holds a live texture.
-        if self.free.contains(&index) {
-            return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         assert_eq!(
             pixels.len(),
@@ -628,7 +589,11 @@ impl TexturePool {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         let index = slot_index(raw);
-        if self.entries.get(index as usize).is_none() || self.free.contains(&index) {
+        if self
+            .entries
+            .get(index as usize)
+            .is_none_or(|entry| entry.released)
+        {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         let pool_format = compressed_pool_format(format, srgb);
@@ -694,11 +659,11 @@ impl TexturePool {
         if raw & LOW_BITS_MASK != 0 || is_default_slot(raw) {
             return None;
         }
-        let index = slot_index(raw);
-        if self.free.contains(&index) {
+        let entry = self.entries.get(slot_index(raw) as usize)?;
+        if entry.released {
             return None;
         }
-        self.entries.get(index as usize)?.compressed
+        entry.compressed
     }
 
     /// Slot for the next upload of `(compressed, format, size)`: a released
@@ -717,7 +682,7 @@ impl TexturePool {
             self.retarget(device, index, compressed, format, width, height, mips);
             return Ok(index);
         }
-        if self.entries.len() >= MAX_TEXTURE_SET_ENTRIES as usize {
+        if self.entries.len() >= MAX_POOL_ENTRIES as usize {
             return Err(TexturePoolError::PoolFull { width, height });
         }
         let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
@@ -729,6 +694,7 @@ impl TexturePool {
             mips,
             texture,
             view,
+            released: false,
         });
         self.generation += 1;
         log::debug!(
@@ -739,13 +705,8 @@ impl TexturePool {
         Ok((self.entries.len() - 1) as u32)
     }
 
-    /// Point `index` at a fresh texture when the current one does not match
-    /// the requested `(compressed, format, size)`: entries are independent
-    /// textures, so a slot can be retargeted to any shape. Recreation keeps
-    /// the slot's index (its position in the binding array) and drops the
-    /// old mip contents; the generation bumps so bind groups holding the old
-    /// view rebuild. A matching entry is left alone (content overwrite only,
-    /// no rebuild needed).
+    /// Make a slot live with the requested shape, preserving its global index.
+    /// A matching allocation can be reused without recreating the view.
     fn retarget(
         &mut self,
         device: &wgpu::Device,
@@ -763,6 +724,10 @@ impl TexturePool {
             && entry.height == height
             && entry.mips == mips;
         if same_shape {
+            if entry.released {
+                entry.released = false;
+                self.generation += 1;
+            }
             return;
         }
         let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
@@ -774,6 +739,7 @@ impl TexturePool {
             mips,
             texture,
             view,
+            released: false,
         };
         self.generation += 1;
     }
@@ -959,14 +925,14 @@ mod tests {
         chain_bytes, compressed_mip_levels, is_default_slot, pack_slot, slot_index,
         validate_compressed_levels, with_linear_filter, TexturePool, TexturePoolError,
         COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO, DEFAULT_EMISSIVE, DEFAULT_ENTRY_COUNT,
-        DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT, MAX_TEXTURE_SET_ENTRIES,
+        DEFAULT_NORMAL, DEFAULT_ORM, FILTER_LINEAR_BIT, MAX_POOL_ENTRIES,
     };
     use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
     use deerpunk_engine_common::MeshTexture;
 
     #[test]
     fn slot_round_trips_index_and_filter() {
-        for index in 0..MAX_TEXTURE_SET_ENTRIES {
+        for index in 0..MAX_POOL_ENTRIES {
             let slot = pack_slot(index).0;
             assert_eq!(slot_index(slot), index);
 
@@ -1086,27 +1052,6 @@ mod tests {
                 height: 683
             })
         );
-    }
-
-    /// Shaders index the binding array with the packed slot index: its
-    /// length must be the pool's capacity.
-    #[test]
-    fn shader_literal_matches_pool_capacity() {
-        let include =
-            deerpunk_engine_common::resource::internal_asset("shaders/inc/texture_set.wgsl")
-                .expect("texture set include is embedded");
-        let lengths: Vec<u32> = include
-            .lines()
-            .filter(|line| line.contains("binding_array<"))
-            .filter_map(|line| line.split(',').nth(1))
-            .map(|size| {
-                let digits: String = size.chars().filter(char::is_ascii_digit).collect();
-                digits
-                    .parse()
-                    .expect("binding array length is an integer literal")
-            })
-            .collect();
-        assert_eq!(lengths, vec![MAX_TEXTURE_SET_ENTRIES], "{include}");
     }
 
     /// A headless adapter for GPU tests; `None` on machines without one.
@@ -1232,9 +1177,9 @@ mod tests {
             "distinct textures take distinct slots, any size"
         );
 
-        // Reuse with the same shape: slot identity, no rebuild.
+        // Reuse with the same shape restores the same view.
+        let original_view = pool.texture_view(b.0).expect("live view").clone();
         assert!(pool.release(b));
-        let generation = pool.generation();
         let b2 = pool
             .upload(
                 &device,
@@ -1247,10 +1192,11 @@ mod tests {
             )
             .expect("reuse");
         assert_eq!(b2, pack_slot(5), "released slot index is reused");
-        assert_eq!(pool.generation(), generation, "same shape: no rebuild");
+        assert_eq!(pool.texture_view(b2.0), Some(&original_view));
 
         // Reuse with a different shape: slot identity, rebuilt texture.
         assert!(pool.release(a));
+        let generation = pool.generation();
         let a2 = pool
             .upload(
                 &device,
@@ -1271,36 +1217,53 @@ mod tests {
         assert_eq!(pool.texture_count(), 7, "reuse does not allocate");
     }
 
-    /// The pool holds [`MAX_TEXTURE_SET_ENTRIES`] textures; the next upload
-    /// fails with a typed error until a slot is released.
     #[test]
-    fn pool_full_is_a_typed_error() {
+    fn global_slot_release_and_reuse_above_96() {
         let Some((device, queue)) = headless_device() else {
-            eprintln!("texture_pool::pool_full_is_a_typed_error: no GPU adapter, skipped");
+            log::warn!("[tex-pool] no GPU adapter; skipping global slot reuse test");
             return;
         };
-        let mut pool = TexturePool::new(&device, &queue, "test");
-        let mut last = None;
-        for _ in 0..(MAX_TEXTURE_SET_ENTRIES - DEFAULT_ENTRY_COUNT) {
-            last = Some(
-                pool.upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[7; 4], None)
-                    .expect("upload into a fresh slot"),
-            );
+        let mut pool = TexturePool::new(&device, &queue, "global slot reuse");
+        for _ in 0..96 {
+            pool.upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[7; 4], None)
+                .expect("upload into a fresh slot");
         }
-        assert_eq!(pool.texture_count(), MAX_TEXTURE_SET_ENTRIES as usize);
-        assert!(matches!(
-            pool.upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[7; 4], None),
-            Err(TexturePoolError::PoolFull {
-                width: 1,
-                height: 1
-            })
-        ));
-        // A released slot makes room again.
-        assert!(pool.release(last.expect("uploaded slots")));
-        let again = pool
+        let slot = pool
             .upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[7; 4], None)
-            .expect("reuse after release");
-        assert_eq!(slot_index(again.0), (MAX_TEXTURE_SET_ENTRIES - 1) as u32);
+            .expect("global slot above the old array limit");
+        assert_eq!(slot_index(slot.0), DEFAULT_ENTRY_COUNT + 96);
+        let flagged = with_linear_filter(slot);
+        assert!(pool.texture_view(flagged.0).is_some());
+        assert!(pool.texture_view(u32::MAX).is_none());
+        assert!(!pool.release(MeshTexture(u32::MAX)));
+
+        let generation = pool.generation();
+        assert!(pool.release(flagged));
+        assert!(!pool.release(slot));
+        assert!(pool.texture_view(slot.0).is_none());
+        assert!(matches!(
+            pool.rewrite_rgba(&device, &queue, slot, 1, 1, &[7; 4]),
+            Err(TexturePoolError::UnknownSlot { .. })
+        ));
+        assert_ne!(pool.generation(), generation);
+
+        let generation = pool.generation();
+        let reused = pool
+            .upload(&device, &queue, COLOR_TEX_FORMAT, 1, 1, &[8; 4], None)
+            .expect("reuse released global slot");
+        assert_eq!(reused, slot);
+        assert!(pool.texture_view(slot.0).is_some());
+        assert_ne!(pool.generation(), generation);
+
+        let generation = pool.generation();
+        pool.rewrite_rgba(&device, &queue, flagged, 2, 2, &[9; 16])
+            .expect("resize the reused global slot");
+        assert!(pool.texture_view(flagged.0).is_some());
+        assert_ne!(pool.generation(), generation);
+        queue.submit([]);
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("drain texture uploads");
     }
 
     /// A capped upload carries exactly `max_mips` levels and its memory

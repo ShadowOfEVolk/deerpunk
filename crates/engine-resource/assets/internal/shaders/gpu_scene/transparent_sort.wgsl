@@ -49,7 +49,9 @@ struct MeshObjectUniform {
     face_geo_count: u32,
     layer_mask: u32,
     flags: u32,
-    _pad: u32,
+    /// Per-draw `DrawFx` override packed RGBA (bit 31 = present); read-only
+    /// mirror of `SceneMetaGpu.draw_fx`.
+    draw_fx: u32,
 };
 
 /// Mirror of `SceneGeoGpu` (engine-renderer/src/gpu_scene.rs, 32 bytes).

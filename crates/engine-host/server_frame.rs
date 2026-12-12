@@ -214,12 +214,15 @@ impl ServerFrame {
                 self.ctx.load_server_dll(&path);
                 self.dll_loaded = true;
             }
-            ServerThreadCmd::StartMap { world, seed } => {
-                log::info!("[server-thread] StartMap '{world}' seed={seed}");
+            ServerThreadCmd::StartMap(start) => {
+                log::info!(
+                    "[server-thread] StartMap '{}' seed={} maxplayers={}",
+                    start.world, start.seed, start.max_players
+                );
                 if self.dll_loaded {
-                    self.ctx.apply_gamelib_start_map(&world, seed);
+                    self.ctx.apply_gamelib_start_map(start);
                 } else {
-                    self.ctx.queue_start_map(world, seed);
+                    self.ctx.pending_start_map = Some(start);
                 }
             }
             ServerThreadCmd::SetEnabled(on) => {
@@ -228,7 +231,7 @@ impl ServerFrame {
                 // notified once before the engine goes down. Map
                 // transitions must NOT do this — they call
                 // `apply_set_server_enabled(false)` synchronously over
-                // MethodDB and retain players.
+                // MethodDB and retain the local player.
                 if !on {
                     self.ctx.detach_all_players_for_disable();
                 }

@@ -51,6 +51,9 @@ impl PlayerConnections {
             return self.players.iter().find(|p| p.local);
         }
         let slot = 0;
+        if self.get(slot).is_some() {
+            return None;
+        }
         self.players.push(PlayerConnection {
             slot,
             name: name.into(),
@@ -75,8 +78,8 @@ impl PlayerConnections {
         slot: u32,
         name: impl Into<String>,
     ) -> Option<&PlayerConnection> {
-        if self.players.iter().any(|p| p.slot == slot) {
-            return self.players.iter().find(|p| p.slot == slot);
+        if self.get(slot).is_some() {
+            return self.get(slot).filter(|p| !p.local);
         }
         self.players.push(PlayerConnection {
             slot,

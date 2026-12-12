@@ -144,6 +144,11 @@ impl UiGeometryBuilder {
         self.white
     }
 
+    /// Claims the next UI texture id without uploading bytes — a GPU-linked
+    /// texture (camera preview) is bound later under the same id.
+    pub fn alloc_texture_id(&self) -> u32 {
+        NEXT_TEX.fetch_add(1, Ordering::Relaxed)
+    }
     pub fn generate_texture(&mut self, rgba: &[u8], w: i32, h: i32) -> u32 {
         let id = NEXT_TEX.fetch_add(1, Ordering::Relaxed);
         let upload = UiTextureUpload {

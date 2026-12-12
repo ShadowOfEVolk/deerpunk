@@ -614,24 +614,6 @@ impl RapierPhysicsBackend {
         }
     }
 
-    /// Rebuild BVH leaves for every collider so `query_pipeline` sees OnSet bodies
-    /// even before / between physics steps.
-    fn entity_for_collider(&self, ch: ColliderHandle) -> u64 {
-        let colliders = &self.world.inner.colliders;
-        let Some(collider) = colliders.get(ch) else {
-            return 0;
-        };
-        let Some(rb) = collider.parent() else {
-            return 0;
-        };
-        for (entity, handle) in &self.world.body_map {
-            if *handle == rb {
-                return *entity;
-            }
-        }
-        0
-    }
-
     /// Insert `entity`'s Rapier body into both the forward (`body_map`) and
     /// reverse (`body_entity`) maps.
     fn register_body(&mut self, entity: u64, handle: RigidBodyHandle) {
@@ -651,9 +633,8 @@ impl RapierPhysicsBackend {
         self.world.destroy_body(entity);
     }
 
-    /// Entity owning a collider, for contact-event attribution. O(1) via the
-    /// reverse map; `0` (world / tile body) when unknown.
-    fn entity_for_contact_collider(&self, ch: ColliderHandle) -> u64 {
+    /// Shared by scene queries and contact events; unowned colliders return 0.
+    fn entity_for_collider(&self, ch: ColliderHandle) -> u64 {
         let Some(rb) = self.world.inner.colliders.get(ch).and_then(|c| c.parent()) else {
             return 0;
         };
@@ -668,8 +649,8 @@ impl RapierPhysicsBackend {
         // limit. Existing pairs keep updating; new ones are dropped past the cap.
         const MAX_PAIRS: usize = 4096;
         while let Ok(ev) = self.world.contact_force_rx.try_recv() {
-            let a = self.entity_for_contact_collider(ev.collider1);
-            let b = self.entity_for_contact_collider(ev.collider2);
+            let a = self.entity_for_collider(ev.collider1);
+            let b = self.entity_for_collider(ev.collider2);
             let key = if a <= b { (a, b) } else { (b, a) };
             if self.contact_pairs.len() >= MAX_PAIRS && !self.contact_pairs.contains_key(&key) {
                 continue;
@@ -907,8 +888,13 @@ impl RapierPhysicsBackend {
                     // teleport when the body already matches (keeps fixed
                     // geometry out of the broad-phase update path).
                     if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                        let moved = (t.position - body.translation()).length_squared() > 1e-12
-                            || 1.0 - body.rotation().dot(t.rotation) > 1e-6;
+                        // Quaternion dot error is quadratic in the angle and
+                        // rounds away small visible hinge rotations.
+                        let rotation = body.rotation();
+                        let rotated = !rotation.abs_diff_eq(t.rotation, 1e-6)
+                            && !rotation.abs_diff_eq(-t.rotation, 1e-6);
+                        let moved =
+                            (t.position - body.translation()).length_squared() > 1e-12 || rotated;
                         if moved {
                             body.set_position(Pose::from_parts(t.position, t.rotation), true);
                         }
@@ -2507,6 +2493,21 @@ mod tests {
             },
         );
         world.set(entity, backend.collider_id, collider);
+
+        let face_at = |backend: &mut RapierPhysicsBackend| {
+            backend
+                .cast_ray([120.0, 90.0, 48.0], [0.0, 1.0, 0.0], 20.0, 0)
+                .expect("ray crosses the kinematic face")
+                .fraction
+        };
+        backend.prepare(&world, 0.0);
+        backend.step(0.0);
+        let closed_face = face_at(&mut backend);
+        pose.rotation = Quat::from_rotation_z(0.001);
+        world.set(entity, backend.transform_id, pose);
+        backend.prepare(&world, 0.0);
+        backend.step(0.0);
+        assert!(face_at(&mut backend) > closed_face + 0.0005);
 
         for (angle, closed) in [(0.0, true), (std::f32::consts::FRAC_PI_2, false), (0.0, true)] {
             pose.rotation = Quat::from_rotation_z(angle);

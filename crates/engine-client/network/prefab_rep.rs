@@ -5,6 +5,7 @@ use std::path::Path;
 
 use deerpunk_engine_common::components::NetworkEntity;
 use deerpunk_engine_common::layout_meta::FieldFlags;
+use deerpunk_engine_common::material::{DrawMaterial, MaterialHandle};
 use deerpunk_engine_common::network::field_apply::apply_field_ex;
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
 use deerpunk_engine_common::network::protocol::SVC;
@@ -365,6 +366,7 @@ impl ClientPrefabReplication {
     ) {
         client.mesh_release_entity(meshes, entity);
         client.drop_heap_mesh_components(meshes, entity);
+        client.release_resolved_draw_material_tree(entity);
         client.world.destroy(entity);
     }
 
@@ -429,6 +431,7 @@ impl ClientPrefabReplication {
         // entity (smooth server-follow). View rotation is never
         // interpolated — view angles are client-owned (instant mlook).
         let prediction_owns = is_view && client.local_sim.should_skip_transform_pos(entity);
+        let mut material_changed = false;
         for (path, value) in fields {
             if matches!(value, FieldValue::PrefabDefault) {
                 continue;
@@ -456,6 +459,22 @@ impl ClientPrefabReplication {
                     }
                 }
             }
+            if *path == PropertyId::DRAW_MATERIAL_URI {
+                if let FieldValue::Str(uri) = value {
+                    if !uri.is_empty() {
+                        let id = world.component_init::<DrawMaterial>();
+                        let mut dm = world.get::<DrawMaterial>(entity, id).unwrap_or_default();
+                        if dm.uri_str() != uri.as_str() {
+                            dm.set_uri(uri);
+                            dm.asset_id = 0;
+                            dm.handle = MaterialHandle::NONE;
+                            world.set(entity, id, dm);
+                            material_changed = true;
+                        }
+                    }
+                    continue;
+                }
+            }
             apply_field_ex(
                 world,
                 Some(meshes),
@@ -465,6 +484,9 @@ impl ClientPrefabReplication {
                 *path,
                 value,
             );
+        }
+        if material_changed {
+            let _ = resolve_draw_material_uri(client, resources, entity, false);
         }
     }
 

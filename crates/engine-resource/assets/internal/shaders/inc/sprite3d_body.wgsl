@@ -1,6 +1,4 @@
-// World-space billboard sprite body: shared by the `Sprite3D` entry shaders
-// (`sprite3d.wgsl`, `sprite3d_nodepth.wgsl`) — the entry supplies the
-// `#@shader` header, props and includes.
+// World-space billboard shared by the `Sprite3D` entry shaders.
 
 struct VsIn {
     @location(0) position: vec3<f32>,
@@ -59,5 +57,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat = materials[mesh_uniform_slots[in.draw_slot].material_data.x];
     let tex = sample_albedo_with(u_sampler, mat.albedo_idx, in.uv);
     // Unlit: linear HDR into the tonemap, like the rest of the mesh pipeline.
-    return vec4<f32>(mat.color.rgb * tex.rgb, mat.color.a * tex.a);
+    let rgb = mat.color.rgb * tex.rgb;
+    if SPRITE_ADDITIVE {
+        // One + One blending needs tint opacity in RGB, without reweighting
+        // the texture by its alpha or changing the destination alpha.
+        return vec4<f32>(rgb * mat.color.a, 0.0);
+    }
+    return vec4<f32>(rgb, mat.color.a * tex.a);
 }

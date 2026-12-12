@@ -46,7 +46,8 @@ pub struct Sprite3D {
     /// Texture URI (loader route, NUL-padded).
     pub uri: [u8; SPRITE3D_URI_MAX],
     pub uri_len: u16,
-    pub _pad: u16,
+    /// Blend flag in the former padding word: 0 = alpha, 1 = additive.
+    pub additive: u16,
     /// Sub-rect of the texture to draw: `(u0, v0, u1, v1)`, `v = 0` — верх
     /// изображения. Default `(0, 0, 1, 1)` = весь канвас (спрайт-листы
     /// рисуют кусок через этот прямоугольник).
@@ -64,7 +65,7 @@ impl Default for Sprite3D {
         Self {
             uri: [0; SPRITE3D_URI_MAX],
             uri_len: 0,
-            _pad: 0,
+            additive: 0,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             tint: [1.0, 1.0, 1.0, 1.0],
             size_mode: SpriteSizeMode::World,

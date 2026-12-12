@@ -1,7 +1,7 @@
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::WorldTransformComponent;
 use deerpunk_engine_common::components::{
-    CameraComponent, PointLight, SpotLight, TransformComponent,
+    CameraComponent, CameraTextureTarget, PointLight, SpotLight, TransformComponent,
 };
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::transform_hierarchy::camera_world_pose;
@@ -23,6 +23,7 @@ pub struct RenderExtractor {
     q_cameras: QueryId,
     q_lights: QueryId,
     q_spots: QueryId,
+    q_decals: QueryId,
     world_transform_id: ComponentId,
     q_world_sync_roots: QueryId,
     q_world_sync_parented: QueryId,
@@ -41,6 +42,7 @@ impl RenderExtractor {
         let _ = world.component_init::<SkinnedMesh3D>();
         let _ = world.component_init::<PointLight>();
         let _ = world.component_init::<SpotLight>();
+        let _ = world.component_init::<deerpunk_engine_common::components::DecalProjector>();
         let world_transform_id =
             world.component_init::<deerpunk_engine_common::components::WorldTransformComponent>();
         // Registers `Mesh3D`, `SkinnedMesh3D`, `DrawMaterial`, `MeshDrawHidden`,
@@ -59,6 +61,7 @@ impl RenderExtractor {
             q_cameras: world.query_prepare("TransformComponent, CameraComponent"),
             q_lights: world.query_prepare("WorldTransformComponent, PointLight"),
             q_spots: world.query_prepare("WorldTransformComponent, SpotLight"),
+            q_decals: world.query_prepare("WorldTransformComponent, DecalProjector"),
             world_transform_id,
             q_world_sync_roots,
             q_world_sync_parented,
@@ -153,18 +156,32 @@ impl RenderExtractor {
             }
             self.camera_list_scratch
                 .sort_by_key(|(e, _, c)| (c.order, *e));
+            let q_texture_target = world.component_init::<CameraTextureTarget>();
             for (ent, t, c) in self.camera_list_scratch.drain(..) {
                 let (world_pos, world_rot) = world
                     .get::<WorldTransformComponent>(ent, self.world_transform_id)
                     .map(|w| (w.position, w.rotation))
                     .unwrap_or_else(|| camera_world_pose(world, ent, &t));
+                // Optional client-local component (no wire impact): a present
+                // target sends the camera into its offscreen UI texture
+                // instead of the surface compose.
+                let target = world
+                    .get::<CameraTextureTarget>(ent, q_texture_target)
+                    .filter(|t| t.handle != 0)
+                    .map(|t| RenderTarget::Texture {
+                        handle: t.handle,
+                        width: t.width.max(1),
+                        height: t.height.max(1),
+                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    })
+                    .unwrap_or(RenderTarget::Surface);
                 scene.push_camera(CameraDefinition {
                     position: world_pos.to_array(),
                     rotation: world_rot,
                     fov_y: c.fov_y,
                     near: c.near,
                     far: c.far,
-                    target: RenderTarget::Surface,
+                    target,
                     layer_mask: c.layer_mask,
                     order: c.order,
                     pass_mask: c.pass_mask,
@@ -215,6 +232,39 @@ impl RenderExtractor {
                 }
             }
         }
+        if let Some(mut batches) = world.query_batches(self.q_decals) {
+            batches.read_only();
+            for batch in batches {
+                let transforms = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[0] as *const WorldTransformComponent,
+                        batch.count,
+                    )
+                };
+                let projectors = unsafe {
+                    std::slice::from_raw_parts(
+                        batch.columns[1] as *const deerpunk_engine_common::components::DecalProjector,
+                        batch.count,
+                    )
+                };
+                for (t, p) in transforms.iter().zip(projectors.iter()) {
+                    let mut projector = *p;
+                    // The decal shader reads materials[row] straight from the
+                    // texture-set SSBO, so the draw carries the GPU row, not
+                    // the handle (row 0 = white/default).
+                    projector.material.0 = material_store.resolve_gpu(
+                        p.material,
+                        material_allocator,
+                        device,
+                        queue,
+                    );
+                    scene.decals.push(deerpunk_engine_renderer::snapshot::DecalDraw {
+                        world: p.world_matrix(t),
+                        projector,
+                    });
+                }
+            }
+        }
         if let Some(mut batches) = world.query_batches(self.q_spots) {
             batches.read_only();
             for batch in batches {
@@ -259,5 +309,46 @@ mod tests {
     #[test]
     fn extractor_registers_query_components_before_preparing_queries() {
         let _ = RenderExtractor::new(&mut World::new());
+    }
+
+    #[test]
+    fn decal_follows_rotated_scaled_parent() {
+        use deerpunk_engine_common::components::DecalProjector;
+        use deerpunk_engine_common::transform_hierarchy::SyncMode;
+        use glam::{Quat, Vec3};
+
+        let mut world = World::new();
+        let extractor = RenderExtractor::new(&mut world);
+        let transform_id = world.component_init::<TransformComponent>();
+        let decal_id = world.component_init::<DecalProjector>();
+        let parent = world.spawn();
+        let child = world.spawn_child(parent);
+        world.set(
+            parent,
+            transform_id,
+            TransformComponent {
+                position: Vec3::X * 5.0,
+                rotation: Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+                scale: Vec3::splat(2.0),
+                ..Default::default()
+            },
+        );
+        world.set(
+            child,
+            transform_id,
+            TransformComponent {
+                position: Vec3::X,
+                ..Default::default()
+            },
+        );
+        world.set(child, decal_id, DecalProjector::default());
+        extractor.sync_world_transforms(&mut world, SyncMode::FullWalk);
+        let pose = world
+            .get::<WorldTransformComponent>(child, extractor.world_transform_id)
+            .unwrap();
+        let projector = world.get::<DecalProjector>(child, decal_id).unwrap();
+        let matrix = projector.world_matrix(&pose);
+        assert!((matrix.transform_point3(Vec3::ZERO) - Vec3::new(5.0, 2.0, 0.0)).length() < 1e-4);
+        assert!((matrix.transform_vector3(Vec3::X) - Vec3::Y * 2.0).length() < 1e-4);
     }
 }

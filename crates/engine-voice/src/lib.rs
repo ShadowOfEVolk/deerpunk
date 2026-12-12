@@ -1,0 +1,383 @@
+//! Voice DSP core: Opus 48 kHz mono VOIP framing, capture-side level metering
+//! and a deterministic receiver jitter/PLC pipeline. No devices, no network,
+//! no logging of voice content — callers own transport and policy.
+//!
+//! Sequence numbers are assigned by the caller at encode time (one per
+//! encoded frame, monotonic per capture session) and travel on the wire; the
+//! jitter buffer is keyed by sender only (one decoder per sender, routes are
+//! metadata).
+
+use opus::{Application, Bitrate, Channels, Decoder, Encoder};
+
+/// Fixed voice sample rate (capture, codec, playback).
+pub const SAMPLE_RATE: u32 = 48_000;
+/// Samples per frame: 20 ms at [`SAMPLE_RATE`].
+pub const FRAME_SAMPLES: usize = 960;
+/// Hard cap for one encoded frame on the wire.
+pub const MAX_OPUS_BYTES: usize = 512;
+/// Voice is speech: VoIP application profile with a bounded bitrate keeps a
+/// 20 ms frame far below [`MAX_OPUS_BYTES`].
+const VOIP_BITRATE_BPS: i32 = 32_000;
+/// Samples of capture backlog tolerated before the capture-side ring starts
+/// dropping (~120 ms — a stuck caller must not grow memory).
+pub const MAX_CAPTURE_FRAMES: usize = 6;
+/// Receiver reorder window in frames (~240 ms). Anything older than the
+/// next expected sequence is dropped as stale.
+pub const MAX_JITTER_FRAMES: usize = 12;
+/// A talkspurt starts after this many delivered frames of gap/PLC silence.
+pub const TALKSPURT_GAP_FRAMES: u32 = 12;
+/// Gaps up to this many frames are covered with PLC; larger gaps jump
+/// forward instead of synthesising a long artificial pause.
+const MAX_PLC_GAP: u32 = 4;
+
+// ── Capture / encode ─────────────────────────────────────────
+
+/// RMS and peak of one i16 block, both normalised to 0..1.
+fn meter_block(block: &[i16]) -> (f32, f32) {
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    for &s in block {
+        let norm = s as f32 / 32768.0;
+        sum_sq += (norm * norm) as f64;
+        peak = peak.max(norm.abs());
+    }
+    let rms = (sum_sq / block.len() as f64).sqrt() as f32;
+    (rms.min(1.0), peak.min(1.0))
+}
+
+/// Encode side: accumulates capture samples, emits exactly-one-frame Opus
+/// packets and meters RMS/peak of the last completed block (for UI and
+/// PTT thresholds). Sequence numbers are assigned by the caller.
+pub struct VoiceEncoder {
+    enc: Encoder,
+    pending: Vec<i16>,
+    last_rms: f32,
+    last_peak: f32,
+    has_level: bool,
+}
+
+impl VoiceEncoder {
+    pub fn new() -> Result<Self, String> {
+        let mut enc = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)
+            .map_err(|e| format!("opus encoder: {}", e.description()))?;
+        enc.set_bitrate(Bitrate::Bits(VOIP_BITRATE_BPS))
+            .map_err(|e| format!("opus bitrate: {}", e.description()))?;
+        Ok(Self {
+            enc,
+            pending: Vec::new(),
+            last_rms: 0.0,
+            last_peak: 0.0,
+            has_level: false,
+        })
+    }
+
+    /// Appends capture samples (no encoding). RMS/peak update per completed
+    /// [`FRAME_SAMPLES`] block so the UI sees the level without waiting for
+    /// transmit to be enabled.
+    pub fn push_samples(&mut self, samples: &[i16]) {
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let need = FRAME_SAMPLES - (self.pending.len() % FRAME_SAMPLES).min(FRAME_SAMPLES);
+            let take = need.min(rest.len());
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pending.len() >= FRAME_SAMPLES {
+                let (rms, peak) = meter_block(&self.pending[..FRAME_SAMPLES]);
+                self.last_rms = rms;
+                self.last_peak = peak;
+                self.has_level = true;
+                // Completed blocks stay queued; `encode_frame` consumes them.
+                // Cap the backlog so a stalled caller cannot grow memory.
+                if self.pending.len() > FRAME_SAMPLES * MAX_CAPTURE_FRAMES {
+                    let excess = self.pending.len() - FRAME_SAMPLES * MAX_CAPTURE_FRAMES;
+                    self.pending.drain(..excess);
+                }
+            }
+        }
+    }
+
+    /// Encodes exactly one frame from the backlog. `Err` means the codec
+    /// rejected the block — the caller should reset the backlog rather than
+    /// retry the same samples.
+    pub fn encode_frame(&mut self) -> Option<Result<Vec<u8>, String>> {
+        if self.pending.len() < FRAME_SAMPLES {
+            return None;
+        }
+        let block: Vec<i16> = self.pending.drain(..FRAME_SAMPLES).collect();
+        let mut out = vec![0u8; MAX_OPUS_BYTES];
+        match self.enc.encode(&block, &mut out) {
+            Ok(len) => {
+                out.truncate(len);
+                Some(Ok(out))
+            }
+            Err(e) => Some(Err(format!("opus encode: {}", e.description()))),
+        }
+    }
+
+    /// Updates the level meter from samples without queueing them (used when
+    /// transmit is off — capture stays metered, nothing is buffered). Only
+    /// whole blocks count; the partial tail is ignored.
+    pub fn meter_only(&mut self, samples: &[i16]) {
+        let blocks = samples.len() / FRAME_SAMPLES;
+        for i in 0..blocks {
+            let (rms, peak) = meter_block(&samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
+            self.last_rms = rms;
+            self.last_peak = peak;
+            self.has_level = true;
+        }
+    }
+
+    /// RMS/peak of the last completed block, both in 0..1.
+    pub fn level(&self) -> Option<(f32, f32)> {
+        if self.has_level {
+            Some((self.last_rms, self.last_peak))
+        } else {
+            None
+        }
+    }
+
+    /// Drops queued samples without resetting the meter.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+}
+
+// ── Receive / jitter ─────────────────────────────────────────
+
+/// Per-sender receiver state: one decoder per sender (routes are metadata
+/// riding on the packet, never a stream key).
+pub struct VoiceJitter {
+    dec: Decoder,
+    buffered: std::collections::VecDeque<(u32, Vec<u8>)>,
+    next_seq: Option<u32>,
+    since_voice: u32,
+}
+
+impl VoiceJitter {
+    pub fn new() -> Result<Self, String> {
+        let dec = Decoder::new(SAMPLE_RATE, Channels::Mono)
+            .map_err(|e| format!("opus decoder: {}", e.description()))?;
+        Ok(Self {
+            dec,
+            buffered: std::collections::VecDeque::new(),
+            next_seq: None,
+            since_voice: u32::MAX, // first real frame is always a talkspurt
+        })
+    }
+
+    /// Inserts a packet sorted by ascending sequence. Drops stale (already
+    /// delivered or skipped), duplicates and — at capacity — the oldest
+    /// buffered packet.
+    pub fn push(&mut self, sequence: u32, packet: &[u8]) {
+        if let Some(next) = self.next_seq {
+            // `sequence.wrapping_sub(next)` treats the counter as circular;
+            // "in the future" = forward distance below half the ring.
+            if sequence.wrapping_sub(next) >= (1 << 31) {
+                return; // stale
+            }
+        }
+        if self.buffered.iter().any(|&(s, _)| s == sequence) {
+            return;
+        }
+        let pos = self
+            .buffered
+            .iter()
+            .position(|&(s, _)| s.wrapping_sub(sequence) < (1 << 31))
+            .unwrap_or(self.buffered.len());
+        self.buffered.insert(pos, (sequence, packet.to_vec()));
+        while self.buffered.len() > MAX_JITTER_FRAMES {
+            self.buffered.pop_front();
+        }
+    }
+
+    /// Delivers the next frame in order into `out` (needs ≥ [`FRAME_SAMPLES`]
+    /// capacity). Returns `(sequence, samples, talkspurt)`; PLC covers gaps
+    /// ≤ [`MAX_PLC_GAP`], larger gaps jump forward (lost speech is never
+    /// replayed later).
+    pub fn pop(&mut self, out: &mut [i16]) -> Option<(u32, usize, bool)> {
+        assert!(out.len() >= FRAME_SAMPLES, "read_pcm buffer too small");
+
+        let front_seq = self.buffered.front().map(|&(s, _)| s);
+        let next = self.next_seq;
+
+        // First-ever frame: adopt the sender's clock.
+        let (seq, packet) = match (front_seq, next) {
+            (Some(_), None) => self.buffered.pop_front().unwrap(),
+            (Some(s), Some(n)) if s == n => self.buffered.pop_front().unwrap(),
+            (Some(s), Some(n)) if s.wrapping_sub(n) < (1 << 31) => {
+                // Gap: PLC it if small, otherwise jump (drop lost speech).
+                let gap = s.wrapping_sub(n);
+                if gap > MAX_PLC_GAP {
+                    let (s2, pkt) = self.buffered.pop_front().unwrap();
+                    // The skipped frames were silence for the listener; the
+                    // first real frame after the jump re-arms the talkspurt.
+                    self.since_voice = self.since_voice.max(TALKSPURT_GAP_FRAMES);
+                    (s2, pkt)
+                } else {
+                    (n, Vec::new()) // empty packet = PLC
+                }
+            }
+            (Some(_), Some(_)) => {
+                // Front is behind the clock: stale, drop and retry.
+                self.buffered.pop_front();
+                return self.pop(out);
+            }
+            (None, _) => return None, // nothing buffered
+        };
+
+        self.next_seq = Some(seq.wrapping_add(1));
+        let samples = if packet.is_empty() {
+            self.dec.decode(&[], out, false).ok()?
+        } else {
+            match self.dec.decode(&packet, out, false) {
+                Ok(n) => n,
+                Err(_) => self.dec.decode(&[], out, false).ok()?, // corrupt → PLC
+            }
+        };
+        if samples == 0 {
+            return None;
+        }
+
+        let talkspurt = !packet.is_empty() && self.since_voice >= TALKSPURT_GAP_FRAMES;
+        if packet.is_empty() {
+            self.since_voice = self.since_voice.saturating_add(1);
+        } else {
+            self.since_voice = 0;
+        }
+        Some((seq, samples, talkspurt))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(buf: &mut [i16], freq: f32) {
+        for (i, s) in buf.iter_mut().enumerate() {
+            *s = (2.0 * std::f32::consts::PI * freq * i as f32 / SAMPLE_RATE as f32)
+                .sin()
+                .mul_add(12000.0, 0.0) as i16;
+        }
+    }
+
+    fn encoded_frames(count: usize) -> (VoiceEncoder, Vec<Vec<u8>>) {
+        let mut enc = VoiceEncoder::new().unwrap();
+        let mut block = vec![0i16; FRAME_SAMPLES * count];
+        tone(&mut block, 220.0);
+        enc.push_samples(&block);
+        let mut frames = Vec::new();
+        while let Some(Ok(pkt)) = enc.encode_frame() {
+            frames.push(pkt);
+        }
+        assert_eq!(frames.len(), count);
+        (enc, frames)
+    }
+
+    #[test]
+    fn roundtrip_produces_audible_samples() {
+        let (_enc, frames) = encoded_frames(1);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        let (seq, samples, talk) = jit.pop(&mut out).unwrap();
+        assert_eq!((seq, samples), (1, FRAME_SAMPLES));
+        assert!(talk, "first frame is a talkspurt");
+        assert!(out.iter().any(|&s| s.abs() > 1000));
+    }
+
+    #[test]
+    fn small_gap_is_plc_covered() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        jit.push(3, &frames[1]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        let (s1, _, t1) = jit.pop(&mut out).unwrap();
+        assert_eq!((s1, t1), (1, true));
+        let (s2, n2, t2) = jit.pop(&mut out).unwrap();
+        assert_eq!((s2, n2, t2), (2, FRAME_SAMPLES, false)); // PLC for 2
+        let (s3, _, _) = jit.pop(&mut out).unwrap();
+        assert_eq!(s3, 3);
+        assert!(jit.pop(&mut out).is_none());
+    }
+
+    #[test]
+    fn large_gap_jumps_without_replaying_lost_speech() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        jit.push(20, &frames[1]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert_eq!(jit.pop(&mut out).unwrap().0, 1);
+        assert_eq!(jit.pop(&mut out).unwrap().0, 20); // jump, no PLC storm
+        assert!(jit.pop(&mut out).is_none());
+    }
+
+    #[test]
+    fn reordered_packets_deliver_in_sequence_order() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(6, &frames[1]);
+        jit.push(5, &frames[0]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert_eq!(jit.pop(&mut out).unwrap().0, 5);
+        assert_eq!(jit.pop(&mut out).unwrap().0, 6);
+    }
+
+    #[test]
+    fn stale_and_duplicate_packets_are_dropped() {
+        let (_enc, frames) = encoded_frames(3);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        jit.push(2, &frames[1]);
+        jit.push(1, &frames[0]); // duplicate
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert_eq!(jit.pop(&mut out).unwrap().0, 1);
+        jit.push(1, &frames[0]); // now stale (< next_seq = 2)
+        assert_eq!(jit.pop(&mut out).unwrap().0, 2);
+        assert!(jit.pop(&mut out).is_none());
+    }
+
+    #[test]
+    fn talkspurt_rearms_after_silence() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert!(jit.pop(&mut out).unwrap().2);
+        // Big gap re-arms the talkspurt: next real frame after the jump
+        // lands past the silence threshold.
+        jit.push(TALKSPURT_GAP_FRAMES + 5, &frames[1]);
+        assert!(jit.pop(&mut out).unwrap().2);
+    }
+
+    #[test]
+    fn encoder_levels_stay_bounded_and_consistent() {
+        let (mut enc, _) = encoded_frames(2);
+        let (rms, peak) = enc.level().unwrap();
+        assert!((0.0..=1.0).contains(&rms) && (0.0..=1.0).contains(&peak));
+        assert!(peak >= rms);
+        assert!(!enc.level().is_none());
+    }
+
+    #[test]
+    fn encoder_backlog_is_bounded() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        let mut block = vec![0i16; FRAME_SAMPLES * MAX_CAPTURE_FRAMES * 4];
+        tone(&mut block, 300.0);
+        enc.push_samples(&block);
+        let mut frames = 0;
+        while let Some(Ok(_)) = enc.encode_frame() {
+            frames += 1;
+        }
+        assert!(frames <= MAX_CAPTURE_FRAMES);
+    }
+
+    #[test]
+    fn encoder_rejects_undersized_frame_gracefully() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        enc.push_samples(&[100i16; 10]);
+        assert!(enc.encode_frame().is_none());
+    }
+}

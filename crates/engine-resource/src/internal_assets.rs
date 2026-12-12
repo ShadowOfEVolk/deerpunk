@@ -46,6 +46,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../assets/internal/shaders/inc/gbuffer.wgsl"),
     ),
     (
+        "shaders/inc/dbuffer.wgsl",
+        include_str!("../assets/internal/shaders/inc/dbuffer.wgsl"),
+    ),
+    (
         "shaders/inc/color_space.wgsl",
         include_str!("../assets/internal/shaders/inc/color_space.wgsl"),
     ),
@@ -68,6 +72,14 @@ const FILES: &[(&str, &str)] = &[
     (
         "shaders/sprite3d_nodepth.wgsl",
         include_str!("../assets/internal/shaders/sprite3d_nodepth.wgsl"),
+    ),
+    (
+        "shaders/sprite3d_additive.wgsl",
+        include_str!("../assets/internal/shaders/sprite3d_additive.wgsl"),
+    ),
+    (
+        "shaders/sprite3d_additive_nodepth.wgsl",
+        include_str!("../assets/internal/shaders/sprite3d_additive_nodepth.wgsl"),
     ),
     (
         "shaders/inc/sprite3d_body.wgsl",

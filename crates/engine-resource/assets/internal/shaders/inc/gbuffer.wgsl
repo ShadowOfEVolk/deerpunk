@@ -11,6 +11,7 @@
 //   read what the shading uses; w = roughness.
 // - `albedo`  (target 1): rgb = linear base colour (material colour × map),
 //   a = metallic.
+// - `receiver` (target 2): decal receiver bits (zero unless opted in).
 //
 // Bindings/accessor only — no material logic: what a surface's albedo,
 // normal and params are stays the including shader's business. The targets
@@ -22,6 +23,7 @@
 struct GbufferOut {
     @location(0) normal: vec4<f32>,
     @location(1) albedo: vec4<f32>,
+    @location(2) receiver: u32,
 }
 
 /// Pack one fragment's geometry-prepass outputs.
@@ -34,5 +36,6 @@ fn gbuffer_out(
     var out: GbufferOut;
     out.normal = vec4<f32>(normalize(world_normal), roughness);
     out.albedo = vec4<f32>(albedo, metallic);
+    out.receiver = 0u;
     return out;
 }

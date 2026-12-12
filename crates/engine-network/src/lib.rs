@@ -14,6 +14,7 @@ pub mod session;
 pub mod sound_event;
 pub mod user_message;
 pub mod usercmd;
+pub mod voice;
 
 pub use client_command::{
     decode_payload as decode_client_command_payload,
@@ -30,6 +31,10 @@ pub use loopback::{HostCommand, NetLoopback};
 pub use move_ack::UserCmdAckRpc;
 pub use replication::{NetworkComponent, NetworkField};
 pub use session::{ClientSessionPhase, SlotPlayGate};
+pub use voice::{
+    decode_clc_voice_body, decode_svc_voice_body, encode_clc_voice_packet,
+    encode_svc_voice_packet, MAX_VOICE_OPUS_BYTES, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
+};
 pub use sound_event::{
     SoundPlayRpc, SoundStopRpc, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY,
 };

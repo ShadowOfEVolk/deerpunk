@@ -80,13 +80,10 @@ pub struct FrameResources {
     /// three registry entries and the executor runs `prepare` at each; the
     /// guard keeps one write and one frame-index step per frame).
     pub ddgi_uniform_ready: bool,
-    /// Group-1 mesh bind group, refreshed and published by the texture-set
-    /// provider's `prepare` (the mesh passes bind it).
-    pub texture_set: Option<wgpu::BindGroup>,
-    /// A pool texture (and its view) was recreated this frame: the views
-    /// the particle bind groups hold are gone (the particle feature
-    /// consumes and clears the flag).
-    pub texture_pool_rebuilt: bool,
+    /// This camera's projector-decal DBuffer (published by the decals pass;
+    /// the mesh pass binds the view and gates sampling on `present`). Always
+    /// `Some`: `present: false` = the 1x1 transparent neutral is bound.
+    pub decals: Option<DecalSlot>,
 }
 
 /// Depth views of one ring slot: the render-attachment view the mesh passes
@@ -96,10 +93,19 @@ pub struct DepthViews {
     pub sample_view: wgpu::TextureView,
 }
 
-/// The two geometry-prepass colour targets (world normal + albedo).
+/// The geometry-prepass material data and decal receiver bits.
 pub struct GbufferViews {
     pub normal: wgpu::TextureView,
     pub albedo: wgpu::TextureView,
+    pub receiver: wgpu::TextureView,
+}
+
+/// The projector-decal DBuffer of one camera: the premultiplied linear
+/// `RGBA8Unorm` composite the decals pass wrote and the lit mesh shaders
+/// sample (`present: false` = the 1x1 transparent neutral view).
+pub struct DecalSlot {
+    pub view: wgpu::TextureView,
+    pub present: bool,
 }
 
 /// The pyramid binding the occlusion re-check dispatches against.

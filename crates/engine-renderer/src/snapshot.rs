@@ -178,6 +178,8 @@ pub struct SkyDraw {
 /// Полный снапшот кадра.
 #[derive(Clone)]
 pub struct RenderSnapshot {
+    /// Destination used to route this camera and size its attachments.
+    pub target: RenderTarget,
     /// Color attachment load policy (clear vs keep existing). Clear color itself
     /// is [`RenderScene::clear`] (scene-level, sky-driven).
     pub color_load: deerpunk_engine_common::components::ColorLoad,
@@ -220,11 +222,15 @@ pub struct RenderSnapshot {
     pub visible_world_lights: u32,
     /// PVS occluder volumes tested (reserved).
     pub visible_occluders: u32,
+    /// Decal projectors culled to this camera (empty on cameras without
+    /// decals — the decal pass and the DBuffer sample stay off).
+    pub decals: Vec<DecalDraw>,
 }
 
 impl RenderSnapshot {
     pub fn new(color_load: deerpunk_engine_common::components::ColorLoad) -> Self {
         Self {
+            target: RenderTarget::Surface,
             color_load,
             clear: [0.0, 0.0, 0.0, 1.0],
             instances: Vec::new(),
@@ -262,6 +268,7 @@ impl RenderSnapshot {
             ),
             visible_world_lights: 0,
             visible_occluders: 0,
+            decals: Vec::new(),
         }
     }
 
@@ -300,7 +307,11 @@ pub fn rgba_u8_4(rgba: [u8; 4]) -> [f32; 4] {
 #[derive(Clone, Debug)]
 pub enum RenderTarget {
     Surface,
+    /// Offscreen target for UI (`CameraTextureTarget`): keyed by `handle` in
+    /// the renderer's camera-texture registry, rendered only while a camera
+    /// snapshot carries it.
     Texture {
+        handle: u32,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
@@ -396,6 +407,15 @@ pub struct SpotLightDraw {
     pub cookie: u32,
 }
 
+/// One screen-space decal draw.
+#[derive(Clone, Copy, Debug)]
+pub struct DecalDraw {
+    /// Entity world transform including hierarchy scale, without projector size.
+    pub world: glam::Mat4,
+    /// Projector parameters; `material` contains the resolved GPU material row.
+    pub projector: deerpunk_engine_common::components::DecalProjector,
+}
+
 /// Собранный снапшот одной камеры: матрицы + per-frame shared data.
 #[derive(Clone)]
 pub struct CameraRenderSnapshot {
@@ -421,6 +441,8 @@ pub struct CameraRenderSnapshot {
     pub order: u8,
     pub pass_mask: u32,
     pub depth: deerpunk_engine_common::components::DepthAttachment,
+    /// Frustum-culled decals in blend order for this camera.
+    pub decals: Vec<DecalDraw>,
 }
 
 pub struct RenderScene {
@@ -431,6 +453,9 @@ pub struct RenderScene {
     pub sky: Option<SkyDraw>,
     pub point_lights: Vec<PointLightDraw>,
     pub spot_lights: Vec<SpotLightDraw>,
+    /// Raw world-space decal draws (unculled, unsorted, one per projector
+    /// entity); each camera's snapshot culls + sorts its own subset.
+    pub decals: Vec<DecalDraw>,
     pub clear: [f32; 4],
     pub game_time: f32,
 }
@@ -443,6 +468,7 @@ impl RenderScene {
             sky: None,
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
+            decals: Vec::new(),
             // Void за камерой: чёрный по умолчанию (студийный серо-голубой
             // [0.1, 0.1, 0.15] читался как «серый фон» в играх без скайбокса).
             clear: [0.0, 0.0, 0.0, 1.0],
@@ -474,11 +500,20 @@ impl RenderScene {
             std::sync::Arc::from(self.spot_lights.as_slice());
         for cam in &self.cameras {
             let view = cam.view_matrix();
+            // Texture-target cameras project with their own aspect, not the
+            // surface's (a square preview must not inherit 16:9).
+            let aspect = match cam.target {
+                RenderTarget::Texture { width, height, .. } => {
+                    width.max(1) as f32 / height.max(1) as f32
+                }
+                _ => aspect,
+            };
             let projection = cam.projection_matrix(aspect);
             let view_proj_cull = projection * view;
             let view_proj =
                 deerpunk_engine_common::coord::view_proj_world_mesh_clip(projection, cam.rotation);
 
+            let decals = cull_decals(&self.decals, view_proj_cull);
             let inv_view_proj = view_proj_cull.inverse();
             let inv_view_proj_sky =
                 deerpunk_engine_common::coord::inv_view_proj_sky_at_origin(view, projection);
@@ -501,9 +536,99 @@ impl RenderScene {
                 order: cam.order,
                 pass_mask: cam.pass_mask,
                 depth: cam.depth,
+                decals,
             };
             out.push(snap);
         }
+    }
+}
+
+fn cull_decals(decals: &[DecalDraw], view_proj_cull: glam::Mat4) -> Vec<DecalDraw> {
+    let x = view_proj_cull.row(0);
+    let y = view_proj_cull.row(1);
+    let z = view_proj_cull.row(2);
+    let w = view_proj_cull.row(3);
+    let planes = [w + x, w - x, w + y, w - y, z, w - z];
+    let mut out: Vec<_> = decals
+        .iter()
+        .filter(|d| {
+            let half = glam::Vec3::from(d.projector.size) * 0.5;
+            let world_t = d.world.transpose();
+            // Reject only when even the box's furthest point is outside a clip plane.
+            planes.iter().all(|&plane| {
+                let local = world_t * plane;
+                local.w + local.truncate().abs().dot(half) >= 0.0
+            })
+        })
+        .copied()
+        .collect();
+    out.sort_by_key(|d| (d.projector.sort_order, d.projector.material.0));
+    out
+}
+
+#[cfg(test)]
+mod decal_cull_tests {
+    use super::*;
+    use deerpunk_engine_common::components::DecalProjector;
+    use deerpunk_engine_common::material::MaterialHandle;
+
+    fn draw(at: glam::Vec3, sort_order: i32, layer_mask: u32) -> DecalDraw {
+        DecalDraw {
+            world: glam::Mat4::from_translation(at),
+            projector: DecalProjector::new(
+                MaterialHandle(1),
+                [2.0, 2.0, 2.0],
+                1.0,
+                0.25,
+                layer_mask,
+                sort_order,
+            ),
+        }
+    }
+
+    // Identity view_proj gives x/y in [-1, 1] and depth in [0, 1].
+    fn identity_cull(decals: &[DecalDraw]) -> Vec<DecalDraw> {
+        cull_decals(decals, glam::Mat4::IDENTITY)
+    }
+
+    #[test]
+    fn decal_inside_frustum_is_kept() {
+        let kept = identity_cull(&[draw(glam::Vec3::ZERO, 0, u32::MAX)]);
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn decal_outside_frustum_is_culled() {
+        let kept = identity_cull(&[draw(glam::Vec3::new(1000.0, 0.0, 0.0), 0, u32::MAX)]);
+        assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn rotated_scaled_box_straddling_frustum_is_kept() {
+        let mut decal = draw(glam::Vec3::ZERO, 0, 1);
+        decal.projector.size = [0.2, 4.0, 0.2];
+        decal.world = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(1.0, 2.0, 1.0),
+            glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            glam::Vec3::new(4.0, 0.0, 0.5),
+        );
+        assert_eq!(identity_cull(&[decal]).len(), 1);
+        decal.world.w_axis.x = 5.1;
+        assert!(identity_cull(&[decal]).is_empty());
+    }
+
+    #[test]
+    fn sorts_by_order_then_material_and_keeps_equal_keys_stable() {
+        let mut higher_material = draw(glam::Vec3::ZERO, 5, 1);
+        higher_material.projector.material = MaterialHandle(2);
+        let kept = identity_cull(&[
+            higher_material,
+            draw(glam::Vec3::ZERO, 5, 2),
+            draw(glam::Vec3::ZERO, 1, 4),
+            draw(glam::Vec3::ZERO, 5, 8),
+        ]);
+        let order: Vec<_> = kept.iter().map(|d| d.projector.layer_mask).collect();
+        assert_eq!(order, [4, 2, 8, 1]);
     }
 }
 

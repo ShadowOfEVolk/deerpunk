@@ -23,11 +23,12 @@ use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
 use crate::frame::context::{FrameCtx, FrameResources};
+use crate::gpu::texture_page_size;
 use crate::gpu_timing::{GpuFrameTimer, GpuTimer};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
 use crate::renderer::features::gpu_cull::CAMERA_ARENAS;
-use crate::snapshot::{Instance, RenderSnapshot, Shape, TexSel};
-use crate::texture_pool::{TextureInfoRow, TexturePool, COLOR_TEX_FORMAT, MAX_TEXTURE_SET_ENTRIES};
+use crate::snapshot::{Instance, RenderSnapshot, RenderTarget, Shape, TexSel};
+use crate::texture_pool::{TextureInfoRow, TexturePool, COLOR_TEX_FORMAT};
 
 pub(crate) mod feature;
 pub(crate) mod features;
@@ -298,9 +299,20 @@ pub(crate) struct MeshViewUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 3],
     _pad_cam: f32,
+    /// Scene fog (gamelib `set_scene_fog` / `set_scene_fog_color`): the clear
+    /// band start and the e-folding falloff (falloff < 1 = fog off; the
+    /// setter clamps to ≥ 1). Color is linear RGB.
+    fog_start: f32,
+    fog_falloff: f32,
+    _pad_fog: [f32; 2],
+    fog_color: [f32; 3],
+    _pad_end: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<MeshViewUniform>() == 80);
+const _: () = {
+    assert!(std::mem::offset_of!(MeshViewUniform, fog_color) == 96);
+    assert!(std::mem::size_of::<MeshViewUniform>() == 112);
+};
 
 pub(crate) const MAX_POINT_LIGHTS: usize = 32;
 
@@ -472,6 +484,19 @@ pub struct SharedTexture {
     pub height: u32,
 }
 
+/// Offscreen RT of one `RenderTarget::Texture` camera (UI preview), keyed by
+/// the camera's `CameraTextureTarget::handle` in
+/// [`Renderer::camera_textures`]. Sized by the component's width/height
+/// (preview cameras run `cam_pass::MESH` only, so no scene-sized HiZ/light
+/// consumers touch it); content persists between frames, redrawn only while a
+/// camera snapshot carries the handle.
+pub struct CameraTextureRt {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Rendered surface texture: the offscreen RT of one UI surface (`surface_<id>`)
 /// plus its sampling bind group. Keyed by surface id in
 /// [`Surfaces::textures`]; lives until the surface is destroyed or
@@ -614,17 +639,13 @@ pub struct Renderer {
     /// Splat material → family id interning (`SceneSync` reports slots through it).
     pub terrain_families: crate::renderer::features::terrain_splat::TerrainFamilies,
     mesh_pipeline_layout: wgpu::PipelineLayout,
-    /// Group 1 of every mesh pipeline: material SSBO + one flat texture array.
+    /// Group 1 of mesh pipelines: material SSBO and one texture page.
     texture_set_bg_layout: wgpu::BindGroupLayout,
-    /// Group-1 mesh bind group provider (`features/texture_set.rs`): the
-    /// bind group + the generation key it was built at, refreshed by the
-    /// provider's `prepare` and published into `FrameCtx::res`.
+    /// Group-1 bind groups, rebuilt when the texture pages change.
     texture_set: features::texture_set::TextureSet,
     /// The one texture pool: every mesh texture is one of its independent
     /// `texture_2d` entries (see `texture_pool`).
     texture_pool: TexturePool,
-    /// Stand-in view for pool slots that hold no texture yet.
-    texture_unused_view: wgpu::TextureView,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
     /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
     /// static draws use `skinned = false`, skinned draws `true`; `cull` is the
@@ -663,6 +684,13 @@ pub struct Renderer {
     /// Layout of group 2 (lights + sun shadow receiver bindings); kept for
     /// the bind-group rebuilds when the shadow map moves.
     lights_bg_layout: wgpu::BindGroupLayout,
+    /// Mesh group 3: light-grid results plus optional camera decal input.
+    decal_bg_layout: wgpu::BindGroupLayout,
+    decal_dummy_view: wgpu::TextureView,
+    decal_absent: wgpu::Buffer,
+    decal_present: wgpu::Buffer,
+    /// The neutral bind group is rebuilt only when the light grid grows.
+    decal_dummy_bg: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 
     /// `r_shadows` — sun shadow map on/off (engine default off; gamedirs opt
     /// in, e.g. the showcase's rc).
@@ -790,6 +818,16 @@ pub struct Renderer {
     /// Offscreen final-color target for benchmark frames; matches
     /// `surface_config` size + format, recreated lazily.
     benchmark_target: Option<BenchmarkTarget>,
+    /// Offscreen camera→UI textures (`RenderTarget::Texture`, i.e.
+    /// `CameraTextureTarget`), keyed by the game-chosen handle. Scene-sized
+    /// (see [`CameraTextureRt`]), created on first render, dropped on
+    /// unlink/map change/device loss (a new Renderer starts empty).
+    camera_textures: HashMap<u32, CameraTextureRt>,
+    /// Handles whose RT is currently linked into the UI texture map (id =
+    /// handle). Reconciled on every [`Self::render_camera_textures`]: a
+    /// handle missing from this frame's texture snapshots is unlinked and its
+    /// RT dropped — the "camera appeared/disappeared" path, no per-frame API.
+    linked_camera_handles: std::collections::HashSet<u32>,
     offscreen: Option<Offscreen>,
 
     frame_buf: Vec<u8>,
@@ -805,6 +843,9 @@ pub struct Renderer {
     /// Same-frame occluder depth pyramids + the passes that build them
     /// (primary camera only).
     hiz: crate::renderer::features::hiz::Hiz,
+    /// Projector-decal DBuffer write pass (`features/decals.rs`): the
+    /// per-camera premultiplied decal composite the mesh pass samples.
+    decals: features::decals::Decals,
 
     hdr: hdr::Hdr,
     postfx: crate::postfx::PostFx,
@@ -893,8 +934,11 @@ pub struct Renderer {
     // Scene-level lighting (set via set_scene_lighting, was per-material before).
     scene_sun_dir: [f32; 4],
     scene_ambient: [f32; 4],
-    /// Voxel distance fog (gamelib `set_scene_fog` → `LightsUniform._pad`).
+    /// Voxel distance fog (gamelib `set_scene_fog` / `set_scene_fog_color` →
+    /// `MeshViewUniform.fog_*`).
     scene_fog: [f32; 2],
+    /// Fog color, linear RGB (gamelib `set_scene_fog_color`).
+    scene_fog_color: [f32; 3],
 
     /// Last frame CPU encode breakdown (`r_speeds`).
     last_profile: RenderFrameProfile,
@@ -1104,7 +1148,7 @@ impl Renderer {
         for i in 0..CAMERA_ARENAS {
             let mesh_view_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("mesh view {i}")),
-                size: 256,
+                size: std::mem::size_of::<MeshViewUniform>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -1112,8 +1156,8 @@ impl Renderer {
         }
         let mesh_view_bufs: [wgpu::Buffer; CAMERA_ARENAS] =
             mesh_view_bufs.try_into().expect("mesh view ring");
-        // Group 1 of every mesh pipeline: one texture set bound for the whole pass.
-        // Binding 1: one flat binding array of individual textures
+        // Group 1 of mesh pipelines: each scene bin binds its material page.
+        // Binding 1: one binding array of individual textures
         // (bindless-style). Entries may carry different wgpu formats (sRGB
         // colour, linear data, compressed) — all are float-filterable, and
         // the hardware decodes sRGB per view.
@@ -1125,7 +1169,7 @@ impl Renderer {
                 view_dimension: wgpu::TextureViewDimension::D2,
                 multisampled: false,
             },
-            count: std::num::NonZeroU32::new(MAX_TEXTURE_SET_ENTRIES),
+            count: std::num::NonZeroU32::new(texture_page_size(device)),
         };
         let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1159,28 +1203,13 @@ impl Renderer {
         let scene_sun_dir: [f32; 4] = [0.0, 0.0, 1.0, 0.0];
         let scene_ambient: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         let scene_fog: [f32; 2] = [0.0, 0.0];
+        let scene_fog_color: [f32; 3] = [0.0, 0.0, 0.0];
         // One pool for every material texture. Its fixed default slots: white
         // sRGB (albedo, emissive), flat normal and white ORM in linear data
         // (a material without an emissive map keeps glowing with its
         // `_Emission` color alone; the per-property default mapping lives in
         // the material store).
         let texture_pool = TexturePool::new(device, queue, "texture pool");
-        let texture_unused = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("unused texture slot"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: COLOR_TEX_FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let texture_unused_view =
-            texture_unused.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Group 2 of every mesh pipeline: lights uniform (binding 0) + the sun
         // shadow receiver bindings (1 depth array, 2 comparison sampler,
@@ -1616,13 +1645,78 @@ impl Renderer {
         let lights_bgs: [wgpu::BindGroup; CAMERA_ARENAS] =
             lights_bgs.try_into().expect("lights bg ring");
 
+        // Extend the mesh light-grid group without adding a fifth group.
+        let decal_bg_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("mesh light grid and decals layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(4),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let decal_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("decal dbuffer dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // The decal pass's DBuffer format (`features/decals.rs`).
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let decal_dummy_view = decal_dummy.create_view(&wgpu::TextureViewDescriptor::default());
+        let decal_absent = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("decal absent"),
+            size: 4,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let decal_present = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("decal present"),
+            size: 4,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&decal_present, 0, &1u32.to_ne_bytes());
         let mesh_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("mesh pipeline layout"),
             bind_group_layouts: &[
                 Some(&mesh_globals_bg_layout),
                 Some(&texture_set_bg_layout),
                 Some(&lights_bg_layout),
-                Some(lightgrid.result_bind_group_layout()),
+                Some(&decal_bg_layout),
             ],
             immediate_size: 0,
         });
@@ -1661,7 +1755,7 @@ impl Renderer {
                     Some(&skinned_mesh_globals_bg_layout),
                     Some(&texture_set_bg_layout),
                     Some(&lights_bg_layout),
-                    Some(lightgrid.result_bind_group_layout()),
+                    Some(&decal_bg_layout),
                 ],
                 immediate_size: 0,
             });
@@ -1953,9 +2047,10 @@ impl Renderer {
         mesh_allocators.push(Box::new(crate::mesh_allocator::SlabMeshAllocator::new()));
         let ui_pass = crate::ui_pass::UiPass::new(device, shaders.ui.clone());
         let postfx = crate::postfx::PostFx::new(device, queue, hdr.tonemap_bg_layout.clone());
-        let post = features::post::Post::new(device);
+        let post = features::post::Post::new(device, queue);
         let gpu_cull = crate::renderer::features::gpu_cull::GpuCull::new(device, queue);
         let hiz = crate::renderer::features::hiz::Hiz::new(device);
+        let decals = features::decals::Decals::new(device, &texture_set_bg_layout);
         let transparent_sort = crate::renderer::features::transparent::TransparentSort::new(device);
         let bloom = features::bloom::Bloom::new(device);
         let ao = features::ao::AmbientOcclusion::new(device, queue);
@@ -2001,7 +2096,6 @@ impl Renderer {
             texture_set_bg_layout,
             texture_set,
             texture_pool,
-            texture_unused_view,
             shader_mesh_pipelines: HashMap::new(),
             repeat_sampler,
             linear_sampler,
@@ -2009,6 +2103,11 @@ impl Renderer {
             wireframe: false,
             lights_bufs,
             lights_bgs,
+            decal_bg_layout,
+            decal_dummy_view,
+            decal_absent,
+            decal_present,
+            decal_dummy_bg: None,
             lights_caster_bgs,
             ddgi,
             clustered,
@@ -2062,6 +2161,8 @@ impl Renderer {
             benchmark_last_present: None,
             render_scale: 1.0,
             benchmark_target: None,
+            camera_textures: HashMap::new(),
+            linked_camera_handles: std::collections::HashSet::new(),
             offscreen: None,
             frame_buf: Vec::new(),
             readback_idx: 0,
@@ -2100,6 +2201,7 @@ impl Renderer {
             terrain_splat_gbuffer_pipeline: None,
             upload_prepped: false,
             hiz,
+            decals,
             asset_meta: HashMap::new(),
             next_mesh_asset_id: 1,
 
@@ -2107,6 +2209,7 @@ impl Renderer {
             scene_sun_dir,
             scene_ambient,
             scene_fog,
+            scene_fog_color,
             last_profile: RenderFrameProfile::default(),
             gpu_timer,
             gpu_timer_frame: None,
@@ -2439,6 +2542,11 @@ impl Renderer {
 
     pub fn set_scene_fog(&mut self, start: f32, falloff: f32) {
         self.scene_fog = [start.max(0.0), falloff.max(1.0)];
+    }
+
+    /// Fog color, linear RGB (components are not clamped: gamelib decides).
+    pub fn set_scene_fog_color(&mut self, color: [f32; 3]) {
+        self.scene_fog_color = color;
     }
 
     /// Current scene sun (xyz direction, w = intensity).
@@ -2867,6 +2975,15 @@ impl Renderer {
     /// previous-frame copy; the value is clamped to `[0, 1]` (non-finite → 0).
     pub fn postfx_set_history_decay(&mut self, decay: f32) {
         self.post.chain_mut().set_history_decay(decay);
+    }
+
+    /// Install or unload the 16³ color-grading LUT (gamelib `postfx_lut`):
+    /// `rgba` is `16³·4` bytes in RGB axis order; `None` unloads.
+    /// See [`crate::postfx::PostFxChain::set_lut_data`].
+    pub fn postfx_set_lut(&mut self, rgba: Option<&[u8]>) -> Result<(), String> {
+        self.post
+            .chain_mut()
+            .set_lut_data(&self.gpu.device, &self.gpu.queue, rgba)
     }
 
     /// `r_show_light_sources` — light-marker billboards over the tonemapped
@@ -3335,6 +3452,7 @@ impl Renderer {
             shader_bind: draw_acc.shader_bind,
             render_passes: draw_acc.render_passes,
             bind_groups: draw_acc.bind_groups,
+            texture_pages: draw_acc.texture_pages,
             vertex_binds: draw_acc.vertex_binds,
             index_binds: draw_acc.index_binds,
             indirect_draws: draw_acc.indirect_draws,
@@ -3562,7 +3680,8 @@ impl Renderer {
             )
         };
 
-        let mut encoder = self.encode_frame(snapshot, &view_clone, TEX_FORMAT, None, shaders);
+        let mut encoder =
+            self.encode_frame(snapshot, &view_clone, TEX_FORMAT, None, shaders, true);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture_clone,
@@ -3787,7 +3906,8 @@ impl Renderer {
         // The depth provider's `prepare` sizes the depth ring to the scene
         // before any pass runs; the shared target is expected at scene size
         // (render passes need matching attachment sizes).
-        let mut encoder = self.encode_frame(snapshot, &shared.view, TEX_FORMAT, None, shaders);
+        let mut encoder =
+            self.encode_frame(snapshot, &shared.view, TEX_FORMAT, None, shaders, true);
         let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
         self.commit_frame_timer(gpu_timer_slot);
@@ -3811,6 +3931,7 @@ impl Renderer {
         format: wgpu::TextureFormat,
         surface_view: Option<&wgpu::TextureView>,
         shaders: &ShaderRegistry,
+        primary: bool,
     ) -> wgpu::CommandEncoder {
         self.upload_prepped = false;
         // Bone palettes are pushed by both the shadow and the mesh prepare in
@@ -3873,7 +3994,7 @@ impl Renderer {
             prof: &mut prof,
             draw_acc: &mut draw_acc,
             lap: &mut lap,
-            primary: true,
+            primary,
             camera: 0,
             sprite_pipeline: pipeline.clone(),
             hud_vp,
@@ -3903,6 +4024,7 @@ impl Renderer {
             shader_bind: draw_acc.shader_bind,
             render_passes: draw_acc.render_passes,
             bind_groups: draw_acc.bind_groups,
+            texture_pages: draw_acc.texture_pages,
             vertex_binds: draw_acc.vertex_binds,
             index_binds: draw_acc.index_binds,
             indirect_draws: draw_acc.indirect_draws,
@@ -4028,6 +4150,89 @@ impl Renderer {
     /// handle from [`Renderer::surface_texture`].
     pub fn set_screen_sprites(&mut self, sprites: Vec<crate::ui_pass::ScreenSprite>) {
         self.ui_pass.set_screen_sprites(sprites);
+    }
+
+    /// Renders every `RenderTarget::Texture` snapshot into its offscreen RT at
+    /// the component's size (a UI preview needs no scene-sized target; the
+    /// game keeps `pass_mask` to `cam_pass::MESH` so no sky/HiZ/post passes
+    /// run, and the depth provider sizes the preview's depth ring slot to the
+    /// RT — see `depth_targets::prepare`). The RT is linked into the UI
+    /// texture map under id = handle and unlinked (with the RT dropped) the
+    /// first frame its camera is gone — the appear/disappear path, no
+    /// per-frame API. Submitted before the surface frame so the UI pass reads
+    /// the RT after it is written.
+    pub fn render_camera_textures(
+        &mut self,
+        snapshots: &[RenderSnapshot],
+        shaders: &ShaderRegistry,
+    ) {
+        let mut rendered: std::collections::HashSet<u32> = Default::default();
+        for snap in snapshots {
+            let (handle, w, h) = match &snap.target {
+                RenderTarget::Texture {
+                    handle,
+                    width,
+                    height,
+                    ..
+                } if *handle != 0 => (*handle, (*width).max(1), (*height).max(1)),
+                _ => continue,
+            };
+            let recreate = match self.camera_textures.get(&handle) {
+                Some(rt) => rt.width != w || rt.height != h,
+                None => true,
+            };
+            if recreate {
+                let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("camera_texture"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.hdr.format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.camera_textures.insert(
+                    handle,
+                    CameraTextureRt {
+                        texture,
+                        view,
+                        width: w,
+                        height: h,
+                    },
+                );
+            }
+            let view = self.camera_textures[&handle].view.clone();
+            // Not the primary camera: camera_primary passes (sun shadow, HiZ,
+            // occlusion cull, post) must not run for a small offscreen view,
+            // and the geometry prepass degrades to a plain depth prepass.
+            let encoder = self.encode_frame(snap, &view, self.hdr.format, None, shaders, false);
+            self.gpu.queue.submit([encoder.finish()]);
+            // UI link under id = handle: the RmlUi document references
+            // `preview://<handle>`; a stale id from a previous link is
+            // replaced (idempotent per frame).
+            let device = self.gpu.device.clone();
+            let texture = self.camera_textures[&handle].texture.clone();
+            self.ui_pass.link_texture(&device, handle, &texture);
+            rendered.insert(handle);
+        }
+        // Disappearance: linked but not rendered this frame → unlink + drop.
+        let gone: Vec<u32> = self
+            .linked_camera_handles
+            .difference(&rendered)
+            .copied()
+            .collect();
+        for handle in gone {
+            self.ui_pass.unlink_texture(handle);
+            self.camera_textures.remove(&handle);
+        }
+        self.linked_camera_handles = rendered;
     }
 
     fn draw_batched(

@@ -1,11 +1,18 @@
 //! wgpu instance handles. Surface, depth targets, and passes live on [`crate::renderer::Renderer`].
 
-use crate::texture_pool::MAX_TEXTURE_SET_ENTRIES;
+use std::borrow::Cow;
+
+pub(crate) const COOKIE_SLOTS: u32 = crate::renderer::MAX_SPOT_LIGHTS as u32;
+const MIN_TEXTURE_PAGE_SIZE: u32 = 4 + 4 + COOKIE_SLOTS; // Defaults and one full material.
+const MAX_TEXTURE_PAGE_SIZE: u32 = 4096;
+
+// Shadow, AO, two DDGI atlases, scene color, and the decal buffer.
+const MESH_OTHER_SAMPLED_TEXTURES: u32 = 6;
 
 /// Device features the GPU-driven scene path is built on.
 ///
-/// There is no fallback renderer: every mesh texture is one entry of a single
-/// flat binding array sampled by slot index, multi-draw indirect addresses
+/// There is no fallback renderer: mesh shaders index a texture page's binding
+/// array by page-local slot, multi-draw indirect addresses
 /// scene slots through `first_instance`, and line rasterization draws the
 /// wireframe mode.
 const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::POLYGON_MODE_LINE
@@ -33,20 +40,44 @@ const TIMESTAMP_QUERY: wgpu::Features = wgpu::Features::TIMESTAMP_QUERY;
 const TIMESTAMP_QUERY_INSIDE_ENCODERS: wgpu::Features =
     wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
 
-/// Device limits above the WebGPU baseline: the mesh fragment stage binds
-/// one [`MAX_TEXTURE_SET_ENTRIES`]-entry flat texture array. The array
-/// travels as a single bindless argument buffer (Metal: one pointer-table
-/// slot), so only the array length hits
-/// `max_binding_array_elements_per_shader_stage`; the few non-array textures
-/// of the same stage (shadow map, AO, DDGI atlases) count separately toward
-/// `max_sampled_textures_per_shader_stage`. The value is Metal's per-stage
-/// floor for Apple GPUs.
-fn required_limits() -> wgpu::Limits {
+fn texture_page_size_from_limits(limits: &wgpu::Limits) -> u32 {
+    // wgpu validates arrays separately, and Metal binds the array via one
+    // argument buffer. Still budget the complete stage's sampled textures
+    // so a large advertised array limit cannot dominate the device request.
+    limits
+        .max_sampled_textures_per_shader_stage
+        .saturating_sub(MESH_OTHER_SAMPLED_TEXTURES)
+        .min(limits.max_binding_array_elements_per_shader_stage)
+        .min(MAX_TEXTURE_PAGE_SIZE)
+}
+
+/// Number of texture bindings per renderer page, including the cookie tail.
+pub fn texture_page_size(device: &wgpu::Device) -> u32 {
+    texture_page_size_from_limits(&device.limits())
+}
+
+fn required_limits(page_size: u32) -> wgpu::Limits {
     wgpu::Limits {
-        max_binding_array_elements_per_shader_stage: MAX_TEXTURE_SET_ENTRIES,
-        max_sampled_textures_per_shader_stage: MAX_TEXTURE_SET_ENTRIES,
+        max_binding_array_elements_per_shader_stage: page_size,
+        max_sampled_textures_per_shader_stage: page_size + MESH_OTHER_SAMPLED_TEXTURES,
         ..wgpu::Limits::default()
     }
+}
+
+pub(crate) fn specialize_texture_page_wgsl<'a>(
+    device: &wgpu::Device,
+    wgsl: &'a str,
+) -> Cow<'a, str> {
+    // Use fixed WGSL arrays: Naga can emit a runtime descriptor array type
+    // for an unsized declaration, but wgpu's Vulkan path doesn't enable it.
+    const PAGE_SIZE_DECL: &str = "const TEXTURE_PAGE_SIZE: u32 = 40u;";
+    let Some((before, after)) = wgsl.split_once(PAGE_SIZE_DECL) else {
+        return Cow::Borrowed(wgsl);
+    };
+    let size = texture_page_size(device);
+    Cow::Owned(format!(
+        "{before}const TEXTURE_PAGE_SIZE: u32 = {size}u;{after}"
+    ))
 }
 
 /// Adapter, device, and queue for one renderer.
@@ -101,9 +132,11 @@ impl Gpu {
                 info.name, info.backend
             );
         }
-        let required_limits = required_limits();
+        let adapter_limits = adapter.limits();
+        let page_size = texture_page_size_from_limits(&adapter_limits);
+        let required_limits = required_limits(page_size.max(MIN_TEXTURE_PAGE_SIZE));
         let mut exceeded = Vec::new();
-        required_limits.check_limits_with_fail_fn(&adapter.limits(), false, |name, needed, has| {
+        required_limits.check_limits_with_fail_fn(&adapter_limits, false, |name, needed, has| {
             exceeded.push(format!("{name}: need {needed}, adapter has {has}"));
         });
         if !exceeded.is_empty() {
@@ -128,11 +161,15 @@ impl Gpu {
             }),
         )
         .expect("no device for wgpu");
-        // Startup diagnostic: which timestamp path the timer will use.
+        // Startup diagnostic: shader resource budget and timestamp path.
         log::info!(
-            "[gpu] {} [{:?}]: gpu timestamps {}",
+            "[gpu] {} [{:?}]: texture page {} ({} cookie slots; adapter sampled textures/stage {}, binding array elements/stage {}), gpu timestamps {}",
             info.name,
             info.backend,
+            texture_page_size(&device),
+            COOKIE_SLOTS,
+            adapter_limits.max_sampled_textures_per_shader_stage,
+            adapter_limits.max_binding_array_elements_per_shader_stage,
             if !timestamps {
                 "off"
             } else if timestamps_inside_encoders {
@@ -162,6 +199,39 @@ impl Gpu {
             indirect_first_instance,
             timestamps,
             timestamps_inside_encoders,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texture_page_fits_fragment_stage_and_array_limits() {
+        for (sampled, array, expected) in [
+            (96, 1_000_000, 90), // macOS Metal
+            (128, 64, 64),      // Binding array is the tighter limit.
+            (8192, 8192, 4096), // Do not request needlessly large pages.
+            (46, 40, 40),       // Exactly enough for defaults, one material, and cookies.
+            (45, 40, 39),       // The requested minimum will be rejected.
+            (4, 100, 0),        // No stage capacity remains.
+        ] {
+            let limits = wgpu::Limits {
+                max_sampled_textures_per_shader_stage: sampled,
+                max_binding_array_elements_per_shader_stage: array,
+                ..wgpu::Limits::default()
+            };
+            assert_eq!(texture_page_size_from_limits(&limits), expected);
+            let requested = required_limits(expected.max(MIN_TEXTURE_PAGE_SIZE));
+            assert_eq!(
+                requested.check_limits(&limits),
+                expected >= MIN_TEXTURE_PAGE_SIZE
+            );
+            assert_eq!(
+                texture_page_size_from_limits(&requested),
+                expected.max(MIN_TEXTURE_PAGE_SIZE),
+            );
         }
     }
 }

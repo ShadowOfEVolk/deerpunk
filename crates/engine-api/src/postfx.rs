@@ -29,6 +29,8 @@ pub struct PostFxApi {
     history_fn: extern "C" fn(*mut u8, i32) -> i32,
     /// Set the history accumulation decay (fraction kept) → 0 ok, -1 error.
     history_decay_fn: extern "C" fn(*mut u8, f32) -> i32,
+    /// Load/unload the 16³ color-grading LUT → 0 ok, -1 error.
+    lut_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
 }
 
 unsafe impl Send for PostFxApi {}
@@ -39,6 +41,7 @@ impl PostFxApi {
         Self {
             ctx,
             var_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_var")) },
+            lut_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_lut")) },
             set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_set")) },
             register_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:renderer:postfx_register"))
@@ -141,6 +144,19 @@ impl PostFxApi {
             Ok(())
         } else {
             Err("postfx.history failed".to_string())
+        }
+    }
+
+    /// Load the 16³ color-grading LUT from a `.cube` table or a Godot-style
+    /// PNG strip at `uri` (no scheme → content-root relative; an empty string
+    /// unloads the LUT; a file that does not parse is an error).
+    pub fn lut(&self, uri: &str) -> Result<(), String> {
+        let bytes = uri.as_bytes();
+        let code = (self.lut_fn)(self.ctx, bytes.as_ptr(), bytes.len());
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!("postfx.lut '{uri}' failed"))
         }
     }
 

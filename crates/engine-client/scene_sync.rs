@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use deerpunk_engine_common::components::draw_fx::DrawFx;
 use deerpunk_engine_common::components::mesh3d::Mesh3D;
 use deerpunk_engine_common::components::multi_mesh_3d::MultiMesh3D;
 use deerpunk_engine_common::components::terrain_splat::TerrainSplatMaterial;
@@ -129,6 +130,9 @@ struct SyncedSlot {
     shader_id: ShaderId,
     layer_mask: u32,
     uniform_aux: u32,
+    /// Packed `DrawFx` word (`0` = no component / absent — presence rides
+    /// the word's bit 31).
+    draw_fx: u32,
     hidden: bool,
 }
 
@@ -144,6 +148,8 @@ struct SkinnedInput {
     layer_mask: u32,
     bone_buffer: u32,
     uniform_aux: u32,
+    /// Packed `DrawFx` word (`0` = no component / absent).
+    draw_fx: u32,
     grid_eligible: bool,
     hidden: bool,
 }
@@ -168,6 +174,7 @@ enum SkinnedAction {
         palette: bool,
         material: bool,
         aux: bool,
+        fx: bool,
         hidden: Option<bool>,
     },
 }
@@ -186,6 +193,7 @@ fn skinned_action(prev: Option<&SkinnedInput>, cur: &SkinnedInput) -> SkinnedAct
         palette: prev.bone_buffer != cur.bone_buffer,
         material: prev.material != cur.material || prev.material_row != cur.material_row,
         aux: prev.uniform_aux != cur.uniform_aux,
+        fx: prev.draw_fx != cur.draw_fx,
         hidden: (prev.hidden != cur.hidden).then_some(cur.hidden),
     }
 }
@@ -220,9 +228,12 @@ struct SyncedMultimesh {
     family: u32,
     /// `material_data.y` (uniform aux) the slot's rows carry.
     aux: u32,
+    /// Packed `DrawFx` word (`0` = no component / absent).
+    draw_fx: u32,
     /// Identity of the caller-owned group array the slot was built from.
     groups_ptr: *const deerpunk_engine_common::components::MeshGroup,
     groups_count: u32,
+    material_row_revision: u64,
     hidden: bool,
 }
 
@@ -283,6 +294,10 @@ impl SceneSync {
         // Registered before the queries so their `?MeshUniformAux` term
         // resolves by name.
         let _ = world.component_init::<MeshUniformAux>();
+        // Per-draw `DrawFx` override (packed RGBA tint/alpha; see
+        // `components::draw_fx`). Optional query term — entities without it
+        // draw untouched.
+        let _ = world.component_init::<DrawFx>();
         let _ = world.component_init::<TerrainSplatMaterial>();
         let multimesh_id = world.component_init::<MultiMesh3D>();
         Self {
@@ -291,12 +306,12 @@ impl SceneSync {
             terrain_slots: HashMap::new(),
             multimesh: HashMap::new(),
             q_static: world.query_prepare_detect_changes(
-                "WorldTransformComponent, Mesh3D, DrawMaterial, ?MeshUniformAux",
+                "WorldTransformComponent, Mesh3D, DrawMaterial, ?MeshUniformAux, ?DrawFx",
             ),
             // The skinned slot's GEOMETRY is `Mesh3D`; `SkinnedMesh3D` is the
             // marker carrying the bone palette handle.
             q_skinned: world.query_prepare_detect_changes(
-                "WorldTransformComponent, SkinnedMesh3D, Mesh3D, DrawMaterial, ?MeshUniformAux",
+                "WorldTransformComponent, SkinnedMesh3D, Mesh3D, DrawMaterial, ?MeshUniformAux, ?DrawFx",
             ),
             q_terrain: world.query_prepare_detect_changes(
                 "WorldTransformComponent, Mesh3D, TerrainSplatMaterial",
@@ -305,7 +320,7 @@ impl SceneSync {
             // (skinned multimesh — studio models). Optional `?MeshUniformAux`
             // rides every family for the per-draw `material_data.y` override.
             q_multimesh: world.query_prepare_detect_changes(
-                "WorldTransformComponent, MultiMesh3D, ?MeshUniformAux, ?SkinnedMesh3D",
+                "WorldTransformComponent, MultiMesh3D, ?MeshUniformAux, ?SkinnedMesh3D, ?DrawFx",
             ),
             mesh3d_id,
             skinned3d_id,
@@ -463,6 +478,12 @@ impl SceneSync {
                         std::slice::from_raw_parts(p as *const MeshUniformAux, batch.count)
                     })
                 });
+                // Optional `?DrawFx` term (packed RGBA tint/alpha override).
+                let fx_col = batch.columns.get(4).and_then(|&p| {
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const DrawFx, batch.count)
+                    })
+                });
                 for i in 0..batch.count {
                     let ent = entities[i];
                     // `MultiMesh3D` wins when both geometry components are
@@ -511,6 +532,7 @@ impl SceneSync {
                     .to_cols_array_2d();
                     let uniform_aux =
                         resolve_uniform_aux(aux_col.and_then(|c| c.get(i)).copied(), dm);
+                    let draw_fx = fx_col.and_then(|c| c.get(i)).map_or(0, |f| f.packed);
                     let draw_layers = m.layer_mask;
                     let hidden = world.has(ent, self.mesh_draw_hidden_id);
                     let transparent = shaders
@@ -561,10 +583,14 @@ impl SceneSync {
                                         shader_id,
                                         layer_mask: draw_layers,
                                         uniform_aux,
+                                        draw_fx,
                                         hidden,
                                     },
                                 );
                                 inserts += 1;
+                                if draw_fx != 0 {
+                                    let _ = scene.update_draw_fx(slot, draw_fx);
+                                }
                                 if hidden {
                                     if scene.set_hidden(slot, true) {
                                         updates += 1;
@@ -609,23 +635,27 @@ impl SceneSync {
                                             model,
                                             bounds: world_bounds,
                                             mesh: m.mesh,
-                                            material: dm.handle,
-                                            material_row,
-                                            shader_id,
-                                            layer_mask: draw_layers,
-                                            uniform_aux,
-                                            hidden,
-                                        },
-                                    );
-                                    inserts += 1;
-                                    if hidden && scene.set_hidden(slot, true) {
-                                        updates += 1;
-                                    }
-                                } else {
-                                    self.slots.remove(&ent);
+                                        material: dm.handle,
+                                        material_row,
+                                        shader_id,
+                                        layer_mask: draw_layers,
+                                        uniform_aux,
+                                        draw_fx,
+                                        hidden,
+                                    },
+                                );
+                                inserts += 1;
+                                if draw_fx != 0 {
+                                    let _ = scene.update_draw_fx(slot, draw_fx);
                                 }
-                                continue;
+                                if hidden && scene.set_hidden(slot, true) {
+                                    updates += 1;
+                                }
+                            } else {
+                                self.slots.remove(&ent);
                             }
+                            continue;
+                        }
                             prev.stamp = stamp;
                             if prev.model != model || prev.bounds != world_bounds {
                                 if scene.update_transform(prev.slot, model, world_bounds) {
@@ -639,6 +669,12 @@ impl SceneSync {
                             {
                                 updates += 1;
                                 prev.uniform_aux = uniform_aux;
+                            }
+                            if prev.draw_fx != draw_fx
+                                && scene.update_draw_fx(prev.slot, draw_fx)
+                            {
+                                updates += 1;
+                                prev.draw_fx = draw_fx;
                             }
                             if prev.material != dm.handle || prev.material_row != material_row {
                                 if scene.update_material(
@@ -703,6 +739,12 @@ impl SceneSync {
                 let aux_col = batch.columns.get(4).and_then(|&p| {
                     (!p.is_null()).then(|| unsafe {
                         std::slice::from_raw_parts(p as *const MeshUniformAux, batch.count)
+                    })
+                });
+                // Optional `?DrawFx` term (packed RGBA tint/alpha override).
+                let fx_col = batch.columns.get(5).and_then(|&p| {
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const DrawFx, batch.count)
                     })
                 });
                 for i in 0..batch.count {
@@ -771,6 +813,9 @@ impl SceneSync {
                             aux_col.and_then(|c| c.get(i)).copied(),
                             dm,
                         ),
+                        draw_fx: fx_col
+                            .and_then(|c| c.get(i))
+                            .map_or(0, |f| f.packed),
                         grid_eligible: aux_col.is_some(),
                         hidden: world.has(ent, self.mesh_draw_hidden_id),
                     };
@@ -814,6 +859,7 @@ impl SceneSync {
                             palette,
                             material,
                             aux,
+                            fx,
                             hidden,
                         } => {
                             let slot = self.skinned.get(&ent).unwrap().slot;
@@ -836,6 +882,9 @@ impl SceneSync {
                                 updates += 1;
                             }
                             if aux && scene.update_aux(slot, cur.uniform_aux) {
+                                updates += 1;
+                            }
+                            if fx && scene.update_draw_fx(slot, cur.draw_fx) {
                                 updates += 1;
                             }
                             if let Some(on) = hidden {
@@ -1054,6 +1103,12 @@ impl SceneSync {
                         )
                     })
                 });
+                // Optional `?DrawFx` term (packed RGBA tint/alpha override).
+                let fx_col = batch.columns.get(4).and_then(|&p| {
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const DrawFx, batch.count)
+                    })
+                });
                 for i in 0..batch.count {
                     let ent = entities[i];
                     let wt = &world_xforms[i];
@@ -1068,6 +1123,7 @@ impl SceneSync {
                     )
                     .to_cols_array_2d();
                     let aux = aux_col.and_then(|c| c.get(i)).map_or(0, |a| a.value);
+                    let draw_fx = fx_col.and_then(|c| c.get(i)).map_or(0, |f| f.packed);
                     // A `SkinnedMesh3D` on the entity carries its bone
                     // palette: the multimesh slot draws through the skinned
                     // vertex path (the cull plan keys each draw on its
@@ -1103,15 +1159,18 @@ impl SceneSync {
                     // The group array is caller-owned and immutable while its
                     // `(groups, group_count)` identity holds (the component's
                     // pointer contract): the diff keys on the identity, and
-                    // the arrays are only dereferenced on a rebuild. Mask
+                    // the arrays are only dereferenced on a rebuild. Retired
+                    // material rows also invalidate the cached groups. Mask
                     // writes never come through here — the set path applies
                     // them straight into the slot's `scene_masks` range.
+                    let material_row_revision = material_store.row_revision();
                     let rebuild = match self.multimesh.get(&ent) {
                         None => true,
                         Some(synced) => {
                             synced.mesh != m.mesh
                                 || synced.groups_ptr != m.groups
                                 || synced.groups_count != m.group_count
+                                || synced.material_row_revision != material_row_revision
                         }
                     };
                     if !rebuild {
@@ -1137,6 +1196,12 @@ impl SceneSync {
                                 updates += 1;
                             }
                             prev.aux = aux;
+                        }
+                        if prev.draw_fx != draw_fx {
+                            if scene.update_draw_fx(prev.slot, draw_fx) {
+                                updates += 1;
+                            }
+                            prev.draw_fx = draw_fx;
                         }
                         if prev.hidden != hidden {
                             if scene.set_hidden(prev.slot, hidden) {
@@ -1201,7 +1266,7 @@ impl SceneSync {
                     }
                     self.missing_shader.remove(&ent);
 
-                    if let Some(prev) = self.multimesh.get(&ent).cloned() {
+                    if let Some(prev) = self.multimesh.remove(&ent) {
                         scene.remove(prev.slot);
                         removes += 1;
                     }
@@ -1228,17 +1293,20 @@ impl SceneSync {
                                 mesh: m.mesh,
                                 family,
                                 aux,
+                                draw_fx,
                                 groups_ptr: m.groups,
                                 groups_count: m.group_count,
+                                material_row_revision,
                                 hidden,
                             },
                         );
                         inserts += 1;
+                        if draw_fx != 0 {
+                            let _ = scene.update_draw_fx(slot, draw_fx);
+                        }
                         if hidden && scene.set_hidden(slot, true) {
                             updates += 1;
                         }
-                    } else {
-                        self.multimesh.remove(&ent);
                     }
                 }
             }
@@ -1323,6 +1391,9 @@ impl SceneSync {
             bins: &[],
         };
         if let Some(slot) = scene.insert(rec) {
+            if cur.draw_fx != 0 {
+                let _ = scene.update_draw_fx(slot, cur.draw_fx);
+            }
             slots.insert(
                 ent,
                 SyncedSkinned {
@@ -1361,6 +1432,7 @@ mod tests {
             layer_mask: layer,
             bone_buffer: bone,
             uniform_aux: 0,
+            draw_fx: 0,
             grid_eligible: false,
             hidden,
         }
@@ -1386,6 +1458,7 @@ mod tests {
                 palette: false,
                 material: false,
                 aux: false,
+                fx: false,
                 hidden: None,
             }
         );
@@ -1396,6 +1469,7 @@ mod tests {
                 palette: false,
                 material: false,
                 aux: false,
+                fx: false,
                 hidden: None,
             }
         );
@@ -1415,6 +1489,7 @@ mod tests {
                 palette: true,
                 material: false,
                 aux: false,
+                fx: false,
                 hidden: None,
             }
         );
@@ -1427,6 +1502,7 @@ mod tests {
                 palette: false,
                 material: true,
                 aux: false,
+                fx: false,
                 hidden: None,
             }
         );
@@ -1456,6 +1532,7 @@ mod tests {
                 palette: false,
                 material: false,
                 aux: false,
+                fx: false,
                 hidden: Some(true),
             }
         );
@@ -1489,6 +1566,39 @@ mod tests {
                 palette: false,
                 material: false,
                 aux: true,
+                fx: false,
+                hidden: None,
+            }
+        );
+    }
+
+    /// A `DrawFx` change (tint/alpha override) updates the skinned slot in
+    /// place; `0` ↔ packed-word flips are ordinary value changes.
+    #[test]
+    fn skinned_diff_tracks_draw_fx_changes() {
+        let prev = input(1, 7, 1, 5, [0.0; 3], false);
+        let mut fx = prev.clone();
+        fx.draw_fx = DrawFx::pack([0, 0, 0, 0]).packed; // present, fully invisible
+        assert_eq!(
+            skinned_action(Some(&prev), &fx),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: false,
+                aux: false,
+                fx: true,
+                hidden: None,
+            }
+        );
+        let cleared = prev.clone();
+        assert_eq!(
+            skinned_action(Some(&fx), &cleared),
+            SkinnedAction::Update {
+                transform: false,
+                palette: false,
+                material: false,
+                aux: false,
+                fx: true,
                 hidden: None,
             }
         );

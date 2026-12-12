@@ -80,7 +80,7 @@ pub use font::{
     text_width_f32, ATLAS_H, ATLAS_W, GLYPH_H, GLYPH_W,
 };
 pub use frustum::Frustum;
-pub use gpu::Gpu;
+pub use gpu::{texture_page_size, Gpu};
 pub use gpu_scene::{
     family_key, family_kind, DirtyRanges, GpuScene, SceneBin, SceneEntry, SceneGeo, SceneGeoGpu,
     SceneMetaGpu, SceneRecord, SceneSlot, SlotAllocator, FAMILY_KIND_SHIFT, FAMILY_SKINNED,
@@ -111,7 +111,7 @@ pub use text_util::{
 };
 pub use texture_pool::{
     is_default_slot, TexturePoolError, COLOR_TEX_FORMAT, DATA_TEX_FORMAT, DEFAULT_ALBEDO,
-    DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM, MAX_TEXTURE_SET_ENTRIES,
+    DEFAULT_EMISSIVE, DEFAULT_NORMAL, DEFAULT_ORM,
 };
 pub use ui_pass::ScreenSprite;
 

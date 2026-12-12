@@ -524,8 +524,9 @@ impl CmdSystem {
                     }
                     let on = ctx.cmd.cvar().get_bool_or(name, false);
                     let next = if on { "0" } else { "1" };
-                    ctx.cmd.cvar().set_or_create(name, next);
-                    println!("toggle {name} = {next}");
+                    if crate::cvar::set_cvar(ctx.cmd.cvar(), name, next) {
+                        println!("toggle {name} = {next}");
+                    }
                 })
                 .suggest(|line, ctx| suggest_cvar_names_at_arg(line, "toggle", 0, ctx.cvar)),
         );
@@ -567,8 +568,9 @@ impl CmdSystem {
                         _ => lo,
                     };
                     let next_s = next.to_string();
-                    ctx.cmd.cvar().set_or_create(name, &next_s);
-                    println!("toggle_smart {name} = {next_s} (range {lo}..{hi})");
+                    if crate::cvar::set_cvar(ctx.cmd.cvar(), name, &next_s) {
+                        println!("toggle_smart {name} = {next_s} (range {lo}..{hi})");
+                    }
                 })
                 .suggest(|line, ctx| suggest_cvar_names_at_arg(line, "toggle_smart", 2, ctx.cvar)),
         );
@@ -861,7 +863,7 @@ impl CmdSystem {
             (entry.execute)(CommandExecutionContext { cmd: self, args });
         } else if !args.is_empty() {
             // GoldSrc / Xash: `name value` sets silently (no echo).
-            self.cvar().set_or_create(command_name, &args.join(" "));
+            crate::cvar::set_cvar(self.cvar(), command_name, &args.join(" "));
         } else if args.is_empty() {
             if !self.cvar().print_query(command_name) {
                 log::info!("Unknown command: {}", command_name);
@@ -892,10 +894,9 @@ impl CmdSystem {
             if let Some((name, value)) = line.split_once(char::is_whitespace) {
                 let name = name.trim();
                 let value = strip_cfg_quotes(value.trim());
-                if !self.cvar().set(name, value) {
-                    self.cvar().set_or_create(name, value);
+                if crate::cvar::set_cvar(self.cvar(), name, value) {
+                    executed += 1;
                 }
-                executed += 1;
             } else {
                 eprintln!("[cfg] {path}: skipping malformed line: {line}");
             }
@@ -1328,6 +1329,67 @@ mod tests {
             collect_plus_commands(args(&["+map", "c1a0", "+1", "ignored"]).into_iter()),
             vec!["map c1a0 +1 ignored".to_string()]
         );
+    }
+
+    #[test]
+    fn maxplayers_rejects_invalid_console_values_without_changing_the_setting() {
+        let cmd = test_cmd();
+        cmd.cvar().ensure_initialized();
+        assert_eq!(
+            cmd.cvar().get_usize("maxplayers"),
+            Some(if cfg!(feature = "client") { 1 } else { 16 })
+        );
+        for valid in [1, 16] {
+            cmd.execute_command(&format!("maxplayers {valid}"));
+            assert_eq!(cmd.cvar().get_usize("maxplayers"), Some(valid));
+            for invalid in ["0", "17", "-1", "2.5", "NaN", "abc", "1 2", "4294967296"] {
+                cmd.execute_command(&format!("maxplayers {invalid}"));
+                assert_eq!(
+                    cmd.cvar().get_usize("maxplayers"),
+                    Some(valid),
+                    "accepted invalid maxplayers: {invalid}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_config_and_buffer_order_determine_each_map_capacity() {
+        let dir =
+            std::env::temp_dir().join(format!("deerpunk_maxplayers_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("autoexec.cfg");
+        std::fs::write(&config, "maxplayers \"6\"\n").unwrap();
+
+        let mut cmd = test_cmd();
+        cmd.cvar().ensure_initialized();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        cmd.register(CommandRegistration::new("map").execute(move |ctx| {
+            let start =
+                crate::server_thread::MapStart::new(ctx.cmd.cvar(), ctx.args[0], -1).unwrap();
+            tx.send(start).unwrap();
+        }));
+        cmd.exec_script_file(config.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+
+        cmd.set_cmdline(args(&["+map", "first", "+maxplayers", "3", "+map", "second"]));
+        cmd.exec_stuffcmds();
+        cmd.add_command("maxplayers 1; map third; maxplayers 16".to_owned());
+        cmd.process_buffer();
+
+        let starts: Vec<_> = rx
+            .try_iter()
+            .map(|start| (start.world, start.max_players))
+            .collect();
+        assert_eq!(
+            starts,
+            [
+                ("first".to_owned(), 6),
+                ("second".to_owned(), 3),
+                ("third".to_owned(), 1),
+            ]
+        );
+        assert_eq!(cmd.cvar().get_usize("maxplayers"), Some(16));
     }
 
     #[test]

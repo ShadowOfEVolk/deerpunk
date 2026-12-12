@@ -1,11 +1,13 @@
 //! Scene mesh pass: one render pass per stream (opaque, transparent), one
 //! `multi_draw_indexed_indirect` per `CommandGroup`. The family selects the
-//! pipeline and the per-slot binds: statics use the shared texture set, skinned
-//! slots their palette's group 0, terrain splats their material's group 1.
+//! pipeline and the per-slot binds: statics and skinned slots bind their
+//! texture page, skinned slots also bind their palette, and terrain splats
+//! bind their own material group instead of a texture page.
 
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
+use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK};
 use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
@@ -78,12 +80,12 @@ pub(in crate::renderer) enum PassGroups {
 }
 
 /// What the pass binds per family beyond the pass-constant groups (group 2
-/// lights; group 1 texture set for every non-terrain family).
+/// lights; group 1 texture page for every non-terrain family).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FamilyBind {
-    /// Shared group 0 (scene meta + view), texture set at group 1.
+    /// Shared group 0 (scene meta + view).
     Static,
-    /// Palette's skinned group 0 (scene meta + bones + view), texture set.
+    /// Palette's skinned group 0 (scene meta + bones + view).
     Skinned(u32),
     /// Shared group 0, the splat material's five textures at group 1.
     Terrain(u32),
@@ -99,14 +101,21 @@ impl FamilyBind {
     }
 
     /// Pipeline cache key of a group's family + shader: `(kind, shader,
-    /// transparent)`; terrain draws with the one built-in splat pipeline.
-    /// `shader_id` arrives cvar-resolved (`ShaderRegistry::variant_for`), so
-    /// the key covers the shader's active define-set — a cvar toggle lands on
-    /// a different variant id and rebuilds only the affected pipelines.
-    fn pipeline_key(self, shaders: &ShaderRegistry, shader_id: ShaderId) -> (u32, u32, bool) {
+    /// effective transparent)`; terrain draws with the one built-in splat
+    /// pipeline. `shader_id` arrives cvar-resolved (`ShaderRegistry::variant_for`)
+    /// and stripped of the `DrawFx` blended bit; `fx_blended` ORs into the
+    /// transparent part — a per-entity alpha override draws the same shader
+    /// through its blended pipeline variant.
+    fn pipeline_key(
+        self,
+        shaders: &ShaderRegistry,
+        shader_id: ShaderId,
+        fx_blended: bool,
+    ) -> (u32, u32, bool) {
+        let transparent = shader_transparent(shaders, shader_id) || fx_blended;
         match self {
-            Self::Static => (0, shader_id, shader_transparent(shaders, shader_id)),
-            Self::Skinned(_) => (1, shader_id, shader_transparent(shaders, shader_id)),
+            Self::Static => (0, shader_id, transparent),
+            Self::Skinned(_) => (1, shader_id, transparent),
             Self::Terrain(_) => (2, 0, false),
         }
     }
@@ -163,6 +172,7 @@ pub(in crate::renderer) enum PassColor<'a> {
     Gbuffer {
         normal: &'a wgpu::TextureView,
         albedo: &'a wgpu::TextureView,
+        receiver: &'a wgpu::TextureView,
     },
 }
 
@@ -233,6 +243,7 @@ fn begin_gbuffer_pass<'a>(
     label: &'static str,
     normal: &'a wgpu::TextureView,
     albedo: &'a wgpu::TextureView,
+    receiver: &'a wgpu::TextureView,
     depth: &'a wgpu::TextureView,
     depth_load: wgpu::LoadOp<f32>,
 ) -> wgpu::RenderPass<'a> {
@@ -251,6 +262,12 @@ fn begin_gbuffer_pass<'a>(
             }),
             Some(wgpu::RenderPassColorAttachment {
                 view: albedo,
+                depth_slice: None,
+                resolve_target: None,
+                ops: gbuffer_ops(),
+            }),
+            Some(wgpu::RenderPassColorAttachment {
+                view: receiver,
                 depth_slice: None,
                 resolve_target: None,
                 ops: gbuffer_ops(),
@@ -352,7 +369,7 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
 ) -> Option<wgpu::RenderPipeline> {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("registry gbuffer mesh shader"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+        source: wgpu::ShaderSource::Wgsl(crate::gpu::specialize_texture_page_wgsl(device, wgsl)),
     });
     let vertex_buf_layout = wgpu::VertexBufferLayout {
         array_stride: vertex_layout.stride as u64,
@@ -365,14 +382,27 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
         blend: None,
         write_mask,
     };
-    let targets = [Some(target()), Some(target())];
+    let targets = [
+        Some(target()),
+        Some(target()),
+        Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::R8Uint,
+            blend: None,
+            write_mask: if colour_outputs > GBUFFER_TARGETS {
+                wgpu::ColorWrites::ALL
+            } else {
+                wgpu::ColorWrites::empty()
+            },
+        }),
+    ];
     // The variant's or the discard fragment's own module; the stub keeps a
     // `discard`-less depth-only shader's zero fragment cost.
     let fragment_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("registry gbuffer mesh fragment"),
-        source: wgpu::ShaderSource::Wgsl(
-            fragment_wgsl.unwrap_or(GBUFFER_STUB_FRAGMENT_WGSL).into(),
-        ),
+        source: wgpu::ShaderSource::Wgsl(crate::gpu::specialize_texture_page_wgsl(
+            device,
+            fragment_wgsl.unwrap_or(GBUFFER_STUB_FRAGMENT_WGSL),
+        )),
     });
     let fragment = wgpu::FragmentState {
         module: &fragment_module,
@@ -506,11 +536,7 @@ impl Renderer {
         if geo_count == 0 || plan.groups().is_empty() {
             return;
         }
-        let opaque = plan.run(STREAM_OPAQUE);
-        let transparent = plan.run(STREAM_TRANSPARENT);
-        if opaque.is_empty() && transparent.is_empty() {
-            return;
-        }
+        let bases = [plan.run_base(STREAM_OPAQUE), plan.run_base(STREAM_TRANSPARENT)];
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         // Exactly the matrix the mesh shaders clip with: the camera-rotation-only
         // mesh-clip form the snapshot carries (`MeshViewUniform.view_proj`).
@@ -523,27 +549,12 @@ impl Renderer {
             geo_count,
             ..CullParams::zeroed()
         };
-        // Copied: the loop borrows `gpu_cull` mutably, the plan must not be
-        // borrowed across it.
-        let streams: Vec<(u32, Vec<CommandGroup>, u32)> = [STREAM_OPAQUE, STREAM_TRANSPARENT]
-            .into_iter()
-            .map(|stream| {
-                (
-                    stream,
-                    self.gpu_cull.plan().run(stream).to_vec(),
-                    self.gpu_cull.plan().run_base(stream),
-                )
-            })
-            .collect();
         let scene = &mut self.scene;
         let cull = &mut self.gpu_cull;
-        for (stream, groups, group_base) in streams {
-            if groups.is_empty() {
-                continue;
-            }
+        for stream in [STREAM_OPAQUE, STREAM_TRANSPARENT] {
             let mut params = camera;
             params.stream = stream;
-            params.group_base = group_base;
+            params.group_base = bases[stream as usize];
             // The primary camera's opaque run feeds the depth prepass: write
             // provisional commands (visible ones, no counting — the
             // occlusion re-check does the run's accounting), then
@@ -564,8 +575,20 @@ impl Renderer {
                 STREAM_TRANSPARENT => PARAM_SLOT_TRANSPARENT,
                 _ => PARAM_SLOT_OPAQUE,
             };
+            let transparent_runs = if stream == STREAM_TRANSPARENT {
+                self.transparent_sort.page_runs()
+            } else {
+                &[]
+            };
             cull.encode(
-                encoder, &groups, stream, &params, scene, arena_slot, None, param_slot,
+                encoder,
+                transparent_runs,
+                stream,
+                &params,
+                scene,
+                arena_slot,
+                None,
+                param_slot,
             );
         }
     }
@@ -585,9 +608,7 @@ impl Renderer {
     /// the occlusion-tested one before the mesh pass opens. Skipped without a
     /// pyramid (before the first `hiz_build`) or without an opaque run.
     fn cull_occlusion_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
-        // Copied: the encode below borrows `gpu_cull` mutably.
-        let opaque: Vec<CommandGroup> = self.gpu_cull.plan().run(STREAM_OPAQUE).to_vec();
-        if opaque.is_empty() {
+        if self.gpu_cull.plan().run(STREAM_OPAQUE).is_empty() {
             return;
         }
         let frame_ring = self.frame_ring();
@@ -621,7 +642,7 @@ impl Renderer {
         let cull = &mut self.gpu_cull;
         cull.encode(
             encoder,
-            &opaque,
+            &[],
             STREAM_OPAQUE,
             &params,
             scene,
@@ -750,12 +771,9 @@ impl Renderer {
             self.ensure_skinned_bone_bind_group(0, palette.handle, &palette.matrices);
         }
 
-        // Caster plan inputs: both stream runs' bases (the shadow dispatch
-        // addresses commands by each geo's own stream) and the full group
-        // list (the shadow pass issues opaque + transparent itself).
+        // The shadow dispatch addresses commands by each geo's own stream.
         let opaque_base = self.gpu_cull.plan().run_base(STREAM_OPAQUE);
         let transparent_base = self.gpu_cull.plan().run_base(STREAM_TRANSPARENT);
-        let groups = self.gpu_cull.plan().groups().to_vec();
 
         let mut uniform = SunShadowUniform::from_frames(&frames, size, tan_half);
         uniform.set_radii(&radii);
@@ -783,7 +801,7 @@ impl Renderer {
                 bytemuck::bytes_of(&crate::renderer::MeshViewUniform {
                     view_proj: frame.view_proj,
                     camera_pos: frame.eye,
-                    _pad_cam: 0.0,
+                    ..crate::renderer::MeshViewUniform::zeroed()
                 }),
             );
             // Caster cull: one dispatch over every persistent geo under the
@@ -809,7 +827,6 @@ impl Renderer {
             let cull = &mut self.gpu_cull;
             cull.encode_shadow(
                 encoder,
-                &groups,
                 &params,
                 scene,
                 slot,
@@ -1024,8 +1041,12 @@ impl Renderer {
         // No draw accounting either way (the mesh pass reports the scene's
         // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
-        if prepass_flavour(ctx.primary, self.mesh_feature.gbuffer)
-            == MeshPassFlavour::GeometryPrepass
+        // Visible decals force the geometry prepass on the primary camera:
+        // the decal pass reads the G-buffer normals beside the depth.
+        if prepass_flavour(
+            ctx.primary,
+            self.mesh_feature.gbuffer || !ctx.snapshot.decals.is_empty(),
+        ) == MeshPassFlavour::GeometryPrepass
         {
             let (w, h) = self.scene_size();
             // The G-buffer targets are allocated exactly where the prepass
@@ -1039,6 +1060,7 @@ impl Renderer {
             };
             let normal = gbuffer.normal.clone();
             let albedo = gbuffer.albedo.clone();
+            let receiver = gbuffer.receiver.clone();
             ctx.res.gbuffer = Some(gbuffer);
             ctx.gbuffer_prepass_ran = true;
             self.encode_group_stream_pass(
@@ -1048,6 +1070,7 @@ impl Renderer {
                 PassColor::Gbuffer {
                     normal: &normal,
                     albedo: &albedo,
+                    receiver: &receiver,
                 },
                 false,
                 &depth_view,
@@ -1094,6 +1117,11 @@ impl Renderer {
                 view_proj: ctx.snapshot.view_proj,
                 camera_pos: ctx.snapshot.camera_pos,
                 _pad_cam: 0.0,
+                fog_start: self.scene_fog[0],
+                fog_falloff: self.scene_fog[1],
+                _pad_fog: [0.0; 2],
+                fog_color: self.scene_fog_color,
+                _pad_end: 0.0,
             }),
         );
         ctx.prof.mesh_stats.uniforms_ms = lap_ms(ctx.lap);
@@ -1145,13 +1173,23 @@ impl Renderer {
                 cos_outer: s.outer_angle.cos(),
                 cos_inner: s.inner_angle.cos(),
                 kind: 1,
-                cookie: s.cookie,
+                cookie: self.texture_set.cookie(s.cookie),
                 _pad: 0.0,
             };
         }
         self.gpu
             .queue
             .write_buffer(&self.lights_bufs[slot], 0, bytemuck::bytes_of(&lights));
+    }
+
+    fn pass_command_groups(&self, groups: PassGroups) -> &[CommandGroup] {
+        match groups {
+            PassGroups::Stream(STREAM_TRANSPARENT) if !self.transparent_sort.page_runs().is_empty() => {
+                self.transparent_sort.page_runs()
+            }
+            PassGroups::Stream(stream) => self.gpu_cull.plan().run(stream),
+            PassGroups::All => self.gpu_cull.plan().groups(),
+        }
     }
 
     /// One run of the shared mesh draw loop: one render pass, one
@@ -1184,13 +1222,10 @@ impl Renderer {
         shader_bins: &mut HashMap<ShaderId, (u32, u64)>,
     ) {
         self.ensure_lights_bind_groups();
-        // Copied: the draw loop borrows `self` mutably (pipeline creation),
-        // so the plan must not be borrowed across it.
-        let groups: Vec<CommandGroup> = match groups {
-            PassGroups::Stream(stream) => self.gpu_cull.plan().run(stream).to_vec(),
-            PassGroups::All => self.gpu_cull.plan().groups().to_vec(),
-        };
-        if groups.is_empty() {
+        let opaque_color = flavour == MeshPassFlavour::Color
+            && matches!(groups, PassGroups::Stream(STREAM_OPAQUE));
+        let group_count = self.pass_command_groups(groups).len();
+        if group_count == 0 {
             return;
         }
         let depth_only = flavour != MeshPassFlavour::Color;
@@ -1223,8 +1258,8 @@ impl Renderer {
             PassColor::Hdr(color_view) => begin_geometry_pass(
                 encoder, label, color_view, depth_view, color_load, depth_load,
             ),
-            PassColor::Gbuffer { normal, albedo } => {
-                begin_gbuffer_pass(encoder, label, normal, albedo, depth_view, depth_load)
+            PassColor::Gbuffer { normal, albedo, receiver } => {
+                begin_gbuffer_pass(encoder, label, normal, albedo, receiver, depth_view, depth_load)
             }
             PassColor::None => begin_depth_pass(encoder, label, depth_view, depth_load),
         };
@@ -1241,22 +1276,38 @@ impl Renderer {
         };
         pass.set_bind_group(2, lights_bg, &[]);
         crate::bind_log::group(2, "lights");
-        // GPU light grid results (group 3, binding 0): the studio shaders read
-        // one vec4 per fragment by the scene row's `material_data.w`.
-        pass.set_bind_group(3, self.lightgrid.result_bind_group(), &[]);
-        crate::bind_log::group(3, "light grid");
-        if !depth_only {
-            ctx.draw_acc.note_bind();
+        let lightgrid = self.lightgrid.result_buffer();
+        let make_mesh_inputs = |view: &wgpu::TextureView, present: &wgpu::Buffer| {
+            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("mesh light grid and decals"),
+                layout: &self.decal_bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: lightgrid.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: present.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        if let Some(slot) = ctx.res.decals.as_ref().filter(|slot| slot.present && opaque_color) {
+            let inputs = make_mesh_inputs(&slot.view, &self.decal_present);
+            pass.set_bind_group(3, &inputs, &[]);
+        } else {
+            if self.decal_dummy_bg.as_ref().is_none_or(|(bound, _)| bound != lightgrid) {
+                let inputs = make_mesh_inputs(&self.decal_dummy_view, &self.decal_absent);
+                self.decal_dummy_bg = Some((lightgrid.clone(), inputs));
+            }
+            pass.set_bind_group(3, &self.decal_dummy_bg.as_ref().unwrap().1, &[]);
         }
-        pass.set_bind_group(
-            1,
-            ctx.res
-                .texture_set
-                .as_ref()
-                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
-            &[],
-        );
-        crate::bind_log::group(1, "texture set");
+        crate::bind_log::group(3, "light grid and decals");
 
         let mut last_pipeline: Option<(u32, u32, bool)> = None;
         // 0 is the reserved invalid buffer id, so the first draw always binds.
@@ -1264,20 +1315,30 @@ impl Renderer {
         // `None` until the family's groups were bound (a pipeline switch can
         // invalidate them, so it resets this).
         let mut bound_family: Option<FamilyBind> = None;
+        let mut bound_page = None;
+        // Pipeline and terrain rebinds invalidate the slot, not the page history.
+        let mut last_material_page = None;
         let mut stats = StaticDrawStats { bins: shader_bins };
 
         {
             render_scope!("work");
-            for group in &groups {
-                let family = FamilyBind::of(group);
+            for i in 0..group_count {
+                // Take one command descriptor at a time: pipeline creation
+                // in the loop needs to borrow the renderer mutably.
+                let group = self.pass_command_groups(groups)[i];
+                let family = FamilyBind::of(&group);
                 // The scene slot carries the material's base shader id; a
                 // shader that binds `define=NAME:cvar` draws its cvar-driven
                 // variant instead (compiled per active define-set in extract,
                 // cached by (path, defines)). The pipeline caches below key
                 // on the resolved id, so a cvar toggle rebuilds only the
                 // affected pipelines — materials and entities stay put.
-                let shader = ctx.shaders.variant_for(group.shader);
-                let pipe_key = family.pipeline_key(ctx.shaders, shader);
+                // The batch key carries the `DrawFx` blended bit in its top
+                // bit: a per-entity alpha override draws the group's shader
+                // through its blended pipeline variant.
+                let shader = ctx.shaders.variant_for(group.shader & BATCH_KEY_SHADER_MASK);
+                let fx_blended = group.shader & BATCH_KEY_BLENDED != 0;
+                let pipe_key = family.pipeline_key(ctx.shaders, shader, fx_blended);
                 if last_pipeline != Some(pipe_key) {
                     let Some(pipeline) = (match family {
                         FamilyBind::Static => match flavour {
@@ -1286,6 +1347,7 @@ impl Renderer {
                                 shader,
                                 ctx.hdr_format,
                                 false,
+                                fx_blended,
                             ),
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, shader, false)
@@ -1303,6 +1365,7 @@ impl Renderer {
                                 shader,
                                 ctx.hdr_format,
                                 true,
+                                fx_blended,
                             ),
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, shader, true)
@@ -1341,6 +1404,7 @@ impl Renderer {
                     pass.set_pipeline(pipeline);
                     last_pipeline = Some(pipe_key);
                     bound_family = None;
+                    bound_page = None;
                 }
                 if bound_family != Some(family) {
                     if !depth_only {
@@ -1365,15 +1429,6 @@ impl Renderer {
                                     _ => "scene_globals",
                                 },
                             );
-                            pass.set_bind_group(
-            1,
-            ctx.res
-                .texture_set
-                .as_ref()
-                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
-            &[],
-        );
-                            crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Skinned(palette) => {
                             let globals = match flavour {
@@ -1394,15 +1449,6 @@ impl Renderer {
                                     _ => "skinned_globals",
                                 },
                             );
-                            pass.set_bind_group(
-            1,
-            ctx.res
-                .texture_set
-                .as_ref()
-                .expect("texture set bg missing: the texture-set provider prepare must run before the mesh pass"),
-            &[],
-        );
-                            crate::bind_log::group(1, "texture set");
                         }
                         FamilyBind::Terrain(_) => {
                             let globals_bg = match flavour {
@@ -1423,11 +1469,26 @@ impl Renderer {
                                 },
                             );
                             let splat_bg = self.ensure_terrain_splat_bg(group.family);
+                            if !depth_only {
+                                ctx.draw_acc.note_bind();
+                            }
                             pass.set_bind_group(1, &splat_bg, &[]);
                             crate::bind_log::group(1, "terrain splat");
+                            bound_page = None;
                         }
                     }
                     bound_family = Some(family);
+                }
+                if !matches!(family, FamilyBind::Terrain(_)) && bound_page != Some(group.page) {
+                    if !depth_only {
+                        ctx.draw_acc.note_bind();
+                    }
+                    pass.set_bind_group(1, self.texture_set.group(group.page), &[]);
+                    crate::bind_log::group(1, "texture page");
+                    if last_material_page.replace(group.page).is_some_and(|page| page != group.page) {
+                        ctx.draw_acc.texture_pages.switches += 1;
+                    }
+                    bound_page = Some(group.page);
                 }
                 if bound_buffer != group.buffer_id {
                     if !depth_only {
@@ -1597,7 +1658,10 @@ impl Renderer {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("registry mesh shader"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::gpu::specialize_texture_page_wgsl(
+                    &self.gpu.device,
+                    wgsl,
+                )),
             });
         let vertex_buf_layout = wgpu::VertexBufferLayout {
             array_stride: vertex_layout.stride as u64,
@@ -1715,7 +1779,10 @@ impl Renderer {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("registry depth mesh shader"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                source: wgpu::ShaderSource::Wgsl(crate::gpu::specialize_texture_page_wgsl(
+                    &self.gpu.device,
+                    wgsl,
+                )),
             });
         let vertex_buf_layout = wgpu::VertexBufferLayout {
             array_stride: vertex_layout.stride as u64,
@@ -1794,11 +1861,12 @@ impl Renderer {
         shader_id: ShaderId,
         format: wgpu::TextureFormat,
         skinned_layout: bool,
+        fx_blended: bool,
     ) -> Option<&wgpu::RenderPipeline> {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
-        let transparent = def.mesh_transparent();
+        let transparent = def.mesh_transparent() || fx_blended;
         let cull = resolve_mesh_cull(def.mesh_cull(), transparent);
         let key = (shader_id, format, skinned_layout, transparent, cull);
         if !self.shader_mesh_pipelines.contains_key(&key) {
@@ -2990,7 +3058,7 @@ mod gbuffer_pipeline_tests {
 
         // One attachment set exactly like the renderer's `GbufferRing` + the
         // depth the pass renders beside.
-        let make_target = |label: &str| {
+        let make_target = |label: &str, format| {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
@@ -3001,14 +3069,15 @@ mod gbuffer_pipeline_tests {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: crate::renderer::GBUFFER_FORMAT,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
             texture.create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let normal_view = make_target("test gbuffer normal");
-        let albedo_view = make_target("test gbuffer albedo");
+        let normal_view = make_target("test gbuffer normal", crate::renderer::GBUFFER_FORMAT);
+        let albedo_view = make_target("test gbuffer albedo", crate::renderer::GBUFFER_FORMAT);
+        let receiver_view = make_target("test decal receivers", wgpu::TextureFormat::R8Uint);
         let depth_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("test depth"),
             size: wgpu::Extent3d {
@@ -3037,12 +3106,14 @@ mod gbuffer_pipeline_tests {
 struct GbufferOut {
     @location(0) normal: vec4<f32>,
     @location(1) albedo: vec4<f32>,
+    @location(2) receiver: u32,
 };
 @vertex fn vs_main(@location(0) p: vec3<f32>, @location(1) n: vec3<f32>, @location(2) uv: vec2<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(p, 1.0); }
 @fragment fn fs_main() -> GbufferOut {
     var out: GbufferOut;
     out.normal = vec4<f32>(0.0, 1.0, 0.0, 0.5);
     out.albedo = vec4<f32>(1.0);
+    out.receiver = 1u;
     return out;
 }
 "#;
@@ -3057,7 +3128,7 @@ struct GbufferOut {
             mrt_wgsl,
             &vertex_layout,
             Some(mrt_wgsl),
-            2,
+            3,
             Some(wgpu::Face::Back),
         )
         .expect("the valid G-buffer pipeline must build");
@@ -3099,6 +3170,7 @@ struct GbufferOut {
                 "test gbuffer pass",
                 &normal_view,
                 &albedo_view,
+                &receiver_view,
                 &depth_view,
                 wgpu::LoadOp::Clear(1.0),
             );

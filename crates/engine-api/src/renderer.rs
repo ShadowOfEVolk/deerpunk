@@ -6,6 +6,7 @@ pub struct RendererApiResolved {
     upload_texture_raw_fn: unsafe extern "C" fn(*mut u8, *const u8, usize, u32, u32) -> u32,
     set_scene_lighting_fn: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32,
     set_scene_fog_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
+    set_scene_fog_color_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
     set_sky_palette_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
     set_procedural_sky_fn: unsafe extern "C" fn(*mut u8, i32) -> i32,
     set_gamelib_sky_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
@@ -32,6 +33,9 @@ impl RendererApiResolved {
             },
             set_scene_fog_fn: unsafe {
                 crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_scene_fog"))
+            },
+            set_scene_fog_color_fn: unsafe {
+                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_scene_fog_color"))
             },
             set_sky_palette_fn: unsafe {
                 crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_sky_palette"))
@@ -106,6 +110,15 @@ impl RendererApiResolved {
         bytes[0..4].copy_from_slice(&start.to_le_bytes());
         bytes[4..8].copy_from_slice(&falloff.to_le_bytes());
         unsafe { (self.set_scene_fog_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+    }
+
+    /// Fog color, linear RGB (see `set_scene_fog` for the distance terms).
+    pub fn set_scene_fog_color(&self, color: [f32; 3]) -> i32 {
+        let mut bytes = [0u8; 12];
+        for (i, c) in color.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        unsafe { (self.set_scene_fog_color_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
     }
 
     /// Sky gradient palette (day_k + zenith rgb) — must match `game_shared_net::daytime`.
