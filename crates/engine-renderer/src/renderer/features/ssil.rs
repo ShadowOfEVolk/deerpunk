@@ -983,6 +983,7 @@ impl Renderer {
             .expect("the debug view is gated on the frame's trace slot");
         let mode = self.ssil.debug_mode;
         let ring = self.frame_ring();
+        let (w, h) = self.output_size();
         let Renderer { gpu, ssil, .. } = self;
         ssil.debug_pipeline.ensure(
             &gpu.device,
@@ -997,10 +998,7 @@ impl Renderer {
             .expect("pipeline ensured above")
             .clone();
         let uniform = SsilDebugUniform {
-            screen: [
-                deerpunk_engine_common::frame::frame_width() as f32,
-                deerpunk_engine_common::frame::frame_height() as f32,
-            ],
+            screen: [w as f32, h as f32],
             mode,
             radius: DEFAULT_RADIUS,
         };

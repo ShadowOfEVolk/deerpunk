@@ -1,18 +1,18 @@
 //! Console `fp_*` — build the client's fastpanel from configs (`fp_clear` +
 //! a list of `fp_add …`). Parsing lives in
 //! [`deerpunk_engine_client::fastpanel`]; this module only registers the
-//! commands and routes them at the client engine.
+//! commands and routes them to the client or its pending startup panel.
 
 use crate::cmd::{CmdSystem, CommandRegistration};
 use deerpunk_engine_client::fastpanel::{self, Fastpanel};
 
 pub fn register_commands(cmd: &mut CmdSystem) {
     cmd.register(CommandRegistration::new("fp_clear").execute(|ctx| {
-        let Some(client) = ctx.cmd.client_engine_mut() else {
-            log::warn!("[fastpanel] no client engine");
-            return;
-        };
-        client.fastpanel.clear();
+        if let Some(client) = ctx.cmd.client_engine_mut() {
+            client.fastpanel.clear();
+        } else {
+            ctx.cmd.pending_fastpanel.borrow_mut().clear();
+        }
         log::info!("[fastpanel] panel cleared");
     }));
 
@@ -24,12 +24,12 @@ pub fn register_commands(cmd: &mut CmdSystem) {
                 return;
             }
         };
-        let Some(client) = ctx.cmd.client_engine_mut() else {
-            log::warn!("[fastpanel] no client engine");
-            return;
-        };
-        client.fastpanel.add(item.clone());
         log::info!("[fastpanel] added {}", item.describe());
+        if let Some(client) = ctx.cmd.client_engine_mut() {
+            client.fastpanel.add(item);
+        } else {
+            ctx.cmd.pending_fastpanel.borrow_mut().add(item);
+        }
     }));
 
     cmd.register(CommandRegistration::new("fp_toggle").execute(|ctx| {

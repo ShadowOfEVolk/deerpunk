@@ -457,20 +457,17 @@ pub enum FrameError {
 }
 
 struct Offscreen {
-    texture: wgpu::Texture,
     view: wgpu::TextureView,
     readback: [wgpu::Buffer; 2],
     width: u32,
     height: u32,
 }
 
-/// Offscreen final-color target for benchmark frames (`r_benchmark`).
-struct BenchmarkTarget {
-    texture: wgpu::Texture,
-    view: wgpu::TextureView,
-    width: u32,
-    height: u32,
+struct OutputBlit {
     format: wgpu::TextureFormat,
+    pipeline: wgpu::RenderPipeline,
+    sampler: wgpu::Sampler,
+    source: Option<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 /// Minimum spacing between two presented frames while benchmarking.
@@ -647,7 +644,7 @@ pub struct Renderer {
     /// `texture_2d` entries (see `texture_pool`).
     texture_pool: TexturePool,
     /// Per-shader opaque mesh pipelines (`ShaderId` from registry).
-    /// `(shader_id, format, skinned_bind_group_layout, transparent, cull)` —
+    /// `(shader_id, format, skinned_bind_group_layout, transparent, additive override, cull)` —
     /// static draws use `skinned = false`, skinned draws `true`; `cull` is the
     /// resolved face-culling (`#@shader cull=` or the pass default). A `None`
     /// value caches a build that wgpu rejected (logged once), so the draw
@@ -656,6 +653,7 @@ pub struct Renderer {
         (
             ShaderId,
             wgpu::TextureFormat,
+            bool,
             bool,
             bool,
             Option<wgpu::Face>,
@@ -812,12 +810,11 @@ pub struct Renderer {
     manual_stepping: bool,
     /// When the last swapchain frame was presented (`None` = present now).
     benchmark_last_present: Option<std::time::Instant>,
-    /// `r_render_scale` — fraction of the output size the 3D scene renders
-    /// at (clamped on use in [`Renderer::scene_size`]); 1.0 = native.
+    /// Fraction of native size used for the composed output; 1.0 = native.
     render_scale: f32,
-    /// Offscreen final-color target for benchmark frames; matches
-    /// `surface_config` size + format, recreated lazily.
-    benchmark_target: Option<BenchmarkTarget>,
+    /// Offscreen final color for scaled, benchmark and manual-step frames.
+    output_target: Option<wgpu::TextureView>,
+    output_blit: Option<OutputBlit>,
     /// Offscreen camera→UI textures (`RenderTarget::Texture`, i.e.
     /// `CameraTextureTarget`), keyed by the game-chosen handle. Scene-sized
     /// (see [`CameraTextureRt`]), created on first render, dropped on
@@ -984,8 +981,8 @@ pub struct Renderer {
     light_order_scratch: Vec<u32>,
     defer_surface_submit: bool,
     pending_surface_present: Option<PendingSurfacePresent>,
-    /// Swapchain texture of the frame being composed (source for one-shot captures).
-    frame_surface_texture: Option<wgpu::Texture>,
+    /// Final-color texture of the frame being composed, stashed only for capture.
+    frame_capture_texture: Option<wgpu::Texture>,
     capture: capture::CaptureState,
 }
 
@@ -2160,7 +2157,8 @@ impl Renderer {
             manual_stepping: false,
             benchmark_last_present: None,
             render_scale: 1.0,
-            benchmark_target: None,
+            output_target: None,
+            output_blit: None,
             camera_textures: HashMap::new(),
             linked_camera_handles: std::collections::HashSet::new(),
             offscreen: None,
@@ -2232,7 +2230,7 @@ impl Renderer {
             light_order_scratch: Vec::new(),
             defer_surface_submit: false,
             pending_surface_present: None,
-            frame_surface_texture: None,
+            frame_capture_texture: None,
             capture: capture::CaptureState::new(),
         }
     }
@@ -2266,37 +2264,41 @@ impl Renderer {
         }
     }
 
-    /// `r_render_scale` — fraction of the output size the 3D scene renders
-    /// at. Takes effect on the next frame: the target ensure recreates the
-    /// scene-sized targets when the derived size moved.
+    /// Apply `r_render_scale` to the next frame without reconfiguring the surface.
     pub fn set_render_scale(&mut self, scale: f32) {
-        self.render_scale = scale;
-    }
-
-    /// Scene render-target size: the output frame size scaled by
-    /// `r_render_scale`, clamped to 0.25..=1.0 on use (non-finite values
-    /// count as 1.0), at least 1×1. HDR, depth, HiZ and the GPU-cull
-    /// viewport are this size; the tonemap up-samples to the output size
-    /// and UI/HUD stay native.
-    pub fn scene_size(&self) -> (u32, u32) {
-        let scale = match self.render_scale {
-            s if s.is_finite() => s.clamp(0.25, 1.0),
-            _ => 1.0,
+        self.render_scale = if scale.is_finite() {
+            scale.clamp(0.25, 1.0)
+        } else {
+            1.0
         };
-        let (w, h) = frame_size();
-        let sw = (w as f32 * scale).round().max(1.0) as u32;
-        let sh = (h as f32 * scale).round().max(1.0) as u32;
-        (sw, sh)
     }
 
-    /// (Re)create the scene-sized HDR and output-sized LDR targets after an
-    /// `r_render_scale` or surface-size change. Cheap no-op while both sizes
-    /// match; call before cloning `self.hdr.view` for a frame so passes never
-    /// see a target from the previous size.
+    /// Pixel extent of the composed frame and captures, before the window
+    /// presentation blit. UI layout and input still use native coordinates.
+    pub fn output_size(&self) -> (u32, u32) {
+        let (w, h) = self
+            .surface_config
+            .as_ref()
+            .map_or_else(frame_size, |c| (c.width, c.height));
+        let scale = self.render_scale;
+        if scale == 1.0 {
+            return (w, h);
+        }
+        (
+            (w as f32 * scale).round().max(1.0) as u32,
+            (h as f32 * scale).round().max(1.0) as u32,
+        )
+    }
+
+    /// Pixel extent of the main scene targets, matching the composed frame.
+    pub fn scene_size(&self) -> (u32, u32) {
+        self.output_size()
+    }
+
+    /// Update the HDR and LDR textures before any pass can take their views.
     pub(crate) fn ensure_scene_targets(&mut self) {
-        let (sw, sh) = self.scene_size();
-        let (ow, oh) = frame_size();
-        self.ensure_hdr_texture(sw, sh, ow, oh);
+        let (w, h) = self.output_size();
+        self.ensure_hdr_texture(w, h);
     }
 
     pub fn defer_surface_submit(&self) -> bool {
@@ -2600,12 +2602,8 @@ impl Renderer {
             return;
         }
         self.benchmark = on;
-        // The first benchmark frame presents immediately; leaving the mode
-        // drops the offscreen target.
+        // The first benchmark frame presents immediately.
         self.benchmark_last_present = None;
-        if !on {
-            self.benchmark_target = None;
-        }
     }
 
     pub fn benchmark_enabled(&self) -> bool {
@@ -2615,9 +2613,6 @@ impl Renderer {
     /// See the `manual_stepping` field.
     pub fn set_manual_stepping(&mut self, on: bool) {
         self.manual_stepping = on;
-        if !on {
-            self.benchmark_target = None;
-        }
     }
 
     /// `true` when the swapchain must be acquired + presented this frame:
@@ -2629,51 +2624,146 @@ impl Renderer {
         }
     }
 
-    /// Final-color target for benchmark frames: same size + format as
-    /// `surface_config`, recreated lazily when either moved.
-    fn ensure_benchmark_target(
-        &mut self,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-    ) -> wgpu::TextureView {
-        let needs = match &self.benchmark_target {
-            Some(t) => t.width != width || t.height != height || t.format != format,
-            None => true,
-        };
-        if needs {
-            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("benchmark target"),
-                size: wgpu::Extent3d {
-                    width: width.max(1),
-                    height: height.max(1),
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            self.benchmark_target = Some(BenchmarkTarget {
-                texture,
-                view,
+    fn ensure_output_target(&mut self, format: wgpu::TextureFormat) -> wgpu::TextureView {
+        let (width, height) = self.output_size();
+        if let Some(view) = &self.output_target {
+            let texture = view.texture();
+            if (texture.width(), texture.height(), texture.format()) == (width, height, format) {
+                return view.clone();
+            }
+        }
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("composed output"),
+            size: wgpu::Extent3d {
                 width,
                 height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.output_target = Some(view.clone());
+        view
+    }
+
+    fn blit_output(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        output: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+    ) {
+        let device = &self.gpu.device;
+        let format = target.texture().format();
+        if self.output_blit.as_ref().map(|blit| blit.format) != Some(format) {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("output blit"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r#"
+                    @group(0) @binding(0) var color: texture_2d<f32>;
+                    @group(0) @binding(1) var src_sampler: sampler;
+
+                    struct Vertex {
+                        @builtin(position) pos: vec4f,
+                        @location(0) uv: vec2f,
+                    };
+
+                    @vertex fn vs_main(@builtin(vertex_index) i: u32) -> Vertex {
+                        let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+                        return Vertex(vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), 0.0, 1.0), uv);
+                    }
+
+                    @fragment fn fs_main(v: Vertex) -> @location(0) vec4f {
+                        return textureSample(color, src_sampler, v.uv);
+                    }
+                    "#
+                    .into(),
+                ),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("output blit"),
+                bind_group_layouts: &[Some(&self.tex_bg_layout)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("output blit"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(format.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("output blit"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            self.output_blit = Some(OutputBlit {
                 format,
+                pipeline,
+                sampler,
+                source: None,
             });
         }
-        self.benchmark_target
-            .as_ref()
-            .expect("benchmark target ensured above")
-            .view
-            .clone()
+        let blit = self.output_blit.as_mut().expect("blitter initialized");
+        if blit.source.as_ref().is_none_or(|(view, _)| view != output) {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("output blit"),
+                layout: &self.tex_bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(output),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&blit.sampler),
+                    },
+                ],
+            });
+            blit.source = Some((output.clone(), bg));
+        }
+        let (_, bg) = blit.source.as_ref().expect("blit source bound");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("output blit"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&blit.pipeline);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     fn reconfigure_surface_present_mode(&mut self) {
-        self.frame_surface_texture = None; // configure() with a live stash is fatal
+        self.frame_capture_texture = None; // configure() with a live stash is fatal
         let Some(surface) = &self.surface else {
             return;
         };
@@ -2717,8 +2807,8 @@ impl Renderer {
         );
         self.surface_config = Some(config);
         self.surface = Some(surface);
-        // Size/format may have moved; recreate the benchmark target on demand.
-        self.benchmark_target = None;
+        self.output_target = None;
+        self.output_blit = None;
 
         self.ensure_scene_targets();
         self.ensure_tonemap_pipeline(format);
@@ -2767,7 +2857,7 @@ impl Renderer {
     pub fn resize_framebuffer(&mut self, width: u32, height: u32) {
         // wgpu forbids configure()/get_current_texture() while a surface
         // texture is alive; drop a stale capture stash first.
-        self.frame_surface_texture = None;
+        self.frame_capture_texture = None;
         let w = width.max(1);
         let h = height.max(1);
         if let Some(config) = &mut self.surface_config {
@@ -2783,7 +2873,10 @@ impl Renderer {
         self.postfx.invalidate_size();
         self.post.chain_mut().invalidate_size();
         self.offscreen = None;
-        self.benchmark_target = None;
+        self.output_target = None;
+        if let Some(blit) = self.output_blit.as_mut() {
+            blit.source = None;
+        }
     }
 
     /// Alias for [`Self::resize_framebuffer`].
@@ -3052,66 +3145,7 @@ impl Renderer {
         snapshot: &RenderSnapshot,
         shaders: &ShaderRegistry,
     ) -> Result<(), FrameError> {
-        // 1. Read back previous frame's luminance (if ready)
-        self.process_lum_readback();
-        self.process_capture_readback();
-        self.gpu_cull.poll_stats();
-        self.gpu_timer.poll();
-
-        let Some(surface) = &self.surface else {
-            return Ok(());
-        };
-
-        let acquire_start = std::time::Instant::now();
-        crate::gamelib_profile::zone_begin("render.acquire");
-        // Drop any stale capture stash: acquiring while a surface texture is
-        // still alive is a validation error (wgpu treats it as fatal).
-        self.frame_surface_texture = None;
-        let acquired = surface.get_current_texture();
-        crate::gamelib_profile::zone_end();
-        let current = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(st) => st,
-            wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
-            wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
-            wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
-            wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
-            wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
-            wgpu::CurrentSurfaceTexture::Validation => return Err(FrameError::SurfaceValidation),
-        };
-        self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
-        let surface_view = current
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        if self.capture.wants_capture() {
-            self.frame_surface_texture = Some(current.texture.clone());
-        }
-        let format = self
-            .surface_config
-            .as_ref()
-            .map(|c| c.format)
-            .unwrap_or(TEX_FORMAT);
-
-        self.ensure_scene_targets();
-        let hdr_view = self.hdr.view.clone().expect("HDR texture not initialized");
-
-        let (sw, sh) = self
-            .surface_config
-            .as_ref()
-            .map(|c| (c.width as f32, c.height as f32))
-            .unwrap_or((800.0, 600.0));
-        self.host_ui_begin_frame(sw, sh);
-
-        let encoder = self.encode_compose(
-            std::slice::from_ref(snapshot),
-            snapshot,
-            &hdr_view,
-            format,
-            Some(&surface_view),
-            shaders,
-        );
-
-        self.finish_surface_encoder(encoder, Some(current), &surface_view, None, None);
-        Ok(())
+        self.render_to_surface_compose(std::slice::from_ref(snapshot), snapshot, shaders)
     }
 
     /// Multi-camera frame: cameras by `order` → HUD/tonemap (Bevy-style stack).
@@ -3121,68 +3155,14 @@ impl Renderer {
         post: &RenderSnapshot,
         shaders: &ShaderRegistry,
     ) -> Result<(), FrameError> {
-        self.process_lum_readback();
-        self.process_capture_readback();
-        self.gpu_cull.poll_stats();
-        self.gpu_timer.poll();
-
-        let Some(surface) = &self.surface else {
-            return Ok(());
-        };
-
-        let acquire_start = std::time::Instant::now();
-        crate::gamelib_profile::zone_begin("render.acquire");
-        // Drop any stale capture stash: acquiring while a surface texture is
-        // still alive is a validation error (wgpu treats it as fatal).
-        self.frame_surface_texture = None;
-        let acquired = surface.get_current_texture();
-        crate::gamelib_profile::zone_end();
-        let current = match acquired {
-            wgpu::CurrentSurfaceTexture::Success(st) => st,
-            wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
-            wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
-            wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
-            wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
-            wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
-            wgpu::CurrentSurfaceTexture::Validation => return Err(FrameError::SurfaceValidation),
-        };
-        self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
-        let surface_view = current
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        if self.capture.wants_capture() {
-            self.frame_surface_texture = Some(current.texture.clone());
-        }
-        let format = self
-            .surface_config
-            .as_ref()
-            .map(|c| c.format)
-            .unwrap_or(TEX_FORMAT);
-
-        self.ensure_scene_targets();
-        let hdr_view = self.hdr.view.clone().expect("HDR texture not initialized");
-
-        let (sw, sh) = self
-            .surface_config
-            .as_ref()
-            .map(|c| (c.width as f32, c.height as f32))
-            .unwrap_or((800.0, 600.0));
-        // Match `render_to_surface_compose_with_game_frame` / `render_to_surface_with_hdr`:
-        // `finish_surface_encoder` ends the host Nuklear frame, so begin must run
-        // here or the next frame has no open context.
-        self.host_ui_begin_frame(sw, sh);
-
-        let encoder = self.encode_compose(
+        self.render_to_surface_compose_with_game_frame(
             cameras,
             post,
-            &hdr_view,
-            format,
-            Some(&surface_view),
+            None,
+            std::ptr::null_mut(),
+            None,
             shaders,
-        );
-
-        self.finish_surface_encoder(encoder, Some(current), &surface_view, None, None);
-        Ok(())
+        )
     }
 
     pub fn render_to_surface_compose_with_game_frame(
@@ -3212,15 +3192,13 @@ impl Renderer {
         // target instead and never touch the drawable.
         let present_due =
             !self.manual_stepping && (!self.benchmark || self.benchmark_present_due());
-        let (current, surface_view, capture_stash) = if present_due {
+        self.frame_capture_texture = None;
+        let current = if present_due {
             if self.benchmark {
                 self.benchmark_last_present = Some(std::time::Instant::now());
             }
             let acquire_start = std::time::Instant::now();
             crate::gamelib_profile::zone_begin("render.acquire");
-            // Drop any stale capture stash: acquiring while a surface texture is
-            // still alive is a validation error (wgpu treats it as fatal).
-            self.frame_surface_texture = None;
             let acquired = surface.get_current_texture();
             crate::gamelib_profile::zone_end();
             let current = match acquired {
@@ -3235,32 +3213,10 @@ impl Renderer {
                 }
             };
             self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
-            let view = current
-                .texture
-                .create_view(&wgpu::TextureViewDescriptor::default());
-            let stash = self
-                .capture
-                .wants_capture()
-                .then(|| current.texture.clone());
-            (Some(current), view, stash)
+            Some(current)
         } else {
-            let (w, h, format) = match self.surface_config.as_ref() {
-                Some(config) => (config.width, config.height, config.format),
-                None => (800, 600, TEX_FORMAT),
-            };
-            let view = self.ensure_benchmark_target(w, h, format);
-            let stash = self.capture.wants_capture().then(|| {
-                self.benchmark_target
-                    .as_ref()
-                    .expect("benchmark target ensured above")
-                    .texture
-                    .clone()
-            });
-            (None, view, stash)
+            None
         };
-        if let Some(stash) = capture_stash {
-            self.frame_surface_texture = Some(stash);
-        }
         let format = self
             .surface_config
             .as_ref()
@@ -3277,13 +3233,35 @@ impl Renderer {
             .unwrap_or((800.0, 600.0));
         self.host_ui_begin_frame(sw, sh);
 
-        let game_ui_start = std::time::Instant::now();
-        crate::gamelib_profile::zone_begin("render.game_ui");
-        if let Some(f) = game_frame_fn {
+        let game_frame_ui_ms = game_frame_fn.map(|f| {
+            let start = std::time::Instant::now();
+            crate::gamelib_profile::zone_begin("render.game_ui");
             f(game_frame_ctx);
+            crate::gamelib_profile::zone_end();
+            start.elapsed().as_secs_f32() * 1000.0
+        });
+
+        let output_size = self.output_size();
+        let output_view = match &current {
+            Some(current)
+                if (current.texture.width(), current.texture.height()) == output_size =>
+            {
+                // Native path: compose directly into the drawable, without a blit.
+                if !self.benchmark {
+                    self.output_target = None;
+                }
+                if let Some(blit) = self.output_blit.as_mut() {
+                    blit.source = None;
+                }
+                current
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            }
+            _ => self.ensure_output_target(format),
+        };
+        if self.capture.wants_capture() {
+            self.frame_capture_texture = Some(output_view.texture().clone());
         }
-        crate::gamelib_profile::zone_end();
-        let game_frame_ui_ms = game_ui_start.elapsed().as_secs_f32() * 1000.0;
 
         crate::gamelib_profile::zone_begin("render.encode");
         let encoder = self.encode_compose(
@@ -3291,15 +3269,15 @@ impl Renderer {
             post,
             &hdr_view,
             format,
-            Some(&surface_view),
+            Some(&output_view),
             shaders,
         );
         crate::gamelib_profile::zone_end();
         self.finish_surface_encoder(
             encoder,
             current,
-            &surface_view,
-            Some(game_frame_ui_ms),
+            &output_view,
+            game_frame_ui_ms,
             gamelib_ui_render,
         );
         Ok(())
@@ -3351,8 +3329,7 @@ impl Renderer {
         // them below (`mesh_stats.indirect_commands`).
         prof.mesh_draws = 0;
         prof.point_lights = primary.point_lights.len() as u32;
-        prof.width = frame_width();
-        prof.height = frame_height();
+        (prof.width, prof.height) = self.output_size();
 
         let pipeline = match self.pipelines.get(&self.hdr.format) {
             Some(p) => p.clone(),
@@ -3509,7 +3486,7 @@ impl Renderer {
         &mut self,
         mut encoder: wgpu::CommandEncoder,
         current: Option<wgpu::SurfaceTexture>,
-        surface_view: &wgpu::TextureView,
+        output_view: &wgpu::TextureView,
         game_frame_ui_ms: Option<f32>,
         gamelib_ui_render: Option<deerpunk_engine_ffi::GamelibUiRenderFn>,
     ) {
@@ -3520,32 +3497,36 @@ impl Renderer {
 
         crate::gamelib_profile::zone_begin("render.host_ui");
         if let Some(f) = gamelib_ui_render {
-            let (sw, sh) = self
-                .surface_config
-                .as_ref()
-                .map(|c| (c.width as f32, c.height as f32))
-                .unwrap_or((800.0, 600.0));
+            let output = output_view.texture();
             let args = deerpunk_engine_ffi::GamelibUiRenderArgs {
                 version: deerpunk_engine_ffi::GAMELIB_UI_API_VERSION,
                 encoder: (&mut encoder as *mut wgpu::CommandEncoder).cast::<std::ffi::c_void>(),
-                color_view: surface_view as *const wgpu::TextureView as *mut std::ffi::c_void,
-                width: sw,
-                height: sh,
+                color_view: output_view as *const wgpu::TextureView as *mut std::ffi::c_void,
+                width: output.width() as f32,
+                height: output.height() as f32,
             };
+            // SAFETY: The callback borrows the live encoder and view for this call.
             unsafe {
                 let _ = f(&args);
             }
         }
 
-        self.host_ui_end_frame(&mut encoder, surface_view);
+        self.host_ui_end_frame(&mut encoder, output_view);
         crate::gamelib_profile::zone_end();
         let after_host_ui_ms = tail_start.elapsed().as_secs_f32() * 1000.0;
 
         let lum_copied = self.append_lum_copy_to_encoder(&mut encoder);
         self.encode_capture_copy_after_ui(&mut encoder);
+        if let Some(current) = &current {
+            if &current.texture != output_view.texture() {
+                let drawable = current
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default());
+                self.blit_output(&mut encoder, output_view, &drawable);
+            }
+        }
 
-        // Frame-end timestamp + query resolve go last, so the GPU total covers
-        // the host UI and copy commands appended above too.
+        // Include UI, capture and the final presentation blit in GPU time.
         let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
 
         let finish_start = std::time::Instant::now();
@@ -3610,22 +3591,24 @@ impl Renderer {
         self.last_profile.after_encode_ms = tail.after_encode_ms;
     }
 
-    /// Нарисовать снапшот в offscreen-текстуру и вернуть raw RGBA кадр.
+    /// Compose an offscreen frame at [`Self::output_size`] and return the
+    /// previous tightly packed RGBA frame, or an empty slice after a resize
+    /// until the first new-size readback completes.
     pub fn render_offscreen(
         &mut self,
         snapshot: &RenderSnapshot,
         shaders: &ShaderRegistry,
     ) -> &[u8] {
-        let w = frame_width();
-        let h = frame_height();
-        let size = (w * h * 4) as usize;
-        let buf_idx = self.readback_idx;
-
-        // Step 1: Pump GPU callbacks so map_async completions fire
+        let (w, h) = self.output_size();
+        let bytes_per_row = capture::padded_bytes_per_row(w);
         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        self.process_lum_readback();
         self.gpu_timer.poll();
 
-        // Step 2: Try to collect previous frame's readback (non-blocking)
+        self.ensure_offscreen(w, h);
+        let buf_idx = self.readback_idx;
+
+        // Collect the previous frame, skipping GPU row padding.
         if let Some(rx) = &self.readback_rx {
             match rx.try_recv() {
                 Ok(Ok(())) => {
@@ -3634,7 +3617,15 @@ impl Renderer {
                         let slice = off.readback[prev_idx].slice(..);
                         let data = slice.get_mapped_range().expect("mapped range");
                         self.frame_buf.clear();
-                        self.frame_buf.extend_from_slice(&data[..size]);
+                        let row_len = w as usize * 4;
+                        if row_len == bytes_per_row as usize {
+                            self.frame_buf.extend_from_slice(&data);
+                        } else {
+                            self.frame_buf.reserve(row_len * h as usize);
+                            for row in data.chunks_exact(bytes_per_row as usize) {
+                                self.frame_buf.extend_from_slice(&row[..row_len]);
+                            }
+                        }
                         drop(data);
                         off.readback[prev_idx].unmap();
                     }
@@ -3642,24 +3633,21 @@ impl Renderer {
                     self.readback_rx = None;
                 }
                 Ok(Err(e)) => {
-                    eprintln!("[gpu] readback map error: {e:?}");
-                    if let Some(off) = &self.offscreen {
-                        off.readback[buf_idx].unmap();
-                    }
-                    self.readback_mapped[buf_idx] = false;
+                    log::error!("[gpu] readback map error: {e:?}");
+                    self.readback_mapped[1 - buf_idx] = false;
                     self.readback_rx = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     // Still pending — return previous frame_buf
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    eprintln!("[gpu] readback channel disconnected");
+                    log::error!("[gpu] readback channel disconnected");
                     self.readback_rx = None;
                 }
             }
         }
 
-        // Step 2: Ensure current buffer is unmapped before reuse
+        // A pending map must not survive reuse of its buffer.
         if self.readback_mapped[buf_idx] {
             if let Some(off) = &self.offscreen {
                 off.readback[buf_idx].unmap();
@@ -3667,33 +3655,27 @@ impl Renderer {
             self.readback_mapped[buf_idx] = false;
         }
 
-        // Step 3: Ensure offscreen resources exist, then submit new frame
-        self.ensure_offscreen(w, h);
-
-        // Take what we need from offscreen to avoid borrow conflicts
-        let (view_clone, texture_clone, readback_clone) = {
-            let off = self.offscreen.as_ref().unwrap();
-            (
-                off.view.clone(),
-                off.texture.clone(),
-                off.readback[buf_idx].clone(),
-            )
-        };
-
-        let mut encoder =
-            self.encode_frame(snapshot, &view_clone, TEX_FORMAT, None, shaders, true);
+        let offscreen = self.offscreen.as_ref().expect("offscreen target ensured");
+        let output = offscreen.view.clone();
+        let readback_clone = offscreen.readback[buf_idx].clone();
+        self.ensure_scene_targets();
+        let hdr = self.hdr.view.clone().expect("HDR texture not initialized");
+        let mut encoder = self.encode_compose(
+            std::slice::from_ref(snapshot),
+            snapshot,
+            &hdr,
+            TEX_FORMAT,
+            Some(&output),
+            shaders,
+        );
+        let lum_copied = self.append_lum_copy_to_encoder(&mut encoder);
         encoder.copy_texture_to_buffer(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture_clone,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
+            output.texture().as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &readback_clone,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(4 * w),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(h),
                 },
             },
@@ -3706,8 +3688,9 @@ impl Renderer {
         let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
         self.commit_frame_timer(gpu_timer_slot);
+        self.queue_lum_readback_after_submit(lum_copied);
 
-        // Step 5: Start async map (callback fires next time poll() is called)
+        // The callback fires on the next device poll.
         let slice = readback_clone.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -3716,13 +3699,12 @@ impl Renderer {
         self.readback_rx = Some(rx);
         self.readback_mapped[buf_idx] = true;
 
-        // Step 5: Swap to other buffer for next frame
         self.readback_idx = 1 - buf_idx;
 
         &self.frame_buf
     }
 
-    fn ensure_offscreen(&mut self, w: u32, h: u32) -> &mut Offscreen {
+    fn ensure_offscreen(&mut self, w: u32, h: u32) {
         let needs = match &self.offscreen {
             Some(off) => off.width != w || off.height != h,
             None => true,
@@ -3743,16 +3725,17 @@ impl Renderer {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let readback_size = u64::from(capture::padded_bytes_per_row(w)) * u64::from(h);
             let readback = [
                 self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("offscreen readback 0"),
-                    size: (w * h * 4) as u64,
+                    size: readback_size,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
                 self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("offscreen readback 1"),
-                    size: (w * h * 4) as u64,
+                    size: readback_size,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 }),
@@ -3760,15 +3743,14 @@ impl Renderer {
             self.readback_idx = 0;
             self.readback_rx = None;
             self.readback_mapped = [false; 2];
+            self.frame_buf.clear();
             self.offscreen = Some(Offscreen {
-                texture,
                 view,
                 readback,
                 width: w,
                 height: h,
             });
         }
-        self.offscreen.as_mut().expect("offscreen")
     }
 
     /// Create a D3D12 shared texture that can be imported by another process.
@@ -3894,8 +3876,8 @@ impl Renderer {
         None
     }
 
-    /// Render the scene directly into a shared GPU texture (zero-copy viewport).
-    /// The texture was created with D3D12_SHARED so the editor can import it without CPU readback.
+    /// Render the composed frame into a D3D12 shared texture without CPU readback.
+    /// Allocate the shared texture at [`Self::output_size`] to avoid resampling.
     #[cfg(target_os = "windows")]
     pub fn render_into_shared(
         &mut self,
@@ -3903,13 +3885,28 @@ impl Renderer {
         shared: &SharedTexture,
         shaders: &ShaderRegistry,
     ) {
-        // The depth provider's `prepare` sizes the depth ring to the scene
-        // before any pass runs; the shared target is expected at scene size
-        // (render passes need matching attachment sizes).
-        let mut encoder =
-            self.encode_frame(snapshot, &shared.view, TEX_FORMAT, None, shaders, true);
+        self.process_lum_readback();
+        self.gpu_timer.poll();
+        self.ensure_scene_targets();
+        let hdr = self.hdr.view.clone().expect("HDR texture not initialized");
+        let intermediate = ((shared.width, shared.height) != self.output_size())
+            .then(|| self.ensure_output_target(TEX_FORMAT));
+        let output = intermediate.as_ref().unwrap_or(&shared.view);
+        let mut encoder = self.encode_compose(
+            std::slice::from_ref(snapshot),
+            snapshot,
+            &hdr,
+            TEX_FORMAT,
+            Some(output),
+            shaders,
+        );
+        let lum_copied = self.append_lum_copy_to_encoder(&mut encoder);
+        if let Some(output) = intermediate.as_ref() {
+            self.blit_output(&mut encoder, output, &shared.view);
+        }
         let gpu_timer_slot = self.finish_frame_timer(&mut encoder);
         self.gpu.queue.submit([encoder.finish()]);
+        self.queue_lum_readback_after_submit(lum_copied);
         self.commit_frame_timer(gpu_timer_slot);
         self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
     }
@@ -4049,8 +4046,7 @@ impl Renderer {
         let (upload_bytes, upload_calls) = crate::render_profile::take_uploads();
         prof.upload_bytes = upload_bytes;
         prof.upload_calls = upload_calls;
-        // The session is finished by the submit path (`render_offscreen` /
-        // `render_into_shared`), not here.
+        // The session is finished by the submit path, not here.
         self.gpu_timer_frame = gpu_timer;
         self.frame_seq = self.frame_seq.wrapping_add(1);
         prof.frame_seq = self.frame_seq;

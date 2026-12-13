@@ -9,7 +9,6 @@ use crate::frame::executor::{PassEncoder, PassToken};
 use crate::render_graph::ForwardPass;
 use crate::renderer::feature::{PassDecl, RenderFeature};
 use crate::renderer::Renderer;
-use deerpunk_engine_common::frame::{frame_height, frame_width};
 
 /// The post-phase feature: the LDR post chain + its animation clock, the
 /// debug-view modes and passes, and the tonemap/UI composite.
@@ -111,7 +110,7 @@ impl Renderer {
         dst_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) {
-        let (w, h) = (frame_width(), frame_height());
+        let (w, h) = self.output_size();
         let gbuffer = ctx
             .res
             .gbuffer
@@ -198,7 +197,7 @@ impl Renderer {
         dst_view: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) {
-        let (w, h) = (frame_width(), frame_height());
+        let (w, h) = self.output_size();
         let layer_views = ctx
             .res
             .shadow_debug_views
@@ -279,8 +278,7 @@ impl Renderer {
             .post_tonemap_dst(ctx)
             .expect("tonemap gated on the surface being present");
         self.ensure_tonemap_pipeline(target_format);
-        let w = frame_width();
-        let h = frame_height();
+        let (w, h) = self.output_size();
         let dst_view = &dst_view_owned;
         let hdr_view_ref = self.hdr.view.as_ref().expect("HDR texture not initialized");
         let exposure = self.hdr.exposure;
@@ -316,17 +314,15 @@ impl Renderer {
 
     /// Frame-graph pass `post_fx` (post phase): the single-pass post-fx
     /// compositor onto the surface, then the one-shot capture copy and the
-    /// UI composite. Effects apply to the scene only — RmlUi draws on top,
-    /// crisp. The surface RT passes (`surfaces`, `screen_sprites`) are
-    /// declared passes that follow this one in the registry.
+    /// UI composite. RmlUi draws on top of the effects. The surface RT passes
+    /// (`surfaces`, `screen_sprites`) follow this one in the registry.
     fn postfx_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
         let Some(surface_view) = ctx.surface_view else {
             return;
         };
 
         if self.post.chain().active() {
-            let w = frame_width();
-            let h = frame_height();
+            let (w, h) = self.output_size();
             let time = self.post.chain_start.elapsed().as_secs_f32();
             // riteg's iFrame advances at the 30 fps authoring rate regardless
             // of render fps, so the tape model plays at real-time speed.
@@ -412,8 +408,7 @@ impl Renderer {
         }
         ctx.prof.tonemap_ui.post_ms = ctx.lap.elapsed().as_secs_f32() * 1000.0;
 
-        // One-shot capture: the surface holds the (post-processed) scene and no
-        // UI has been drawn yet.
+        // Capture before the RmlUi, screen-sprite and host UI overlays.
         let capture_at = std::time::Instant::now();
         self.encode_capture_copy(encoder);
         ctx.prof.tonemap_ui.capture_ms = capture_at.elapsed().as_secs_f32() * 1000.0;

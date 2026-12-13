@@ -899,6 +899,14 @@ fn generate_tramp(
         quote! { host.#field.#rust_method(#(#rust_args,)*) }
     };
 
+    let invoke = if method.sig.unsafety.is_some() {
+        quote! {
+            // SAFETY: The C caller must uphold the bound method's pointer contract.
+            unsafe { #invoke }
+        }
+    } else {
+        invoke
+    };
     let return_mode = classify_return(&method.sig.output)?;
     let return_stmt = match return_mode {
         ReturnMode::StatusI32 => {

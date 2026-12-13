@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK};
+use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK};
 use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
@@ -100,23 +100,20 @@ impl FamilyBind {
         }
     }
 
-    /// Pipeline cache key of a group's family + shader: `(kind, shader,
-    /// effective transparent)`; terrain draws with the one built-in splat
-    /// pipeline. `shader_id` arrives cvar-resolved (`ShaderRegistry::variant_for`)
-    /// and stripped of the `DrawFx` blended bit; `fx_blended` ORs into the
-    /// transparent part — a per-entity alpha override draws the same shader
-    /// through its blended pipeline variant.
+    /// Group pipeline key, including blend overrides for the same shader.
+    /// Terrain uses the fixed splat pipeline.
     fn pipeline_key(
         self,
         shaders: &ShaderRegistry,
         shader_id: ShaderId,
         fx_blended: bool,
-    ) -> (u32, u32, bool) {
+        fx_additive: bool,
+    ) -> (u32, u32, bool, bool) {
         let transparent = shader_transparent(shaders, shader_id) || fx_blended;
         match self {
-            Self::Static => (0, shader_id, transparent),
-            Self::Skinned(_) => (1, shader_id, transparent),
-            Self::Terrain(_) => (2, 0, false),
+            Self::Static => (0, shader_id, transparent, fx_additive),
+            Self::Skinned(_) => (1, shader_id, transparent, fx_additive),
+            Self::Terrain(_) => (2, 0, false, false),
         }
     }
 }
@@ -1309,7 +1306,7 @@ impl Renderer {
         }
         crate::bind_log::group(3, "light grid and decals");
 
-        let mut last_pipeline: Option<(u32, u32, bool)> = None;
+        let mut last_pipeline = None;
         // 0 is the reserved invalid buffer id, so the first draw always binds.
         let mut bound_buffer = 0u32;
         // `None` until the family's groups were bound (a pipeline switch can
@@ -1333,12 +1330,10 @@ impl Renderer {
                 // cached by (path, defines)). The pipeline caches below key
                 // on the resolved id, so a cvar toggle rebuilds only the
                 // affected pipelines — materials and entities stay put.
-                // The batch key carries the `DrawFx` blended bit in its top
-                // bit: a per-entity alpha override draws the group's shader
-                // through its blended pipeline variant.
                 let shader = ctx.shaders.variant_for(group.shader & BATCH_KEY_SHADER_MASK);
                 let fx_blended = group.shader & BATCH_KEY_BLENDED != 0;
-                let pipe_key = family.pipeline_key(ctx.shaders, shader, fx_blended);
+                let fx_additive = group.shader & BATCH_KEY_ADDITIVE != 0;
+                let pipe_key = family.pipeline_key(ctx.shaders, shader, fx_blended, fx_additive);
                 if last_pipeline != Some(pipe_key) {
                     let Some(pipeline) = (match family {
                         FamilyBind::Static => match flavour {
@@ -1348,6 +1343,7 @@ impl Renderer {
                                 ctx.hdr_format,
                                 false,
                                 fx_blended,
+                                fx_additive,
                             ),
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, shader, false)
@@ -1366,6 +1362,7 @@ impl Renderer {
                                 ctx.hdr_format,
                                 true,
                                 fx_blended,
+                                fx_additive,
                             ),
                             MeshPassFlavour::DepthPrepass => {
                                 self.ensure_depth_mesh_pipeline(ctx.shaders, shader, true)
@@ -1649,7 +1646,7 @@ impl Renderer {
         vertex_layout: &VertexLayoutSpec,
         skinned_vertex: bool,
         transparent: bool,
-        additive: bool,
+        additive_src: Option<wgpu::BlendFactor>,
         depth_test: bool,
         cull_mode: Option<wgpu::Face>,
     ) -> Option<wgpu::RenderPipeline> {
@@ -1690,10 +1687,10 @@ impl Renderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: if transparent {
-                            Some(if additive {
+                            Some(if let Some(src_factor) = additive_src {
                                 wgpu::BlendState {
                                     color: wgpu::BlendComponent {
-                                        src_factor: wgpu::BlendFactor::One,
+                                        src_factor,
                                         dst_factor: wgpu::BlendFactor::One,
                                         operation: wgpu::BlendOperation::Add,
                                     },
@@ -1852,7 +1849,7 @@ impl Renderer {
     }
 
     /// Ensures the material pipeline of a scene slot exists for this
-    /// `(shader, format, skinned, transparent, cull)` key. Returns `None`
+    /// `(shader, format, skinned, transparent, additive override, cull)` key. Returns `None`
     /// when wgpu rejected the pipeline build (logged once at build time);
     /// the failure itself is cached so the error is not re-raised per frame.
     pub(in crate::renderer) fn ensure_shader_mesh_pipeline(
@@ -1862,23 +1859,34 @@ impl Renderer {
         format: wgpu::TextureFormat,
         skinned_layout: bool,
         fx_blended: bool,
+        fx_additive: bool,
     ) -> Option<&wgpu::RenderPipeline> {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
         let transparent = def.mesh_transparent() || fx_blended;
         let cull = resolve_mesh_cull(def.mesh_cull(), transparent);
-        let key = (shader_id, format, skinned_layout, transparent, cull);
+        // Group 0 must match the bound family even when the shader does not
+        // read the palette. The shader still specifies the vertex attributes.
+        let key = (shader_id, format, skinned_layout, transparent, fx_additive, cull);
         if !self.shader_mesh_pipelines.contains_key(&key) {
-            let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
+            // Keep authored additive output unchanged; only the override on
+            // a regular material needs premultiplication by the blend unit.
+            let additive_src = if def.additive_blend() {
+                Some(wgpu::BlendFactor::One)
+            } else if fx_additive {
+                Some(wgpu::BlendFactor::SrcAlpha)
+            } else {
+                None
+            };
             let p = self.build_shader_mesh_pipeline(
                 &def.wgsl,
                 format,
                 def.mesh_vertex_layout()
                     .expect("mesh pass shaders declare #@vertex"),
-                skinned,
+                skinned_layout,
                 transparent,
-                def.additive_blend(),
+                additive_src,
                 def.mesh_depth_test(),
                 cull,
             );
@@ -1888,8 +1896,8 @@ impl Renderer {
     }
 
     /// Depth-only pipeline of a scene shader for the occlusion prepass,
-    /// cached by `(shader, skinned vertex, cull)` — the same vertex stage as
-    /// the material pipeline (`skinned_layout` collapses the same way), no
+    /// cached by `(shader, skinned layout, cull)` — the same vertex stage as
+    /// the material pipeline, no
     /// color targets. Returns `None` when the build failed (cached, logged
     /// once — see [`Self::ensure_shader_mesh_pipeline`]).
     pub(in crate::renderer) fn ensure_depth_mesh_pipeline(
@@ -1901,15 +1909,14 @@ impl Renderer {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
-        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
         let cull = resolve_mesh_cull(def.mesh_cull(), def.mesh_transparent());
-        let key = (shader_id, skinned, cull);
+        let key = (shader_id, skinned_layout, cull);
         if !self.depth_mesh_pipelines.contains_key(&key) {
             let p = self.build_depth_mesh_pipeline(
                 &def.wgsl,
                 def.mesh_vertex_layout()
                     .expect("mesh pass shaders declare #@vertex"),
-                skinned,
+                skinned_layout,
                 def.fragment_discards,
                 def.mesh_depth_test(),
                 cull,
@@ -1949,14 +1956,13 @@ impl Renderer {
         else {
             return self.ensure_depth_mesh_pipeline(shaders, shader_id, skinned_layout);
         };
-        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
-        let key = (shader_id, skinned);
+        let key = (shader_id, skinned_layout);
         if !self.shadow_mesh_pipelines.contains_key(&key) {
             let p = self.build_depth_mesh_pipeline(
                 &def.wgsl,
                 def.mesh_vertex_layout()
                     .expect("mesh pass shaders declare #@vertex"),
-                skinned,
+                skinned_layout,
                 def.fragment_discards,
                 def.mesh_depth_test(),
                 None,
@@ -1987,9 +1993,8 @@ impl Renderer {
         let def = shaders
             .get(shader_id)
             .expect("scene slot shader_id not in ShaderRegistry");
-        let skinned = skinned_layout && def.uses_skinned_mesh_vertex();
         let cull = resolve_mesh_cull(def.mesh_cull(), def.mesh_transparent());
-        let key = (shader_id, skinned, cull);
+        let key = (shader_id, skinned_layout, cull);
         if !self.gbuffer_mesh_pipelines.contains_key(&key) {
             // The variant carries the G-buffer fragment; without one (never
             // compiled, or its fragment has no colour outputs) the base WGSL
@@ -2008,7 +2013,7 @@ impl Renderer {
             };
             let p = build_gbuffer_mesh_pipeline(
                 &self.gpu.device,
-                if skinned {
+                if skinned_layout {
                     &self.skinned_mesh_pipeline_layout
                 } else {
                     &self.mesh_pipeline_layout

@@ -119,6 +119,21 @@ impl Binds {
         self.map.lock().unwrap().get(&key).cloned()
     }
 
+    /// Find the lowest virtual key for a command in the requested device class
+    /// (`false` = keyboard/mouse). Match the entire command ignoring ASCII case.
+    pub fn primary_bind(&self, command: &str, gamepad: bool) -> Option<VirtualKey> {
+        self.map
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&key, bound)| {
+                (input::joy_button_index(key).is_some() == gamepad
+                    && bound.eq_ignore_ascii_case(command))
+                .then_some(key)
+            })
+            .min()
+    }
+
     pub fn list(&self) -> Vec<(VirtualKey, String)> {
         let mut v: Vec<_> = self
             .map
@@ -675,6 +690,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn primary_bind_matches_exact_command_in_requested_device_class() {
+        let binds = Binds::new();
+        let keyboard = parse_key("space").unwrap();
+        binds.set(input::VK_MOUSE1, "+jump".into());
+        binds.set(input::VK_JOY_RT, "+jump".into());
+        binds.set(keyboard, "+JuMp".into());
+        binds.set(input::VK_JOY_A, "+JUMP".into());
+        binds.set(parse_key("a").unwrap(), "+jump extra".into());
+        binds.set(parse_key("b").unwrap(), "-jump".into());
+
+        assert_eq!(binds.primary_bind("+jump", false), Some(keyboard));
+        assert_eq!(binds.primary_bind("+jump", true), Some(input::VK_JOY_A));
+        assert_eq!(binds.primary_bind("jump", false), None);
+
+        binds.remove(keyboard);
+        assert_eq!(binds.primary_bind("+jump", false), Some(input::VK_MOUSE1));
+        binds.remove(input::VK_MOUSE1);
+        assert_eq!(binds.primary_bind("+jump", false), None);
+    }
     #[test]
     fn device_axis_tokens_parse_and_bounds_check() {
         assert_eq!(parse_axis_device("joy_axis0"), Some(0));

@@ -172,6 +172,9 @@ pub struct CmdSystem {
     /// In-process client (console `s_play` and similar); same thread as host.
     #[cfg(feature = "client")]
     client_engine: *mut deerpunk_engine_client::client_engine::ClientEngine,
+    /// Startup configs can populate the panel before the client is built.
+    #[cfg(feature = "client")]
+    pub(crate) pending_fastpanel: RefCell<deerpunk_engine_client::fastpanel::Fastpanel>,
     #[cfg(feature = "client")]
     resources: *const deerpunk_engine_common::resource::ResourceManager,
 }
@@ -204,6 +207,8 @@ impl CmdSystem {
             quit_exit_code: AtomicU8::new(0),
             #[cfg(feature = "client")]
             client_engine: std::ptr::null_mut(),
+            #[cfg(feature = "client")]
+            pending_fastpanel: RefCell::default(),
             #[cfg(feature = "client")]
             resources: std::ptr::null(),
         }

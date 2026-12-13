@@ -5,23 +5,26 @@
 //! Packing (one word, mirrored into the scene slot's spare word):
 //! - bit 31: present — the engine only applies the word when this bit is set,
 //!   so a valid `alpha = 0` (fully invisible) is expressible.
+//! - bit 30: force additive blending.
 //! - bits 22..29: alpha (8-bit, legacy `renderamt` range).
-//! - bits 15..21 / 8..14 / 1..7: red / green / blue (7-bit each; tint steps
-//!   of ~0.8% are imperceptible on legacy-style color modulation).
-//! - bit 0: reserved, pack as 0.
+//! - bits 15..21 / 8..14 / 1..7: red / green / blue (7-bit each).
+//! - bit 0: force the blended stream, even with `alpha = 255`.
 //!
-//! Blend mode is NOT packed: `DrawFx` with `alpha < 255` routes the slot to
-//! the alpha-blended pipeline variant ([`crate::material::shader_meta`]
-//! metadata still decides additive shaders); additive blending stays a
-//! material property, matching how game content ships additive variants.
+//! Authored additive shaders keep their material blend state. The additive
+//! override also lets ordinary straight-alpha shaders draw additively.
 
 /// Bit 31 of [`DrawFx::packed`]: the value is present and must be applied.
 pub const DRAW_FX_PRESENT: u32 = 1 << 31;
 /// Bit 31 of a scene batch key: the slot draws with alpha blending forced
 /// (its shader may be opaque). Engine-internal, mirrors `DRAW_FX_PRESENT`.
 pub const BATCH_KEY_BLENDED: u32 = 1 << 31;
+/// Bit 30 of a scene batch key: force additive blending.
+pub const BATCH_KEY_ADDITIVE: u32 = 1 << 30;
 /// Mask for the shader id part of a batch key.
-pub const BATCH_KEY_SHADER_MASK: u32 = !BATCH_KEY_BLENDED;
+pub const BATCH_KEY_SHADER_MASK: u32 = !(BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE);
+
+const DRAW_FX_ADDITIVE: u32 = 1 << 30;
+const DRAW_FX_FORCE_BLEND: u32 = 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,10 +65,34 @@ impl DrawFx {
         packed & DRAW_FX_PRESENT != 0
     }
 
-    /// True when the slot must draw through the blended pipeline variant.
+    /// Route the packed tint through the blended stream at any opacity.
+    #[inline]
+    pub fn with_blend(mut self) -> Self {
+        self.packed |= DRAW_FX_FORCE_BLEND;
+        self
+    }
+
+    /// Draw the packed tint additively at any opacity.
+    #[inline]
+    pub fn with_additive(mut self) -> Self {
+        self.packed |= DRAW_FX_ADDITIVE;
+        self
+    }
+
+    /// True when the slot must draw through a blended pipeline variant.
     #[inline]
     pub fn is_blended(packed: u32) -> bool {
-        Self::is_present(packed) && Self::alpha(packed) < 255
+        Self::is_present(packed)
+            && (Self::alpha(packed) < 255 || packed & (DRAW_FX_FORCE_BLEND | DRAW_FX_ADDITIVE) != 0)
+    }
+
+    /// Pipeline bits to OR into the shader ID when grouping scene draws.
+    #[inline]
+    pub fn batch_flags(packed: u32) -> u32 {
+        if !Self::is_blended(packed) {
+            return 0;
+        }
+        BATCH_KEY_BLENDED | if packed & DRAW_FX_ADDITIVE != 0 { BATCH_KEY_ADDITIVE } else { 0 }
     }
 }
 

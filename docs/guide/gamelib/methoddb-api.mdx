@@ -429,9 +429,13 @@ RmlUi cycle, independent of the main UI throttle.
 | Namespace | Methods |
 |-----------|---------|
 | `v1:cmd` | `register`, `execute` |
-| `v1:cvar` | `set`, `get_f32`, `register` |
+| `v1:cvar` | `set`, `get_f32`, `get_string`, `register` |
 
 Console and config files (`autoexec.cfg`, `config.cfg`) run through the command system at init.
+
+`api.cvar.get_string(name)` reads the current value, including empty strings, and
+returns `None` for unknown names. On the server, `maxplayers` reports the active
+map's slot limit once the map starts.
 
 `cvar.register(name, default, flags)` declares a gamelib cvar: an unknown name is created
 with `default`, a known name keeps its value, and `flags` (`cvar::ARCHIVE` →

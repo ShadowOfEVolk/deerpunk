@@ -16,7 +16,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK, DrawFx};
+use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_SHADER_MASK, DrawFx};
+#[cfg(test)]
+use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED};
 use deerpunk_engine_common::material::ShaderId;
 use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
 
@@ -1059,14 +1061,14 @@ impl GpuScene {
             .multimesh
             .take()
             .expect("multimesh");
-        let (model, geo_start, blended) = {
+        let (model, geo_start, fx_flags) = {
             let entry = self.slots[slot as usize]
                 .as_ref()
                 .expect("live multimesh slot");
             (
                 glam::Mat4::from_cols_array_2d(&entry.meta.model),
                 entry.meta.face_geo_start as usize,
-                DrawFx::is_blended(entry.meta.draw_fx),
+                DrawFx::batch_flags(entry.meta.draw_fx),
             )
         };
         let merge = self.merge_bins;
@@ -1115,7 +1117,7 @@ impl GpuScene {
                 &mut self.geos[geo_start + g],
                 &merged,
                 carrier,
-                shader_id | if blended { BATCH_KEY_BLENDED } else { 0 },
+                shader_id | fx_flags,
                 handle,
             );
             for r in (g + 1)..next {
@@ -1220,15 +1222,9 @@ impl GpuScene {
 
     /// Per-draw [`DrawFx`] word for the slot and its multimesh carrier rows.
     ///
-    /// Presence (bit 31) sets `SCENE_FLAG_DRAW_FX` — the mesh shaders multiply
-    /// the word's RGBA over the output. A blended fx (`alpha < 255`) routes
-    /// the slot into the transparent stream and re-keys its geos' batch keys
-    /// with [`BATCH_KEY_BLENDED`], so the mesh pass picks the alpha-blended
-    /// pipeline variant of the group's shader (an opaque shader drawn with
-    /// blending — GoldSrc `kRenderTransAlpha`-style). Clearing the fx restores
-    /// the material's own routing ([`SceneEntry::base_transparent`]) and plain
-    /// keys; a valid `alpha = 0` stays present (fully invisible, still
-    /// blended).
+    /// A blend override routes the slot into the transparent stream and keys
+    /// its geos by the requested pipeline. Clearing it restores the material's
+    /// routing and plain shader keys.
     ///
     /// Returns whether any row changed, even when the batch and stream did not.
     pub fn update_draw_fx(&mut self, slot: SceneSlot, fx: u32) -> bool {
@@ -1256,7 +1252,8 @@ impl GpuScene {
             return false;
         }
         let is_multimesh = entry.multimesh.is_some();
-        let blended = DrawFx::is_blended(fx);
+        let fx_flags = DrawFx::batch_flags(fx);
+        let blended = fx_flags != 0;
         let present = DrawFx::is_present(fx);
         let Some((was_transparent, now_transparent, start, count)) =
             self.edit_persistent(slot, |entry| {
@@ -1280,13 +1277,12 @@ impl GpuScene {
         };
         let transparent_changed = was_transparent != now_transparent;
         let mut rekeyed = false;
-        if blended != DrawFx::is_blended(old_fx) {
+        if fx_flags != DrawFx::batch_flags(old_fx) {
             for geo in &mut self.geos[start as usize..(start + count) as usize] {
                 if is_multimesh && *geo == empty_geo() {
                     continue;
                 }
-                geo.gpu.batch_key = (geo.gpu.batch_key & BATCH_KEY_SHADER_MASK)
-                    | if blended { BATCH_KEY_BLENDED } else { 0 };
+                geo.gpu.batch_key = (geo.gpu.batch_key & BATCH_KEY_SHADER_MASK) | fx_flags;
                 rekeyed = true;
             }
             if rekeyed {
@@ -1376,9 +1372,9 @@ impl GpuScene {
         let material_changed = entry.meta.material_data[0] != material_id;
         entry.meta.material_data[0] = material_id;
         entry.base_transparent = transparent;
-        let blended = DrawFx::is_blended(entry.meta.draw_fx);
+        let fx_flags = DrawFx::batch_flags(entry.meta.draw_fx);
         let was_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
-        let now_transparent = transparent || blended;
+        let now_transparent = transparent || fx_flags != 0;
         entry.meta.flags = (entry.meta.flags & !SCENE_FLAG_TRANSPARENT)
             | if now_transparent { SCENE_FLAG_TRANSPARENT } else { 0 };
         let rekeyed = entry.shader_id != shader_id;
@@ -1386,7 +1382,7 @@ impl GpuScene {
             entry.shader_id = shader_id;
             let (start, count) = (entry.meta.face_geo_start, entry.meta.face_geo_count);
             for geo in &mut self.geos[start as usize..(start + count) as usize] {
-                geo.gpu.batch_key = shader_id | if blended { BATCH_KEY_BLENDED } else { 0 };
+                geo.gpu.batch_key = shader_id | fx_flags;
             }
             self.dirty_geo.mark(start, count);
         }
@@ -2278,8 +2274,8 @@ mod tests {
         assert!(!scene.update_draw_fx(slot, tint.packed));
         assert_eq!(scene.dirty_bytes(), (0, 0));
 
-        // Alpha blend: the slot goes transparent, geos carry the blended bit.
-        let blended = DrawFx::pack([255, 255, 255, 128]);
+        // Explicit alpha blending still applies at full opacity.
+        let blended = DrawFx::pack([255, 255, 255, 255]).with_blend();
         assert!(scene.update_draw_fx(slot, blended.packed));
         assert_ne!(scene.entry(slot).meta.flags & SCENE_FLAG_TRANSPARENT, 0);
         assert!(scene
@@ -2305,6 +2301,17 @@ mod tests {
             .geos(slot)
             .iter()
             .all(|geo| geo.gpu.batch_key == (11 | BATCH_KEY_BLENDED)));
+
+        scene.dirty_meta.clear();
+        scene.dirty_geo.clear();
+        let previous_epoch = scene.epoch();
+        let additive = blended.with_additive();
+        assert!(scene.update_draw_fx(slot, additive.packed));
+        assert!(scene.epoch() > previous_epoch, "alpha to additive must rebuild batch groups");
+        assert!(scene.geos(slot).iter().all(|geo| {
+            geo.gpu.batch_key == (11 | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE)
+        }));
+        assert!(scene.update_draw_fx(slot, blended.packed));
 
         scene.dirty_meta.clear();
         scene.dirty_geo.clear();
@@ -2656,7 +2663,7 @@ mod tests {
         let slot = scene
             .insert_multimesh(multimesh_record(&groups, &[0b01]))
             .unwrap();
-        let fx = DrawFx::pack([255, 255, 255, 128]);
+        let fx = DrawFx::pack([255, 255, 255, 255]).with_additive();
         assert!(scene.update_draw_fx(slot, fx.packed));
         assert_eq!(scene.geos(slot)[1], empty_geo());
         scene.resolve(slot, gpu_handle(200, 12));
@@ -2666,7 +2673,7 @@ mod tests {
         assert!(scene.update_mask(slot, &[0b11]));
         assert_eq!(scene.dirty_bytes(), (0, 2 * 32));
         for (geo, group) in scene.geos(slot).iter().zip(groups) {
-            assert_eq!(geo.gpu.batch_key, group.shader_id | BATCH_KEY_BLENDED);
+            assert_eq!(geo.gpu.batch_key, group.shader_id | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE);
             assert_eq!(scene.entry(geo.gpu.slot).meta.draw_fx, fx.packed);
         }
 

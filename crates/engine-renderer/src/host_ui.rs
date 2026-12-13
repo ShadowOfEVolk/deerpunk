@@ -602,21 +602,23 @@ impl HostUi {
                     wgpu::IndexFormat::Uint16
                 };
                 pass.set_index_buffer(self.ib.slice(..ibytes as u64), index_fmt);
-                let sw = self.screen[0] as u32;
-                let sh = self.screen[1] as u32;
+                let output = (target.texture().width(), target.texture().height());
+                let scale = [
+                    output.0 as f32 / self.screen[0],
+                    output.1 as f32 / self.screen[1],
+                ];
                 for cmd in cmds.iter().take(n as usize) {
                     if cmd.elem_count <= 0 {
                         continue;
                     }
-                    let x = cmd.x.max(0.0) as u32;
-                    let y = cmd.y.max(0.0) as u32;
-                    let w = cmd.w.max(0.0) as u32;
-                    let h = cmd.h.max(0.0) as u32;
-                    if x >= sw || y >= sh || w == 0 || h == 0 {
+                    let x = cmd.x.max(0.0).floor();
+                    let y = cmd.y.max(0.0).floor();
+                    let bounds = [x, y, x + cmd.w.floor(), y + cmd.h.floor()];
+                    let Some([x, y, w, h]) =
+                        crate::ui_pass::target_scissor(bounds, scale, output)
+                    else {
                         continue;
-                    }
-                    let w = w.min(sw.saturating_sub(x));
-                    let h = h.min(sh.saturating_sub(y));
+                    };
                     pass.set_scissor_rect(x, y, w, h);
                     let bg = match self.image_bg.as_ref() {
                         Some(image_bg) if cmd.tex >= 2 => image_bg,

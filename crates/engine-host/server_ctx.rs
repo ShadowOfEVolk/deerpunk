@@ -2242,6 +2242,28 @@ impl ServerThreadCtx {
         }
     }
 
+    /// Like the host getter, but `maxplayers` reports the active map's slots.
+    ///
+    /// # Safety
+    /// A non-null `out` must be writable for `capacity` bytes and not alias this context or `name`.
+    #[methoddb::bind(name = "get_string")]
+    pub unsafe fn api_cvar_get_string(&self, name: &[u8], out: *mut u8, capacity: usize) -> i32 {
+        let Ok(name) = std::str::from_utf8(name) else { return -1 };
+        if name == crate::cvar::MAX_PLAYERS && self.map_started {
+            use std::io::Write;
+
+            let mut bytes = [0; 10];
+            let mut remaining = bytes.as_mut_slice();
+            write!(remaining, "{}", self.engine.max_players()).expect("u32 fits in ten bytes");
+            let len = 10 - remaining.len();
+            let value = std::str::from_utf8(&bytes[..len]).expect("decimal digits are UTF-8");
+            // SAFETY: The output buffer cannot overlap the local stack string.
+            return unsafe { crate::cvar::write_cvar_string(value, out, capacity) };
+        }
+        // SAFETY: The caller provides the output buffer, separate from this context.
+        unsafe { crate::cvar::get_cvar_string(&self.cvar, name, out, capacity) }
+    }
+
     #[methoddb::bind(name = "get_f32")]
     pub fn api_cvar_get_f32(&self, name: &str, out: &mut f32) -> i32 {
         if name == crate::cvar::MAX_PLAYERS && self.map_started {

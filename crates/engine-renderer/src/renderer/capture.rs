@@ -1,8 +1,7 @@
-//! One-shot clean-frame capture of the surface.
+//! One-shot capture of the composed output, before any window upscale.
 //!
 //! The copy is recorded in `pass_postfx` right after the tonemap / post chain
-//! and before any UI pass, so the captured frame holds
-//! the tonemapped (post-processed) scene only (no menu/HUD). Readback follows the same
+//! and before the RmlUi, screen-sprite and host UI overlays. Readback follows the same
 //! submit → `map_async` → next-frame poll pattern as the luminance readback,
 //! including the deferred-submit path
 //! (`finish_deferred_surface_submit`), so it is safe with the pipelined
@@ -143,7 +142,7 @@ impl Renderer {
         if out.len() < frame.rgba.len() {
             return -1;
         }
-        out.copy_from_slice(&frame.rgba);
+        out[..frame.rgba.len()].copy_from_slice(&frame.rgba);
         self.capture.captured = None;
         1
     }
@@ -167,15 +166,10 @@ impl Renderer {
     }
 
     fn encode_pending_capture(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        // frame; without it (headless/offscreen frame) the request stays queued.
-        let Some(texture) = self.frame_surface_texture.take() else {
+        let Some(texture) = self.frame_capture_texture.take() else {
             return;
         };
-        let Some(cfg) = self.surface_config.as_ref() else {
-            self.capture.pending = false;
-            return;
-        };
-        let (width, height, format) = (cfg.width, cfg.height, cfg.format);
+        let (width, height, format) = (texture.width(), texture.height(), texture.format());
         let bytes_per_row = padded_bytes_per_row(width);
         // One-shot: a fresh staging buffer per request, sized for this surface,
         // so resizes need no explicit invalidation.

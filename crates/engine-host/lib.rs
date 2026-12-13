@@ -300,6 +300,8 @@ pub struct Host {
     /// pause is held by a tool, so console work must not lift it —
     /// `frame.step { frames: 10 }` keeps meaning exactly ten frames.
     frames_stepped_by_tool: bool,
+    #[cfg(feature = "client")]
+    last_client_frame_start: Option<std::time::Instant>,
     /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — client
     /// gamelib and configs are up (gamelib commands and `stuffcmds` work).
     game_configs_executed: bool,
@@ -446,6 +448,8 @@ impl Host {
             headless,
             frames_paused: headless,
             frames_stepped_by_tool: false,
+            #[cfg(feature = "client")]
+            last_client_frame_start: None,
             cli_inspector_port: None,
             cli_inspector_host: None,
             game_configs_executed: false,
@@ -633,7 +637,9 @@ impl Host {
                 .cvar
                 .get_bool_or("r_wgpu_indirect_validation", cfg!(target_os = "windows")),
         };
-        self.client_engine = Some(ClientEngine::new(&self.resources, startup));
+        let mut client = ClientEngine::new(&self.resources, startup);
+        client.fastpanel = std::mem::take(self.cmd.pending_fastpanel.get_mut());
+        self.client_engine = Some(client);
 
         // Geometry/storage cvars are structural: apply once at init and on
         // scene reset, never per frame.
@@ -1645,15 +1651,8 @@ impl Host {
                 "scene slots: {}  upload {}+{} B",
                 up.slots, up.meta_bytes, up.geo_bytes
             ));
-            // Scene size only differs from the output under `r_render_scale`.
-            let scene_size = renderer.scene_size();
-            let scene_note = if scene_size == (p.width, p.height) {
-                String::new()
-            } else {
-                format!(" scene {}x{}", scene_size.0, scene_size.1)
-            };
             lines.push(format!(
-                "{}x{}{scene_note}  mesh {} idx~{}  spr {} hud {}  lights {}/{}  cluster {:.2} ms",
+                "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}/{}  cluster {:.2} ms",
                 p.width,
                 p.height,
                 p.mesh_draws,
@@ -2040,9 +2039,21 @@ impl Host {
         }
     }
 
+    /// Wait only for the remainder of the frame interval. Sharing the previous
+    /// start keeps separate step requests and transitions to live play capped.
+    /// Returns the paced start time; uncapped play keeps its loop clock.
     #[cfg(feature = "client")]
-    /// Apply client view stamp to the local mirrored pawn (angles + eye + fov).
-    #[cfg(feature = "client")]
+    fn pace_client_frame(&mut self) -> Option<std::time::Instant> {
+        let fps = self.cvar.get_usize_or(cvar::CLIENT_MAX_FPS, 0) as u64;
+        if let Some(last_start) = self.last_client_frame_start.filter(|_| fps != 0) {
+            let interval = Duration::from_nanos(1_000_000_000_u64.div_ceil(fps));
+            deerpunk_engine_common::deadline::sleep_until(last_start + interval);
+        }
+        let start = std::time::Instant::now();
+        self.last_client_frame_start = Some(start);
+        (fps != 0).then_some(start)
+    }
+
     #[cfg(feature = "client")]
     pub fn run(&mut self) {
         if self.client_engine.is_none() {
@@ -2058,16 +2069,7 @@ impl Host {
         let mut last_time = std::time::Instant::now();
         loop {
             system_profiler::begin_frame();
-            let now = std::time::Instant::now();
-            // Console-driven `--headless` frames tick at the fixed stepped
-            // dt (same contract as inspector `frame.step`): a slow encode
-            // must not fast-forward the sim.
-            let dt = if self.headless_console_stepping() {
-                1.0 / 60.0
-            } else {
-                now.duration_since(last_time).as_secs_f32()
-            };
-            last_time = now;
+            let iteration_start = std::time::Instant::now();
 
             {
                 let _g = system_profiler::scope("frame.bootstrap");
@@ -2146,6 +2148,7 @@ impl Host {
                         self.rebind_cmd_refs();
                         self.drain_server_to_host();
                         self.poll_server_inspector();
+                        last_time = iteration_start;
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         system_profiler::end_frame();
                         continue;
@@ -2178,6 +2181,14 @@ impl Host {
                 }
             }
 
+            let now = self.pace_client_frame().unwrap_or(iteration_start);
+            // Headless console frames keep the same fixed dt as inspector steps.
+            let dt = if console_stepping {
+                1.0 / 60.0
+            } else {
+                now.duration_since(last_time).as_secs_f32()
+            };
+            last_time = now;
             self.frame(dt);
 
             if skip_gpu {
@@ -2216,6 +2227,7 @@ impl Host {
                 client.renderer_mut().set_manual_stepping(self.headless);
             }
             // Fixed dt: a slow encode must not fast-forward the sim.
+            let _ = self.pace_client_frame();
             self.frame(1.0 / 60.0);
             let render_pipeline = self.cvar.get_usize_or("cl_render_thread", 0);
             let rendered = self.render_frame(1.0 / 60.0, render_pipeline);
@@ -2543,6 +2555,7 @@ impl Host {
                     capture_error = Some("capture refused (renderer busy or no surface)".into());
                 }
             }
+            let _ = self.pace_client_frame();
             self.frame(dt);
             self.render_frame(dt, render_pipeline);
         }

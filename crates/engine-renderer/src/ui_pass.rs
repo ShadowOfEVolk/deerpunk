@@ -180,6 +180,7 @@ pub struct UiPass {
     screen_sprites: Vec<ScreenSprite>,
     /// Screen-sprite quad vertices (6 per sprite), grown on demand.
     sprite_vbo: wgpu::Buffer,
+    sprite_globals: Option<(wgpu::Buffer, wgpu::BindGroup)>,
 }
 
 /// Uploads one compiled mesh into its own GPU buffers (write-once at compile
@@ -388,6 +389,43 @@ fn ensure_draws_capacity_into(
     *draws_bg = bg;
 }
 
+/// Convert logical clip bounds to an outward-rounded, target-clamped scissor.
+pub(crate) fn target_scissor(
+    [left, top, right, bottom]: [f32; 4],
+    [sx, sy]: [f32; 2],
+    (width, height): (u32, u32),
+) -> Option<[u32; 4]> {
+    if left >= right || top >= bottom {
+        return None;
+    }
+    let x0 = ((left * sx).floor() as u32).min(width);
+    let y0 = ((top * sy).floor() as u32).min(height);
+    let x1 = ((right * sx).ceil() as u32).min(width);
+    let y1 = ((bottom * sy).ceil() as u32).min(height);
+    if x0 < x1 && y0 < y1 {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scaled_scissor_clips_and_rounds_to_target_pixels() {
+    assert_eq!(
+        target_scissor([-3.0, 5.0, 12.0, 24.0], [0.5, 0.4], (5, 8)),
+        Some([0, 2, 5, 6]),
+    );
+    assert_eq!(
+        target_scissor([1.0, 3.0, 2.0, 4.0], [0.5, 0.4], (5, 8)),
+        Some([0, 1, 1, 1]),
+    );
+    assert_eq!(
+        target_scissor([10.0, 5.0, 12.0, 24.0], [0.5, 0.4], (5, 8)),
+        None,
+    );
+}
+
 /// Renders one UI draw list into an open render pass. Shared by the main UI
 /// pass and the surface passes. `base_instance` skips reserved translation
 /// slots (element 0 stays zero for the blit quad).
@@ -397,9 +435,11 @@ fn draw_ui_list(
     textures: &HashMap<u32, (wgpu::Texture, wgpu::BindGroup)>,
     draws: &[UiDraw],
     screen: (u32, u32),
+    output: (u32, u32),
     base_instance: u32,
 ) {
-    let (w, h) = screen;
+    let (w, h) = output;
+    let scale = [w as f32 / screen.0 as f32, h as f32 / screen.1 as f32];
     let mut bound_texture: Option<u32> = None;
     let mut bound_scissor: Option<[i32; 4]> = None;
     let mut clip_all = false;
@@ -422,12 +462,14 @@ fn draw_ui_list(
             clip_all = false;
             match draw.scissor {
                 Some([x, y, sw, sh]) => {
-                    let x0 = x.clamp(0, w as i32) as u32;
-                    let y0 = y.clamp(0, h as i32) as u32;
-                    let x1 = (x + sw).clamp(0, w as i32) as u32;
-                    let y1 = (y + sh).clamp(0, h as i32) as u32;
-                    if x1 > x0 && y1 > y0 {
-                        pass.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+                    let bounds = [
+                        x as f32,
+                        y as f32,
+                        x.saturating_add(sw) as f32,
+                        y.saturating_add(sh) as f32,
+                    ];
+                    if let Some([x, y, width, height]) = target_scissor(bounds, scale, output) {
+                        pass.set_scissor_rect(x, y, width, height);
                     } else {
                         clip_all = true;
                     }
@@ -581,6 +623,7 @@ impl UiPass {
             surfaces: HashMap::new(),
             screen_sprites: Vec::new(),
             sprite_vbo,
+            sprite_globals: None,
         }
     }
 
@@ -725,6 +768,7 @@ impl UiPass {
         let mut lap = std::time::Instant::now();
         let w = frame.screen[0].max(1);
         let h = frame.screen[1].max(1);
+        let output = (target.texture().width(), target.texture().height());
         if frame.draws.is_empty() {
             // No visible UI (e.g. the menu was just hidden): the hud RT still
             // holds the previous frame's pixels — clear it instead of blitting
@@ -741,35 +785,36 @@ impl UiPass {
                 }
             }
             if self.hud.is_some() {
-                self.clear_hud(device, encoder, w, h);
+                self.clear_hud(device, encoder, output.0, output.1);
                 self.write_blit(queue, w, h);
                 if let Some(p) = prof.as_mut() {
                     p.tonemap_ui.ui_draw_ms = lap_ms(&mut lap);
                 }
                 render_scope!("tonemap_ui/ui_blit");
-                self.blit(device, encoder, target, format, w, h);
+                self.blit(device, encoder, target, format, output.0, output.1);
             }
             return;
         }
-        if upload && !frame.is_empty() {
-            {
-                render_scope!("tonemap_ui/ui_sync");
-                self.ensure_geom_pipeline(device);
-                render_scope!("tonemap_ui/ui_textures");
-                self.sync_textures(device, queue, frame);
-                for id in &frame.released_meshes {
-                    self.meshes.remove(id);
-                }
-                render_scope!("tonemap_ui/ui_meshes");
-                for mesh in &frame.meshes {
-                    upload_mesh_into(device, queue, &mut self.meshes, mesh);
-                }
-                if let Some(p) = prof.as_mut() {
-                    p.tonemap_ui.ui_sync_ms = lap_ms(&mut lap);
-                }
+        if upload {
+            render_scope!("tonemap_ui/ui_sync");
+            render_scope!("tonemap_ui/ui_textures");
+            self.sync_textures(device, queue, frame);
+            for id in &frame.released_meshes {
+                self.meshes.remove(id);
             }
+            render_scope!("tonemap_ui/ui_meshes");
+            for mesh in &frame.meshes {
+                upload_mesh_into(device, queue, &mut self.meshes, mesh);
+            }
+            if let Some(p) = prof.as_mut() {
+                p.tonemap_ui.ui_sync_ms = lap_ms(&mut lap);
+            }
+        }
+        // Draw cached geometry into a new HUD target even without a producer delta.
+        if upload || self.hud.as_ref().is_none_or(|hud| hud.size != output) {
             render_scope!("tonemap_ui/ui_draw");
-            self.ensure_hud(device, w, h);
+            self.ensure_geom_pipeline(device);
+            self.ensure_hud(device, output.0, output.1);
             // Per-draw translations only: geometry lives in per-mesh GPU
             // buffers and the vertex shader adds `draws[instance_index]`.
             // Element 0 stays zero for the blit quad, so writes start at 8.
@@ -821,6 +866,7 @@ impl UiPass {
                 &self.textures,
                 &frame.draws,
                 (w, h),
+                output,
                 1,
             );
             drop(pass);
@@ -831,7 +877,7 @@ impl UiPass {
         }
         render_scope!("tonemap_ui/ui_blit");
         let blit_at = std::time::Instant::now();
-        self.blit(device, encoder, target, format, w, h);
+        self.blit(device, encoder, target, format, output.0, output.1);
         if let Some(p) = prof.as_mut() {
             p.tonemap_ui.ui_blit_ms = blit_at.elapsed().as_secs_f32() * 1000.0;
         }
@@ -937,6 +983,7 @@ impl UiPass {
                 &cache.textures,
                 &frame.draws,
                 (w, h),
+                (w, h),
                 1,
             );
         }
@@ -990,8 +1037,27 @@ impl UiPass {
             });
         }
         queue.write_buffer(&self.sprite_vbo, 0, quad_bytes);
+        // A cached RmlUi frame may still use the old layout extent during
+        // resize. A shared uniform would overwrite its projection at submit.
+        let (globals_buf, globals_bg) = &*self.sprite_globals.get_or_insert_with(|| {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("screen sprite globals"),
+                size: std::mem::size_of::<UiGlobals>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("screen sprite globals bg"),
+                layout: &self.globals_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            (buffer, bind_group)
+        });
         queue.write_buffer(
-            &self.globals_buf,
+            globals_buf,
             0,
             bytemuck::bytes_of(&UiGlobals {
                 screen: [screen.0 as f32, screen.1 as f32],
@@ -1016,10 +1082,9 @@ impl UiPass {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.globals_bg, &[]);
+        pass.set_bind_group(0, globals_bg, &[]);
         pass.set_bind_group(2, &self.draws_bg, &[]);
         pass.set_vertex_buffer(0, self.sprite_vbo.slice(..));
-        pass.set_scissor_rect(0, 0, screen.0, screen.1);
         let mut offset = 0u32;
         for s in &self.screen_sprites {
             let Some(st) = surface_textures.get(&s.texture) else {

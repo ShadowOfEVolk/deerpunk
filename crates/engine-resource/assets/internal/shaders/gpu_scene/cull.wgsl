@@ -89,6 +89,8 @@
 
 const SCENE_FLAG_HIDDEN: u32 = 1u;
 const SCENE_FLAG_TRANSPARENT: u32 = 2u;
+// Mirrors DRAW_FX_PRESENT | DRAW_FX_ADDITIVE in engine-common.
+const DRAW_FX_ADDITIVE_PRESENT: u32 = 0xc0000000u;
 
 /// Mirror of `MeshObjectUniform` in `inc/mesh_uniform_slot.wgsl` (128 bytes);
 /// the include itself binds `mesh_view` at group 0 / binding 2, which this
@@ -353,7 +355,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let obj = scene_meta[geo.slot];
     let transparent = (obj.flags & SCENE_FLAG_TRANSPARENT) != 0u;
     // Geos of the other stream belong to the other dispatch's run. Shadow
-    // casters dispatch once for both streams and never filter.
+    // casters dispatch once for both streams and must still clear their slots.
     if (params.shadow == 0u && u32(transparent) != params.stream) {
         return;
     }
@@ -366,7 +368,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         atomicAdd(&stats[0u], 1u);
     }
 
-    let visible = (obj.flags & SCENE_FLAG_HIDDEN) == 0u
+    // Per-draw additive meshes are translucent effects, not sun occluders.
+    let additive_shadow = params.shadow != 0u
+        && (obj.draw_fx & DRAW_FX_ADDITIVE_PRESENT) == DRAW_FX_ADDITIVE_PRESENT;
+    let visible = !additive_shadow && (obj.flags & SCENE_FLAG_HIDDEN) == 0u
         && (obj.layer_mask & params.layer_mask) != 0u
         && aabb_in_frustum(obj.bounds_min, obj.bounds_max)
         && cardinal_face_visible(geo.face, obj.bounds_min, obj.bounds_max);

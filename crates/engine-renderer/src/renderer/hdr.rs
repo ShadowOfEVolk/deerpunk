@@ -258,36 +258,19 @@ impl Hdr {
 }
 
 impl super::Renderer {
-    /// HDR color target at the scene size (`scene_w × scene_h`, see
-    /// [`Renderer::scene_size`]) and the LDR tonemap target at the output
-    /// size (`out_w × out_h`): the tonemap samples the HDR by normalized uv
-    /// with a linear sampler, so one fullscreen pass up-samples the scaled
-    /// scene to the output. Recreates a target only when its size moved and
-    /// drops bind groups holding the old views (stale content otherwise).
-    pub(in crate::renderer) fn ensure_hdr_texture(
-        &mut self,
-        scene_w: u32,
-        scene_h: u32,
-        out_w: u32,
-        out_h: u32,
-    ) {
-        let hdr_recreate = match &self.hdr.texture {
-            Some(tex) => tex.width() != scene_w || tex.height() != scene_h,
-            None => true,
-        };
-        let ldr_recreate = match &self.hdr.ldr_texture {
-            Some(tex) => tex.width() != out_w || tex.height() != out_h,
-            None => true,
-        };
-        if !hdr_recreate && !ldr_recreate {
-            return;
+    /// Recreate the HDR and LDR targets together at the composed output size.
+    pub(in crate::renderer) fn ensure_hdr_texture(&mut self, width: u32, height: u32) {
+        if let Some(tex) = &self.hdr.texture {
+            if (tex.width(), tex.height()) == (width, height) {
+                return;
+            }
         }
-        if hdr_recreate {
+        {
             let tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("hdr intermediate"),
                 size: wgpu::Extent3d {
-                    width: scene_w,
-                    height: scene_h,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -312,8 +295,8 @@ impl super::Renderer {
             let scene_color = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("scene color"),
                 size: wgpu::Extent3d {
-                    width: scene_w,
-                    height: scene_h,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -328,14 +311,13 @@ impl super::Renderer {
             self.hdr.scene_color_texture = Some(scene_color);
             self.hdr.scene_color_version += 1;
         }
-        if ldr_recreate {
-            // Linear LDR tonemap target for the post chain (output size: the
-            // chain runs at native resolution on top of the up-sampled scene).
+        {
+            // Linear LDR tonemap target for the post chain.
             let ldr_tex = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("ldr intermediate"),
                 size: wgpu::Extent3d {
-                    width: out_w,
-                    height: out_h,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,

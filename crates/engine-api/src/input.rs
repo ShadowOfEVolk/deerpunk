@@ -29,6 +29,8 @@ pub const KEY_F4: u16 = 61;
 pub const KEY_LCTRL: u16 = 224;
 pub const KEY_LSHIFT: u16 = 225;
 
+type PrimaryBindFn = extern "C" fn(*mut u8, *const std::ffi::c_void, usize, i32, *mut u8, usize) -> usize;
+
 pub struct InputApi {
     ctx: *mut u8,
     is_key_down_fn: extern "C" fn(*mut u8, u32) -> bool,
@@ -39,6 +41,7 @@ pub struct InputApi {
     joy_look_yaw_fn: extern "C" fn(*mut u8) -> f32,
     joy_look_pitch_fn: extern "C" fn(*mut u8) -> f32,
     last_device_fn: extern "C" fn(*mut u8) -> i32,
+    primary_bind_fn: PrimaryBindFn,
 }
 
 unsafe impl Send for InputApi {}
@@ -62,6 +65,7 @@ impl InputApi {
                 crate::fn_from_erased(resolve(r, "v1:input:joy_look_pitch"))
             },
             last_device_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:last_device")) },
+            primary_bind_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:primary_bind")) },
         }
     }
 
@@ -101,6 +105,26 @@ impl InputApi {
     /// Device of the latest real input activity: 0=keyboard, 1=mouse, 2=gamepad.
     pub fn last_device(&self) -> i32 {
         (self.last_device_fn)(self.ctx)
+    }
+
+    /// Get the command's binding for the last active device (keyboard/mouse or gamepad).
+    /// Returns `None` when unbound on that device or running on the server.
+    pub fn primary_bind(&self, command: &str) -> Option<String> {
+        let query = self.primary_bind_fn;
+        // Engine key names are short (for example `backspace` and `joy_right`).
+        let mut out = [0u8; 16];
+        let len = query(
+            self.ctx,
+            command.as_ptr().cast(),
+            command.len(),
+            i32::from(self.last_device() == 2),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        if len == 0 {
+            return None;
+        }
+        std::str::from_utf8(out.get(..len)?).ok().map(str::to_owned)
     }
 }
 

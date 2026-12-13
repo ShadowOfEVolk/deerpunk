@@ -218,7 +218,7 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "r_render_scale",
     "1",
-    "3D scene render scale as a fraction of the output size (clamped 0.25..1 when used; 0.5 = half width and height). Scene targets (HDR, depth, HiZ) render scaled, the tonemap upscales to the surface, UI/HUD stay native. Applies from the next frame.",
+    "Render resolution as a fraction of the native size (clamped 0.25..1; 0.5 = half width and height). Scales the scene, post-processing, HUD, UI and captures without resizing the window. Applies from the next frame.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

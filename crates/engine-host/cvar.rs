@@ -3,6 +3,16 @@ pub use deerpunk_engine_common::cvar_def::{self, CvarDef};
 
 use deerpunk_engine_macro as methoddb;
 
+#[cfg(feature = "client")]
+pub(crate) const CLIENT_MAX_FPS: &str = "cl_maxfps";
+
+#[cfg(feature = "client")]
+deerpunk_engine_common::cvar_def!(
+    CLIENT_MAX_FPS,
+    "0",
+    "Maximum client frames per second, including headless and inspector steps (whole FPS; 0 = unlimited)."
+);
+
 pub(crate) const MAX_PLAYERS: &str = "maxplayers";
 pub(crate) const RESERVE_LOCAL_PLAYER: bool = cfg!(feature = "client");
 pub(crate) const DEFAULT_MAX_PLAYERS: u32 = if RESERVE_LOCAL_PLAYER { 1 } else { 16 };
@@ -18,7 +28,7 @@ fn parse_max_players(value: &str) -> Option<u32> {
 }
 
 pub(crate) fn configured_max_players(cvar: &CvarSystem) -> Option<u32> {
-    parse_max_players(&cvar.get_string(MAX_PLAYERS)?)
+    cvar.with_string(MAX_PLAYERS, parse_max_players).flatten()
 }
 
 pub(crate) fn set_cvar(cvar: &CvarSystem, name: &str, value: &str) -> bool {
@@ -28,6 +38,39 @@ pub(crate) fn set_cvar(cvar: &CvarSystem, name: &str, value: &str) -> bool {
     }
     cvar.set_or_create(name, value);
     true
+}
+
+/// # Safety
+/// A non-null `out` must be writable for `capacity` bytes and not alias the cvar table.
+pub(crate) unsafe fn get_cvar_string(
+    cvar: &CvarSystem,
+    name: &str,
+    out: *mut u8,
+    capacity: usize,
+) -> i32 {
+    if name.is_empty() {
+        return -1;
+    }
+    cvar.with_string(name, |value| {
+        // SAFETY: The caller provides the output buffer, separate from the table.
+        unsafe { write_cvar_string(value, out, capacity) }
+    })
+    .unwrap_or(-1)
+}
+
+/// # Safety
+/// A non-null `out` must be writable for `capacity` bytes and not overlap `value`.
+pub(crate) unsafe fn write_cvar_string(value: &str, out: *mut u8, capacity: usize) -> i32 {
+    let Ok(len) = i32::try_from(value.len()) else {
+        return -1;
+    };
+    if !out.is_null() && capacity >= value.len() {
+        // SAFETY: The caller provides a separate writable buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(value.as_ptr(), out, value.len());
+        }
+    }
+    len
 }
 
 #[methoddb::namespace(
@@ -59,6 +102,18 @@ impl crate::Host {
         }
     }
 
+    /// Return the UTF-8 byte length without a terminator, or `-1` if missing or invalid.
+    /// Write only if `out` is non-null and has room for the complete value.
+    ///
+    /// # Safety
+    /// A non-null `out` must be writable for `capacity` bytes and not alias the host or `name`.
+    #[methoddb::bind(name = "get_string")]
+    pub unsafe fn api_cvar_get_string(&self, name: &[u8], out: *mut u8, capacity: usize) -> i32 {
+        let Ok(name) = std::str::from_utf8(name) else { return -1 };
+        // SAFETY: The caller provides the output buffer, separate from the host.
+        unsafe { get_cvar_string(&self.cvar, name, out, capacity) }
+    }
+
     #[methoddb::bind(name = "get_f32")]
     pub fn api_cvar_get_f32(&self, name: &str, out: &mut f32) -> i32 {
         if name.is_empty() {
@@ -70,6 +125,31 @@ impl crate::Host {
                 0
             }
             None => -1,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cvar_string_abi_writes_only_when_value_fits() {
+        let cvar = CvarSystem::new();
+        cvar.set_or_create("test", "é");
+        cvar.set_or_create("empty", "");
+        let mut out = [0xff; 4];
+        // SAFETY: Null is a size query; the other calls pass at most out.len() bytes.
+        unsafe {
+            assert_eq!(get_cvar_string(&cvar, "test", std::ptr::null_mut(), 4), 2);
+            assert_eq!(get_cvar_string(&cvar, "test", out.as_mut_ptr(), 1), 2);
+            assert_eq!(get_cvar_string(&cvar, "missing", out.as_mut_ptr(), 4), -1);
+            assert_eq!(get_cvar_string(&cvar, "", out.as_mut_ptr(), 4), -1);
+            assert_eq!(out, [0xff; 4]);
+            assert_eq!(get_cvar_string(&cvar, "test", out.as_mut_ptr(), 2), 2);
+            assert_eq!(out, [0xc3, 0xa9, 0xff, 0xff]);
+            assert_eq!(get_cvar_string(&cvar, "empty", out.as_mut_ptr(), 1), 0);
+            assert_eq!(out, [0xc3, 0xa9, 0xff, 0xff]);
         }
     }
 }

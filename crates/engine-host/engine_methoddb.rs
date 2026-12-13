@@ -1026,6 +1026,49 @@ impl crate::Host {
             .unwrap_or(0)
     }
 
+    /// Write the key name as UTF-8 bytes (no terminator), returning its length
+    /// or zero if unavailable or the buffer is too small.
+    ///
+    /// # Safety
+    /// Non-null `command` must be readable for `command_len` bytes, and
+    /// non-null `out` must be writable for `capacity` bytes.
+    #[methoddb::bind(name = "primary_bind")]
+    pub unsafe fn api_input_primary_bind(
+        &self,
+        command: *const c_void,
+        command_len: usize,
+        gamepad: bool,
+        out: *mut u8,
+        capacity: usize,
+    ) -> usize {
+        if self.client_engine.is_none()
+            || command.is_null()
+            || command_len == 0
+            || command_len > isize::MAX as usize
+            || out.is_null()
+            || capacity == 0
+        {
+            return 0;
+        }
+        // SAFETY: The caller supplies readable bytes for the checked length.
+        let command = unsafe { std::slice::from_raw_parts(command.cast::<u8>(), command_len) };
+        let Ok(command) = std::str::from_utf8(command) else {
+            return 0;
+        };
+        let Some(key) = crate::binds::global()
+            .primary_bind(command, gamepad)
+            .map(crate::binds::key_name)
+        else {
+            return 0;
+        };
+        if key.len() > capacity {
+            return 0;
+        }
+        // SAFETY: The caller's output is writable and separate from the owned key.
+        unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), out, key.len()) };
+        key.len()
+    }
+
     #[methoddb::bind(name = "take_mouse_wheel")]
     pub fn api_input_take_mouse_wheel(&mut self) -> f32 {
         self.client_engine
@@ -1130,6 +1173,18 @@ impl crate::Host {
         0
     }
 
+    #[methoddb::bind(name = "primary_bind")]
+    pub fn api_input_primary_bind(
+        &self,
+        _command: *const c_void,
+        _command_len: usize,
+        _gamepad: bool,
+        _out: *mut u8,
+        _capacity: usize,
+    ) -> usize {
+        0
+    }
+
     #[methoddb::bind(name = "take_mouse_wheel")]
     pub fn api_input_take_mouse_wheel(&self) -> f32 {
         0.0
@@ -1159,6 +1214,21 @@ impl crate::Host {
 
     #[methoddb::bind(name = "rumble_stop")]
     pub fn api_input_rumble_stop(&mut self) -> i32 {
+        0
+    }
+}
+
+#[methoddb::namespace(name = "v1:input", on_host, ctx = "server", scope = ["server", "client"])]
+impl crate::server_ctx::ServerThreadCtx {
+    #[methoddb::bind(name = "primary_bind")]
+    pub fn api_input_primary_bind(
+        &self,
+        _command: *const c_void,
+        _command_len: usize,
+        _gamepad: bool,
+        _out: *mut u8,
+        _capacity: usize,
+    ) -> usize {
         0
     }
 }

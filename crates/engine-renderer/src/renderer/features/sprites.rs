@@ -334,8 +334,7 @@ impl Renderer {
         instances: &[GpuInstance],
         view_proj: [[f32; 4]; 4],
     ) {
-        // HUD instances are authored in output pixels and draw at output
-        // resolution (never into the scaled scene target).
+        // HUD projection stays in native frame coordinates.
         let globals = Globals {
             screen: [frame_width() as f32, frame_height() as f32],
             exposure: 1.0,

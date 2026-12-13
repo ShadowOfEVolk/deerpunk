@@ -248,21 +248,22 @@ fn apply_memory_field(
             }
             // Missing component reports false like the other POD writers —
             // the caller decides whether that is fatal.
-            write_pod_f32x3(world, entity, component_id, offset, v)
+            write_pod_vector(world, entity, component_id, offset, v)
         }
         WireKind::Quat => {
             let FieldValue::Quat(v) = value else {
                 return false;
             };
-            if component_id == world.component_init::<TransformComponent>()
-                && offset == offset_of!(TransformComponent, rotation) as u32
-            {
+            if component_id == world.component_init::<TransformComponent>() {
+                if offset != offset_of!(TransformComponent, rotation) as u32 {
+                    return false;
+                }
                 with_transform_mut(world, entity, |t| {
                     t.rotation = Quat::from_array(*v);
                 });
                 return true;
             }
-            false
+            size == 16 && write_pod_vector(world, entity, component_id, offset, v)
         }
         WireKind::F32 | WireKind::U32 => {
             let FieldValue::U32(v) = value else {
@@ -401,12 +402,12 @@ fn write_pod_u8(
     true
 }
 
-fn write_pod_f32x3(
+fn write_pod_vector<const N: usize>(
     world: &World,
     entity: EntityId,
     component_id: crate::world::ComponentId,
     offset: u32,
-    v: &[f32; 3],
+    v: &[f32; N],
 ) -> bool {
     if !world.has(entity, component_id) {
         return false;
@@ -416,18 +417,12 @@ fn write_pod_f32x3(
         return false;
     }
     unsafe {
-        let p = ptr.add(offset as usize);
-        let old = [
-            *(p as *const f32),
-            *(p.add(4) as *const f32),
-            *(p.add(8) as *const f32),
-        ];
-        if old == *v {
+        // The registered field layout provides N contiguous floats, not necessarily SIMD-aligned.
+        let field = ptr.add(offset as usize).cast::<[f32; N]>();
+        if field.read_unaligned() == *v {
             return true;
         }
-        *(p as *mut f32) = v[0];
-        *(p.add(4) as *mut f32) = v[1];
-        *(p.add(8) as *mut f32) = v[2];
+        field.cast_mut().write_unaligned(*v);
     }
     world.mark_changed(entity, component_id);
     true
@@ -504,6 +499,26 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn quaternion_round_trip_outside_local_transform() {
+        use crate::components::WorldTransformComponent as Pose;
+
+        let mut world = World::new();
+        let id = world.component_init::<Pose>();
+        let entity = world.spawn();
+        world.set(entity, id, Pose::default());
+        let offset = offset_of!(Pose, rotation) as u32;
+        let rotation = Quat::from_rotation_z(1.2).to_array();
+        let value = FieldValue::Quat(rotation);
+        assert!(apply_memory_at(
+            &world, entity, id, offset, 16, WireKind::Quat, &value
+        ));
+        assert!(matches!(
+            read_memory_field(&world, entity, id, offset, 16, WireKind::Quat),
+            Some(FieldValue::Quat(q)) if q == rotation
+        ));
     }
 
     /// `apply_field_ex` / `apply_memory_at` write component memory directly,

@@ -91,11 +91,14 @@ impl CvarSystem {
     }
 
     pub fn get_string(&self, name: &str) -> Option<String> {
-        self.values
-            .read()
-            .expect("cvars read lock")
-            .get(name)
-            .cloned()
+        self.with_string(name, str::to_owned)
+    }
+
+    /// Read a value without cloning it. The callback runs under the read lock
+    /// and must not call back into this cvar table.
+    pub fn with_string<T>(&self, name: &str, read: impl FnOnce(&str) -> T) -> Option<T> {
+        let values = self.values.read().expect("cvars read lock");
+        values.get(name).map(|value| read(value))
     }
 
     pub fn contains(&self, name: &str) -> bool {

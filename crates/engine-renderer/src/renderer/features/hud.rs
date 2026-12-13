@@ -21,10 +21,8 @@ impl Renderer {
         pipeline: &wgpu::RenderPipeline,
         hud_vp: [[f32; 4]; 4],
     ) {
-        // HUD instances are authored in output pixels, so they draw at output
-        // resolution — never into the scene-sized HDR. The sprite pipeline is
-        // format-keyed: LDR shares the HDR pipeline's format, the surface
-        // needs its own.
+        // Keep authored HUD coordinates native; rasterize into the composed
+        // output. The LDR intermediate shares the HDR pipeline's format.
         let (dst_view, hud_pipeline) = match ctx.surface_view {
             // Offscreen frames have no surface — keep the old HDR target.
             None => (ctx.hdr_view.clone(), pipeline.clone()),

@@ -10,6 +10,7 @@ fn resolve(r: Resolver, name: &str) -> *const () {
 }
 
 type GetF32Fn = extern "C" fn(*mut u8, *const u8, usize, *mut f32) -> i32;
+type GetStringFn = extern "C" fn(*mut u8, *const u8, usize, *mut u8, usize) -> i32;
 type SetFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32;
 type RegisterFn = extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, u32) -> i32;
 
@@ -23,6 +24,7 @@ pub const RENDERINFO: u32 = 2;
 pub struct CvarApi {
     ctx: *mut u8,
     get_f32_fn: GetF32Fn,
+    get_string_fn: GetStringFn,
     set_fn: SetFn,
     register_fn: RegisterFn,
 }
@@ -35,6 +37,7 @@ impl CvarApi {
         Self {
             ctx,
             get_f32_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:get_f32")) },
+            get_string_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:get_string")) },
             set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:set")) },
             register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:cvar:register")) },
         }
@@ -48,6 +51,31 @@ impl CvarApi {
             Some(out)
         } else {
             None
+        }
+    }
+
+    /// Read a cvar as UTF-8, returning `None` for an invalid or unknown name.
+    /// An existing cvar with no text returns `Some(String::new())`.
+    pub fn get_string(&self, name: &str) -> Option<String> {
+        let read = |out, capacity| {
+            usize::try_from((self.get_string_fn)(self.ctx, name.as_ptr(), name.len(), out, capacity))
+                .ok()
+        };
+        let mut small = [0_u8; 256];
+        let mut required = read(small.as_mut_ptr(), small.len())?;
+        if required <= small.len() {
+            return std::str::from_utf8(&small[..required]).ok().map(str::to_owned);
+        }
+        let mut out = Vec::new();
+        loop {
+            out.resize(required, 0);
+            let len = read(out.as_mut_ptr(), out.len())?;
+            if len <= out.len() {
+                out.truncate(len);
+                return String::from_utf8(out).ok();
+            }
+            // Another thread grew the cvar after the size query.
+            required = len;
         }
     }
 
