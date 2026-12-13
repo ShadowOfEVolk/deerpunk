@@ -17,7 +17,7 @@ The host picks the gamedir once at startup, in this order:
 1. `--gamedir <path>` on the command line.
 2. The `GAMEDIR` environment variable.
 3. The current directory, when it looks like a gamedir (it contains `configs/` or `dlls/`).
-4. `examples/deathmatch/gamedir` under the engine root — a leftover candidate; today the engine repo only ships `examples/showcase`, so this step falls through.
+4. `examples/showcase/gamedir` under the engine root, when it exists.
 5. The current directory as a last resort.
 
 The host then `chdir`s into the folder, writes its log to `logs/latest.log` inside it, and exports `SHADER_DIR` pointing at `{gamedir}/shaders` when that directory exists. Shader lookups go through `SHADER_DIR`, which is why shaders live with the game and not in the engine repo. Games launch through a run script that passes `--gamedir` explicitly — see the `run.sh` of a real game or the one in `examples/showcase` for the pattern (`GAMEDIR`/`CLIENT_DLL`/`SERVER_DLL` env vars or flags both work).

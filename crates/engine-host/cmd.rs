@@ -8,6 +8,7 @@ use crate::cmd_completion::{
     filter_name_prefix, split_for_completion, suggest_cvar_assignment, suggest_cvar_names_at_arg,
     MAX_COMPLETIONS,
 };
+use crate::config_io::unescape_cfg;
 use crate::cvar::CvarSystem;
 use crate::fs::FileSystem;
 
@@ -898,8 +899,8 @@ impl CmdSystem {
             }
             if let Some((name, value)) = line.split_once(char::is_whitespace) {
                 let name = name.trim();
-                let value = strip_cfg_quotes(value.trim());
-                if crate::cvar::set_cvar(self.cvar(), name, value) {
+                let value = unescape_cfg(strip_cfg_quotes(value.trim()));
+                if crate::cvar::set_cvar(self.cvar(), name, &value) {
                     executed += 1;
                 }
             } else {
@@ -915,24 +916,36 @@ impl CmdSystem {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_quotes = false;
+        // The current token was quoted (or escaped): an empty `""` still
+        // yields an empty argument.
+        let mut quoted = false;
         let mut chars = line.chars().peekable();
         while let Some(ch) = chars.next() {
             match ch {
+                // `\"` / `\\` are the only escapes (written by `escape_cfg`);
+                // any other backslash stays literal (Windows paths).
+                '\\' if matches!(chars.peek(), Some('"') | Some('\\')) => {
+                    current.push(chars.next().unwrap());
+                    quoted = true;
+                }
                 '"' => {
                     if in_quotes {
-                        if !current.is_empty() {
+                        if quoted {
                             tokens.push(current.clone());
                             current.clear();
+                            quoted = false;
                         }
                         in_quotes = false;
                     } else {
                         in_quotes = true;
+                        quoted = true;
                     }
                 }
                 ' ' | '\t' if !in_quotes => {
-                    if !current.is_empty() {
+                    if !current.is_empty() || quoted {
                         tokens.push(current.clone());
                         current.clear();
+                        quoted = false;
                     }
                 }
                 _ => {
@@ -940,7 +953,7 @@ impl CmdSystem {
                 }
             }
         }
-        if !current.is_empty() || in_quotes {
+        if !current.is_empty() || quoted {
             tokens.push(current);
         }
         tokens
@@ -1124,6 +1137,34 @@ mod tests {
         register_mark(&mut cmd, &log);
         cmd.execute_command("mark \"a;b\"; mark c");
         assert_eq!(*log.lock().unwrap(), vec!["a;b", "c"]);
+    }
+    #[test]
+    fn tokenizer_keeps_quoted_args_intact() {
+        assert_eq!(
+            test_cmd().tokenize("mark \"Big World\" 42"),
+            args(&["mark", "Big World", "42"])
+        );
+    }
+
+    /// Empty quoted values survive as empty arguments, and config-written
+    /// escapes (`\"`, `\\`) read back as literals.
+    #[test]
+    fn tokenizer_keeps_empty_and_escaped_args() {
+        assert_eq!(test_cmd().tokenize("mark \"\" x"), args(&["mark", "", "x"]));
+        assert_eq!(
+            test_cmd().tokenize("mark \"a\\\"b\" \"c\\\\d\""),
+            args(&["mark", "a\"b", "c\\d"])
+        );
+    }
+
+    /// A backslash that does not start an escape pair stays literal
+    /// (Windows paths typed without quoting).
+    #[test]
+    fn tokenizer_keeps_literal_backslashes() {
+        assert_eq!(
+            test_cmd().tokenize("mark C:\\maps\\x"),
+            args(&["mark", "C:\\maps\\x"])
+        );
     }
 
     #[test]
@@ -1360,8 +1401,7 @@ mod tests {
 
     #[test]
     fn startup_config_and_buffer_order_determine_each_map_capacity() {
-        let dir =
-            std::env::temp_dir().join(format!("deerpunk_maxplayers_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("deerpunk_maxplayers_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let config = dir.join("autoexec.cfg");
         std::fs::write(&config, "maxplayers \"6\"\n").unwrap();
@@ -1377,7 +1417,14 @@ mod tests {
         cmd.exec_script_file(config.to_str().unwrap());
         let _ = std::fs::remove_dir_all(dir);
 
-        cmd.set_cmdline(args(&["+map", "first", "+maxplayers", "3", "+map", "second"]));
+        cmd.set_cmdline(args(&[
+            "+map",
+            "first",
+            "+maxplayers",
+            "3",
+            "+map",
+            "second",
+        ]));
         cmd.exec_stuffcmds();
         cmd.add_command("maxplayers 1; map third; maxplayers 16".to_owned());
         cmd.process_buffer();

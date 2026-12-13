@@ -19,8 +19,8 @@ use deerpunk_engine_common::components::{
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::{
-    PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate, StreamInRpc, StreamOutRpc,
-    StreamUpdateBatchRpc,
+    encode_update_batch_packet, PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate,
+    StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc,
 };
 use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::scene::PrefabManager;
@@ -112,6 +112,10 @@ pub struct ServerPrefabReplication {
     moved_slots: Vec<u32>,
     /// Accumulated output of the last system run; taken by [`Self::take_output`].
     output: ReplicationOutput,
+    /// `(slot, net_id)` pairs the spawn gate streamed in during the current
+    /// run: their hot deltas would duplicate the stream.in payload, so
+    /// [`Self::take_output`] suppresses them for that slot this tick.
+    staged_stream_ins: HashSet<(u32, u16)>,
     /// Flecs `OnSet`/`OnRemove` observers + replication systems registered
     /// (once per world).
     systems_registered: bool,
@@ -302,6 +306,7 @@ impl ServerPrefabReplication {
     pub fn run_systems(&mut self, world: &World) {
         self.ensure_systems(world);
         self.output = ReplicationOutput::default();
+        self.staged_stream_ins.clear();
         // Stream-outs for entities destroyed since the last pass (staged by
         // the OnRemove observer, including during map teardown — `clear()`
         // drops them again before the next snapshot).
@@ -324,17 +329,25 @@ impl ServerPrefabReplication {
             return out;
         }
         // Hot deltas reach exactly the slots currently holding the entity
-        // (AOI set); unfiltered slots hold everything.
+        // (AOI set); unfiltered slots hold everything. Split per recipient
+        // before encoding — the wire holds at most 255 updates per packet, so
+        // larger delivery sets chunk into several packets, each changed
+        // entity arriving exactly once. Borrowed encoding: no field clones.
         for (&slot, spawned) in &self.per_slot_spawned {
-            let for_slot: Vec<StreamEntityUpdate> = updates
-                .iter()
-                .filter(|u| spawned.contains(&u.net_id))
-                .cloned()
-                .collect();
-            if for_slot.is_empty() {
-                continue;
+            let mut batch: Vec<&StreamEntityUpdate> = Vec::new();
+            for update in &updates {
+                if spawned.contains(&update.net_id)
+                    && !self.staged_stream_ins.contains(&(slot, update.net_id))
+                {
+                    batch.push(update);
+                    if batch.len() == 255 {
+                        out.push_slot(slot, encode_update_batch_packet(batch.drain(..)));
+                    }
+                }
             }
-            out.push_slot(slot, StreamUpdateBatchRpc { updates: for_slot }.to_packet());
+            if !batch.is_empty() {
+                out.push_slot(slot, encode_update_batch_packet(batch.drain(..)));
+            }
         }
         out
     }
@@ -359,13 +372,21 @@ impl ServerPrefabReplication {
         self.per_slot_spawned.insert(slot, all);
     }
 
-    fn alloc_net_id(&mut self) -> u16 {
-        let id = self.next_net_id;
-        self.next_net_id = self.next_net_id.wrapping_add(1);
-        if self.next_net_id == 0 {
-            self.next_net_id = 1;
+    fn alloc_net_id(&mut self) -> Option<u16> {
+        // Walk the whole id space once before reporting exhaustion: skip id 0
+        // and every live binding, including after counter wrap.
+        for _ in 0..u16::MAX {
+            let id = self.next_net_id;
+            self.next_net_id = self.next_net_id.wrapping_add(1);
+            if self.next_net_id == 0 {
+                self.next_net_id = 1;
+            }
+            if id != 0 && !self.bindings.contains_key(&id) {
+                return Some(id);
+            }
         }
-        id
+        log::error!("[prefab_rep] net id space exhausted (65535 live bindings) — entity not streamed");
+        None
     }
 
     /// Bind one [`NetworkEntity`]: validate the prefab, assign/keep `net_id`
@@ -386,9 +407,10 @@ impl ServerPrefabReplication {
         // below patches `net_id` in place, mirroring the previous plain-struct
         // bookkeeping (no OnSet event → no dirty mark for id assignment).
         let net = unsafe { &mut *ptr };
-        // Fast path: already bound (the common per-tick case). The prefab id
-        // was resolved at bind time; no name work, no registry lookups.
-        if net.net_id != 0 {
+        // Fast path: already bound by THIS entity (the common per-tick case).
+        // The prefab id was resolved at bind time; no name work, no registry
+        // lookups. A binding recorded under another entity's id is not ours.
+        if net.net_id != 0 && self.entity_net.get(&entity) == Some(&net.net_id) {
             if let Some(&prefab_id) = self.bindings.get(&net.net_id) {
                 return Some(BindOutcome {
                     net_id: net.net_id,
@@ -414,9 +436,18 @@ impl ServerPrefabReplication {
             return None;
         }
         let net_id = if net.net_id != 0 {
+            if self.bindings.contains_key(&net.net_id) {
+                // Explicit id still owned by another live entity: report the
+                // conflict instead of overwriting its binding.
+                log::error!(
+                    "[prefab_rep] explicit net id {} already owned by another entity (claimant {entity:#x}) — skip",
+                    net.net_id
+                );
+                return None;
+            }
             net.net_id
         } else {
-            self.alloc_net_id()
+            self.alloc_net_id()?
         };
         let newly_bound = !self.bindings.contains_key(&net_id);
         // A replaced `NetworkEntity` (component re-`set` with a fresh id) is
@@ -459,10 +490,18 @@ impl ServerPrefabReplication {
         // pointer targets the registered `NetworkEntity` layout.
         let net = unsafe { &*ptr };
         let (cold, hot) = stream_in_field_snapshot(world, entity, net);
-        let generation = self.record_baseline(world, entity, &hot);
-        let dirty_id = world.component_init::<NetworkDirty>();
-        if world.has(entity, dirty_id) {
-            world.remove(entity, dirty_id);
+        // Delta bookkeeping follows stream-in only when no recipient holds
+        // the entity yet: the snapshot carries current values for the new
+        // slot, while existing holders still delta against the shared
+        // baseline — a re-stream-in must not replace it or clear the tag.
+        let baseline_id = world.component_init::<NetworkBaseline>();
+        let fresh = !world.has(entity, baseline_id);
+        let generation = self.record_baseline(world, entity, &hot, fresh);
+        if fresh {
+            let dirty_id = world.component_init::<NetworkDirty>();
+            if world.has(entity, dirty_id) {
+                world.remove(entity, dirty_id);
+            }
         }
         Some(StreamInRpc {
             net_id: bind.net_id,
@@ -482,6 +521,7 @@ impl ServerPrefabReplication {
         world: &World,
         entity: EntityId,
         hot: &[(PropertyId, FieldValue)],
+        upsert_entries: bool,
     ) -> u8 {
         let baseline_id = world.component_init::<NetworkBaseline>();
         let generation = if world.has(entity, baseline_id) {
@@ -492,25 +532,33 @@ impl ServerPrefabReplication {
         } else {
             0
         };
-        let mut value = NetworkBaseline {
-            generation,
-            ..Default::default()
-        };
-        for (path, field) in hot {
-            value.upsert(BaselineEntry::from_field_value(*path, field));
-        }
         let ptr = world.get_raw(entity, baseline_id) as *mut NetworkBaseline;
         if ptr.is_null() {
             // Deferred Flecs run (spawn gate): the component add is queued, so
             // route the first write through the API. Its `OnSet` event re-adds
             // the dirty tag after this queued removal; the next hot-delta pass
             // compares against this baseline and drains the tag — no packet.
+            let mut value = NetworkBaseline {
+                generation,
+                ..Default::default()
+            };
+            for (path, field) in hot {
+                value.upsert(BaselineEntry::from_field_value(*path, field));
+            }
             world.set(entity, baseline_id, value);
         } else {
             // SAFETY: component existence checked above; the in-place write
             // keeps the baseline silent to the `OnSet` observer (bookkeeping,
-            // not replicated game data).
-            unsafe { *ptr = value };
+            // not replicated game data). With `upsert_entries == false` only
+            // the generation bumps: the entries stay as the shared delta
+            // state the current holders still compare against.
+            let baseline = unsafe { &mut *ptr };
+            if upsert_entries {
+                for (path, field) in hot {
+                    baseline.upsert(BaselineEntry::from_field_value(*path, field));
+                }
+            }
+            baseline.generation = generation;
         }
         generation
     }
@@ -723,6 +771,7 @@ extern "C-unwind" fn rep_spawn_gate_system(
             if relevant && !spawned {
                 if let Some(packet) = rep.build_stream_in(world, entity, &bind) {
                     rep.output.push_slot(slot.slot, packet);
+                    rep.staged_stream_ins.insert((slot.slot, bind.net_id));
                 }
                 rep.per_slot_spawned
                     .entry(slot.slot)
@@ -772,6 +821,9 @@ extern "C-unwind" fn rep_hot_delta_system(
     let rep = unsafe { &mut *c.rep };
     // Copy the batch out (see rep_spawn_gate_system).
     let ids = unsafe { slice::from_raw_parts(entities, count as usize) }.to_vec();
+    // Reused across the batch: one buffer for the whole pass, not one per
+    // changed entity.
+    let mut changed: Vec<(PropertyId, FieldValue)> = Vec::new();
     for entity in ids {
         let ne_ptr = world.get_raw(entity, c.ne_id) as *const NetworkEntity;
         if ne_ptr.is_null() {
@@ -797,7 +849,7 @@ extern "C-unwind" fn rep_hot_delta_system(
             world.remove(entity, c.dirty_id);
             continue;
         };
-        let mut changed: Vec<(PropertyId, FieldValue)> = Vec::new();
+        changed.clear();
         for path in net.hot_paths() {
             let Some(val) = read_field(world, entity, path) else {
                 continue;
@@ -825,7 +877,7 @@ extern "C-unwind" fn rep_hot_delta_system(
         }
         rep.output.updates.push(StreamEntityUpdate {
             net_id: net.net_id,
-            fields: changed,
+            fields: std::mem::take(&mut changed),
         });
     }
 }
@@ -834,6 +886,7 @@ extern "C-unwind" fn rep_hot_delta_system(
 mod dirty_delta_tests {
     use super::*;
     use deerpunk_engine_common::components::{NetworkDirty, TransformComponent};
+    use deerpunk_engine_common::network::protocol::SVC;
     use deerpunk_engine_common::network::{StreamInRpc, StreamOutRpc};
     use deerpunk_engine_common::property::{register_engine_layout_properties, PropertyRegistry};
     use glam::Vec3;
@@ -1268,5 +1321,291 @@ mod dirty_delta_tests {
             rep.tick(&world).is_empty(),
             "nothing to send without the component"
         );
+    }
+
+    /// Issue 1: 400 changed entities must all arrive exactly once — the
+    /// per-recipient split chunks the batch at the wire's 255-update limit
+    /// instead of silently dropping the tail.
+    #[test]
+    fn batch_over_255_splits_and_delivers_each_once() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let pos = PropertyRegistry::global()
+            .lock()
+            .unwrap()
+            .resolve_path("TransformComponent.position")
+            .expect("position property registered");
+        let t_id = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let mut ents = Vec::new();
+        for i in 0..400u32 {
+            let e = world.spawn();
+            ents.push(e);
+            world.set(
+                e,
+                t_id,
+                TransformComponent {
+                    position: Vec3::new(i as f32, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
+            let mut ne = NetworkEntity::from_paths(&[pos], &[]);
+            ne.set_prefab("test_ent");
+            world.set(e, ne_id, ne);
+        }
+
+        let packets = rep.snapshot(&world);
+        assert_eq!(packets.len(), 400, "join snapshot streams every entity");
+
+        // Move every entity: 400 changed entities in one delta pass.
+        for (i, &e) in ents.iter().enumerate() {
+            world.set(
+                e,
+                t_id,
+                TransformComponent {
+                    position: Vec3::new(i as f32 + 1000.0, 1.0, 0.0),
+                    ..Default::default()
+                },
+            );
+        }
+        let packets = rep.tick(&world);
+        assert_eq!(
+            packets.len(),
+            2,
+            "400 updates split into 255 + 145 packets"
+        );
+        let mut seen: HashMap<u16, FieldValue> = HashMap::new();
+        for pkt in &packets {
+            assert_eq!(pkt[0], SVC::StreamUpdate as u8);
+            let batch = StreamUpdateBatchRpc::decode(&pkt[1..]).expect("decode batch");
+            assert!(batch.updates.len() <= 255);
+            for u in batch.updates {
+                // "exactly once without another change": each net id once,
+                // only the moved position field, new value.
+                assert!(seen.insert(u.net_id, u.fields[0].1.clone()).is_none());
+                assert_eq!(u.fields.len(), 1);
+            }
+        }
+        assert_eq!(seen.len(), 400, "every changed entity delivered once");
+        let mut expected: Vec<[f32; 3]> = (0..400u32)
+            .map(|i| [i as f32 + 1000.0, 1.0, 0.0])
+            .collect();
+        expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut got: Vec<[f32; 3]> = seen
+            .values()
+            .map(|v| match v {
+                FieldValue::Vec3(p) => *p,
+                other => panic!("expected Vec3 delta, got {other:?}"),
+            })
+            .collect();
+        got.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(got, expected, "all 400 new positions delivered");
+        // Baseline advanced: nothing more to send.
+        assert!(rep.tick(&world).is_empty());
+    }
+
+    /// Issue 2: a stream-in for a newly-relevant slot must not replace the
+    /// shared delta baseline or clear the dirty tag — the recipient already
+    /// holding the entity still gets the delta to the new value.
+    #[test]
+    fn stream_in_for_new_slot_preserves_pending_delta() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let pos = PropertyRegistry::global()
+            .lock()
+            .unwrap()
+            .resolve_path("TransformComponent.position")
+            .expect("position property registered");
+        let t_id = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let e = world.spawn();
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(10.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let mut ne = NetworkEntity::from_paths(&[pos], &[]);
+        ne.set_prefab("test_ent");
+        world.set(e, ne_id, ne);
+
+        let slot_a = AoiSlot {
+            slot: 1,
+            anchor: Some([10.0, 0.0, 0.0]),
+        };
+        let slot_b_far = AoiSlot {
+            slot: 2,
+            anchor: Some([10_000.0, 0.0, 0.0]),
+        };
+        let per_slot = |out: &ReplicationOutput, slot: u32| {
+            out.per_slot
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, p)| p)
+                .unwrap_or(&Vec::new())
+                .clone()
+        };
+        let out = rep.tick_aoi(&world, &[slot_a, slot_b_far], 64.0);
+        let a_pkts = per_slot(&out, 1);
+        assert_eq!(a_pkts.len(), 1, "A streams the entity in");
+        let stream_in = StreamInRpc::decode(&a_pkts[0][1..]).expect("decode stream.in");
+        let net_id = stream_in.net_id;
+        match &stream_in.hot[0].1 {
+            FieldValue::Vec3(v) => assert_eq!(v, &[10.0, 0.0, 0.0]),
+            other => panic!("expected Vec3 hot state, got {other:?}"),
+        }
+
+        // The entity moves to X=20 in the same tick B enters range.
+        world.set(
+            e,
+            t_id,
+            TransformComponent {
+                position: Vec3::new(20.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let slot_b_near = AoiSlot {
+            slot: 2,
+            anchor: Some([20.0, 0.0, 0.0]),
+        };
+        let out = rep.tick_aoi(&world, &[slot_a, slot_b_near], 64.0);
+        let b_pkts = per_slot(&out, 2);
+        // B's stream.in carries current state; B (now holding the entity)
+        // may additionally receive the same-tick delta idempotently.
+        let b_in = b_pkts
+            .iter()
+            .map(|p| StreamInRpc::decode(&p[1..]))
+            .find(|d| d.is_some())
+            .expect("B streams in with current state")
+            .expect("decode B stream.in");
+        assert_eq!(b_in.net_id, net_id);
+        assert_eq!(
+            b_in.generation,
+            stream_in.generation.wrapping_add(1),
+            "re-stream bumps generation"
+        );
+        match &b_in.hot[0].1 {
+            FieldValue::Vec3(v) => assert_eq!(v, &[20.0, 0.0, 0.0], "B sees X=20"),
+            other => panic!("expected Vec3 hot state, got {other:?}"),
+        }
+        let a_pkts = per_slot(&out, 1);
+        assert_eq!(
+            a_pkts.len(),
+            1,
+            "A — already holding the entity — gets the delta"
+        );
+        let batch = StreamUpdateBatchRpc::decode(&a_pkts[0][1..]).expect("decode A delta");
+        assert_eq!(batch.updates.len(), 1);
+        assert_eq!(batch.updates[0].net_id, net_id);
+        match &batch.updates[0].fields[0].1 {
+            FieldValue::Vec3(v) => assert_eq!(v, &[20.0, 0.0, 0.0], "A also reaches X=20"),
+            other => panic!("expected Vec3 delta, got {other:?}"),
+        }
+
+        // The entity stops moving: both clients are current, nothing resent.
+        let out = rep.tick_aoi(&world, &[slot_a, slot_b_near], 64.0);
+        assert!(
+            out.broadcast.is_empty() && out.per_slot.is_empty(),
+            "no resend after the delta landed"
+        );
+    }
+
+    /// Issue 3: the allocator skips live ids across wrap (ID 1 occupied),
+    /// refuses a foreign explicit id instead of overwriting its binding, and
+    /// reports exhaustion without clobbering live state.
+    #[test]
+    fn net_id_wrap_conflict_and_exhaustion() {
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids
+            .register(PrefabNetId(1), "test_ent")
+            .expect("register test prefab");
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let pos = PropertyRegistry::global()
+            .lock()
+            .unwrap()
+            .resolve_path("TransformComponent.position")
+            .expect("position property registered");
+        let t_id = world.component_init::<TransformComponent>();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let spawn_ne = |world: &World, net_id: u16| {
+            let e = world.spawn();
+            world.set(
+                e,
+                t_id,
+                TransformComponent {
+                    position: Vec3::ZERO,
+                    ..Default::default()
+                },
+            );
+            let mut ne = NetworkEntity::from_paths(&[pos], &[]);
+            ne.set_prefab("test_ent");
+            ne.net_id = net_id;
+            world.set(e, ne_id, ne);
+            e
+        };
+
+        // Wrap: counter at u16::MAX with ID 1 occupied — next alloc skips it.
+        rep.next_net_id = u16::MAX;
+        rep.bindings.insert(1, PrefabNetId(9));
+        let e_wrap = spawn_ne(&world, 0);
+        let e_next = spawn_ne(&world, 0);
+        let packets = rep.snapshot(&world);
+        assert_eq!(packets.len(), 2, "both entities stream in");
+        assert_eq!(rep.bindings.get(&u16::MAX), Some(&PrefabNetId(1)));
+        assert_eq!(rep.bindings.get(&2), Some(&PrefabNetId(1)));
+        assert_eq!(
+            rep.bindings.get(&1),
+            Some(&PrefabNetId(9)),
+            "occupied ID 1 not overwritten on wrap"
+        );
+        assert_eq!(rep.next_net_id, 3);
+        let wrap_net = rep.net_id_of(&world, e_wrap).unwrap();
+        let next_net = rep.net_id_of(&world, e_next).unwrap();
+        assert_eq!(wrap_net, u16::MAX);
+        assert_eq!(next_net, 2);
+
+        // Explicit ownership conflict: a foreign entity claiming ID 1 is
+        // skipped, the live binding survives untouched.
+        let e_conflict = spawn_ne(&world, 1);
+        let packets = rep.tick(&world);
+        assert!(
+            packets.is_empty(),
+            "conflicting claimant gets no stream.in"
+        );
+        assert_eq!(
+            rep.bindings.get(&1),
+            Some(&PrefabNetId(9)),
+            "foreign binding not overwritten"
+        );
+        assert!(rep.entity_net.get(&e_conflict).is_none());
+        assert_eq!(rep.net_id_of(&world, e_conflict), Some(1), "component untouched");
+
+        // Exhaustion: every id live → no id, no overwrite, entity unstreamed.
+        for id in 3..=u16::MAX {
+            if id != u16::MAX {
+                rep.bindings.entry(id).or_insert(PrefabNetId(9));
+            }
+        }
+        let e_exhaust = spawn_ne(&world, 0);
+        let packets = rep.tick(&world);
+        assert!(packets.is_empty(), "exhausted allocator streams nothing");
+        assert_eq!(rep.net_id_of(&world, e_exhaust), None);
+        assert_eq!(
+            rep.bindings.get(&u16::MAX),
+            Some(&PrefabNetId(1)),
+            "live binding intact at exhaustion"
+        );
+        assert_eq!(wrap_net, rep.net_id_of(&world, e_wrap).unwrap());
     }
 }

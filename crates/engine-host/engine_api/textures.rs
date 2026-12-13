@@ -11,6 +11,7 @@ use deerpunk_engine_macro as methoddb;
 ///
 /// Returns 0 on success, -1 on error (no client engine, wrong pixel count,
 /// size mismatch with the uploaded slot).
+#[cfg(feature = "client")]
 fn textures_update_texture(
     host: &mut crate::Host,
     uri: &str,
@@ -38,6 +39,7 @@ fn textures_update_texture(
 /// the materialization case (`fmt`: 0 = sRGB colour, 1 = linear data — e.g.
 /// a texture a material samples as `_NormalMap` / `_ORMMap`). A URI already
 /// uploaded keeps its format.
+#[cfg(feature = "client")]
 fn textures_update_texture_fmt(
     host: &mut crate::Host,
     uri: &str,
@@ -67,6 +69,7 @@ impl crate::Host {
     /// Rewrite the pixels of a gamelib-owned texture by URI (`rgba` =
     /// `width * height * 4` RGBA8 bytes) → 0 ok, -1 error. A URI this call
     /// creates materializes as sRGB colour.
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "update_texture")]
     pub fn api_textures_update_texture(
         &mut self,
@@ -81,6 +84,7 @@ impl crate::Host {
     /// [`update_texture`](Self::api_textures_update_texture) with the
     /// texture's colour space declared for the materialization case:
     /// `fmt` 0 = sRGB colour, 1 = linear data → 0 ok, -1 error.
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "update_texture_fmt")]
     pub fn api_textures_update_texture_fmt(
         &mut self,

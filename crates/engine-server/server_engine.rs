@@ -139,6 +139,13 @@ pub struct ServerEngine {
     /// routed by the gamelib via `v1:voice:receive`. Oldest dropped when the
     /// game falls behind — voice is lossy by design.
     pub voice_incoming: std::collections::VecDeque<(u32, u32, Vec<u8>)>,
+    /// Paced blob send queues per player slot (`SVC::BlobChunk` emission).
+    pub blob_out: std::collections::HashMap<u32, deerpunk_engine_common::network::blob::BlobSender>,
+    /// Per-source blob reassembly for `CLC::BlobChunk`.
+    pub blob_asm:
+        std::collections::HashMap<u32, deerpunk_engine_common::network::blob::BlobAssembler>,
+    /// Completed blobs awaiting the server gamelib, aggregate-bounded.
+    pub blob_ready: deerpunk_engine_common::network::blob::BlobReadyQueue,
 }
 
 impl ServerEngine {
@@ -160,7 +167,17 @@ impl ServerEngine {
             sim_time_secs: 0.0,
             pending_client_commands: Default::default(),
             voice_incoming: Default::default(),
+            blob_out: Default::default(),
+            blob_asm: Default::default(),
+            blob_ready: Default::default(),
         }
+    }
+
+    /// Drop all blob transport state for one slot (disconnect).
+    pub fn blob_reset_slot(&mut self, slot: u32) {
+        self.blob_out.remove(&slot);
+        self.blob_asm.remove(&slot);
+        self.blob_ready.retain(|owner| owner != slot);
     }
 
     pub fn initialize(&mut self, _gamedir: impl AsRef<std::path::Path>) -> Result<(), String> {
@@ -180,7 +197,8 @@ impl ServerEngine {
     /// Latch a map's player capacity before listening. Listen maps reserve slot 0
     /// for the in-process client even before it joins; dedicated maps do not.
     pub fn configure_player_slots(&mut self, max_players: u32, reserve_local: bool) {
-        self.network.configure_player_slots(max_players, reserve_local);
+        self.network
+            .configure_player_slots(max_players, reserve_local);
     }
 
     /// Total slots on this map, including the local seat on a listen map.
@@ -194,6 +212,10 @@ impl ServerEngine {
             self.sim_time_secs = 0.0;
             self.pending_client_commands.clear();
             self.voice_incoming.clear();
+            // Map change / shutdown: blob transports never survive a map.
+            self.blob_out.clear();
+            self.blob_asm.clear();
+            self.blob_ready.clear();
         }
         log::info!("[server] world enabled={on}");
     }
@@ -246,8 +268,10 @@ impl ServerEngine {
     }
 
     pub fn on_udp_player_disconnected(&mut self, slot: u32) {
-        self.pending_client_commands.retain(|(owner, _)| *owner != slot);
+        self.pending_client_commands
+            .retain(|(owner, _)| *owner != slot);
         self.voice_incoming.retain(|(owner, _, _)| *owner != slot);
+        self.blob_reset_slot(slot);
         self.slots_play.remove(slot);
         self.players.disconnect_slot(slot);
     }
@@ -295,10 +319,15 @@ mod tests {
     fn queued_commands_never_follow_a_reused_slot_or_map() {
         let mut server = ServerEngine::new();
         server.on_udp_player_connected(1);
-        server.pending_client_commands.extend([(1, "drop".into()), (2, "use".into())]);
+        server
+            .pending_client_commands
+            .extend([(1, "drop".into()), (2, "use".into())]);
         server.on_udp_player_disconnected(1);
         server.on_udp_player_connected(1);
-        assert_eq!(server.pending_client_commands.front(), Some(&(2, "use".into())));
+        assert_eq!(
+            server.pending_client_commands.front(),
+            Some(&(2, "use".into()))
+        );
         server.set_enabled(false);
         assert!(server.pending_client_commands.is_empty());
     }

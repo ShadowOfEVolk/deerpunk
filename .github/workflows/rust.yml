@@ -1,0 +1,87 @@
+name: Rust CI
+
+# Runs on every pull request, including engine-only changes (no path filter:
+# the old docs.yml filter is what let engine commits skip CI entirely).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  formatting:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  rust:
+    name: clippy, tests, showcase
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Bundled sdl2-sys (vendored patch) needs ALSA/udev/X11 dev headers.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config cmake \
+            libasound2-dev libudev-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxinerama-dev libxi-dev \
+            libgl1-mesa-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compile the dedicated server without client features
+        run: cargo build --locked --no-default-features --features dedicated-server -p deerpunk
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      # MethodDB contract: every inventory-registered trampoline must match
+      # the hand-declared API signature (see crates/engine-host/engine_api).
+      - name: MethodDB ABI check
+        run: cargo test --locked -p deerpunk-engine-host api_abi_matches_generated_trampolines
+
+      # Focused tests for the critical subsystems.
+      - name: Subsystem tests
+        run: |
+          cargo test --locked \
+            -p deerpunk-engine-common \
+            -p deerpunk-engine-client \
+            -p deerpunk-engine-host \
+            -p deerpunk-engine-network \
+            -p deerpunk-engine-renderer \
+            -p deerpunk-engine-resource \
+            -p deerpunk-engine-server \
+            -p deerpunk-ui \
+            -p deerpunk-engine-client-kira \
+            -p deerpunk-engine-gltf \
+            -p deerpunk-engine-animation \
+            -p deerpunk-engine-particles \
+            -p deerpunk-physics \
+            -p deerpunk-sdk-common
+
+      # Showcase gamelib pair must still build as cdylibs.
+      - name: Build showcase libraries
+        run: cargo build --locked -p showcase-client -p showcase-server

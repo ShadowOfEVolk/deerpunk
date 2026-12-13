@@ -1,7 +1,9 @@
 //! Headless smoke test: the renderer's device request and the mesh fragment
 //! stage's complete sampled texture budget must fit on a real adapter.
 
-use deerpunk_engine_renderer::{texture_page_size, Gpu};
+use deerpunk_engine_renderer::{
+    texture_page_size, Gpu, MaterialAllocator, MaterialGpuEntry, UploadStats,
+};
 
 /// WGSL mirroring the mesh fragment stage's texture budget: a full page
 /// (non-uniformly indexed) plus the other sampled textures in groups 2 and 3.
@@ -217,4 +219,79 @@ fn renderer_device_and_mesh_texture_budget_hold_headless() {
             multiview_mask: None,
             cache: None,
         });
+}
+
+#[test]
+fn material_allocator_upload_accounting() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    if pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .is_err()
+    {
+        eprintln!("gpu_device: no GPU adapter, skipped");
+        return;
+    }
+    let gpu = Gpu::new(&instance, None);
+    let row_bytes = size_of::<MaterialGpuEntry>() as u64;
+    let mut alloc = MaterialAllocator::new(&gpu.device);
+
+    // Unchanged start: nothing uploaded yet, and the pending construction
+    // row (the white default) is visible on the first flush, exactly once.
+    assert_eq!(alloc.upload_stats, UploadStats::default());
+    alloc.flush(&gpu.queue);
+    alloc.flush(&gpu.queue);
+    assert_eq!(alloc.upload_stats.full_writes, 1);
+
+    let entry = MaterialGpuEntry {
+        color: [0.8, 0.2, 0.1, 1.0],
+        params: [0.0, 0.5, 0.0, 0.0],
+        albedo_idx: 0,
+        normal_idx: 0,
+        orm_idx: 0,
+        emissive_idx: 0,
+        emission: [0.0; 4],
+        sun_dir: [0.0, 0.0, 1.0, 0.0],
+        ambient: [0.0; 4],
+        custom0: [0.0; 4],
+        custom1: [0.0; 4],
+        custom2: [0.0; 4],
+    };
+
+    // Append: single-row write, table stays clean.
+    let first = alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry);
+    assert_eq!(first, 1);
+    assert_eq!(
+        alloc.upload_stats,
+        UploadStats { row_writes: 1, full_writes: 1, growths: 0 }
+    );
+
+    // Row reuse after free: also a single-row write, no growth, no full table.
+    alloc.free_row(first);
+    assert_eq!(alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry), 1);
+    assert_eq!(
+        alloc.upload_stats,
+        UploadStats { row_writes: 2, full_writes: 1, growths: 0 }
+    );
+
+    // Growth past the initial capacity: buffer doubles, one full upload
+    // happens inside the call so every row is visible on the next draw, and
+    // the generation bump forces a bind-group rebuild.
+    let capacity_rows = alloc.buffer_bytes() / row_bytes;
+    for _ in 0..capacity_rows {
+        alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry);
+    }
+    assert_eq!(alloc.upload_stats.growths, 1);
+    assert_eq!(alloc.upload_stats.full_writes, 2);
+    assert_eq!(alloc.generation, 1);
+    assert_eq!(alloc.buffer_bytes(), capacity_rows * 2 * row_bytes);
+    assert_eq!(alloc.len() as u64, capacity_rows + 2);
+    // Post-growth append is a normal single-row write again; the table is
+    // clean so flush is a no-op (unchanged frame uploads nothing).
+    alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry);
+    alloc.flush(&gpu.queue);
+    // 62 of the 64 loop appends fit the old buffer, the 63rd call grows it,
+    // the 64th plus the trailing append are single-row writes: 2 + 62 + 2.
+    assert_eq!(
+        alloc.upload_stats,
+        UploadStats { row_writes: 66, full_writes: 2, growths: 1 }
+    );
 }

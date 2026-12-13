@@ -2,13 +2,14 @@ use std::ffi::CString;
 
 use crate::Resolver;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 type StrFn = extern "C" fn(*mut u8, *const u8, usize) -> i32;
@@ -57,16 +58,18 @@ type DataModelApplyFn = extern "C" fn(
 /// Client UI widget list API (`v1:ui:*`).
 pub struct UiApi {
     ctx: *mut u8,
-    load_fn: StrFn,
-    unload_fn: StrFn,
-    show_fn: StrFn,
-    hide_fn: StrFn,
-    lua_eval_fn: StrFn,
-    data_model_set_bool_fn: DocFieldBoolFn,
-    data_model_set_number_fn: DocFieldF32Fn,
-    data_model_set_string_fn: DocFieldStrFn,
-    data_model_apply_fn: DataModelApplyFn,
-    alloc_texture_fn: extern "C" fn(*mut u8) -> u32,
+    // Client UI: a dedicated host omits these methods, so every field
+    // resolves lazily (`None`) and `new` never fails.
+    load_fn: Option<StrFn>,
+    unload_fn: Option<StrFn>,
+    show_fn: Option<StrFn>,
+    hide_fn: Option<StrFn>,
+    lua_eval_fn: Option<StrFn>,
+    data_model_set_bool_fn: Option<DocFieldBoolFn>,
+    data_model_set_number_fn: Option<DocFieldF32Fn>,
+    data_model_set_string_fn: Option<DocFieldStrFn>,
+    data_model_apply_fn: Option<DataModelApplyFn>,
+    alloc_texture_fn: Option<extern "C" fn(*mut u8) -> u32>,
 }
 
 unsafe impl Send for UiApi {}
@@ -76,24 +79,21 @@ impl UiApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            load_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:load")) },
-            unload_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:unload")) },
-            show_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:show")) },
-            hide_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:hide")) },
-            lua_eval_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:lua_eval")) },
-            data_model_set_bool_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:ui:data_model_set_bool"))
-            },
-            data_model_set_number_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:ui:data_model_set_number"))
-            },
-            data_model_set_string_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:ui:data_model_set_string"))
-            },
-            data_model_apply_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:ui:data_model_apply"))
-            },
-            alloc_texture_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:ui:alloc_texture")) },
+            load_fn: resolve(r, "v1:ui:load").map(|p| unsafe { crate::fn_from_erased(p) }),
+            unload_fn: resolve(r, "v1:ui:unload").map(|p| unsafe { crate::fn_from_erased(p) }),
+            show_fn: resolve(r, "v1:ui:show").map(|p| unsafe { crate::fn_from_erased(p) }),
+            hide_fn: resolve(r, "v1:ui:hide").map(|p| unsafe { crate::fn_from_erased(p) }),
+            lua_eval_fn: resolve(r, "v1:ui:lua_eval").map(|p| unsafe { crate::fn_from_erased(p) }),
+            data_model_set_bool_fn: resolve(r, "v1:ui:data_model_set_bool")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            data_model_set_number_fn: resolve(r, "v1:ui:data_model_set_number")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            data_model_set_string_fn: resolve(r, "v1:ui:data_model_set_string")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            data_model_apply_fn: resolve(r, "v1:ui:data_model_apply")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            alloc_texture_fn: resolve(r, "v1:ui:alloc_texture")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -102,7 +102,7 @@ impl UiApi {
     /// renderer links `preview://<handle>` automatically). Returns 1 (white
     /// fallback) when the UI runtime is down.
     pub fn alloc_texture(&self) -> u32 {
-        (self.alloc_texture_fn)(self.ctx)
+        (crate::optional_fn(&self.alloc_texture_fn, "v1:ui:alloc_texture"))(self.ctx)
     }
 
     fn doc_field_call_bool(
@@ -191,24 +191,24 @@ impl UiApi {
 
     /// Load document into the widget list (hidden). Id: `main_menu` or `widgets/main_menu.rml`.
     pub fn load(&self, id: &str) -> Result<(), String> {
-        Self::call(self.load_fn, self.ctx, id)
+        Self::call(crate::optional_fn(&self.load_fn, "v1:ui:load"), self.ctx, id)
     }
 
     pub fn unload(&self, id: &str) -> Result<(), String> {
-        Self::call(self.unload_fn, self.ctx, id)
+        Self::call(crate::optional_fn(&self.unload_fn, "v1:ui:unload"), self.ctx, id)
     }
 
     pub fn show(&self, id: &str) -> Result<(), String> {
-        Self::call(self.show_fn, self.ctx, id)
+        Self::call(crate::optional_fn(&self.show_fn, "v1:ui:show"), self.ctx, id)
     }
 
     pub fn hide(&self, id: &str) -> Result<(), String> {
-        Self::call(self.hide_fn, self.ctx, id)
+        Self::call(crate::optional_fn(&self.hide_fn, "v1:ui:hide"), self.ctx, id)
     }
 
     /// Execute Lua in the RmlUi interpreter (content-owned HUD / menus).
     pub fn lua_eval(&self, code: &str) -> Result<(), String> {
-        Self::call(self.lua_eval_fn, self.ctx, code)
+        Self::call(crate::optional_fn(&self.lua_eval_fn, "v1:ui:lua_eval"), self.ctx, code)
     }
 
     /// Set a field on the widget document's `data-model` (`data-bind` / `data-class-*` names).
@@ -219,18 +219,22 @@ impl UiApi {
         value: DataModelValue,
     ) -> Result<(), String> {
         match value {
-            DataModelValue::Bool(v) => {
-                Self::doc_field_call_bool(self.data_model_set_bool_fn, self.ctx, document, field, v)
-            }
+            DataModelValue::Bool(v) => Self::doc_field_call_bool(
+                crate::optional_fn(&self.data_model_set_bool_fn, "v1:ui:data_model_set_bool"),
+                self.ctx,
+                document,
+                field,
+                v,
+            ),
             DataModelValue::Number(v) => Self::doc_field_call_f32(
-                self.data_model_set_number_fn,
+                crate::optional_fn(&self.data_model_set_number_fn, "v1:ui:data_model_set_number"),
                 self.ctx,
                 document,
                 field,
                 v as f32,
             ),
             DataModelValue::String(v) => Self::doc_field_call_str(
-                self.data_model_set_string_fn,
+                crate::optional_fn(&self.data_model_set_string_fn, "v1:ui:data_model_set_string"),
                 self.ctx,
                 document,
                 field,
@@ -284,7 +288,7 @@ impl UiApi {
             });
         }
         let doc_b = document.as_bytes();
-        let rc = (self.data_model_apply_fn)(
+        let rc = (crate::optional_fn(&self.data_model_apply_fn, "v1:ui:data_model_apply"))(
             self.ctx,
             doc_b.as_ptr(),
             doc_b.len(),

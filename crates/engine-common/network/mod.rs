@@ -1,16 +1,16 @@
 //! Replication (ECS) + wire re-exports from [`deerpunk_engine_network`].
 
 pub use deerpunk_engine_network::{
-    self, decode_client_command_payload, decode_map_name, decode_set_view,
-    decode_clc_voice_body, decode_svc_voice_body, encode_clc_voice_packet,
-    encode_svc_voice_packet, MAX_VOICE_OPUS_BYTES, VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
-    encode_client_command_clc, encode_map_name, encode_set_view, ClientSessionPhase, ComponentType,
-    EntityState, FrameNumber, HostCommand, NetLoopback, SlotPlayGate, SoundPlayRpc, SoundStopRpc,
-    UserCmd, UserCmdAckRpc, UserMessageRpc, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE,
-    AXIS_UP, BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK,
+    self, decode_clc_voice_body, decode_client_command_payload, decode_map_name, decode_set_view,
+    decode_svc_voice_body, encode_clc_voice_packet, encode_client_command_clc, encode_map_name,
+    encode_set_view, encode_svc_voice_packet, ClientSessionPhase, ComponentType, EntityState,
+    FrameNumber, HostCommand, NetLoopback, SlotPlayGate, SoundPlayRpc, SoundStopRpc, UserCmd,
+    UserCmdAckRpc, UserMessageRpc, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP,
+    BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK,
     BUTTON_FORWARD, BUTTON_JUMP, BUTTON_MOVELEFT, BUTTON_MOVERIGHT, BUTTON_SPEED, BUTTON_USE,
-    MAX_CLIENT_COMMAND_LEN, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY, UM_DEST_BROADCAST,
-    USERCMD_RING_MASK, USERCMD_RING_SIZE, USERCMD_SIZE, USERCMD_VERSION,
+    MAX_CLIENT_COMMAND_LEN, MAX_VOICE_OPUS_BYTES, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY,
+    UM_DEST_BROADCAST, USERCMD_RING_MASK, USERCMD_RING_SIZE, USERCMD_SIZE, USERCMD_VERSION,
+    VOICE_FRAME_SAMPLES, VOICE_SAMPLE_RATE,
 };
 
 pub mod field_apply;
@@ -32,8 +32,11 @@ pub use prefab_net_registry::{PrefabNetId, PrefabNetRegistry};
 pub use prefab_rep::mark_replication_dirty;
 pub use prefab_rep::{NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, SpawnPrefabRpc};
 pub use stream_components::build_stream_in_components;
-pub use stream_rep::{StreamEntityUpdate, StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc};
+pub use stream_rep::{
+    encode_update_batch_packet, StreamEntityUpdate, StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc,
+};
 // Flat re-exports (existing call sites use `common::network::protocol`, etc.)
+pub use deerpunk_engine_network::blob;
 pub use deerpunk_engine_network::lan;
 pub use deerpunk_engine_network::loopback;
 pub use deerpunk_engine_network::protocol;

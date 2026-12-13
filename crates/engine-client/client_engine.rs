@@ -191,9 +191,8 @@ pub struct ClientEngine {
     audio_started: HashSet<u64>,
     /// Server `sound_id` → loop instance (provider key = sound_id).
     server_sound_loops: HashMap<u32, ServerLoopSound>,
-    /// Voice capture/encode/playback state (`pub mod voice`); host binds and
-    /// the SVC dispatcher drive it.
-    pub voice: crate::voice::VoiceState,
+    /// Voice capture/encode/playback; absent when audio is disabled.
+    pub voice: Option<crate::voice::VoiceState>,
     audio_query: Option<QueryId>,
     /// Prepared `NetworkEntity + TransformComponent` query for the
     /// snapshot-interpolation sampling pass (see `network::interp`).
@@ -285,7 +284,7 @@ impl ClientEngine {
         self.dll.as_ref().and_then(|dll| dll.gamelib_heap_stats())
     }
 
-    pub fn new(resources: &ResourceManager, startup: RendererStartup) -> Self {
+    pub fn new(resources: &ResourceManager, startup: RendererStartup, audio_enabled: bool) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
         // wgpu enables `VALIDATION_INDIRECT_CALL` by default, also in release:
@@ -357,7 +356,7 @@ impl ClientEngine {
             audio_assets: std::ptr::null(),
             audio_started: HashSet::new(),
             server_sound_loops: HashMap::new(),
-            voice: crate::voice::VoiceState::default(),
+            voice: audio_enabled.then(crate::voice::VoiceState::default),
             audio_query: None,
             net_interp_query: None,
             audio_volume: 1.0,
@@ -994,10 +993,13 @@ impl ClientEngine {
         }
         // Focus loss must never leave the microphone open — and an explicit
         // reopen stays refused until focus returns.
-        if self.app.take_pending_focus_lost() {
-            self.voice.capture_stop();
+        let focus_lost = self.app.take_pending_focus_lost();
+        if let Some(voice) = self.voice.as_mut() {
+            if focus_lost {
+                voice.capture_stop();
+            }
+            voice.set_window_focused(self.app.window_focused());
         }
-        self.voice.set_window_focused(self.app.window_focused());
         true
     }
 
@@ -2346,9 +2348,9 @@ impl ClientEngine {
         };
 
         // Audio: listener from lowest-order surface camera.
-        deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.audio");
-        let audio_start = std::time::Instant::now();
-        {
+        let audio_ms = if self.audio.is_some() {
+            deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.audio");
+            let audio_start = std::time::Instant::now();
             let listener = surface_indices
                 .first()
                 .map(|&i| listener_from_view(self.camera_build_scratch[i].view))
@@ -2359,9 +2361,12 @@ impl ClientEngine {
                         .unwrap_or_default()
                 });
             self.audio_tick(listener);
-        }
-        let audio_ms = audio_start.elapsed().as_secs_f32() * 1000.0;
-        deerpunk_engine_renderer::gamelib_profile::zone_end();
+            let audio_ms = audio_start.elapsed().as_secs_f32() * 1000.0;
+            deerpunk_engine_renderer::gamelib_profile::zone_end();
+            audio_ms
+        } else {
+            0.0
+        };
 
         self.renderer
             .note_prep_breakdown(ui_ms, build_snap_ms, audio_ms);

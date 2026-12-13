@@ -68,6 +68,7 @@ pub fn svc_label(cmd: u8) -> &'static str {
         Some(SVC::UserCmdAck) => "SVC::UserCmdAck",
         Some(SVC::ParticlesEmit) => "SVC::ParticlesEmit",
         Some(SVC::Voice) => "SVC::Voice",
+        Some(SVC::BlobChunk) => "SVC::BlobChunk",
         None => "SVC::?",
     }
 }
@@ -79,6 +80,7 @@ pub fn clc_label(cmd: u8) -> &'static str {
         Some(CLC::UserCmd) => "CLC::UserCmd",
         Some(CLC::ClientCommand) => "CLC::ClientCommand",
         Some(CLC::Voice) => "CLC::Voice",
+        Some(CLC::BlobChunk) => "CLC::BlobChunk",
         None => "CLC::?",
     }
 }

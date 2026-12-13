@@ -864,7 +864,9 @@ impl RapierPhysicsBackend {
                             .copied()
                             .unwrap_or_default();
                         let mut next = applied;
-                        if applied.linear != v.linear {
+                        // Linear gets the same finite gate as angular: a
+                        // NaN/inf gameplay value must never reach the solver.
+                        if applied.linear != v.linear && v.linear.iter().all(|c| c.is_finite()) {
                             if let Some(body) = self.world.inner.bodies.get_mut(handle) {
                                 body.set_linvel(Vec3::from_array(v.linear), true);
                             }
@@ -963,13 +965,15 @@ impl RapierPhysicsBackend {
             if let Some(v) = initial_vel {
                 let mut applied = AppliedVelocity::default();
                 if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                    body.set_linvel(Vec3::from_array(v.linear), true);
+                    if v.linear.iter().all(|c| c.is_finite()) {
+                        body.set_linvel(Vec3::from_array(v.linear), true);
+                        applied.linear = v.linear;
+                    }
                     if v.angular.iter().all(|c| c.is_finite()) {
                         body.set_angvel(Vec3::from_array(v.angular), true);
                         applied.angular = v.angular;
                     }
                 }
-                applied.linear = v.linear;
                 self.applied_velocity.insert(entity, applied);
             }
         }
@@ -1281,9 +1285,13 @@ impl RapierPhysicsBackend {
         origin: [f32; 3],
         dir: [f32; 3],
         max_dist: f32,
+        exclude_entity: u64,
     ) -> Option<RayCastHit> {
         let mut best: Option<RayCastHit> = None;
         for (entity, handles) in &self.voxel_entities {
+            if *entity == exclude_entity {
+                continue;
+            }
             for &h in handles {
                 let Some(vol) = self.voxel_shapes.get(shape_arena_index(h)) else {
                     continue;
@@ -1313,9 +1321,13 @@ impl RapierPhysicsBackend {
         radius: f32,
         dir: [f32; 3],
         max_dist: f32,
+        exclude_entity: u64,
     ) -> Option<CapsuleCastHit> {
         let mut best: Option<CapsuleCastHit> = None;
         for (entity, handles) in &self.voxel_entities {
+            if *entity == exclude_entity {
+                continue;
+            }
             for &h in handles {
                 let Some(vol) = self.voxel_shapes.get(shape_arena_index(h)) else {
                     continue;
@@ -1668,7 +1680,8 @@ impl PhysicsBackend for RapierPhysicsBackend {
                 }
             });
         // Merge with voxel-volume hits (DDA, no Rapier).
-        let voxel_hit = self.cast_capsule_volumes(center, half_height, radius, dir, max_dist);
+        let voxel_hit =
+            self.cast_capsule_volumes(center, half_height, radius, dir, max_dist, exclude_entity);
         merge_capsule(rapier_hit, voxel_hit)
     }
 
@@ -1712,7 +1725,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
                 }
             });
         // Merge with voxel-volume hits (DDA, no Rapier).
-        let voxel_hit = self.cast_ray_volumes(origin, dir, max_dist);
+        let voxel_hit = self.cast_ray_volumes(origin, dir, max_dist, exclude_entity);
         merge_ray(rapier_hit, voxel_hit)
     }
 
@@ -3465,6 +3478,179 @@ mod tests {
             backend.pop_contacts(&mut buf),
             0,
             "an undrained pair from an earlier tick must not survive into this one"
+        );
+    }
+
+    /// Issue 5: the excluded entity must be filtered before voxel traversal,
+    /// not only on the Rapier branch; the next eligible volume wins.
+    #[test]
+    fn voxel_casts_exclude_volume_owner() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+        // A second, deeper chunk under another entity.
+        const ENTITY_B: u64 = 0xB0B;
+        const ORIGIN_B: [i32; 3] = [ORIGIN[0], ORIGIN[1], ORIGIN[2] - 100];
+        let abi = encode_shape_voxel_volume(ORIGIN_B, &solid_bitset(&[[5, 5, 0]]));
+        let shape = backend.create_shape(&abi);
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            ENTITY_B,
+            [ORIGIN_B[0] as f32, ORIGIN_B[1] as f32, ORIGIN_B[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+
+        let ray_origin = [
+            ORIGIN[0] as f32 + 5.5,
+            ORIGIN[1] as f32 + 5.5,
+            ORIGIN[2] as f32 + 5.0,
+        ];
+        let hit = backend.cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0).unwrap();
+        assert_eq!(hit.entity, ENTITY, "nearest volume without exclusion");
+        let hit = backend
+            .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, ENTITY)
+            .unwrap();
+        assert_eq!(
+            hit.entity, ENTITY_B,
+            "excluding the nearest owner falls through to the next volume"
+        );
+        assert!(
+            backend
+                .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, ENTITY_B)
+                .map(|h| h.entity)
+                == Some(ENTITY),
+            "excluding the deeper owner still returns the nearer volume"
+        );
+        assert!(
+            backend.cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0).is_some(),
+            "sanity: an unexcluded ray hits"
+        );
+
+        let center = [ray_origin[0], ray_origin[1], ray_origin[2]];
+        let hit = backend
+            .cast_capsule(center, 0.5, 0.5, [0.0, 0.0, -1.0], 200.0, ENTITY)
+            .unwrap();
+        assert_eq!(
+            hit.entity, ENTITY_B,
+            "capsule voxel sweep honors the exclusion too"
+        );
+        assert!(
+            backend
+                .cast_capsule(center, 0.5, 0.5, [0.0, 0.0, -1.0], 200.0, ENTITY_B)
+                .map(|h| h.entity)
+                == Some(ENTITY),
+            "capsule: excluding the deeper owner returns the nearer one"
+        );
+    }
+
+    /// Issue 14: linear velocity gets the same finite gate as angular, at
+    /// creation and on updates; valid updates still apply.
+    #[test]
+    fn velocity_linear_non_finite_never_reaches_solver() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+        let s = backend.create_shape(&encode_shape_box([1.0, 1.0, 1.0]));
+        let p = backend.create_parts(&[ColliderPart::identity(s)]);
+        world.set(e, backend.transform_id, transform_at([0.0; 3]));
+        world.set(e, backend.rigid_body_id, dynamic_body(0.0));
+        world.set(e, backend.arena_colliders_id, arena_single(p, 1));
+
+        // Creation with NaN linear: body stays at zero, valid angular applies.
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [f32::NAN, 0.0, 0.0],
+                angular: [0.0, 0.0, 1.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let &handle = backend.world.body_map.get(&e).unwrap();
+        let linvel = backend.world.inner.bodies.get(handle).unwrap().linvel();
+        assert!(
+            linvel.abs_diff_eq(Vec3::ZERO, 1e-6),
+            "NaN linear rejected at creation, got {linvel}"
+        );
+
+        // Update with infinity: rejected, solver state preserved.
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [f32::INFINITY, 2.0, 0.0],
+                angular: [0.0, 0.0, 1.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let linvel = backend.world.inner.bodies.get(handle).unwrap().linvel();
+        assert!(linvel.abs_diff_eq(Vec3::ZERO, 1e-6), "inf linear rejected");
+
+        // A valid update still drives the body.
+        world.set(
+            e,
+            backend.velocity_id,
+            Velocity {
+                linear: [2.0, 2.0, 0.0],
+                angular: [0.0, 0.0, 1.0],
+            },
+        );
+        backend.prepare_rigid_body(&world, e);
+        let linvel = backend.world.inner.bodies.get(handle).unwrap().linvel();
+        assert!(
+            linvel.abs_diff_eq(Vec3::new(2.0, 2.0, 0.0), 1e-6),
+            "valid linear applied, got {linvel}"
+        );
+
+        world.destroy(e);
+    }
+
+    /// Issue 19: collider→entity attribution uses the O(1) reverse map and
+    /// stays correct across registration, rebuild and removal; unknown
+    /// colliders attribute to 0.
+    #[test]
+    fn attribution_across_registration_rebuild_and_removal() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+
+        let &handle = backend.world.body_map.get(&ENTITY).unwrap();
+        let old_ch = backend.world.inner.bodies.get(handle).unwrap().colliders()[0];
+        assert_eq!(
+            backend.entity_for_collider(old_ch),
+            ENTITY,
+            "attribution right after registration"
+        );
+
+        // Rebuild (block edit → new body + collider).
+        let abi = encode_shape_voxel_volume(ORIGIN, &solid_bitset(&[[5, 5, 0], [6, 5, 0]]));
+        let shape = backend.create_shape(&abi);
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        let collider = Collider::static_parts(parts, 1, 0xFFFF);
+        backend.upsert_body(
+            ENTITY,
+            [ORIGIN[0] as f32, ORIGIN[1] as f32, ORIGIN[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &collider,
+        );
+        let &new_handle = backend.world.body_map.get(&ENTITY).unwrap();
+        let new_ch = backend.world.inner.bodies.get(new_handle).unwrap().colliders()[0];
+        assert_eq!(backend.entity_for_collider(new_ch), ENTITY, "after rebuild");
+        assert!(
+            !backend.body_entity.contains_key(&handle),
+            "stale reverse entry for the replaced body is gone"
+        );
+
+        // Removal: the reverse map drops the entity; the stale handle
+        // attributes to 0 like any unknown collider.
+        backend.remove_body(ENTITY);
+        assert!(
+            !backend.body_entity.values().any(|&e| e == ENTITY),
+            "removal clears the reverse map"
+        );
+        assert_eq!(
+            backend.entity_for_collider(old_ch),
+            0,
+            "unknown (destroyed) collider attributes to 0"
         );
     }
 }

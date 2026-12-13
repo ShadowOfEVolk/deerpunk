@@ -20,10 +20,10 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let Some(client) = self.client_engine.as_mut() else {
+            let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) else {
                 return -1;
             };
-            client.voice.capture_start()
+            voice.capture_start()
         }
     }
 
@@ -36,10 +36,10 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let Some(client) = self.client_engine.as_mut() else {
+            let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) else {
                 return -1;
             };
-            client.voice.capture_stop();
+            voice.capture_stop();
             0
         }
     }
@@ -55,10 +55,10 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let Some(client) = self.client_engine.as_mut() else {
+            let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) else {
                 return -1;
             };
-            client.voice.set_transmit(on)
+            voice.set_transmit(on)
         }
     }
 
@@ -75,10 +75,10 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let Some(client) = self.client_engine.as_ref() else {
+            let Some(voice) = self.client_engine.as_ref().and_then(|c| c.voice.as_ref()) else {
                 return -1;
             };
-            let Some((rms, peak)) = client.voice.level() else {
+            let Some((rms, peak)) = voice.level() else {
                 return -1;
             };
             unsafe {
@@ -119,15 +119,14 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let Some(client) = self.client_engine.as_mut() else {
+            let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) else {
                 return -1;
             };
             // The jitter delivers at most one 960-sample frame per call;
             // keep the raw slice inside the caller-provided bounds.
-            let out = unsafe {
-                std::slice::from_raw_parts_mut(out_pcm, out_pcm_len.min(FRAME_SAMPLES))
-            };
-            let Some(read) = client.voice.read_pcm(out) else {
+            let out =
+                unsafe { std::slice::from_raw_parts_mut(out_pcm, out_pcm_len.min(FRAME_SAMPLES)) };
+            let Some(read) = voice.read_pcm(out) else {
                 return 0;
             };
             unsafe {

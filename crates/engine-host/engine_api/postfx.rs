@@ -7,6 +7,7 @@
 
 use deerpunk_engine_macro as methoddb;
 
+#[cfg(feature = "client")]
 fn postfx_var(host: &mut crate::Host, name: &str, kind: u32) -> i32 {
     if kind != 0 {
         log::error!("[renderer] postfx_var '{name}': unsupported kind {kind} (only 0 = vec4)");
@@ -28,6 +29,7 @@ fn postfx_var(host: &mut crate::Host, name: &str, kind: u32) -> i32 {
     }
 }
 
+#[cfg(feature = "client")]
 fn postfx_set(host: &mut crate::Host, name: &str, x: f32, y: f32, z: f32, w: f32) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_set: no client engine");
@@ -45,6 +47,7 @@ fn postfx_set(host: &mut crate::Host, name: &str, x: f32, y: f32, z: f32, w: f32
     }
 }
 
+#[cfg(feature = "client")]
 fn postfx_register(host: &mut crate::Host, name: &str, uri: &str, gate: &str) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_register '{name}': no client engine");
@@ -62,6 +65,7 @@ fn postfx_register(host: &mut crate::Host, name: &str, uri: &str, gate: &str) ->
     }
 }
 
+#[cfg(feature = "client")]
 fn postfx_unregister(host: &mut crate::Host, name: &str) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_unregister: no client engine");
@@ -79,6 +83,7 @@ fn postfx_unregister(host: &mut crate::Host, name: &str) -> i32 {
     }
 }
 
+#[cfg(feature = "client")]
 fn postfx_enable(host: &mut crate::Host, name: &str, on: bool) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_enable: no client engine");
@@ -96,6 +101,7 @@ fn postfx_enable(host: &mut crate::Host, name: &str, on: bool) -> i32 {
     }
 }
 
+#[cfg(feature = "client")]
 fn postfx_history(host: &mut crate::Host, on: bool) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_history: no client engine");
@@ -106,6 +112,7 @@ fn postfx_history(host: &mut crate::Host, on: bool) -> i32 {
     0
 }
 
+#[cfg(feature = "client")]
 fn postfx_history_decay(host: &mut crate::Host, decay: f32) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_history_decay: no client engine");
@@ -116,6 +123,7 @@ fn postfx_history_decay(host: &mut crate::Host, decay: f32) -> i32 {
     0
 }
 
+#[cfg(feature = "client")]
 fn postfx_lut(host: &mut crate::Host, uri: &str) -> i32 {
     let Some(ce) = host.client_engine.as_mut() else {
         log::error!("[renderer] postfx_lut: no client engine");
@@ -133,6 +141,7 @@ fn postfx_lut(host: &mut crate::Host, uri: &str) -> i32 {
     }
 }
 
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:renderer", on_host, scope = ["server", "client"])]
 impl crate::Host {
     /// Register a named vec4 post-fx variable slot (`kind` must be 0; scalars

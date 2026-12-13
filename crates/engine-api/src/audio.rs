@@ -1,13 +1,14 @@
 use crate::Resolver;
 use deerpunk_engine_ffi::audio_provider::AudioProvider;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 /// One named parameter of a `v1:audio:play_3d` call.
@@ -40,8 +41,11 @@ pub struct AudioApi {
     ) -> u32,
     start_attached_fn: extern "C" fn(*mut u8, u64, *const u8, usize, f32, f32, f32, u32) -> u32,
     stop_sound_fn: extern "C" fn(*mut u8, u32) -> i32,
-    set_world_mesh_fn: extern "C" fn(*mut u8, u64) -> i32,
-    set_provider_fn: extern "C" fn(*mut u8, *const AudioProvider) -> i32,
+    // Client-only (audio scene from the client world): absent on a dedicated
+    // host, so it resolves lazily (`None`) and `new` never fails.
+    set_world_mesh_fn: Option<extern "C" fn(*mut u8, u64) -> i32>,
+    // Client-only (installs a client audio device provider).
+    set_provider_fn: Option<extern "C" fn(*mut u8, *const AudioProvider) -> i32>,
 }
 
 unsafe impl Send for AudioApi {}
@@ -51,16 +55,22 @@ impl AudioApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            play_2d_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:play_2d")) },
-            play_3d_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:play_3d")) },
+            play_2d_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:audio:play_2d").expect("v1:audio:play_2d"))
+            },
+            play_3d_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:audio:play_3d").expect("v1:audio:play_3d"))
+            },
             start_attached_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:audio:start_attached"))
+                crate::fn_from_erased(resolve(r, "v1:audio:start_attached").expect("v1:audio:start_attached"))
             },
-            stop_sound_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:stop_sound")) },
-            set_world_mesh_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:audio:set_world_mesh"))
+            stop_sound_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:audio:stop_sound").expect("v1:audio:stop_sound"))
             },
-            set_provider_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:audio:set_provider")) },
+            set_world_mesh_fn: resolve(r, "v1:audio:set_world_mesh")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            set_provider_fn: resolve(r, "v1:audio:set_provider")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -133,14 +143,15 @@ impl AudioApi {
 
     /// Install client-world entity mesh as the audio simulation scene (mesh-only).
     pub fn set_world_mesh(&self, entity: u64) -> bool {
-        (self.set_world_mesh_fn)(self.ctx, entity) == 0
+        (crate::optional_fn(&self.set_world_mesh_fn, "v1:audio:set_world_mesh"))(self.ctx, entity)
+            == 0
     }
 
     /// Replace the client audio backend with the gamelib's provider. `true`
     /// when the provider took over (a null pointer restores the engine
     /// default and always succeeds).
     pub fn set_provider(&self, provider: *const AudioProvider) -> bool {
-        (self.set_provider_fn)(self.ctx, provider) == 0
+        (crate::optional_fn(&self.set_provider_fn, "v1:audio:set_provider"))(self.ctx, provider) == 0
     }
 
     /// @deprecated — use [`Self::stop_sound`].

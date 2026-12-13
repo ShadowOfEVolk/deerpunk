@@ -109,7 +109,9 @@ impl crate::Host {
     /// A non-null `out` must be writable for `capacity` bytes and not alias the host or `name`.
     #[methoddb::bind(name = "get_string")]
     pub unsafe fn api_cvar_get_string(&self, name: &[u8], out: *mut u8, capacity: usize) -> i32 {
-        let Ok(name) = std::str::from_utf8(name) else { return -1 };
+        let Ok(name) = std::str::from_utf8(name) else {
+            return -1;
+        };
         // SAFETY: The caller provides the output buffer, separate from the host.
         unsafe { get_cvar_string(&self.cvar, name, out, capacity) }
     }

@@ -51,6 +51,14 @@ pub(crate) unsafe fn fn_from_erased<T: Copy>(ptr: *const ()) -> T {
     std::mem::transmute_copy(&ptr)
 }
 
+/// Unwrap one optional client-only API fn. Client-only namespaces are absent
+/// from a dedicated host's method table, so the SDK resolves them to `None`
+/// and `[Self::new]` never fails; an actual call from a gamelib that touches
+/// the namespace panics here with the method name (loud, never a silent stub).
+pub(crate) fn optional_fn<T: Copy>(f: &Option<T>, name: &'static str) -> T {
+    f.unwrap_or_else(|| panic!("[engine-api] {name} unavailable on this host (client-only method, absent in dedicated builds)"))
+}
+
 // ── EngineApi (top-level) ──────────────────────────────────────
 
 pub struct EngineApi {

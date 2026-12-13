@@ -88,8 +88,32 @@ impl StreamOutRpc {
     }
 }
 
+/// Encode one `SVC::StreamUpdate` packet from borrowed updates (at most 255).
+/// Borrowing lets the server split a large delivery set per recipient without
+/// cloning field values.
+pub fn encode_update_batch_packet<'a>(
+    updates: impl Iterator<Item = &'a StreamEntityUpdate>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64);
+    out.push(SVC::StreamUpdate as u8);
+    let count_pos = out.len();
+    out.push(0);
+    let mut count = 0u8;
+    for u in updates {
+        out.extend_from_slice(&u.net_id.to_le_bytes());
+        encode_fields(&mut out, &u.fields);
+        count += 1;
+    }
+    out[count_pos] = count;
+    out
+}
+
 impl StreamUpdateBatchRpc {
     pub fn encode(&self) -> Vec<u8> {
+        debug_assert!(
+            self.updates.len() <= 255,
+            "batch exceeds 255 updates — split per recipient before encoding"
+        );
         let mut out = Vec::with_capacity(64);
         let n = self.updates.len().min(255);
         out.push(n as u8);
@@ -117,5 +141,50 @@ impl StreamUpdateBatchRpc {
         p.push(SVC::StreamUpdate as u8);
         p.extend_from_slice(&self.encode());
         p
+    }
+}
+
+#[cfg(test)]
+mod batch_codec_tests {
+    use super::*;
+    use crate::property::PropertyId;
+
+    /// The borrowed packet encoder reproduces `StreamUpdateBatchRpc::encode`
+    /// byte-for-byte, including the count byte for a full 255-update batch.
+    #[test]
+    fn borrowed_batch_encoder_roundtrips_255() {
+        // Well-known registered paths: a Vec3 memory field and a Quat one.
+        let pos = PropertyId::TRANSFORM_POSITION;
+        let rot = PropertyId::TRANSFORM_ROTATION;
+        let updates: Vec<StreamEntityUpdate> = (0..255u16)
+            .map(|i| StreamEntityUpdate {
+                net_id: i.wrapping_add(1),
+                fields: vec![
+                    (pos, FieldValue::Vec3([i as f32, 1.0, 2.0])),
+                    (rot, FieldValue::Quat([i as f32, 0.0, 0.0, 1.0])),
+                ],
+            })
+            .collect();
+        let expected = StreamUpdateBatchRpc {
+            updates: updates.clone(),
+        }
+        .encode();
+        let got = encode_update_batch_packet(updates.iter());
+        assert_eq!(got[0], SVC::StreamUpdate as u8);
+        assert_eq!(got[1..], expected, "borrowed encode matches owned encode");
+        let decoded = StreamUpdateBatchRpc::decode(&got[1..]).expect("decode");
+        assert_eq!(decoded.updates.len(), 255);
+        for (d, u) in decoded.updates.iter().zip(&updates) {
+            assert_eq!(d.net_id, u.net_id);
+            assert_eq!(d.fields.len(), u.fields.len());
+            for (dp, up) in d.fields.iter().zip(&u.fields) {
+                assert_eq!(dp.0, up.0);
+                match (dp.1.clone(), &up.1) {
+                    (FieldValue::Vec3(a), FieldValue::Vec3(b)) => assert_eq!(a, *b),
+                    (FieldValue::Quat(a), FieldValue::Quat(b)) => assert_eq!(a, *b),
+                    (a, b) => panic!("kind mismatch: {a:?} vs {b:?}"),
+                }
+            }
+        }
     }
 }

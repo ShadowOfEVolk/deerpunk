@@ -9,7 +9,6 @@
 use crate::components::WorldTransformComponent;
 use crate::material::MaterialHandle;
 
-
 /// Проекционная декаль: бокс `size` (X — полная глубина наружу, Y —
 /// ширина, Z — высота) в позе энтити.
 #[repr(C)]

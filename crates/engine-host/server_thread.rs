@@ -37,9 +37,13 @@ pub enum ServerThreadCmd {
     SetEnabled(bool),
     /// `connect_local` + join init/catchup on the sim thread.
     ConnectLocal(String),
-    /// Run a full console line — forwarded to the main-thread CmdSystem
-    /// (single cmd system; server gamelib commands register there).
-    ExecCmd(String),
+    /// Run a console command — forwarded to the thread-side registry with
+    /// structured arguments, so quoting survives the hop (no re-splitting
+    /// on whitespace).
+    ExecCmd {
+        name: String,
+        args: Vec<String>,
+    },
     /// Main thread chose a world; gamelib loads it on this thread.
     StartMap(MapStart),
     Shutdown,
@@ -106,6 +110,11 @@ impl ServerThread {
         if let Err(e) = self.cmd_tx.send(cmd) {
             log::error!("[server-thread] cmd send failed: {e}");
         }
+    }
+
+    /// False once the sim thread has exited (fatal error) or been shut down.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
     }
 
     pub fn cmd_sender(&self) -> &crossbeam_channel::Sender<ServerThreadCmd> {

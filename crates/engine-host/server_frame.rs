@@ -211,13 +211,16 @@ impl ServerFrame {
     fn handle_command(&mut self, cmd: ServerThreadCmd) {
         match cmd {
             ServerThreadCmd::LoadDll(path) => {
-                self.ctx.load_server_dll(&path);
-                self.dll_loaded = true;
+                // A failed load must not look loaded: `dll_loaded` gates
+                // ticking and queued map starts (issue #8).
+                self.dll_loaded = self.ctx.load_server_dll(&path);
             }
             ServerThreadCmd::StartMap(start) => {
                 log::info!(
                     "[server-thread] StartMap '{}' seed={} maxplayers={}",
-                    start.world, start.seed, start.max_players
+                    start.world,
+                    start.seed,
+                    start.max_players
                 );
                 if self.dll_loaded {
                     self.ctx.apply_gamelib_start_map(start);
@@ -240,9 +243,9 @@ impl ServerFrame {
             ServerThreadCmd::ConnectLocal(name) => {
                 self.ctx.connect_local(name);
             }
-            ServerThreadCmd::ExecCmd(line) => {
-                log::info!("[server-thread] exec (main → thread): {line}");
-                self.ctx.exec_console_line(&line);
+            ServerThreadCmd::ExecCmd { name, args } => {
+                log::info!("[server-thread] exec (main → thread): {name} {args:?}");
+                self.ctx.exec_console_args(&name, &args);
             }
             ServerThreadCmd::Shutdown => {
                 self.running.store(false, Ordering::Relaxed);

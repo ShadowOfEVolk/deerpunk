@@ -95,10 +95,41 @@ impl<'de> Deserialize<'de> for PitchRange {
             Pair([f32; 2]),
             Obj { min: f32, max: f32 },
         }
+        let check = |min: f32, max: f32| {
+            // Reject rather than repair: a reversed pair like `[1.2, 0.8]`
+            // is authoring data with an empty sampling range; fail loudly.
+            if !min.is_finite() || !max.is_finite() {
+                Err(serde::de::Error::custom("pitch range bounds must be finite"))
+            } else if min > max {
+                Err(serde::de::Error::custom(format!(
+                    "pitch range min {min} > max {max} (reversed bounds)"
+                )))
+            } else {
+                Ok(Self { min, max })
+            }
+        };
         match Rep::deserialize(deserializer)? {
-            Rep::Scalar(v) => Ok(Self { min: v, max: v }),
-            Rep::Pair([a, b]) => Ok(Self { min: a, max: b }),
-            Rep::Obj { min, max } => Ok(Self { min, max }),
+            Rep::Scalar(v) => check(v, v),
+            Rep::Pair([a, b]) => check(a, b),
+            Rep::Obj { min, max } => check(min, max),
+        }
+    }
+}
+
+impl PitchRange {
+    /// Bounds normalized so `min <= max`; rejects an empty/reversed range.
+    pub fn normalized(&self) -> (f32, f32) {
+        (self.min.min(self.max), self.min.max(self.max))
+    }
+
+    /// Shared pitch sampling for every playback path (streaming, one-shot,
+    /// attached). Never panics: equal bounds short-circuit to the value.
+    pub fn sample<R: rand::Rng + ?Sized>(&self, rng: &mut R) -> f32 {
+        let (min, max) = self.normalized();
+        if min >= max {
+            min
+        } else {
+            rng.gen_range(min..=max)
         }
     }
 }
@@ -175,4 +206,48 @@ pub fn normalize_event_id(event: &str) -> &str {
         .strip_prefix("event:/")
         .or_else(|| event.strip_prefix("event:"))
         .unwrap_or(event)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> PitchRange {
+        serde_json::from_str(json).expect("parse pitch")
+    }
+
+    #[test]
+    fn pitch_range_rejects_reversed_and_nonfinite() {
+        // Reversed bounds: rejected with a useful serde error, not repaired.
+        assert!(serde_json::from_str::<PitchRange>("[1.2, 0.8]")
+            .unwrap_err()
+            .to_string()
+            .contains("reversed"));
+        assert!(serde_json::from_str::<PitchRange>("{ \"min\": 2.0, \"max\": 1.0 }")
+            .unwrap_err()
+            .to_string()
+            .contains("reversed"));
+        assert!(serde_json::from_str::<PitchRange>("NaN").is_err());
+    }
+
+    #[test]
+    fn pitch_range_valid_bounds_and_safe_sampling() {
+        // Equal bounds: sample short-circuits instead of gen_range panic.
+        let r = parse("1.5");
+        assert_eq!(r.normalized(), (1.5, 1.5));
+        let mut rng = rand::thread_rng();
+        assert_eq!(r.sample(&mut rng), 1.5);
+
+        // Valid bounds: samples stay inside.
+        let r = parse("{ \"min\": 0.5, \"max\": 2.0 }");
+        assert_eq!(r.normalized(), (0.5, 2.0));
+        for _ in 0..64 {
+            let p = r.sample(&mut rng);
+            assert!((0.5..=2.0).contains(&p));
+        }
+
+        // Direct construction with bad bounds still cannot panic at playback.
+        let r = PitchRange { min: 1.2, max: f32::NAN };
+        assert_eq!(r.normalized(), (1.2, 1.2));
+        assert_eq!(r.sample(&mut rng), 1.2);
+    }
 }

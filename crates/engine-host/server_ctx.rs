@@ -50,6 +50,9 @@ pub enum ServerToMain {
     RegisterProxyCommand(String),
     /// Server DLL finished `init` — main execs configs + starts the inspector.
     ServerDllStarted,
+    /// Server DLL failed to load (missing file, ABI mismatch): the main
+    /// thread stops waiting on the handshake immediately (issue #8).
+    ServerDllFailed(String),
 }
 
 /// Physics stats snapshot shared sim-thread → host UI (`phys_speeds` infobox
@@ -228,7 +231,9 @@ impl ServerThreadCtx {
     /// facade as the gamelib's ctx and a facade-overridden resolver; configs
     /// exec + inspector start happen on the main thread after
     /// [`ServerToMain::ServerDllStarted`].
-    pub fn load_server_dll(&mut self, path: &str) {
+    /// Returns `true` when the gamelib loaded and `init` ran; callers must
+    /// not treat a failed load as a loaded DLL (issue #8).
+    pub fn load_server_dll(&mut self, path: &str) -> bool {
         log::info!("[server-thread] loading gamelib: {path}");
         // A new DLL is a new identity: stale topics, the old gamelib's drain
         // callback (a fn pointer into code about to be replaced) and queued
@@ -246,13 +251,17 @@ impl ServerThreadCtx {
             }
             Err(e) => {
                 log::error!("server DLL load failed: {e}");
-                return;
+                let _ = self
+                    .server_to_host
+                    .send(ServerToMain::ServerDllFailed(format!("{e}")));
+                return false;
             }
         }
         let _ = self.server_to_host.send(ServerToMain::ServerDllStarted);
         if let Some(start) = self.pending_start_map.take() {
             self.apply_gamelib_start_map(start);
         }
+        true
     }
 
     pub(crate) fn apply_gamelib_start_map(&mut self, start: crate::server_thread::MapStart) {
@@ -404,6 +413,8 @@ impl ServerThreadCtx {
         // camera: a freecam would move the snapshot with a view the server
         // does not own). Publish only while the cvar is on; clear once when
         // it turns off, and publish an empty snapshot when the pawn is absent.
+        // Client-only: the snapshot feeds the local host's collider wireframe.
+        #[cfg(feature = "client")]
         {
             let on = self.cvar.get_usize_or("r_phys_debug", 0)
                 & deerpunk_engine_client::phys_debug::SHOW_PROPS
@@ -556,6 +567,33 @@ impl ServerThreadCtx {
             }
         }
         self.deliver_usercmd_acks();
+        self.flush_blob_s2c();
+    }
+
+    /// Paced per-slot blob emission, strictly AFTER snapshots and acks so a
+    /// busy blob backlog can never delay them. No allocations while every
+    /// queue is idle.
+    fn flush_blob_s2c(&mut self) {
+        if self.engine.blob_out.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let slots: Vec<u32> = self
+            .engine
+            .blob_out
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(slot, _)| *slot)
+            .collect();
+        for slot in slots {
+            let Some(sender) = self.engine.blob_out.get_mut(&slot) else {
+                continue;
+            };
+            let packets = sender.take_packets(now);
+            if !packets.is_empty() {
+                self.deliver_s2c_to_slot(slot, &packets);
+            }
+        }
     }
 
     /// AOI radius (`sv_aoi_radius`); `<= 0` disables distance gating.
@@ -643,7 +681,9 @@ impl ServerThreadCtx {
                     return;
                 };
                 if !line.is_empty() {
-                    engine.pending_client_commands.push_back((slot, line.to_owned()));
+                    engine
+                        .pending_client_commands
+                        .push_back((slot, line.to_owned()));
                 }
             }
             CLC::Voice => {
@@ -665,6 +705,30 @@ impl ServerThreadCtx {
                 engine
                     .voice_incoming
                     .push_back((slot, sequence, opus.to_vec()));
+            }
+            CLC::BlobChunk => {
+                let engine = &mut self.engine;
+                if engine.enabled && !engine.slots_play.accepts_usercmd(slot) {
+                    return;
+                }
+                let Some((id, index, total, total_len, payload)) =
+                    deerpunk_engine_common::network::blob::decode_blob_chunk_body(&packet[1..])
+                else {
+                    log::warn!("[sv] bad CLC::BlobChunk from slot={slot}");
+                    return;
+                };
+                let now = std::time::Instant::now();
+                let asm = engine
+                    .blob_asm
+                    .entry(slot)
+                    .or_insert_with(deerpunk_engine_common::network::blob::BlobAssembler::new);
+                match asm.feed(now, id, index, total, total_len, payload) {
+                    Some(deerpunk_engine_common::network::blob::BlobFeed::Completed(blob)) => {
+                        engine.blob_ready.push(slot, id, blob);
+                    }
+                    Some(_) => {}
+                    None => log::warn!("[sv] blob chunk rejected slot={slot} id={id}"),
+                }
             }
         }
     }
@@ -1444,15 +1508,6 @@ impl ServerThreadCtx {
         }
     }
 
-    #[methoddb::bind(name = "spawn_bundle")]
-    pub fn api_world_spawn_bundle(
-        &mut self,
-        _comp_ids: *const u64,
-        _comp_data: *const *mut c_void,
-        _count: usize,
-    ) -> u64 {
-        0
-    }
 }
 
 #[methoddb::namespace(name = "v1:world", on_host, ctx = "server", scope = ["server"])]
@@ -1491,36 +1546,40 @@ impl ServerThreadCtx {
         }
         let mut written = 0usize;
         // Stream directly into the caller's buffer: no intermediate allocation.
-        self.engine.world.query_scoped_filtered(require, exclude, |batches| {
-            if let Some(batches) = batches {
-                'batches: for batch in batches {
-                    let entities =
-                        unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                    for &e in entities {
-                        if written >= max {
-                            break 'batches;
+        self.engine
+            .world
+            .query_scoped_filtered(require, exclude, |batches| {
+                if let Some(batches) = batches {
+                    'batches: for batch in batches {
+                        let entities =
+                            unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                        for &e in entities {
+                            if written >= max {
+                                break 'batches;
+                            }
+                            unsafe {
+                                *out.add(written) = e;
+                            }
+                            written += 1;
                         }
-                        unsafe {
-                            *out.add(written) = e;
-                        }
-                        written += 1;
                     }
                 }
-            }
-        });
+            });
         written
     }
 
     #[methoddb::bind(name = "query_count")]
     pub fn api_world_query_count(&mut self, require: &[u64], exclude: &[u64]) -> usize {
         let mut count = 0usize;
-        self.engine.world.query_scoped_filtered(require, exclude, |batches| {
-            if let Some(batches) = batches {
-                for batch in batches {
-                    count += batch.count;
+        self.engine
+            .world
+            .query_scoped_filtered(require, exclude, |batches| {
+                if let Some(batches) = batches {
+                    for batch in batches {
+                        count += batch.count;
+                    }
                 }
-            }
-        });
+            });
         count
     }
 
@@ -1931,6 +1990,63 @@ impl ServerThreadCtx {
             None => 0,
         }
     }
+
+    /// Queue a reliable bounded blob for one player slot (`SVC::BlobChunk`,
+    /// paced per peer, emitted after snapshots/voice). `1` = queued, `0` =
+    /// rejected (idle peer, oversized, id 0 or already in flight, full
+    /// queue), negative = invalid args.
+    #[methoddb::bind(name = "blob_send")]
+    pub fn api_net_blob_send(&mut self, slot: u32, id: u64, data: &[u8]) -> i32 {
+        if id == 0 || data.is_empty() {
+            return -1;
+        }
+        if data.len() > deerpunk_engine_common::network::blob::MAX_BLOB_BYTES {
+            return -1;
+        }
+        if !self.engine.enabled || self.engine.players.get(slot).is_none() {
+            return 0;
+        }
+        let sender = self.engine.blob_out.entry(slot).or_default();
+        if sender.enqueue(SVC::BlobChunk as u8, id, data) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Pop one completed blob. `0` = none; `>0` = full blob length (slot and
+    /// id always written; data copied AND popped only when
+    /// `out_buf_len >= len`, otherwise nothing is popped — the caller
+    /// retries with a bigger buffer); negative = invalid args.
+    #[methoddb::bind(name = "blob_take")]
+    pub fn api_net_blob_take(
+        &mut self,
+        out_slot: *mut u32,
+        out_id: *mut u64,
+        out_buf: *mut u8,
+        out_buf_len: usize,
+    ) -> i32 {
+        if out_slot.is_null() || out_id.is_null() || out_buf.is_null() {
+            return -1;
+        }
+        let engine = &mut self.engine;
+        let Some((slot, id, blob)) = engine.blob_ready.items_front() else {
+            return 0;
+        };
+        // SAFETY: null-checked above; callers own the out buffers.
+        unsafe {
+            *out_slot = slot;
+            *out_id = id;
+        }
+        let len = blob.len();
+        if len > out_buf_len {
+            return len as i32;
+        }
+        // SAFETY: copy within the caller-provided buffer, bounds checked above.
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), out_buf, len) };
+        engine.blob_ready.pop();
+        len as i32
+    }
 }
 
 /// `v1:voice:*` — server relay: gamelib pulls validated client frames and
@@ -2048,11 +2164,17 @@ impl ServerThreadCtx {
         let Some(name) = tokens.first() else {
             return;
         };
-        let args = &tokens[1..];
+        let args: Vec<String> = tokens[1..].iter().map(|s| (*s).to_string()).collect();
+        self.exec_console_args(name, &args);
+    }
+
+    /// Dispatch with pre-split arguments — the main-console proxy forwards
+    /// structured args, so quoted values (e.g. `Big World`) arrive as one.
+    pub fn exec_console_args(&mut self, name: &str, args: &[String]) {
         if let Some(cmd) = self
             .console_commands
             .iter()
-            .find(|c| c.name == *name)
+            .find(|c| c.name == name)
             .cloned()
         {
             let argc = args.len() as i32;
@@ -2248,7 +2370,9 @@ impl ServerThreadCtx {
     /// A non-null `out` must be writable for `capacity` bytes and not alias this context or `name`.
     #[methoddb::bind(name = "get_string")]
     pub unsafe fn api_cvar_get_string(&self, name: &[u8], out: *mut u8, capacity: usize) -> i32 {
-        let Ok(name) = std::str::from_utf8(name) else { return -1 };
+        let Ok(name) = std::str::from_utf8(name) else {
+            return -1;
+        };
         if name == crate::cvar::MAX_PLAYERS && self.map_started {
             use std::io::Write;
 
@@ -2493,5 +2617,95 @@ impl ServerThreadCtx {
         _callback_ptr: u64,
     ) -> i32 {
         0
+    }
+}
+
+#[cfg(test)]
+mod cmd_dispatch_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    extern "C" fn capture_args(
+        argc: i32,
+        argv: *const *const u8,
+        lens: *const usize,
+        user: *mut c_void,
+    ) {
+        let captured = unsafe { &*(user as *const Mutex<Vec<Vec<String>>>) };
+        let mut args = Vec::new();
+        for i in 0..argc as usize {
+            unsafe {
+                let slice = std::slice::from_raw_parts(*argv.add(i), *lens.add(i));
+                args.push(String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+        captured.lock().unwrap().push(args);
+    }
+
+    fn test_ctx() -> ServerThreadCtx {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        ServerThreadCtx {
+            engine: ServerEngine::new(),
+            loopback: Default::default(),
+            cvar: Arc::new(CvarSystem::new()),
+            gamedir: PathBuf::new(),
+            um: Default::default(),
+            um_packet_scratch: Vec::new(),
+            gamelib_schedule: Schedule::new(),
+            signal_bus: crate::signal_bus::SignalBus::new(),
+            resources: ResourceManager::new(),
+            mesh_registry: MeshRegistry::new(),
+            server_to_host: tx,
+            enabled_flag: Arc::new(AtomicBool::new(false)),
+            inspect_share: Arc::new(crate::inspector::ServerInspectShare::new()),
+            phys_stats: Arc::new(PhysStatsShare::new()),
+            phys_debug: Arc::new(PhysDebugShare::new()),
+            phys_debug_was_on: false,
+            console_commands: Vec::new(),
+            inspect_world_ready: false,
+            entities_delta: crate::inspector::CollectionDelta::new(),
+            players_delta: crate::inspector::CollectionDelta::new(),
+            pending_start_map: None,
+            map_started: false,
+            last_overload_warn: None,
+        }
+    }
+
+    /// The structured proxy path must deliver `Big World` and `42` as two
+    /// arguments — no re-splitting on whitespace.
+    #[test]
+    fn exec_console_args_keeps_quoted_argument_intact() {
+        let captured: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = test_ctx();
+        ctx.console_commands.push(ConsoleCommand {
+            name: "spawn".to_string(),
+            callback: capture_args,
+            user: Arc::as_ptr(&captured) as *mut c_void,
+        });
+
+        ctx.exec_console_args("spawn", &["Big World".to_string(), "42".to_string()]);
+
+        assert_eq!(*captured.lock().unwrap(), vec![vec![
+            "Big World".to_string(),
+            "42".to_string()
+        ]]);
+    }
+
+    /// The string ABI path (`v1:cmd:execute`) still dispatches.
+    #[test]
+    fn exec_console_line_splits_and_dispatches() {
+        let captured: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut ctx = test_ctx();
+        ctx.console_commands.push(ConsoleCommand {
+            name: "spawn".to_string(),
+            callback: capture_args,
+            user: Arc::as_ptr(&captured) as *mut c_void,
+        });
+
+        ctx.exec_console_line("spawn a 42");
+        assert_eq!(*captured.lock().unwrap(), vec![vec![
+            "a".to_string(),
+            "42".to_string()
+        ]]);
     }
 }

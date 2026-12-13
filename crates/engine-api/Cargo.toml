@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+deerpunk-engine-macro = { path = "../engine-macro" }
 deerpunk-engine-common = { path = "../engine-common" }
 deerpunk-engine-network = { path = "../engine-network" }
 deerpunk-engine-ffi = { path = "../engine-ffi" }

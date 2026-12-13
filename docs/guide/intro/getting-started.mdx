@@ -109,6 +109,7 @@ finds the bundled SDL2 beside the executable.
 | `--svlib <path>` | Server game library (cdylib). |
 | `--cllib <path>` | Client game library (cdylib). |
 | `--headless` | Hidden window, frame loop paused; frames run while the console has work (queued lines, a `wait`, hooks) or on request. |
+| `-nosound` | Skip client audio output, game audio middleware, and microphone capture for this launch. |
 | `--inspector-host` / `--inspector-port` | Override the `sv_inspector_host` / `sv_inspector_port` cvars for this launch. |
 | `+<command> args` | Quake-style startup command, replayed by `stuffcmds` after config exec. |
 
@@ -117,17 +118,16 @@ useful for quick launches, misleading once candidates go stale:
 
 | You want | Priority order |
 | --- | --- |
-| gamedir | `--gamedir` → `GAMEDIR` → cwd containing `configs/` or `dlls/` → `examples/deathmatch/gamedir` → cwd |
+| gamedir | `--gamedir` → `GAMEDIR` → cwd containing `configs/` or `dlls/` → `examples/showcase/gamedir` → cwd |
 | server library | `--svlib` → `SERVER_DLL` → candidate list |
 | client library | `--cllib` → `CLIENT_DLL` → candidate list |
 
 <Aside>
-The candidate lists in [src/main.rs](../../../src/main.rs) name files like
-`dlls/server/<gamename>_amd64.dll` — leftover names from a different project — plus a `dlls/`
-directory at the engine root, and the gamedir fallback points at
-`examples/deathmatch/gamedir`, which does not exist in the tree. None of these candidates
-are produced by a real deerpunk game. Always pass `--gamedir`, `--cllib` and `--svlib`
-explicitly; treat the automatic resolution as a debugging aid, not a feature.
+Relative `--gamedir`, `--svlib` and `--cllib` values (and the `GAMEDIR`/`SERVER_DLL`/`CLIENT_DLL`
+environment fallbacks) are resolved against the directory you launch from, before the engine
+`chdir`s into the gamedir. The automatic candidate lists point only at real files shipped by
+`examples/showcase/gamedir` — always pass `--gamedir`, `--cllib` and `--svlib` explicitly for
+your own game; treat the automatic resolution as a debugging aid, not a feature.
 </Aside>
 
 ## First look at the console

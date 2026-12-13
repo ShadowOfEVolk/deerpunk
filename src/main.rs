@@ -2,8 +2,7 @@ use std::path::{Path, PathBuf};
 
 use log::LevelFilter;
 
-/// Paths passed on the command line; every flag takes one value except
-/// `--headless`.
+/// Paths and options passed on the command line.
 struct LaunchArgs {
     gamedir: Option<PathBuf>,
     svlib: Option<PathBuf>,
@@ -16,10 +15,11 @@ struct LaunchArgs {
     /// frame loop starts paused — frames run while the console has work
     /// (queued lines, a `wait`, hooks) or on the inspector's `frame.step`.
     headless: bool,
+    nosound: bool,
 }
 
 /// Hand-rolled parser for `--gamedir`, `--svlib`, `--cllib`, `--inspector-port`,
-/// `--inspector-host` and the valueless `--headless`.
+/// `--inspector-host` and the valueless `--headless` and `-nosound`.
 ///
 /// Unknown flags and flags missing a following value are collected instead of
 /// rejected so they can be reported once logging is initialized (parsing runs
@@ -36,6 +36,7 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
         inspector_port: None,
         inspector_host: None,
         headless: false,
+        nosound: false,
     };
     let mut problems: Vec<String> = Vec::new();
     let mut i = 0;
@@ -43,14 +44,17 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
         let arg = &argv[i];
         i += 1;
         if arg.starts_with('+') {
-            // Consume the command's arguments; the next `+cmd` or `--flag`
-            // starts a new sequence (same boundaries the host uses).
+            // Consume the command's arguments up to the next command or launch flag.
             while argv
                 .get(i)
-                .is_some_and(|a| !a.starts_with('+') && !a.starts_with("--"))
+                .is_some_and(|a| !a.starts_with('+') && !a.starts_with("--") && a != "-nosound")
             {
                 i += 1;
             }
+            continue;
+        }
+        if arg == "-nosound" {
+            launch.nosound = true;
             continue;
         }
         if !arg.starts_with("--") || arg.len() <= 2 {
@@ -66,7 +70,7 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
         }
         // Inspector flags carry string values (not paths); port validated here.
         if name == "inspector-port" || name == "inspector-host" {
-            match argv.get(i) {
+            match argv.get(i).filter(|value| value.as_str() != "-nosound") {
                 Some(v) => {
                     i += 1;
                     if name == "inspector-host" {
@@ -95,7 +99,7 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
             }
         };
         // Last occurrence wins if a flag repeats.
-        match argv.get(i) {
+        match argv.get(i).filter(|value| value.as_str() != "-nosound") {
             Some(v) => {
                 i += 1;
                 *flag = Some(PathBuf::from(v));
@@ -129,6 +133,10 @@ fn main() {
     let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let launch_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let gamedir = resolve_gamedir(cli.gamedir.as_deref(), &launch_cwd, &engine_root);
+    // DLL paths resolve against the launch directory, so they must be picked
+    // before the `chdir` into the gamedir below.
+    let client_dll = resolve_client_dll(cli.cllib.as_deref(), &launch_cwd, &gamedir, &engine_root);
+    let server_dll = resolve_server_dll(cli.svlib.as_deref(), &launch_cwd, &gamedir, &engine_root);
 
     // Run from the game's own directory (Xash-style): engine-relative paths
     // such as `maps/` must resolve inside the game folder, not the engine repo.
@@ -182,6 +190,12 @@ fn main() {
         log::info!("headless: window hidden; frames run while the console has work");
     }
 
+    if cli.nosound {
+        // The host and the game library read the same launch option without an ABI change.
+        std::env::set_var("DEERPUNK_NOSOUND", "1");
+        log::info!("[audio] disabled by -nosound");
+    }
+
     let mut host = deerpunk_engine_host::Host::new();
     host.initialize(&gamedir);
 
@@ -195,13 +209,11 @@ fn main() {
     }
     host.set_cli_inspector(cli.inspector_port, cli.inspector_host.clone());
 
-    let client_dll = resolve_client_dll(cli.cllib.as_deref(), &cwd, &gamedir, &engine_root);
     log::info!("CLIENT_DLL={}", client_dll.display());
     // Loaded by the host once the client engine exists, i.e. after the startup
     // configs have fixed the `r_wgpu_*` instance flags.
     host.set_client_dll_path(client_dll.to_string_lossy().into_owned());
 
-    let server_dll = resolve_server_dll(cli.svlib.as_deref(), &cwd, &gamedir, &engine_root);
     log::info!("SERVER_DLL={}", server_dll.display());
     host.load_server_dll(&server_dll.to_string_lossy());
 
@@ -220,7 +232,8 @@ fn main() {
 }
 
 /// Resolution priority: CLI `--gamedir` > env `GAMEDIR` > cwd heuristics
-/// (configs/dlls dirs) > example gamedir > cwd.
+/// (configs/dlls dirs) > showcase gamedir > cwd. Relative values resolve
+/// against the launch directory, before the engine `chdir`s into the gamedir.
 fn resolve_gamedir(override_dir: Option<&Path>, cwd: &Path, engine_root: &Path) -> PathBuf {
     if let Some(p) = override_dir {
         return p.to_path_buf();
@@ -232,8 +245,8 @@ fn resolve_gamedir(override_dir: Option<&Path>, cwd: &Path, engine_root: &Path) 
     if cwd.join("configs").is_dir() || cwd.join("dlls").is_dir() {
         return cwd.to_path_buf();
     }
-    // Launch from deerpunk repo: example gamedir.
-    let example = engine_root.join("examples/deathmatch/gamedir");
+    // Launch from deerpunk repo: the shipped example gamedir.
+    let example = engine_root.join("examples/showcase/gamedir");
     if example.is_dir() {
         return example;
     }
@@ -241,6 +254,7 @@ fn resolve_gamedir(override_dir: Option<&Path>, cwd: &Path, engine_root: &Path) 
 }
 
 /// Resolution priority: CLI `--svlib` > env `SERVER_DLL` > candidate list.
+/// Explicit and env paths are resolved against `cwd` (the launch directory).
 fn resolve_server_dll(
     override_path: Option<&Path>,
     cwd: &Path,
@@ -248,17 +262,15 @@ fn resolve_server_dll(
     engine_root: &Path,
 ) -> PathBuf {
     if let Some(p) = override_path {
-        return p.to_path_buf();
+        return absolute_against(p, cwd);
     }
     if let Ok(p) = std::env::var("SERVER_DLL") {
-        return PathBuf::from(p);
+        return absolute_against(Path::new(&p), cwd);
     }
+    let ext = std::env::consts::DLL_EXTENSION;
     let candidates = [
-        gamedir.join("dlls/server/darkdemo_amd64.dll"),
-        cwd.join("dlls/server/darkdemo_amd64.dll"),
-        cwd.join("dlls/server.dll"),
-        gamedir.join("dlls/server.dll"),
-        engine_root.join("dlls/server.dll"),
+        gamedir.join(format!("dlls/server/showcase_amd64.{ext}")),
+        engine_root.join(format!("examples/showcase/gamedir/dlls/server/showcase_amd64.{ext}")),
     ];
     for c in &candidates {
         if c.is_file() {
@@ -269,6 +281,7 @@ fn resolve_server_dll(
 }
 
 /// Resolution priority: CLI `--cllib` > env `CLIENT_DLL` > candidate list.
+/// Explicit and env paths are resolved against `cwd` (the launch directory).
 fn resolve_client_dll(
     override_path: Option<&Path>,
     cwd: &Path,
@@ -276,17 +289,15 @@ fn resolve_client_dll(
     engine_root: &Path,
 ) -> PathBuf {
     if let Some(p) = override_path {
-        return p.to_path_buf();
+        return absolute_against(p, cwd);
     }
     if let Ok(p) = std::env::var("CLIENT_DLL") {
-        return PathBuf::from(p);
+        return absolute_against(Path::new(&p), cwd);
     }
+    let ext = std::env::consts::DLL_EXTENSION;
     let candidates = [
-        gamedir.join("dlls/client/client_amd64.dll"),
-        cwd.join("dlls/client/client_amd64.dll"),
-        gamedir.join("dlls/client.dll"),
-        cwd.join("dlls/client.dll"),
-        engine_root.join("dlls/client.dll"),
+        gamedir.join(format!("dlls/client/client_amd64.{ext}")),
+        engine_root.join(format!("examples/showcase/gamedir/dlls/client/client_amd64.{ext}")),
     ];
     for c in &candidates {
         if c.is_file() {
@@ -294,6 +305,15 @@ fn resolve_client_dll(
         }
     }
     candidates[0].clone()
+}
+
+/// Make a possibly relative launch argument absolute against the launch
+/// directory. Must run before the engine `chdir`s into the gamedir.
+fn absolute_against(path: &Path, dir: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    dir.join(path)
 }
 
 #[cfg(test)]
@@ -332,6 +352,30 @@ mod tests {
         let (launch, problems) = parse_args(&args(&["--gamedir", "/tmp/game"]));
         assert!(problems.is_empty());
         assert!(!launch.headless);
+        assert!(!launch.nosound);
+    }
+
+    #[test]
+    fn nosound_after_plus_command_keeps_the_next_flag() {
+        let (launch, problems) = parse_args(&args(&[
+            "+map",
+            "school",
+            "-nosound",
+            "--inspector-port",
+            "9123",
+            "+disconnect",
+        ]));
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+        assert!(launch.nosound);
+        assert_eq!(launch.inspector_port, Some(9123));
+    }
+
+    #[test]
+    fn nosound_is_not_consumed_as_a_missing_flag_value() {
+        let (launch, problems) = parse_args(&args(&["--gamedir", "-nosound"]));
+        assert!(launch.nosound);
+        assert_eq!(launch.gamedir, None);
+        assert_eq!(problems, ["--gamedir requires a value"]);
     }
 
     #[test]
@@ -349,5 +393,87 @@ mod tests {
         );
         let (_, problems) = parse_args(&args(&["--script"]));
         assert_eq!(problems, vec!["unknown flag: --script".to_string()]);
+    }
+
+    /// Unique scratch gamedir for the launch-resolution tests.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "deerpunk-launch-{}-{}",
+            name,
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn relative_dll_args_resolve_against_the_launch_directory() {
+        // The documented launch from the repository root: relative paths.
+        let launch = scratch("relative");
+        let dlls = launch.join("dlls/client");
+        std::fs::create_dir_all(&dlls).unwrap();
+        let ext = std::env::consts::DLL_EXTENSION;
+        std::fs::write(dlls.join(format!("client_amd64.{ext}")), b"").unwrap();
+        let resolved = resolve_client_dll(
+            Some(Path::new("dlls/client/client_amd64.dylib")),
+            &launch,
+            &launch,
+            &launch,
+        );
+        assert!(resolved.is_absolute());
+        assert!(resolved.starts_with(&launch));
+        assert!(resolved.ends_with("client_amd64.dylib"));
+        std::fs::remove_dir_all(&launch).unwrap();
+    }
+
+    #[test]
+    fn absolute_dll_args_are_kept() {
+        let resolved = resolve_client_dll(
+            Some(Path::new("/abs/game/dlls/client/client_amd64.dylib")),
+            Path::new("/somewhere/else"),
+            Path::new("/somewhere/else"),
+            Path::new("/somewhere/else"),
+        );
+        assert_eq!(resolved, PathBuf::from("/abs/game/dlls/client/client_amd64.dylib"));
+    }
+
+    #[test]
+    fn fallback_candidates_name_only_real_showcase_files() {
+        // No explicit path and no gamedir dlls: the engine-root showcase
+        // candidate must exist so the fallback resolves.
+        let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let resolved = resolve_client_dll(
+            None,
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent"),
+            &engine_root,
+        );
+        assert!(resolved.is_file(), "client candidate missing: {}", resolved.display());
+        let resolved = resolve_server_dll(
+            None,
+            Path::new("/nonexistent"),
+            Path::new("/nonexistent"),
+            &engine_root,
+        );
+        assert!(resolved.is_file(), "server candidate missing: {}", resolved.display());
+    }
+
+    #[test]
+    fn gamedir_fallback_picks_the_showcase_example() {
+        let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let launch = scratch("gamedir-fallback");
+        let resolved = resolve_gamedir(None, &launch, &engine_root);
+        assert_eq!(resolved, engine_root.join("examples/showcase/gamedir"));
+        std::fs::remove_dir_all(&launch).unwrap();
+    }
+
+    #[test]
+    fn cwd_looking_like_a_gamedir_wins_over_the_example() {
+        let engine_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let launch = scratch("gamedir-cwd");
+        std::fs::create_dir_all(launch.join("configs")).unwrap();
+        let resolved = resolve_gamedir(None, &launch, &engine_root);
+        assert_eq!(resolved, launch);
+        std::fs::remove_dir_all(&launch).unwrap();
     }
 }

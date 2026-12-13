@@ -191,6 +191,7 @@ fn strip_methoddb_attrs(attrs: &[Attribute]) -> Vec<Attribute> {
 }
 
 enum AbiType {
+    ConstU8Ptr,
     Str,
     Bytes,
     U64Slice,
@@ -296,6 +297,14 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
             )),
         },
         Type::Ptr(ptr) => match &*ptr.elem {
+            Type::Path(syn::TypePath { qself: None, path, .. })
+                if ptr.mutability.is_none()
+                    && path_last_ident(path)
+                        .map(|i| i == "ComponentRegisterDesc")
+                        .unwrap_or(false) =>
+            {
+                Ok(AbiType::ConstComponentRegisterDescPtr)
+            }
             Type::Path(syn::TypePath { qself: None, path, .. }) if is_c_void(path) => {
                 if ptr.mutability.is_some() {
                     Ok(AbiType::MutVoidPtr)
@@ -307,7 +316,7 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                 if ptr.mutability.is_some() {
                     Ok(AbiType::MutU8Ptr)
                 } else {
-                    Err(syn::Error::new_spanned(ty, "expected `*mut u8`"))
+                    Ok(AbiType::ConstU8Ptr)
                 }
             }
             Type::Path(syn::TypePath { qself: None, path, .. }) if path.is_ident("f32") => {
@@ -489,6 +498,62 @@ fn classify_return(output: &ReturnType) -> syn::Result<ReturnMode> {
     }
 }
 
+/// ABI tag names per [`AbiType`], mirroring `deerpunk_engine_api::methoddb::AbiTy`
+/// variants. Multi-element slices cover one logical arg expanding to several
+/// ffi params (ptr + len).
+fn abi_arg_tags(abi: &AbiType) -> &'static [&'static str] {
+    use AbiType as A;
+    match abi {
+        A::ConstU8Ptr => &["PtrConstU8"],
+        A::Str | A::Bytes => &["PtrConstU8", "Usize"],
+        A::U64Slice => &["PtrConstU64", "Usize"],
+        A::I16 => &["I16"],
+        A::U16 => &["U16"],
+        A::I32 | A::Bool => &["I32"],
+        A::U32 => &["U32"],
+        A::U64 => &["U64"],
+        A::U8 => &["U8"],
+        A::Usize => &["Usize"],
+        A::F32 => &["F32"],
+        A::MutF32 | A::MutF32Ptr => &["PtrMutF32"],
+        A::MutTraceLineResult => &["TraceResultOut"],
+        A::ConstVoidPtr => &["PtrConstVoid"],
+        A::MutVoidPtr => &["PtrMutVoid"],
+        A::MutU8Ptr => &["PtrMutU8"],
+        A::MutU32Ptr => &["PtrMutU32"],
+        A::MutU64Ptr => &["PtrMutU64"],
+        A::MutCapsuleCastHitOut => &["CapsuleCastHitOut"],
+        A::UmHookFn => &["UmHookFn"],
+        A::CmdCallback => &["CmdCallback"],
+        A::WorldQueryCallback => &["WorldQueryCallback"],
+        A::ConstF32Ptr => &["PtrConstF32"],
+        A::ConstU64Ptr => &["PtrConstU64"],
+        A::ConstVoidPtrPtr => &["ConstVoidPtrPtr"],
+        A::ConstColliderPartPtr => &["ColliderPart"],
+        A::ConstAudioParamPtr => &["AudioParam"],
+        A::ConstDataModelOpPtr => &["DataModelOp"],
+        A::ConstSceneSubmitPtr => &["SceneSubmit"],
+        A::ConstAudioProviderPtr => &["AudioProvider"],
+        A::ConstResourceLoaderDescPtr => &["ResourceLoaderDesc"],
+        A::ConstComponentRegisterDescPtr => &["ComponentRegisterDesc"],
+        A::ScheduleSystemFn => &["ScheduleSystemFn"],
+        A::WorldProgressSystemFn => &["WorldProgressSystemFn"],
+        A::ParticleRaycastFn => &["ParticleRaycastFn"],
+    }
+}
+
+fn ret_tag(mode: ReturnMode) -> &'static str {
+    match mode {
+        ReturnMode::StatusI32 | ReturnMode::RawI32 => "I32",
+        ReturnMode::RawU32 => "U32",
+        ReturnMode::RawU64 => "U64",
+        ReturnMode::RawUsize => "Usize",
+        ReturnMode::RawBool => "Bool",
+        ReturnMode::RawF32 => "F32",
+        ReturnMode::RawMutVoid => "PtrMutVoid",
+    }
+}
+
 fn read_str_expr(idx: usize) -> TokenStream {
     let ptr = format_ident!("__arg{}_ptr", idx);
     let len = format_ident!("__arg{}_len", idx);
@@ -510,6 +575,7 @@ fn generate_tramp(
     ns: &NamespaceAttr,
     bind: &BindAttr,
     method: &ImplItemFn,
+    cfg_attrs: &[syn::Attribute],
 ) -> syn::Result<TokenStream> {
     let api_suffix = bind
         .api_name
@@ -676,6 +742,12 @@ fn generate_tramp(
             AbiType::MutU8Ptr => {
                 let n = format_ident!("__arg{}", arg_idx);
                 ffi_params.push(quote! { #n: *mut u8 });
+                rust_args.push(quote! { #n });
+                arg_idx += 1;
+            }
+            AbiType::ConstU8Ptr => {
+                let n = format_ident!("__arg{}", arg_idx);
+                ffi_params.push(quote! { #n: *const u8 });
                 rust_args.push(quote! { #n });
                 arg_idx += 1;
             }
@@ -940,17 +1012,44 @@ fn generate_tramp(
         _ => quote! { i32 },
     };
 
+    // Signature contract for the engine-host `api_abi_matches_generated_trampolines`
+    // check: tags mirror the tramp's ffi params exactly (ctx ptr first).
+    let mut sig_arg_tags: Vec<&'static str> = vec!["Ctx"];
+    for input in method.sig.inputs.iter().skip(1) {
+        let FnArg::Typed(pt) = input else {
+            return Err(syn::Error::new_spanned(input, "expected typed argument"));
+        };
+        sig_arg_tags.extend_from_slice(abi_arg_tags(&classify_ty(&pt.ty)?));
+    }
+    let sig_arg_idents: Vec<_> = sig_arg_tags.iter().map(|t| format_ident!("{t}")).collect();
+    let sig_ret_ident = format_ident!("{}", ret_tag(return_mode));
+
+    let signature_submit = quote! {
+        ::inventory::submit! {
+            crate::engine_api::engine_api::EngineApiSignature {
+                name: #full_name,
+                signature: deerpunk_engine_api::methoddb::AbiSignature {
+                    convention: "C",
+                    args: &[#(deerpunk_engine_api::methoddb::AbiTy::#sig_arg_idents,)*],
+                    ret: deerpunk_engine_api::methoddb::AbiTy::#sig_ret_ident,
+                },
+            }
+        }
+    };
     let inventory_submit = if ns.ctx == CtxKind::ServerThread {
         quote! {
+            #(#cfg_attrs)*
             ::inventory::submit! {
                 crate::engine_api::engine_api::EngineApiServerMethod {
                     name: #full_name,
                     callback: #tramp_ident as *const (),
                 }
             }
+            #signature_submit
         }
     } else {
         quote! {
+            #(#cfg_attrs)*
             ::inventory::submit! {
                 crate::engine_api::engine_api::EngineApiMethod {
                     name: #full_name,
@@ -958,10 +1057,12 @@ fn generate_tramp(
                     flags: #scope_flags,
                 }
             }
+            #signature_submit
         }
     };
 
     Ok(quote! {
+        #(#cfg_attrs)*
         #[doc(hidden)]
         #[allow(non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
         pub extern "C" fn #tramp_ident(#(#ffi_params,)*) -> #ffi_ret {
@@ -998,7 +1099,16 @@ fn namespace_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
                 continue;
             }
             let bind = bind.unwrap();
-            tramps.push(generate_tramp(&ns, &bind, method)?);
+            // `#[cfg(...)]` on a bound method gates both the Rust method and
+            // its FFI trampoline + registration (e.g. client-only APIs are
+            // absent from the method table in dedicated builds).
+            let cfg_attrs: Vec<_> = method
+                .attrs
+                .iter()
+                .filter(|a| a.path().is_ident("cfg"))
+                .cloned()
+                .collect();
+            tramps.push(generate_tramp(&ns, &bind, method, &cfg_attrs)?);
             method.attrs = strip_methoddb_attrs(&method.attrs);
         }
     }
@@ -1006,5 +1116,116 @@ fn namespace_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
     Ok(quote! {
         #impl_item
         #(#tramps)*
+    })
+}
+
+/// `#[methoddb::api_table(CONST_NAME)]` on a struct whose fields are
+/// `#[api("v1:...")] name: extern "C" fn(...) -> ...`. Emits the struct with
+/// the `#[api]` attributes stripped plus
+/// `pub(crate) const CONST_NAME: &[(&str, AbiSignature)]` derived
+/// structurally from the actual field types at compile time — the hand-list
+/// cannot drift from the wrapper. The engine-host test
+/// `api_abi_matches_generated_trampolines` then checks it against the
+/// macro-generated trampoline signatures.
+pub fn api_table_attr(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match api_table_impl(attr, item) {
+        Ok(ts) => ts,
+        Err(e) => e.to_compile_error(),
+    }
+}
+
+fn api_table_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let const_name: Ident = syn::parse2(attr)?;
+    let mut s: syn::ItemStruct = syn::parse2(item)?;
+    let api_path = |field: &syn::Field| {
+        field
+            .attrs
+            .iter()
+            .find(|a| a.path().is_ident("api"))
+            .cloned()
+    };
+
+    let mut rows = Vec::new();
+    for field in s.fields.iter_mut() {
+        let Some(attr) = api_path(field) else {
+            continue;
+        };
+        field
+            .attrs
+            .retain(|a| !a.path().is_ident("api"));
+        let name: LitStr = attr.parse_args()?;
+        // `Option<extern "C" fn ...>` fields are allowed (methods that may be
+        // absent on some hosts): the derive strips the Option, so the inner
+        // fn type stays the ABI source of truth.
+        let ty = match &field.ty {
+            Type::Path(syn::TypePath { qself: None, path })
+                if path.segments.len() == 1 && path.segments[0].ident == "Option" =>
+            {
+                let syn::PathArguments::AngleBracketed(args) = &path.segments[0].arguments
+                else {
+                    return Err(syn::Error::new_spanned(
+                        &field.ty,
+                        "api_table Option field needs an explicit fn type",
+                    ));
+                };
+                let syn::GenericArgument::Type(inner) = args.args.first().unwrap() else {
+                    return Err(syn::Error::new_spanned(
+                        &field.ty,
+                        "api_table Option field needs an explicit fn type",
+                    ));
+                };
+                inner
+            }
+            t => t,
+        };
+        let syn::Type::BareFn(bare) = ty else {
+            return Err(syn::Error::new_spanned(
+                ty,
+                "api_table field must be an `extern \"C\" fn` pointer type",
+            ));
+        };
+        if bare.unsafety.is_some() {
+            return Err(syn::Error::new_spanned(ty, "api_table fn must be safe"));
+        }
+        if bare.variadic.is_some() || bare.lifetimes.is_some() {
+            return Err(syn::Error::new_spanned(ty, "api_table fn cannot be variadic or generic"));
+        }
+        match &bare.abi {
+            Some(syn::Abi { name: Some(lit), .. }) if lit.value() == "C" => {}
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    ty,
+                    "api_table fn must be declared `extern \"C\"`",
+                ))
+            }
+        }
+
+        // Mirrors generate_tramp's signature contract: the ctx pointer is
+        // the first fn parameter of every field, tagged `Ctx` (the wrapper
+        // dereferences it separately from the resolved fn).
+        let mut inputs = bare.inputs.iter();
+        inputs.next();
+        let mut tags: Vec<&'static str> = vec!["Ctx"];
+        for input in inputs {
+            tags.extend_from_slice(abi_arg_tags(&classify_ty(&input.ty)?));
+        }
+        let tag_idents: Vec<_> = tags.iter().map(|t| format_ident!("{t}")).collect();
+        let ret_ident = format_ident!("{}", ret_tag(classify_return(&bare.output)?));
+        // Only usable inside `deerpunk_engine_api` itself: emits
+        // `crate::methoddb` paths (proc macros cannot do `$crate`).
+        rows.push(quote! {
+            (#name, crate::methoddb::AbiSignature::c(
+                &[#(crate::methoddb::AbiTy::#tag_idents,)*],
+                crate::methoddb::AbiTy::#ret_ident,
+            ))
+        });
+    }
+
+    Ok(quote! {
+        #s
+        #[rustfmt::skip]
+        pub(crate) const #const_name: &[(&str, crate::methoddb::AbiSignature)] = &[
+            #(#rows,)*
+        ];
     })
 }

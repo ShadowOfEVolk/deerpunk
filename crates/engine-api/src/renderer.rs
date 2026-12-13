@@ -1,18 +1,21 @@
-use crate::resolve_fn;
+use crate::{optional_fn, resolve_fn_opt};
 
 pub struct RendererApiResolved {
     ctx: *mut u8,
+    // Client-only namespace: a dedicated host serves only the `load_texture`
+    // stub, so every other method resolves lazily (`None`); `new` never fails.
     load_texture_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32,
-    upload_texture_raw_fn: unsafe extern "C" fn(*mut u8, *const u8, usize, u32, u32) -> u32,
-    set_scene_lighting_fn: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32,
-    set_scene_fog_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
-    set_scene_fog_color_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
-    set_sky_palette_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
-    set_procedural_sky_fn: unsafe extern "C" fn(*mut u8, i32) -> i32,
-    set_gamelib_sky_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32,
-    load_shader_fn: unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> u32,
-    shader_vertex_size_fn: unsafe extern "C" fn(*mut u8, u32) -> u32,
-    reload_shaders_fn: unsafe extern "C" fn(*mut u8) -> i32,
+    upload_texture_raw_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize, u32, u32) -> u32>,
+    set_scene_lighting_fn:
+        Option<unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32>,
+    set_scene_fog_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
+    set_scene_fog_color_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
+    set_sky_palette_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
+    set_procedural_sky_fn: Option<unsafe extern "C" fn(*mut u8, i32) -> i32>,
+    set_gamelib_sky_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
+    load_shader_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> u32>,
+    shader_vertex_size_fn: Option<unsafe extern "C" fn(*mut u8, u32) -> u32>,
+    reload_shaders_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
     capture_request_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
     capture_take_fn:
         Option<unsafe extern "C" fn(*mut u8, *mut u8, usize, *mut u32, *mut u32) -> i32>,
@@ -23,38 +26,31 @@ impl RendererApiResolved {
         Self {
             ctx,
             load_texture_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:load_texture"))
+                crate::fn_from_erased(
+                    resolve_fn_opt(resolver, "v1:renderer:load_texture")
+                        .expect("v1:renderer:load_texture"),
+                )
             },
-            upload_texture_raw_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:upload_texture_raw"))
-            },
-            set_scene_lighting_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_scene_lighting"))
-            },
-            set_scene_fog_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_scene_fog"))
-            },
-            set_scene_fog_color_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_scene_fog_color"))
-            },
-            set_sky_palette_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_sky_palette"))
-            },
-            set_procedural_sky_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_procedural_sky"))
-            },
-            set_gamelib_sky_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:set_gamelib_sky"))
-            },
-            load_shader_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:load_shader"))
-            },
-            shader_vertex_size_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:shader_vertex_size"))
-            },
-            reload_shaders_fn: unsafe {
-                crate::fn_from_erased(resolve_fn(resolver, "v1:renderer:reload_shaders"))
-            },
+            upload_texture_raw_fn: resolve_fn_opt(resolver, "v1:renderer:upload_texture_raw")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_scene_lighting_fn: resolve_fn_opt(resolver, "v1:renderer:set_scene_lighting")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_scene_fog_fn: resolve_fn_opt(resolver, "v1:renderer:set_scene_fog")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_scene_fog_color_fn: resolve_fn_opt(resolver, "v1:renderer:set_scene_fog_color")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_sky_palette_fn: resolve_fn_opt(resolver, "v1:renderer:set_sky_palette")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_procedural_sky_fn: resolve_fn_opt(resolver, "v1:renderer:set_procedural_sky")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            set_gamelib_sky_fn: resolve_fn_opt(resolver, "v1:renderer:set_gamelib_sky")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            load_shader_fn: resolve_fn_opt(resolver, "v1:renderer:load_shader")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            shader_vertex_size_fn: resolve_fn_opt(resolver, "v1:renderer:shader_vertex_size")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            reload_shaders_fn: resolve_fn_opt(resolver, "v1:renderer:reload_shaders")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
             // Capture is a newer optional symbol: resolve without panicking so
             // older hosts keep working and both methods degrade to 0.
             capture_request_fn: crate::resolve_fn_opt(resolver, "v1:renderer:capture_request")
@@ -71,7 +67,15 @@ impl RendererApiResolved {
 
     /// Upload a raw RGBA texture (atlas built in memory). Returns MeshTexture slot (0 = failed).
     pub fn upload_texture_raw(&self, pixels: &[u8], w: u32, h: u32) -> u32 {
-        unsafe { (self.upload_texture_raw_fn)(self.ctx, pixels.as_ptr(), pixels.len(), w, h) }
+        unsafe {
+            (optional_fn(&self.upload_texture_raw_fn, "v1:renderer:upload_texture_raw"))(
+                self.ctx,
+                pixels.as_ptr(),
+                pixels.len(),
+                w,
+                h,
+            )
+        }
     }
 
     /// Set scene-level lighting (sun direction + ambient color).
@@ -79,12 +83,23 @@ impl RendererApiResolved {
     /// `ambient` = [r, g, b, _]. Passed as raw bytes.
     /// Fullscreen procedural sky (`gamedir/shaders/sky.wgsl`). Not a camera material.
     pub fn set_procedural_sky(&self, enable: bool) -> i32 {
-        unsafe { (self.set_procedural_sky_fn)(self.ctx, if enable { 1 } else { 0 }) }
+        unsafe {
+            (optional_fn(&self.set_procedural_sky_fn, "v1:renderer:set_procedural_sky"))(
+                self.ctx,
+                if enable { 1 } else { 0 },
+            )
+        }
     }
 
     /// Hosek colors from gamelib: 156 bytes (39×f32 LE). Empty slice clears the payload.
     pub fn set_gamelib_sky(&self, bytes: &[u8]) -> i32 {
-        unsafe { (self.set_gamelib_sky_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+        unsafe {
+            (optional_fn(&self.set_gamelib_sky_fn, "v1:renderer:set_gamelib_sky"))(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        }
     }
 
     pub fn set_scene_lighting(&self, sun_dir: &[f32; 4], ambient: &[f32; 4]) -> i32 {
@@ -94,7 +109,7 @@ impl RendererApiResolved {
         let am_bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(ambient.as_ptr() as *const u8, 16) };
         unsafe {
-            (self.set_scene_lighting_fn)(
+            (optional_fn(&self.set_scene_lighting_fn, "v1:renderer:set_scene_lighting"))(
                 self.ctx,
                 sd_bytes.as_ptr(),
                 sd_bytes.len(),
@@ -109,7 +124,13 @@ impl RendererApiResolved {
         let mut bytes = [0u8; 8];
         bytes[0..4].copy_from_slice(&start.to_le_bytes());
         bytes[4..8].copy_from_slice(&falloff.to_le_bytes());
-        unsafe { (self.set_scene_fog_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+        unsafe {
+            (optional_fn(&self.set_scene_fog_fn, "v1:renderer:set_scene_fog"))(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        }
     }
 
     /// Fog color, linear RGB (see `set_scene_fog` for the distance terms).
@@ -118,7 +139,13 @@ impl RendererApiResolved {
         for (i, c) in color.iter().enumerate() {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
         }
-        unsafe { (self.set_scene_fog_color_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+        unsafe {
+            (optional_fn(&self.set_scene_fog_color_fn, "v1:renderer:set_scene_fog_color"))(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        }
     }
 
     /// Sky gradient palette (day_k + zenith rgb) — must match `game_shared_net::daytime`.
@@ -128,7 +155,13 @@ impl RendererApiResolved {
         bytes[4..8].copy_from_slice(&zenith[0].to_le_bytes());
         bytes[8..12].copy_from_slice(&zenith[1].to_le_bytes());
         bytes[12..16].copy_from_slice(&zenith[2].to_le_bytes());
-        unsafe { (self.set_sky_palette_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+        unsafe {
+            (optional_fn(&self.set_sky_palette_fn, "v1:renderer:set_sky_palette"))(
+                self.ctx,
+                bytes.as_ptr(),
+                bytes.len(),
+            )
+        }
     }
 
     /// Load a `.wgsl` shader into the ShaderRegistry. Returns ShaderId (0 = failed).
@@ -137,18 +170,31 @@ impl RendererApiResolved {
     /// `defines` — comma-joined preprocessor defines (e.g. `"ALPHA_MASK"` or `""`).
     /// `#@vertex` stride of a shader loaded by [`load_shader`]. `0` if the id is unknown.
     pub fn shader_vertex_size(&self, shader_id: u32) -> u32 {
-        unsafe { (self.shader_vertex_size_fn)(self.ctx, shader_id) }
+        unsafe {
+            (optional_fn(&self.shader_vertex_size_fn, "v1:renderer:shader_vertex_size"))(
+                self.ctx,
+                shader_id,
+            )
+        }
     }
 
     pub fn load_shader(&self, path: &str, defines: &str) -> u32 {
         let p = path.as_bytes();
         let d = defines.as_bytes();
-        unsafe { (self.load_shader_fn)(self.ctx, p.as_ptr(), p.len(), d.as_ptr(), d.len()) }
+        unsafe {
+            (optional_fn(&self.load_shader_fn, "v1:renderer:load_shader"))(
+                self.ctx,
+                p.as_ptr(),
+                p.len(),
+                d.as_ptr(),
+                d.len(),
+            )
+        }
     }
 
     /// Hot-reload WGSL from gamedir (sky, postfx, materials already in the registry).
     pub fn reload_shaders(&self) -> i32 {
-        unsafe { (self.reload_shaders_fn)(self.ctx) }
+        unsafe { (optional_fn(&self.reload_shaders_fn, "v1:renderer:reload_shaders"))(self.ctx) }
     }
 
     /// Queue a one-shot capture of the next rendered frame (clean scene, no UI).

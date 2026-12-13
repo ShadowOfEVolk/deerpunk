@@ -17,7 +17,6 @@ pub mod schedule;
 pub mod textures;
 #[cfg(feature = "client")]
 pub mod ui;
-pub mod world;
 #[cfg(feature = "client")]
 pub mod world_client;
 

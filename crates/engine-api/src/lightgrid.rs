@@ -21,25 +21,26 @@ type UploadChunkFn =
 type RemoveChunkFn = extern "C" fn(*mut u8, LightGridChunkCoord) -> bool;
 type ClearFn = extern "C" fn(*mut u8) -> bool;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {name}");
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 pub struct LightGridApi {
     ctx: *mut u8,
-    get_config_fn: GetConfigFn,
-    sample_fn: SampleFn,
-    set_slot_fn: SetSlotFn,
-    set_slots_fn: SetSlotsFn,
-    upload_chunk_fn: UploadChunkFn,
-    update_chunk_fn: UploadChunkFn,
-    remove_chunk_fn: RemoveChunkFn,
-    clear_fn: ClearFn,
+    get_config_fn: Option<GetConfigFn>,
+    sample_fn: Option<SampleFn>,
+    set_slot_fn: Option<SetSlotFn>,
+    set_slots_fn: Option<SetSlotsFn>,
+    upload_chunk_fn: Option<UploadChunkFn>,
+    update_chunk_fn: Option<UploadChunkFn>,
+    remove_chunk_fn: Option<RemoveChunkFn>,
+    clear_fn: Option<ClearFn>,
 }
 
 unsafe impl Send for LightGridApi {}
@@ -47,17 +48,26 @@ unsafe impl Sync for LightGridApi {}
 
 impl LightGridApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
+        fn erase<T: Copy>(r: Resolver, name: &str) -> Option<T> {
+            resolve(r, name).map(|p| unsafe { fn_from_erased(p) })
+        }
         Self {
             ctx,
-            get_config_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:get_config")) },
-            sample_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:sample")) },
-            set_slot_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:set_slot")) },
-            set_slots_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:set_slots")) },
-            upload_chunk_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:upload_chunk")) },
-            update_chunk_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:update_chunk")) },
-            remove_chunk_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:remove_chunk")) },
-            clear_fn: unsafe { fn_from_erased(resolve(r, "v1:lightgrid:clear")) },
+            get_config_fn: erase(r, "v1:lightgrid:get_config"),
+            sample_fn: erase(r, "v1:lightgrid:sample"),
+            set_slot_fn: erase(r, "v1:lightgrid:set_slot"),
+            set_slots_fn: erase(r, "v1:lightgrid:set_slots"),
+            upload_chunk_fn: erase(r, "v1:lightgrid:upload_chunk"),
+            update_chunk_fn: erase(r, "v1:lightgrid:update_chunk"),
+            remove_chunk_fn: erase(r, "v1:lightgrid:remove_chunk"),
+            clear_fn: erase(r, "v1:lightgrid:clear"),
         }
+    }
+
+    /// Panic at the call site when the host omits this client-only namespace
+    /// (dedicated build). `new` never fails; only touching the API does.
+    fn need<T: Copy>(&self, f: &Option<T>, name: &'static str) -> T {
+        crate::optional_fn(f, name)
     }
 
     /// Current grid geometry, or `None` if the host has no client.
@@ -67,7 +77,8 @@ impl LightGridApi {
             probe_spacing: 0.0,
             probes_per_axis: 0,
         };
-        (self.get_config_fn)(self.ctx, &mut out).then_some(out)
+        (self.need(&self.get_config_fn, "v1:lightgrid:get_config"))(self.ctx, &mut out)
+            .then_some(out)
     }
 
     /// Sample the resulting light grid RGB at a world position: every slot
@@ -84,39 +95,40 @@ impl LightGridApi {
             },
             valid: false,
         };
-        (self.sample_fn)(self.ctx, pos[0], pos[1], pos[2], filter, &mut out).then_some(out)
+        (self.need(&self.sample_fn, "v1:lightgrid:sample"))(self.ctx, pos[0], pos[1], pos[2], filter, &mut out)
+            .then_some(out)
     }
 
     /// Register a slot's RGB multiplier (the Light Styles analog). Slot 0 is
     /// the reserved unit layer and is rejected here; upload it as a layer.
     pub fn set_slot(&self, slot: u32, rgb: LightGridRgb) -> bool {
-        (self.set_slot_fn)(self.ctx, slot, rgb)
+        (self.need(&self.set_slot_fn, "v1:lightgrid:set_slot"))(self.ctx, slot, rgb)
     }
 
     /// Update the colors of already-registered slots in one batch, in place.
     /// The whole batch is rejected if any entry is reserved (slot 0),
     /// unregistered, or has an invalid RGB; duplicates are last-write wins.
     pub fn set_slots(&self, updates: &[LightGridSlotUpdate]) -> bool {
-        (self.set_slots_fn)(self.ctx, updates.as_ptr(), updates.len())
+        (self.need(&self.set_slots_fn, "v1:lightgrid:set_slots"))(self.ctx, updates.as_ptr(), updates.len())
     }
 
     /// Create/replace a chunk from `layers` (one probe brick per slot).
     pub fn upload_chunk(&self, coord: LightGridChunkCoord, layers: &[LightGridLayer]) -> bool {
-        (self.upload_chunk_fn)(self.ctx, coord, layers.as_ptr(), layers.len())
+        (self.need(&self.upload_chunk_fn, "v1:lightgrid:upload_chunk"))(self.ctx, coord, layers.as_ptr(), layers.len())
     }
 
     /// Update existing layers of an existing chunk.
     pub fn update_chunk(&self, coord: LightGridChunkCoord, layers: &[LightGridLayer]) -> bool {
-        (self.update_chunk_fn)(self.ctx, coord, layers.as_ptr(), layers.len())
+        (self.need(&self.update_chunk_fn, "v1:lightgrid:update_chunk"))(self.ctx, coord, layers.as_ptr(), layers.len())
     }
 
     /// Drop a chunk. Returns whether it existed.
     pub fn remove_chunk(&self, coord: LightGridChunkCoord) -> bool {
-        (self.remove_chunk_fn)(self.ctx, coord)
+        (self.need(&self.remove_chunk_fn, "v1:lightgrid:remove_chunk"))(self.ctx, coord)
     }
 
     /// Drop every chunk and slot registration.
     pub fn clear(&self) -> bool {
-        (self.clear_fn)(self.ctx)
+        (self.need(&self.clear_fn, "v1:lightgrid:clear"))(self.ctx)
     }
 }

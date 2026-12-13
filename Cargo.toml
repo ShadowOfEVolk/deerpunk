@@ -51,15 +51,20 @@ name = "deerpunk"
 path = "src/main.rs"
 
 [features]
+# Client build = window + renderer + client gamelib; `full-kira` adds the
+# kira audio backend on top. `--no-default-features --features dedicated-server`
+# builds the server-only runtime: no window, GPU or audio device.
 default = ["full-kira"]
-full-kira = ["deerpunk-engine-host/full-kira"]
+client = ["dep:deerpunk-engine-client", "deerpunk-engine-host/client"]
+full-kira = ["client", "deerpunk-engine-host/full-kira"]
+dedicated-server = ["deerpunk-engine-host/dedicated-server"]
 tracy = ["deerpunk-engine-host/tracy", "deerpunk-engine-renderer/tracy"]
 puffin = ["deerpunk-engine-host/puffin", "deerpunk-engine-renderer/puffin"]
 
 [dependencies]
 deerpunk-engine-host = { path = "crates/engine-host", default-features = false }
 deerpunk-engine-common = { path = "crates/engine-common" }
-deerpunk-engine-client = { path = "crates/engine-client" }
+deerpunk-engine-client = { path = "crates/engine-client", optional = true }
 deerpunk-engine-renderer = { path = "crates/engine-renderer" }
 deerpunk-engine-particles = { path = "crates/engine-particles" }
 log = { workspace = true }

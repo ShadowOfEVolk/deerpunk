@@ -414,7 +414,10 @@ mod tests {
                     let (transport, client) = join(&mut server, addr, u64::from(slot));
                     assert!(client.is_connected(), "slot {slot} should accept a client");
                     let expected = transport.client_addr().unwrap().to_string();
-                    assert!(server.network.remote_slot_debug().contains(&(slot, expected)));
+                    assert!(server
+                        .network
+                        .remote_slot_debug()
+                        .contains(&(slot, expected)));
                     remotes.push(transport);
                 }
                 let (_, overflow) = join(&mut server, addr, u64::from(max_players));
@@ -436,7 +439,10 @@ mod tests {
                     let (transport, client) = join(&mut server, addr, u64::from(max_players + 1));
                     assert!(client.is_connected());
                     let expected = transport.client_addr().unwrap().to_string();
-                    assert!(server.network.remote_slot_debug().contains(&(first, expected)));
+                    assert!(server
+                        .network
+                        .remote_slot_debug()
+                        .contains(&(first, expected)));
                     assert_eq!(server.players.list().len(), max_players as usize);
                 }
             }

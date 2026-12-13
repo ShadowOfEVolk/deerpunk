@@ -3,34 +3,35 @@
 
 use crate::Resolver;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 pub struct PostFxApi {
     ctx: *mut u8,
     /// Register a named vec4 variable slot → 0 ok, -1 error.
-    var_fn: extern "C" fn(*mut u8, *const u8, usize, u32) -> i32,
+    var_fn: Option<extern "C" fn(*mut u8, *const u8, usize, u32) -> i32>,
     /// Stage a variable's vec4 value → 0 ok, -1 error.
-    set_fn: extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, f32) -> i32,
+    set_fn: Option<extern "C" fn(*mut u8, *const u8, usize, f32, f32, f32, f32) -> i32>,
     /// Register an effect module from WGSL at a URI → 0 ok, -1 error.
     register_fn:
-        extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> i32,
+        Option<extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> i32>,
     /// Unregister an effect by name → 0 ok, -1 error.
-    unregister_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
+    unregister_fn: Option<extern "C" fn(*mut u8, *const u8, usize) -> i32>,
     /// Enable/disable a registered effect → 0 ok, -1 error.
-    enable_fn: extern "C" fn(*mut u8, *const u8, usize, i32) -> i32,
+    enable_fn: Option<extern "C" fn(*mut u8, *const u8, usize, i32) -> i32>,
     /// Enable/disable the previous-frame LDR history buffer → 0 ok, -1 error.
-    history_fn: extern "C" fn(*mut u8, i32) -> i32,
+    history_fn: Option<extern "C" fn(*mut u8, i32) -> i32>,
     /// Set the history accumulation decay (fraction kept) → 0 ok, -1 error.
-    history_decay_fn: extern "C" fn(*mut u8, f32) -> i32,
+    history_decay_fn: Option<extern "C" fn(*mut u8, f32) -> i32>,
     /// Load/unload the 16³ color-grading LUT → 0 ok, -1 error.
-    lut_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
+    lut_fn: Option<extern "C" fn(*mut u8, *const u8, usize) -> i32>,
 }
 
 unsafe impl Send for PostFxApi {}
@@ -38,22 +39,19 @@ unsafe impl Sync for PostFxApi {}
 
 impl PostFxApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
+        fn erase<T: Copy>(r: Resolver, name: &str) -> Option<T> {
+            resolve(r, name).map(|p| unsafe { crate::fn_from_erased(p) })
+        }
         Self {
             ctx,
-            var_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_var")) },
-            lut_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_lut")) },
-            set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_set")) },
-            register_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:renderer:postfx_register"))
-            },
-            unregister_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:renderer:postfx_unregister"))
-            },
-            enable_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_enable")) },
-            history_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:renderer:postfx_history")) },
-            history_decay_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:renderer:postfx_history_decay"))
-            },
+            var_fn: erase(r, "v1:renderer:postfx_var"),
+            lut_fn: erase(r, "v1:renderer:postfx_lut"),
+            set_fn: erase(r, "v1:renderer:postfx_set"),
+            register_fn: erase(r, "v1:renderer:postfx_register"),
+            unregister_fn: erase(r, "v1:renderer:postfx_unregister"),
+            enable_fn: erase(r, "v1:renderer:postfx_enable"),
+            history_fn: erase(r, "v1:renderer:postfx_history"),
+            history_decay_fn: erase(r, "v1:renderer:postfx_history_decay"),
         }
     }
 
@@ -64,7 +62,12 @@ impl PostFxApi {
     /// name is a no-op.
     pub fn register_var(&self, name: &str) -> Result<(), String> {
         let bytes = name.as_bytes();
-        let code = (self.var_fn)(self.ctx, bytes.as_ptr(), bytes.len(), 0);
+        let code = (crate::optional_fn(&self.var_fn, "v1:renderer:postfx_var"))(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+            0,
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -76,7 +79,15 @@ impl PostFxApi {
     /// A registered gate variable's `.x` also drives its effect's gate.
     pub fn set(&self, name: &str, x: f32, y: f32, z: f32, w: f32) -> Result<(), String> {
         let bytes = name.as_bytes();
-        let code = (self.set_fn)(self.ctx, bytes.as_ptr(), bytes.len(), x, y, z, w);
+        let code = (crate::optional_fn(&self.set_fn, "v1:renderer:postfx_set"))(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+            x,
+            y,
+            z,
+            w,
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -95,7 +106,7 @@ impl PostFxApi {
         let name_bytes = name.as_bytes();
         let uri_bytes = uri.as_bytes();
         let gate_bytes = gate.as_bytes();
-        let code = (self.register_fn)(
+        let code = (crate::optional_fn(&self.register_fn, "v1:renderer:postfx_register"))(
             self.ctx,
             name_bytes.as_ptr(),
             name_bytes.len(),
@@ -114,7 +125,11 @@ impl PostFxApi {
     /// Unregister an effect by name (variables stay registered).
     pub fn unregister(&self, name: &str) -> Result<(), String> {
         let bytes = name.as_bytes();
-        let code = (self.unregister_fn)(self.ctx, bytes.as_ptr(), bytes.len());
+        let code = (crate::optional_fn(&self.unregister_fn, "v1:renderer:postfx_unregister"))(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -126,7 +141,12 @@ impl PostFxApi {
     /// generated compositor shader until re-enabled.
     pub fn enable(&self, name: &str, on: bool) -> Result<(), String> {
         let bytes = name.as_bytes();
-        let code = (self.enable_fn)(self.ctx, bytes.as_ptr(), bytes.len(), on as i32);
+        let code = (crate::optional_fn(&self.enable_fn, "v1:renderer:postfx_enable"))(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+            on as i32,
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -139,7 +159,10 @@ impl PostFxApi {
     /// frame's tonemapped image; the pass keeps and copies the buffer only
     /// while enabled. Off by default.
     pub fn history(&self, on: bool) -> Result<(), String> {
-        let code = (self.history_fn)(self.ctx, on as i32);
+        let code = (crate::optional_fn(&self.history_fn, "v1:renderer:postfx_history"))(
+            self.ctx,
+            on as i32,
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -152,7 +175,11 @@ impl PostFxApi {
     /// unloads the LUT; a file that does not parse is an error).
     pub fn lut(&self, uri: &str) -> Result<(), String> {
         let bytes = uri.as_bytes();
-        let code = (self.lut_fn)(self.ctx, bytes.as_ptr(), bytes.len());
+        let code = (crate::optional_fn(&self.lut_fn, "v1:renderer:postfx_lut"))(
+            self.ctx,
+            bytes.as_ptr(),
+            bytes.len(),
+        );
         if code == 0 {
             Ok(())
         } else {
@@ -165,7 +192,10 @@ impl PostFxApi {
     /// trail instead of a one-frame-delayed copy. `0` restores the plain copy
     /// semantics; the value is clamped to `[0, 1]` (non-finite → 0).
     pub fn history_decay(&self, decay: f32) -> Result<(), String> {
-        let code = (self.history_decay_fn)(self.ctx, decay);
+        let code = (crate::optional_fn(&self.history_decay_fn, "v1:renderer:postfx_history_decay"))(
+            self.ctx,
+            decay,
+        );
         if code == 0 {
             Ok(())
         } else {

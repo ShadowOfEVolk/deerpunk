@@ -13,7 +13,7 @@ use deerpunk_engine_macro as methoddb;
 
 use std::ffi::c_void;
 
-use deerpunk_engine_common::network::protocol::SVC;
+use deerpunk_engine_common::network::protocol::{CLC, SVC};
 use deerpunk_engine_common::network::sound_event::{SoundPlayRpc, SoundStopRpc};
 use deerpunk_engine_common::network::{UserCmd, USERCMD_SIZE};
 
@@ -104,6 +104,66 @@ impl crate::Host {
         }
     }
 
+    /// Client-role blob send: `slot` must be 0 (the server). Queues a
+    /// reliable bounded blob (`CLC::BlobChunk`, paced after usercmd/voice).
+    /// `1` = queued, `0` = rejected (not in play, oversized, id 0 or already
+    /// in flight, full queue), negative = invalid args.
+    /// Client-role blob send; absent from the method table in dedicated builds.
+    #[cfg(feature = "client")]
+    #[methoddb::bind(name = "blob_send")]
+    pub fn api_net_blob_send(&mut self, slot: u32, id: u64, data: &[u8]) -> i32 {
+        if id == 0 || data.is_empty() {
+            return -1;
+        }
+        if slot != 0 || data.len() > deerpunk_engine_common::network::blob::MAX_BLOB_BYTES {
+            return -1;
+        }
+        if !self.client_in_play() {
+            return 0;
+        }
+        if self.blob_sender.enqueue(CLC::BlobChunk as u8, id, data) {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// Client-role blob take: pops one completed blob from the server
+    /// (sender slot is always 0). `0` = none; `>0` = full blob length (slot
+    /// and id always written; data copied AND popped only when
+    /// `out_buf_len >= len`, otherwise nothing is popped and the caller
+    /// retries with a bigger buffer); negative = invalid args.
+    #[cfg(feature = "client")]
+    #[methoddb::bind(name = "blob_take")]
+    pub fn api_net_blob_take(
+        &mut self,
+        out_slot: *mut u32,
+        out_id: *mut u64,
+        out_buf: *mut u8,
+        out_buf_len: usize,
+    ) -> i32 {
+        if out_slot.is_null() || out_id.is_null() || out_buf.is_null() {
+            return -1;
+        }
+        let Some((slot, id, blob)) = self.blob_ready.items_front() else {
+            return 0;
+        };
+        // SAFETY: null-checked above; callers own the out buffers.
+        unsafe {
+            *out_slot = slot;
+            *out_id = id;
+        }
+        let len = blob.len();
+        if len > out_buf_len {
+            return len as i32;
+        }
+        // SAFETY: copy within the caller-provided buffer, bounds checked above.
+        unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), out_buf, len) };
+        self.blob_ready.pop();
+        len as i32
+    }
+
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "send_usercmd")]
     pub fn api_net_send_usercmd(&mut self, data: &[u8]) -> i32 {
         if data.len() < USERCMD_SIZE {
@@ -184,7 +244,11 @@ impl crate::Host {
 impl crate::Host {
     #[methoddb::bind(name = "local_entity")]
     pub fn api_players_local_entity(&self) -> u64 {
-        self.local_client_entity().unwrap_or(0)
+        // Dedicated build: no local client entity exists.
+        #[cfg(feature = "client")]
+        return self.local_client_entity().unwrap_or(0);
+        #[cfg(not(feature = "client"))]
+        return 0;
     }
 
     #[methoddb::bind(name = "set_simorg")]
@@ -700,7 +764,9 @@ impl crate::Host {
 
     #[methoddb::bind(name = "alloc_texture")]
     pub fn api_ui_alloc_texture(&mut self) -> u32 {
-        self.client_engine.as_mut().map_or(1, |c| c.ui_alloc_texture())
+        self.client_engine
+            .as_mut()
+            .map_or(1, |c| c.ui_alloc_texture())
     }
 
     #[methoddb::bind(name = "surface_create")]
@@ -1412,6 +1478,9 @@ fn audio_queue_stop(host: &mut crate::Host, sound_id: u32) {
 impl crate::Host {
     #[methoddb::bind(name = "play_2d")]
     pub fn api_audio_play_2d(&mut self, event: &str, volume_u8: u32) -> u32 {
+        if !self.audio_enabled {
+            return 0;
+        }
         let id = self.alloc_sound_id();
         audio_queue_play(
             self,
@@ -1431,6 +1500,9 @@ impl crate::Host {
         params_ptr: *const deerpunk_engine_api::audio::AudioParam,
         param_count: usize,
     ) -> u32 {
+        if !self.audio_enabled {
+            return 0;
+        }
         let mut params = Vec::new();
         if !params_ptr.is_null() && param_count > 0 {
             let abi_params = unsafe { std::slice::from_raw_parts(params_ptr, param_count) };
@@ -1461,6 +1533,9 @@ impl crate::Host {
         z: f32,
         volume_u8: u32,
     ) -> u32 {
+        if !self.audio_enabled {
+            return 0;
+        }
         // No server rep on the main host; the sim-thread facade fills net ids.
         let id = self.alloc_sound_id();
         let net_id = 0u16;
@@ -1473,7 +1548,7 @@ impl crate::Host {
 
     #[methoddb::bind(name = "stop_sound")]
     pub fn api_audio_stop_sound(&mut self, sound_id: u32) -> i32 {
-        if sound_id == 0 {
+        if !self.audio_enabled || sound_id == 0 {
             return -1;
         }
         audio_queue_stop(self, sound_id);
@@ -1652,7 +1727,11 @@ impl crate::Host {
             entity,
             "client_world::remove",
         );
-        if comp == ce.world.component_init::<deerpunk_engine_common::material::DrawMaterial>() {
+        if comp
+            == ce
+                .world
+                .component_init::<deerpunk_engine_common::material::DrawMaterial>()
+        {
             ce.release_resolved_draw_material(entity);
         }
         ce.world.remove(entity, comp);
@@ -1703,7 +1782,8 @@ impl crate::Host {
         ce.world.query_scoped_filtered(require, exclude, |batches| {
             if let Some(batches) = batches {
                 for batch in batches {
-                    let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                    let entities =
+                        unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
                     ids.extend_from_slice(entities);
                 }
             }
@@ -1822,6 +1902,7 @@ impl crate::Host {
     /// Register the world raycast hook used by `collide_world` affectors.
     /// Called from the client particle tick; `user_data` is passed through
     /// verbatim and must stay alive (no drop callback).
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "set_world_collider")]
     pub fn api_particles_set_world_collider(
         &mut self,
@@ -2040,6 +2121,7 @@ impl crate::Host {
     /// each mesh's draw slices its own sub-range. `batch_id` 0 = unbatched
     /// (identical to `create_packed`). Creation stays CPU-only; the batch
     /// upload replaces the N separate first-draw uploads.
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "create_packed_batch")]
     pub fn api_mesh_create_packed_batch(
         &mut self,
@@ -2094,6 +2176,7 @@ impl crate::Host {
     /// Returns `u32::MAX` on failure (no client renderer, bad name, bad
     /// vtable size). Re-registering an existing name returns the
     /// previously assigned id without pushing a new entry.
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "register_allocator")]
     pub fn api_mesh_register_allocator(
         &mut self,
@@ -2147,6 +2230,7 @@ impl crate::Host {
     /// Keep a mesh that is not referenced by `Mesh3D`.
     /// The game calls this when it owns the handle (chunk layers) and
     /// [`api_mesh_unpin`] when that owner drops it.
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "pin")]
     pub fn api_mesh_pin(&mut self, handle: usize) {
         use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -2157,6 +2241,7 @@ impl crate::Host {
     }
 
     /// Inverse of [`api_mesh_pin`].
+    #[cfg(feature = "client")]
     #[methoddb::bind(name = "unpin")]
     pub fn api_mesh_unpin(&mut self, handle: usize) {
         use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -2185,6 +2270,7 @@ impl crate::Host {
     }
 }
 
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:bone_buffer", on_host, scope = ["client"])]
 impl crate::Host {
     #[methoddb::bind(name = "alloc")]
@@ -2246,6 +2332,7 @@ impl crate::Host {
 /// allowed); the engine owns the loaded skeletons / clips / inverse-bind
 /// palettes and their handles. Playback state is not method-driven — game
 /// libraries write the `AnimationPlayer` component on the skinned entity.
+#[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:anim", on_host, scope = ["client"])]
 impl crate::Host {
     /// Load `<path>` (`.ozz` skeleton archive) → handle, `0` on failure.
@@ -2521,15 +2608,6 @@ impl crate::Host {
         0
     }
 
-    #[methoddb::bind(name = "spawn_bundle")]
-    pub fn api_world_spawn_bundle(
-        &mut self,
-        _comp_ids: *const u64,
-        _comp_data: *const *mut c_void,
-        _count: usize,
-    ) -> u64 {
-        0
-    }
 }
 
 #[methoddb::namespace(name = "v1:world", on_host, scope = ["server"])]

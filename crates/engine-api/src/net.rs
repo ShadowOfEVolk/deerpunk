@@ -8,15 +8,18 @@ pub enum UsercmdSend {
     Throttled,
 }
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
+type BlobSendFn = extern "C" fn(*mut u8, u32, u64, *const u8, usize) -> i32;
+type BlobTakeFn = extern "C" fn(*mut u8, *mut u32, *mut u64, *mut u8, usize) -> i32;
 type ClientCmdFn = extern "C" fn(*mut u8, *const u8, usize) -> i32;
 type SetEnabledFn = extern "C" fn(*mut u8, i32) -> i32;
 type IsEnabledFn = extern "C" fn(*mut u8) -> i32;
@@ -53,13 +56,15 @@ type ServerFeetFn = extern "C" fn(*mut u8, *mut f32) -> i32;
 type PredictionCorrectionFn = extern "C" fn(*mut u8, f32, f32, f32, f32, f32, f32) -> i32;
 pub struct NetApi {
     ctx: *mut u8,
+    blob_send_fn: Option<BlobSendFn>,
+    blob_take_fn: Option<BlobTakeFn>,
     client_cmd_fn: ClientCmdFn,
     set_enabled_fn: SetEnabledFn,
     is_enabled_fn: IsEnabledFn,
     server_activated_fn: ServerActivatedFn,
     in_game_fn: InGameFn,
     set_player_entity_fn: SetPlayerEntityFn,
-    send_usercmd_fn: SendUsercmdFn,
+    send_usercmd_fn: Option<SendUsercmdFn>,
     send_client_command_fn: SendClientCommandFn,
     pop_client_command_fn: PopClientCommandFn,
     get_usercmd_fn: GetUsercmdFn,
@@ -84,55 +89,115 @@ unsafe impl Send for NetApi {}
 unsafe impl Sync for NetApi {}
 
 impl NetApi {
+    /// Queue one reliable payload. The client targets slot zero (the server).
+    /// False means not queued, including when the peer is backpressured.
+    pub fn blob_send(&self, slot: u32, id: u64, data: &[u8]) -> bool {
+        (crate::optional_fn(&self.blob_send_fn, "v1:net:blob_send"))(
+            self.ctx,
+            slot,
+            id,
+            data.as_ptr(),
+            data.len(),
+        ) == 1
+    }
+
+    /// Pop a complete payload with its authenticated source slot and application ID.
+    pub fn blob_take(&self) -> Option<(u32, u64, Vec<u8>)> {
+        let (mut slot, mut id) = (0, 0);
+        let mut data = Vec::new();
+        let take = crate::optional_fn(&self.blob_take_fn, "v1:net:blob_take");
+        let len = take(self.ctx, &mut slot, &mut id, data.as_mut_ptr(), 0);
+        if len <= 0 || len as usize > deerpunk_engine_common::network::blob::MAX_BLOB_BYTES {
+            return None;
+        }
+        data.reserve_exact(len as usize);
+        let n = take(self.ctx, &mut slot, &mut id, data.as_mut_ptr(), len as usize);
+        if n <= 0 || n > len {
+            return None;
+        }
+        // SAFETY: the host initializes exactly n bytes when the buffer fits.
+        unsafe { data.set_len(n as usize) };
+        Some((slot, id, data))
+    }
+
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            client_cmd_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:client_cmd")) },
-            set_enabled_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:server:set_enabled")) },
-            is_enabled_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:server:is_enabled")) },
+            blob_send_fn: resolve(r, "v1:net:blob_send").map(|p| unsafe { crate::fn_from_erased(p) }),
+            blob_take_fn: resolve(r, "v1:net:blob_take").map(|p| unsafe { crate::fn_from_erased(p) }),
+            client_cmd_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:client_cmd").expect("v1:net:client_cmd"))
+            },
+            set_enabled_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:server:set_enabled").expect("v1:server:set_enabled"))
+            },
+            is_enabled_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:server:is_enabled").expect("v1:server:is_enabled"))
+            },
             server_activated_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:server:activated"))
+                crate::fn_from_erased(resolve(r, "v1:server:activated").expect("v1:server:activated"))
             },
-            in_game_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:in_game")) },
+            in_game_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:in_game").expect("v1:net:in_game"))
+            },
             set_player_entity_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:set_entity"))
+                crate::fn_from_erased(resolve(r, "v1:players:set_entity").expect("v1:players:set_entity"))
             },
-            send_usercmd_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:send_usercmd")) },
+            send_usercmd_fn: resolve(r, "v1:net:send_usercmd")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
             send_client_command_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:send_client_command"))
+                crate::fn_from_erased(resolve(r, "v1:net:send_client_command").expect("v1:net:send_client_command"))
             },
             pop_client_command_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:pop_client_command"))
+                crate::fn_from_erased(resolve(r, "v1:net:pop_client_command").expect("v1:net:pop_client_command"))
             },
-            get_usercmd_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:players:get_usercmd")) },
-            move_snapshot_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:move:snapshot")) },
+            get_usercmd_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:players:get_usercmd").expect("v1:players:get_usercmd"))
+            },
+            move_snapshot_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:move:snapshot").expect("v1:move:snapshot"))
+            },
             local_entity_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:local_entity"))
+                crate::fn_from_erased(resolve(r, "v1:players:local_entity").expect("v1:players:local_entity"))
             },
-            um_register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:msg_register")) },
-            um_send_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:msg_send")) },
-            um_hook_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:msg_hook")) },
-            player_net_id_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:net:player_net_id")) },
+            um_register_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:msg_register").expect("v1:net:msg_register"))
+            },
+            um_send_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:msg_send").expect("v1:net:msg_send"))
+            },
+            um_hook_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:msg_hook").expect("v1:net:msg_hook"))
+            },
+            player_net_id_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:net:player_net_id").expect("v1:net:player_net_id"))
+            },
             client_set_view_net_id_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:client:set_view_net_id"))
+                crate::fn_from_erased(resolve(r, "v1:client:set_view_net_id").expect("v1:client:set_view_net_id"))
             },
-            usercmd_ack_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:players:usercmd_ack")) },
+            usercmd_ack_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:players:usercmd_ack").expect("v1:players:usercmd_ack"))
+            },
             usercmd_outgoing_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_outgoing"))
+                crate::fn_from_erased(resolve(r, "v1:players:usercmd_outgoing").expect("v1:players:usercmd_outgoing"))
             },
             usercmd_lookup_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_lookup"))
+                crate::fn_from_erased(resolve(r, "v1:players:usercmd_lookup").expect("v1:players:usercmd_lookup"))
             },
-            set_simorg_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:players:set_simorg")) },
+            set_simorg_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:players:set_simorg").expect("v1:players:set_simorg"))
+            },
             clear_simorg_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:clear_simorg"))
+                crate::fn_from_erased(resolve(r, "v1:players:clear_simorg").expect("v1:players:clear_simorg"))
             },
             usercmd_sent_time_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_sent_time"))
+                crate::fn_from_erased(resolve(r, "v1:players:usercmd_sent_time").expect("v1:players:usercmd_sent_time"))
             },
-            server_feet_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:players:server_feet")) },
+            server_feet_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:players:server_feet").expect("v1:players:server_feet"))
+            },
             prediction_correction_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:prediction_correction"))
+                crate::fn_from_erased(resolve(r, "v1:players:prediction_correction").expect("v1:players:prediction_correction"))
             },
         }
     }
@@ -175,7 +240,11 @@ impl NetApi {
     ///
     /// `Throttled` when `cl_cmdrate` drops the send (not an error).
     pub fn send_usercmd(&self, payload: &[u8; 64]) -> Result<UsercmdSend, String> {
-        let rc = (self.send_usercmd_fn)(self.ctx, payload.as_ptr(), payload.len());
+        let rc = (crate::optional_fn(&self.send_usercmd_fn, "v1:net:send_usercmd"))(
+            self.ctx,
+            payload.as_ptr(),
+            payload.len(),
+        );
         match rc {
             0 => Ok(UsercmdSend::Sent),
             1 => Ok(UsercmdSend::Throttled),

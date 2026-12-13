@@ -92,7 +92,12 @@ impl DrawFx {
         if !Self::is_blended(packed) {
             return 0;
         }
-        BATCH_KEY_BLENDED | if packed & DRAW_FX_ADDITIVE != 0 { BATCH_KEY_ADDITIVE } else { 0 }
+        BATCH_KEY_BLENDED
+            | if packed & DRAW_FX_ADDITIVE != 0 {
+                BATCH_KEY_ADDITIVE
+            } else {
+                0
+            }
     }
 }
 
@@ -114,7 +119,9 @@ mod tests {
         assert_eq!(DrawFx::alpha(fx.packed), 255);
         assert!(!DrawFx::is_blended(fx.packed));
         // 7-bit rgb: ±1 of the 8-bit value.
-        assert!(DrawFx::rgb(fx.packed).iter().all(|&c| (252..=254).contains(&c)));
+        assert!(DrawFx::rgb(fx.packed)
+            .iter()
+            .all(|&c| (252..=254).contains(&c)));
     }
 
     #[test]

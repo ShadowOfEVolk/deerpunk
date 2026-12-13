@@ -175,7 +175,9 @@ impl KiraBackend {
         let r_len = (rx * rx + ry * ry + rz * rz).sqrt().max(0.001);
 
         let side = (dx * rx + dy * ry + dz * rz) / (dist * r_len);
-        let elev = (dy / dist).clamp(-0.35, 0.35);
+        // Listener-relative elevation (dot with up), not world Y: a source
+        // straight ahead along +Y must stay centered at any heading.
+        let elev = ((dx * ux + dy * uy + dz * uz) / dist).clamp(-0.35, 0.35);
         // Kira panning is 0 = left, 0.5 = center, 1 = right (not -1..1).
         let stereo = (side + elev * 0.12).clamp(-1.0, 1.0);
         let kira_pan = ((stereo as f64 + 1.0) * 0.5).clamp(0.0, 1.0);
@@ -332,12 +334,7 @@ impl KiraBackend {
             None => return false,
         };
 
-        let pr = def.pitch_range();
-        let pitch = if pr.min >= pr.max {
-            pr.min
-        } else {
-            rng.gen_range(pr.min..=pr.max)
-        };
+        let pitch = def.pitch_range().sample(&mut rng);
         let (vol_mul, pitch_mul) =
             Self::apply_params(def, params, def.base_volume() * volume, pitch);
 
@@ -400,12 +397,7 @@ impl KiraBackend {
             None => return false,
         };
 
-        let pr = def.pitch_range();
-        let pitch = if pr.min >= pr.max {
-            pr.min
-        } else {
-            rng.gen_range(pr.min..=pr.max)
-        };
+        let pitch = def.pitch_range().sample(&mut rng);
         let (vol_mul, pitch_mul) =
             Self::apply_params(def, params, def.base_volume() * volume, pitch);
 
@@ -653,8 +645,7 @@ impl AudioBackend for KiraBackend {
             Some(m) => m,
             None => return,
         };
-        let pr = def.pitch_range();
-        let pitch = rng.gen_range(pr.min..=pr.max);
+        let pitch = def.pitch_range().sample(&mut rng);
         let (atten, pan) = Self::spatial_gain_pan(
             self.last_listener.position,
             self.last_listener.forward,
@@ -702,5 +693,43 @@ impl AudioBackend for KiraBackend {
                 params: Vec::new(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod spatial_tests {
+    use super::KiraBackend;
+
+    /// Front/rear sources must be centered regardless of heading;
+    /// regression for the world-Y-as-elevation rightward bias (#13).
+    #[test]
+    fn centered_front_and_rear_at_different_headings() {
+        let headings: [([f32; 3], [f32; 3]); 4] = [
+            ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),  // facing +Y
+            ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),  // facing +X
+            ([-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]), // facing -X
+            ([0.0, -1.0, 0.0], [0.0, 0.0, 1.0]), // facing -Y
+        ];
+        for (fwd, up) in headings {
+            // Source straight ahead (10u along fwd) and straight behind.
+            for t in [10.0f32, -10.0] {
+                let origin = [fwd[0] * t, fwd[1] * t, fwd[2] * t];
+                let (_, pan) = KiraBackend::spatial_gain_pan([0.0; 3], fwd, up, origin);
+                assert!((pan - 0.5).abs() < 1e-6, "pan {pan} not centered for fwd {fwd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn right_side_source_pans_right_regardless_of_heading() {
+        // Source to the listener's right by 90° at two headings.
+        for (fwd, origin) in [
+            ([1.0, 0.0, 0.0], [0.0, -10.0, 0.0]), // right when facing +X
+            ([0.0, 1.0, 0.0], [10.0, 0.0, 0.0]),  // right when facing +Y
+        ] {
+            let (_, pan) =
+                KiraBackend::spatial_gain_pan([0.0; 3], fwd, [0.0, 0.0, 1.0], origin);
+            assert!(pan > 0.55, "pan {pan} not right for fwd {fwd:?}");
+        }
     }
 }

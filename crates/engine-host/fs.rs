@@ -57,15 +57,9 @@ impl FileSystem {
         self.resolve_path(path).exists()
     }
 
-    /// UI asset root: `{gamedir}/ui` or `examples/ui_hello/ui` (absolute).
+    /// UI asset root: `{gamedir}/ui` (absolute).
     pub fn resolve_ui_dir(&self) -> PathBuf {
-        let candidates = [
-            self.gamedir.join("ui"),
-            PathBuf::from("examples/ui_hello/ui"),
-            // when cwd is target/debug
-            PathBuf::from("../../examples/ui_hello/ui"),
-            PathBuf::from("../../examples/deathmatch/gamedir/ui"),
-        ];
+        let candidates = [self.gamedir.join("ui")];
         for c in candidates {
             if c.join("widgets").exists() || c.join("fonts").exists() {
                 return c.canonicalize().unwrap_or(c);
@@ -73,7 +67,7 @@ impl FileSystem {
         }
         let fallback = self.gamedir.join("ui");
         log::error!(
-            "[fs] UI dir not found (tried gamedir/ui and examples/ui_hello/ui). cwd={:?} fallback={}",
+            "[fs] UI dir not found (no ui/ under the gamedir). cwd={:?} fallback={}",
             std::env::current_dir().ok(),
             fallback.display()
         );

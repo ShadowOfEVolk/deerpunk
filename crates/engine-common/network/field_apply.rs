@@ -513,7 +513,13 @@ mod tests {
         let rotation = Quat::from_rotation_z(1.2).to_array();
         let value = FieldValue::Quat(rotation);
         assert!(apply_memory_at(
-            &world, entity, id, offset, 16, WireKind::Quat, &value
+            &world,
+            entity,
+            id,
+            offset,
+            16,
+            WireKind::Quat,
+            &value
         ));
         assert!(matches!(
             read_memory_field(&world, entity, id, offset, 16, WireKind::Quat),

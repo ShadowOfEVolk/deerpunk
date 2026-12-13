@@ -118,7 +118,8 @@ pub(crate) fn client_physics_trace_line(
     }
 }
 
-#[cfg(test)]
+// Client-only: exercises the client prediction backend, absent in dedicated builds.
+#[cfg(all(test, feature = "client"))]
 mod tests {
     use super::*;
     use deerpunk_engine_common::components::TransformComponent;

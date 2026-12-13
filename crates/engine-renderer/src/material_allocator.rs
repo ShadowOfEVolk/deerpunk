@@ -256,6 +256,16 @@ pub struct MaterialAllocator {
     gpu_buf: wgpu::Buffer,
     dirty: bool,
     pub generation: u64,
+    /// Upload accounting since construction: single-row writes, whole-table
+    /// writes and buffer regrowths. Test/diagnostics only.
+    pub upload_stats: UploadStats,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UploadStats {
+    pub row_writes: u64,
+    pub full_writes: u64,
+    pub growths: u64,
 }
 
 impl MaterialAllocator {
@@ -273,6 +283,7 @@ impl MaterialAllocator {
             gpu_buf,
             dirty: true,
             generation: 0,
+            upload_stats: UploadStats::default(),
         }
     }
 
@@ -285,30 +296,32 @@ impl MaterialAllocator {
         queue: &wgpu::Queue,
         entry: &MaterialGpuEntry,
     ) -> u32 {
-        let append = self.rows.free.is_empty();
         let id = self.rows.insert(*entry);
-        if !append {
-            self.dirty = true;
-            return id;
-        }
 
         let entry_size = std::mem::size_of::<MaterialGpuEntry>() as u64;
-        if self.rows.entries.len() as u64 * entry_size > self.gpu_buf.size() {
+        let needed = self.rows.entries.len() as u64 * entry_size;
+        if needed > self.gpu_buf.size() {
             self.gpu_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("material_ssbo"),
-                size: self.gpu_buf.size() * 2,
+                // Double on growth, but never smaller than the live table.
+                size: (self.gpu_buf.size() * 2).max(needed),
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             self.generation += 1;
+            self.upload_stats.growths += 1;
             self.dirty = true;
             self.flush(queue);
         } else {
+            // One coherent strategy: both fresh appends and reused rows are
+            // written in place — the whole table is uploaded only on growth
+            // (or once for row 0 at construction, via `dirty`).
             queue.write_buffer(
                 &self.gpu_buf,
                 u64::from(id) * entry_size,
                 bytemuck::bytes_of(&self.rows.entries[id as usize]),
             );
+            self.upload_stats.row_writes += 1;
             crate::render_profile::note_upload(entry_size);
         }
         id
@@ -360,6 +373,7 @@ impl MaterialAllocator {
         if self.dirty {
             let bytes = bytemuck::cast_slice(&self.rows.entries);
             queue.write_buffer(&self.gpu_buf, 0, bytes);
+            self.upload_stats.full_writes += 1;
             crate::render_profile::note_upload(bytes.len() as u64);
             self.dirty = false;
         }

@@ -4,13 +4,14 @@
 
 use crate::Resolver;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 /// Stable id for a logical material asset in [`ResourceManager`] (same as host `AssetId.0`).
@@ -21,15 +22,16 @@ pub struct MaterialsApi {
     /// Load `.mat` by path → [`MaterialAssetId`]. 0 = failed. GPU: [`Self::resolve`].
     load_fn: extern "C" fn(*mut u8, *const u8, usize) -> u64,
     load_with_defines_fn: extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> u64,
-    resolve_fn: extern "C" fn(*mut u8, u64) -> u32,
+    resolve_fn: Option<extern "C" fn(*mut u8, u64) -> u32>,
     /// Create material at runtime: shader_path + defines + props_json → MaterialHandle.
-    create_fn: extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> u32,
+    create_fn:
+        Option<extern "C" fn(*mut u8, *const u8, usize, *const u8, usize, *const u8, usize) -> u32>,
     /// Hot-reload material file → 0 on success, -1 on error.
     reload_fn: extern "C" fn(*mut u8, *const u8, usize) -> i32,
     /// Update a texture property on an existing material → 0 ok, -1 error.
-    set_texture_fn: extern "C" fn(*mut u8, u32, *const u8, usize, u32) -> i32,
+    set_texture_fn: Option<extern "C" fn(*mut u8, u32, *const u8, usize, u32) -> i32>,
     /// Drop one owner of a handle; the last owner frees the material.
-    release_fn: extern "C" fn(*mut u8, u32) -> i32,
+    release_fn: Option<extern "C" fn(*mut u8, u32) -> i32>,
 }
 
 unsafe impl Send for MaterialsApi {}
@@ -39,17 +41,24 @@ impl MaterialsApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            load_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:load")) },
+            load_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:materials:load").expect("v1:materials:load"))
+            },
             load_with_defines_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:materials:load_with_defines"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:materials:load_with_defines")
+                        .expect("v1:materials:load_with_defines"),
+                )
             },
-            resolve_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:resolve")) },
-            create_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:create")) },
-            reload_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:reload")) },
-            set_texture_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:materials:set_texture"))
-            },
-            release_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:release")) },
+            resolve_fn: resolve(r, "v1:materials:resolve")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            create_fn: resolve(r, "v1:materials:create")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            reload_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:reload").expect("v1:materials:reload")) },
+            set_texture_fn: resolve(r, "v1:materials:set_texture")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            release_fn: resolve(r, "v1:materials:release")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -68,7 +77,7 @@ impl MaterialsApi {
     /// Host / renderer prepare: upload RM material → GPU store. Gamelib must not call.
     #[doc(hidden)]
     pub fn resolve(&self, asset_id: MaterialAssetId) -> u32 {
-        (self.resolve_fn)(self.ctx, asset_id)
+        (crate::optional_fn(&self.resolve_fn, "v1:materials:resolve"))(self.ctx, asset_id)
     }
 
     /// Create a material at runtime.
@@ -80,7 +89,7 @@ impl MaterialsApi {
     pub fn create(&self, shader_path: &str, defines: &str, props_json: &[u8]) -> u32 {
         let sp = shader_path.as_bytes();
         let df = defines.as_bytes();
-        (self.create_fn)(
+        (crate::optional_fn(&self.create_fn, "v1:materials:create"))(
             self.ctx,
             sp.as_ptr(),
             sp.len(),
@@ -108,7 +117,13 @@ impl MaterialsApi {
     /// Returns 0 on success, -1 on error.
     pub fn set_texture(&self, handle: u32, prop_name: &str, slot: u32) -> i32 {
         let bytes = prop_name.as_bytes();
-        (self.set_texture_fn)(self.ctx, handle, bytes.as_ptr(), bytes.len(), slot)
+        (crate::optional_fn(&self.set_texture_fn, "v1:materials:set_texture"))(
+            self.ctx,
+            handle,
+            bytes.as_ptr(),
+            bytes.len(),
+            slot,
+        )
     }
 
     /// Drop one owner of a material handle (scene unload). The engine
@@ -117,6 +132,6 @@ impl MaterialsApi {
     /// and its texture slots. A handle still owned elsewhere stays alive.
     /// Returns 0 when an owner was dropped, -1 for an unknown handle.
     pub fn release(&self, handle: u32) -> i32 {
-        (self.release_fn)(self.ctx, handle)
+        (crate::optional_fn(&self.release_fn, "v1:materials:release"))(self.ctx, handle)
     }
 }

@@ -38,6 +38,10 @@ pub enum SVC {
     /// Unreliable voice relay packet (`super::voice`): server → client.
     /// Body: `[u8 sender_slot][u8 route][u32 LE sequence][opus ≤ MAX_OPUS_BYTES]`.
     Voice = 15,
+    /// One chunk of a reliable bounded blob (`super::blob`): server → client.
+    /// Body: `[u64 LE id][u32 LE chunk_index][u32 LE chunk_total]
+    /// [u32 LE total_len][bytes ≤ MAX_CHUNK_BYTES]`.
+    BlobChunk = 16,
 }
 
 impl SVC {
@@ -59,6 +63,7 @@ impl SVC {
             13 => Some(Self::UserCmdAck),
             14 => Some(Self::ParticlesEmit),
             15 => Some(Self::Voice),
+            16 => Some(Self::BlobChunk),
             _ => None,
         }
     }
@@ -81,6 +86,9 @@ pub enum CLC {
     /// Body: `[u32 LE sequence][opus ≤ MAX_OPUS_BYTES]` (no route — routing
     /// and the route byte are server-gamelib decisions).
     Voice = 4,
+    /// One chunk of a reliable bounded blob (`super::blob`): client → server.
+    /// Same body layout as `SVC::BlobChunk`.
+    BlobChunk = 5,
 }
 
 impl CLC {
@@ -91,6 +99,7 @@ impl CLC {
             2 => Some(Self::UserCmd),
             3 => Some(Self::ClientCommand),
             4 => Some(Self::Voice),
+            5 => Some(Self::BlobChunk),
             _ => None,
         }
     }

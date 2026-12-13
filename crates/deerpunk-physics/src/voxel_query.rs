@@ -8,7 +8,6 @@
 
 use super::abi::{VOXEL_VOLUME_BITSET_BYTES, VOXEL_VOLUME_SIZE};
 use super::backend::{CapsuleCastHit, RayCastHit};
-use glam::Vec3;
 
 /// One registered voxel volume (host-side; not a Rapier collider).
 #[derive(Clone, Debug)]
@@ -69,6 +68,8 @@ pub fn cast_ray_volume(
     // If outside [0, S)³, advance to the entry point (slab intersection).
     let mut t_enter = 0.0f32;
     let mut t_exit = max_dist;
+    // Axis whose slab determines the entry point; the entry face normal.
+    let mut entry_axis = 0usize;
     let outside = x < 0.0 || x >= S || y < 0.0 || y >= S || z < 0.0 || z >= S;
     if outside {
         for axis in 0..3 {
@@ -83,7 +84,10 @@ pub fn cast_ray_volume(
                 let t1 = (0.0 - p) * inv_d;
                 let t2 = (S - p) * inv_d;
                 let (tnear, tfar) = if t1 < t2 { (t1, t2) } else { (t2, t1) };
-                t_enter = t_enter.max(tnear);
+                if tnear > t_enter {
+                    t_enter = tnear;
+                    entry_axis = axis;
+                }
                 t_exit = t_exit.min(tfar);
                 if t_enter > t_exit {
                     return None;
@@ -107,15 +111,14 @@ pub fn cast_ray_volume(
     let mut t_max = [0.0f32; 3];
     let mut t_delta = [0.0f32; 3];
     let pos = [x, y, z];
+    let cells = [ix, iy, iz];
     for axis in 0..3 {
         if d[axis] > 0.0 {
             step[axis] = 1;
-            let boundary = (ix + 1) as f32;
-            t_max[axis] = (boundary - pos[axis]) / d[axis];
+            t_max[axis] = ((cells[axis] + 1) as f32 - pos[axis]) / d[axis];
         } else if d[axis] < 0.0 {
             step[axis] = -1;
-            let boundary = ix as f32;
-            t_max[axis] = (boundary - pos[axis]) / d[axis];
+            t_max[axis] = (cells[axis] as f32 - pos[axis]) / d[axis];
         } else {
             step[axis] = 0;
             t_max[axis] = f32::INFINITY;
@@ -128,23 +131,27 @@ pub fn cast_ray_volume(
     }
 
     let mut traveled = 0.0f32;
-    let mut last_axis = 0usize;
+    // The entry face (or the first boundary crossed when starting inside).
+    let mut last_axis = entry_axis;
     loop {
         if (0..S_I).contains(&ix)
             && (0..S_I).contains(&iy)
             && (0..S_I).contains(&iz)
             && volume.is_solid(ix as usize, iy as usize, iz as usize)
         {
+            // `traveled` runs from the volume entry point; world distance
+            // includes the approach to the volume.
+            let dist = t_enter + traveled;
             let mut normal = [0.0f32; 3];
             normal[last_axis] = -step[last_axis] as f32;
             let point = [
-                origin[0] + d[0] * traveled,
-                origin[1] + d[1] * traveled,
-                origin[2] + d[2] * traveled,
+                origin[0] + d[0] * dist,
+                origin[1] + d[1] * dist,
+                origin[2] + d[2] * dist,
             ];
             return Some(RayCastHit {
                 fraction: if max_dist > 0.0 {
-                    traveled / max_dist
+                    dist / max_dist
                 } else {
                     1.0
                 },
@@ -368,5 +375,103 @@ fn other_axes(axis: usize) -> (usize, usize) {
         0 => (1, 2),
         1 => (0, 2),
         _ => (0, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::VOXEL_VOLUME_SIZE;
+
+    fn volume(origin: [i32; 3], cells: &[[usize; 3]]) -> VoxelVolume {
+        let mut bits = Box::new([0u8; VOXEL_VOLUME_BITSET_BYTES]);
+        for &[x, y, z] in cells {
+            let i = x + y * VOXEL_VOLUME_SIZE + z * VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE;
+            bits[i >> 3] |= 1 << (i & 7);
+        }
+        VoxelVolume { origin, solid: bits }
+    }
+
+    /// Rays entering through each of the six volume faces: the normal is the
+    /// entry axis (not X), and the world hit distance includes the approach
+    /// to the volume (not distance from entry).
+    #[test]
+    fn ray_entry_axis_and_distance_for_all_six_faces() {
+        let s = VOXEL_VOLUME_SIZE as f32;
+        // One solid cell well inside: [10,11)³.
+        let vol = volume([0, 0, 0], &[[10, 10, 10]]);
+        for axis in 0..3 {
+            for dir_sign in [1.0f32, -1.0] {
+                let mut dir = [0.0f32; 3];
+                dir[axis] = dir_sign;
+                // Start 2 units outside the volume, aligned with the cell.
+                let mut origin = [10.5f32; 3];
+                origin[axis] = if dir_sign > 0.0 { -2.0 } else { s + 2.0 };
+
+                let hit = cast_ray_volume(&vol, origin, dir, s * 3.0, 7)
+                    .unwrap_or_else(|| panic!("axis={axis} sign={dir_sign}: expected hit"));
+                assert_eq!(hit.entity, 7);
+                // Entry face of the first solid cell: axis-aligned, opposing dir.
+                let mut normal = [0.0f32; 3];
+                normal[axis] = -dir_sign;
+                assert_eq!(hit.normal, normal, "axis={axis} sign={dir_sign}");
+                // dist: +axis enters at 0 → face at 10 (travel 12); -axis enters
+                // at s → face at 11 (travel s - 9).
+                let expected = if dir_sign > 0.0 { 12.0 } else { s - 9.0 };
+                let got = hit.fraction * s * 3.0;
+                assert!(
+                    (got - expected).abs() < 1e-4,
+                    "axis={axis} sign={dir_sign}: dist {got}, want {expected}"
+                );
+                for a in 0..3 {
+                    let want = origin[a] + dir[a] * expected;
+                    assert!(
+                        (hit.point[a] - want).abs() < 1e-4,
+                        "axis={axis} sign={dir_sign}: point {:?}",
+                        hit.point
+                    );
+                }
+            }
+        }
+    }
+
+    /// Nonzero volume origin and unequal coordinates: each axis uses its own
+    /// cell index, and a non-unit direction is normalized.
+    #[test]
+    fn ray_unequal_coordinates_with_offset_volume() {
+        let vol = volume([10, 20, 30], &[[3, 4, 5]]);
+        let origin = [13.5, 24.5, 20.0];
+        let hit = cast_ray_volume(&vol, origin, [0.0, 0.0, 7.0], 40.0, 1).expect("hit");
+        // Enters the volume at z=30 (t=10), first solid face at z=35 (t=15).
+        assert!((hit.fraction - 15.0 / 40.0).abs() < 1e-4, "got {}", hit.fraction);
+        assert_eq!(hit.normal, [0.0, 0.0, -1.0]);
+        assert!((hit.point[2] - 35.0).abs() < 1e-4);
+        assert_eq!(hit.point[0], 13.5);
+        assert_eq!(hit.point[1], 24.5);
+    }
+
+    /// Two solid cells along the ray: the nearer one wins.
+    #[test]
+    fn ray_returns_nearest_hit() {
+        let vol = volume([0, 0, 0], &[[14, 0, 0], [10, 0, 0]]);
+        let hit = cast_ray_volume(&vol, [-2.0, 0.5, 0.5], [1.0, 0.0, 0.0], 40.0, 1).expect("hit");
+        let dist = hit.fraction * 40.0;
+        assert!((dist - 12.0).abs() < 1e-4, "near cell face at x=10, got {dist}");
+    }
+
+    /// Origin already inside a solid cell: hit at distance 0.
+    #[test]
+    fn ray_starting_inside_solid_hits_immediately() {
+        let vol = volume([0, 0, 0], &[[10, 0, 0]]);
+        let hit = cast_ray_volume(&vol, [10.5, 0.5, 0.5], [1.0, 0.0, 0.0], 40.0, 1).expect("hit");
+        assert_eq!(hit.fraction, 0.0);
+        assert_eq!(hit.point, [10.5, 0.5, 0.5]);
+    }
+
+    /// The solid cell lies beyond max_dist: no hit.
+    #[test]
+    fn ray_respects_max_dist() {
+        let vol = volume([0, 0, 0], &[[10, 0, 0]]);
+        assert!(cast_ray_volume(&vol, [-2.0, 0.5, 0.5], [1.0, 0.0, 0.0], 10.0, 1).is_none());
     }
 }

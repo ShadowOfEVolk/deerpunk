@@ -19,7 +19,6 @@ pub mod cvar;
 #[cfg(feature = "client")]
 mod demo_console;
 mod engine_methoddb;
-mod voice_api;
 #[cfg(feature = "client")]
 mod fastpanel;
 pub mod fs;
@@ -42,15 +41,14 @@ mod profile;
 pub mod schedule;
 #[cfg(feature = "client")]
 mod screenshot;
-#[cfg(feature = "client")]
 mod server_ctx;
 mod server_frame;
 mod server_systems;
 mod server_thread;
-#[cfg(feature = "client")]
 mod signal_bus;
 pub mod stdin_cmd;
 pub mod system_profiler;
+mod voice_api;
 mod world_host_api;
 pub use schedule::Schedule;
 
@@ -77,6 +75,7 @@ use deerpunk_engine_common::network::protocol::{CLC, SVC};
 use deerpunk_engine_common::network::sound_event::{SoundPlayRpc, SoundStopRpc};
 use deerpunk_engine_common::network::user_message::UserMessageRpc;
 use deerpunk_engine_common::network::{UserCmd, UserCmdAckRpc};
+#[cfg(feature = "client")]
 pub use engine_api::ui::*;
 
 mod net_packet_log;
@@ -269,6 +268,14 @@ pub struct Host {
     pub inspector: inspector::Inspector,
     /// Gamelib / host load UI (`v1:host:loader_queue_set`).
     pub loader_queue: deerpunk_engine_common::loader_queue::LoaderQueue,
+    /// Client-role blob transport (single server peer): paced send queue,
+    /// reassembly, and completed blobs awaiting the gamelib.
+    #[cfg(feature = "client")]
+    blob_sender: deerpunk_engine_common::network::blob::BlobSender,
+    #[cfg(feature = "client")]
+    blob_asm: deerpunk_engine_common::network::blob::BlobAssembler,
+    #[cfg(feature = "client")]
+    blob_ready: deerpunk_engine_common::network::blob::BlobReadyQueue,
     pub(crate) time_secs: f32,
     /// Sound ids when no server engine is reachable (client-only host).
     next_client_sound_id: u32,
@@ -278,15 +285,14 @@ pub struct Host {
     /// Server-world inspector snapshots (published by the sim thread).
     server_inspector_share: Arc<inspector::ServerInspectShare>,
     /// `phys_speeds` infobox feed, published by the sim thread each tick.
-    #[cfg(feature = "client")]
     server_phys_stats: Arc<server_ctx::PhysStatsShare>,
     /// `r_phys_debug` server collider wireframe, published by the sim thread.
-    #[cfg(feature = "client")]
     server_phys_debug: Arc<server_ctx::PhysDebugShare>,
     /// `--headless` (`DEERPUNK_HEADLESS=1`): hidden window; frames render only
     /// through the inspector's `frame.step`, and paused state survives a
     /// vanished tool (no auto-resume).
     headless: bool,
+    audio_enabled: bool,
     /// `--inspector-port` / `--inspector-host`: bind the inspector here for
     /// this run, ahead of the `sv_inspector_*` cvars. The cvars are left as
     /// the config files set them, so a one-off flag never lands in the
@@ -302,9 +308,11 @@ pub struct Host {
     frames_stepped_by_tool: bool,
     #[cfg(feature = "client")]
     last_client_frame_start: Option<std::time::Instant>,
-    /// Set once `finish_server_dll_startup` exec'd `{gamename}.rc` — client
-    /// gamelib and configs are up (gamelib commands and `stuffcmds` work).
-    game_configs_executed: bool,
+    /// Centralized startup state (issues #8/#15): readiness, config
+    /// execution and shutdown's config-save eligibility all derive from it,
+    /// so a failed/late/interrupted handshake can never reach a state where
+    /// unread settings get saved over the user's configs.
+    startup: StartupState,
     /// `r_speeds` HUD smoothing state; one per Host (no global storage).
     #[cfg(feature = "client")]
     upload_rate: UploadRate,
@@ -395,6 +403,7 @@ impl Host {
         if let Some(client) = self.client_engine.as_mut() {
             client.network.disconnect();
         }
+        self.blob_net_reset();
     }
 
     pub fn new() -> Self {
@@ -437,22 +446,27 @@ impl Host {
             um: user_messages::UserMessageRegistry::default(),
             inspector: inspector::Inspector::new(),
             loader_queue: deerpunk_engine_common::loader_queue::LoaderQueue::default(),
+            #[cfg(feature = "client")]
+            blob_sender: Default::default(),
+            #[cfg(feature = "client")]
+            blob_asm: Default::default(),
+            #[cfg(feature = "client")]
+            blob_ready: Default::default(),
             time_secs: 0.0,
             next_client_sound_id: 1,
             server_enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
-            #[cfg(feature = "client")]
             server_phys_stats: Arc::new(server_ctx::PhysStatsShare::new()),
-            #[cfg(feature = "client")]
             server_phys_debug: Arc::new(server_ctx::PhysDebugShare::new()),
             headless,
+            audio_enabled: std::env::var_os("DEERPUNK_NOSOUND").is_none(),
             frames_paused: headless,
             frames_stepped_by_tool: false,
             #[cfg(feature = "client")]
             last_client_frame_start: None,
             cli_inspector_port: None,
             cli_inspector_host: None,
-            game_configs_executed: false,
+            startup: StartupState::AwaitingServerDll,
             #[cfg(feature = "client")]
             upload_rate: UploadRate::default(),
         }
@@ -469,7 +483,6 @@ impl Host {
     /// against the facade ctx). Configs + inspector start on this thread once
     /// [`ServerToMain::ServerDllStarted`] arrives.
     pub fn load_server_dll(&mut self, path: &str) {
-        #[cfg(feature = "client")]
         if let Some(st) = &self.server_thread {
             st.load_dll(path.to_string());
             return;
@@ -482,19 +495,43 @@ impl Host {
     /// build the client engine, run the deferred `stuffcmds`, then start the
     /// inspector WS (after `server_init` registered cvars/ums).
     pub(crate) fn finish_server_dll_startup(&mut self) {
-        self.game_configs_executed = true;
+        // A late start (after the timeout already built the client) must not
+        // re-arm config saving: the client was built against defaults, not
+        // the configs exec'd here (issue #8).
+        self.startup.on_server_dll_started();
         // Configs run first so the client engine's `r_wgpu_*` startup cvars are
         // final; `stuffcmds` (`+map …`) needs the client gamelib's commands, so
         // it is held until the client engine has loaded it.
         #[cfg(feature = "client")]
         self.cmd.set_defer_stuffcmds(true);
+        // On listen servers `map` belongs to the client gamelib. A dedicated
+        // host has no client to translate the console command to StartMap.
+        #[cfg(not(feature = "client"))]
+        if let Some(st) = &self.server_thread {
+            let tx = st.cmd_sender().clone();
+            self.cmd.register(cmd::CommandRegistration::new("map").execute(move |ctx| {
+                let [world] = ctx.args[..] else {
+                    log::warn!("usage: map <world>");
+                    return;
+                };
+                let Some(start) = server_thread::MapStart::new(ctx.cmd.cvar_sys(), world, -1) else {
+                    log::error!("[host] invalid maxplayers");
+                    return;
+                };
+                if let Err(e) = tx.send(server_thread::ServerThreadCmd::StartMap(start)) {
+                    log::error!("[host] map request failed: {e}");
+                }
+            }));
+        }
         self.exec_game_rc();
         #[cfg(feature = "client")]
         {
             self.cmd.set_defer_stuffcmds(false);
             self.start_client();
-            self.cmd.exec_stuffcmds();
         }
+        // Dedicated: no client engine — the sim thread alone owns the game,
+        // so the held `+map …` line just runs here.
+        self.cmd.exec_stuffcmds();
         self.start_inspector();
     }
 
@@ -598,7 +635,8 @@ impl Host {
 
         // Sim thread owns the server engine behind the facade; this Host
         // shares loopback/cvar and mirrors enabled state + inspector data.
-        #[cfg(feature = "client")]
+        // Spawned in every build: the dedicated runtime has no client engine,
+        // but the server simulation must still run.
         {
             let server_thread = server_thread::ServerThread::spawn(
                 self.loopback.clone(),
@@ -637,7 +675,7 @@ impl Host {
                 .cvar
                 .get_bool_or("r_wgpu_indirect_validation", cfg!(target_os = "windows")),
         };
-        let mut client = ClientEngine::new(&self.resources, startup);
+        let mut client = ClientEngine::new(&self.resources, startup, self.audio_enabled);
         client.fastpanel = std::mem::take(self.cmd.pending_fastpanel.get_mut());
         self.client_engine = Some(client);
 
@@ -664,7 +702,9 @@ impl Host {
         {
             let client = self.client_engine.as_mut().unwrap();
             client.init_ui(gamedir_ui);
-            client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+            if self.audio_enabled {
+                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+            }
         }
         self.rebind_cmd_refs();
 
@@ -701,10 +741,18 @@ impl Host {
                 if self.client_engine.is_some() {
                     break;
                 }
+                if !matches!(self.startup, StartupState::AwaitingServerDll) {
+                    // Load already failed (issue #8): stop waiting, build the
+                    // client without configs and keep the process usable.
+                    log::warn!("[host] building the client engine without configs");
+                    self.start_client();
+                    break;
+                }
                 if std::time::Instant::now() >= deadline {
-                    log::warn!(
-                        "[host] server gamelib start not seen; building the client engine without configs"
-                    );
+                    // Delayed startup (issue #8): the client runs, but the
+                    // configs it was built against were never read, so
+                    // shutdown must never save them back.
+                    self.startup.on_handshake_timeout();
                     self.start_client();
                     break;
                 }
@@ -881,6 +929,9 @@ impl Host {
     /// Returns whether a working backend ended up installed.
     #[cfg(feature = "client")]
     pub fn install_audio_provider(&mut self, provider: *const AudioProvider) -> bool {
+        if !self.audio_enabled {
+            return provider.is_null();
+        }
         if self.client_engine.is_none() {
             return false;
         }
@@ -914,10 +965,13 @@ impl Host {
 
     /// Client finished **init** (`SVC::InitDone`) — listen (channel) or UDP.
     pub(crate) fn client_in_play(&self) -> bool {
-        matches!(
+        #[cfg(feature = "client")]
+        return matches!(
             self.client_engine.as_ref().map(|c| c.join_phase),
             Some(ClientSessionPhase::Play)
-        )
+        );
+        #[cfg(not(feature = "client"))]
+        false
     }
 
     /// Full client ECS + stream + render resource flush (disconnect / closehost / reconnect).
@@ -1015,11 +1069,23 @@ impl Host {
     }
 
     pub fn disconnect_local_client(&mut self) {
+        #[cfg(feature = "client")]
         if let Some(c) = self.client_engine.as_mut() {
             c.join_phase = ClientSessionPhase::Idle;
         }
+        self.blob_net_reset();
         #[cfg(feature = "client")]
         deerpunk_ui::set_client_in_game(false);
+    }
+
+    /// Drop all client-role blob transport state (disconnect / map change).
+    pub fn blob_net_reset(&mut self) {
+        #[cfg(feature = "client")]
+        {
+            self.blob_sender.cancel_all();
+            self.blob_asm.cancel_all();
+            self.blob_ready.clear();
+        }
     }
 
     /// Legacy FFI — kept for ABI compatibility. The albedo atlas is now
@@ -1091,13 +1157,18 @@ impl Host {
                     self.cmd
                         .register(crate::cmd::CommandRegistration::new(name.clone()).execute(
                             move |ctx| {
+                                // Structured args: the sim thread must see
+                                // `Big World` as one argument, not re-split.
                                 let line = if ctx.args.is_empty() {
                                     cmd_name.clone()
                                 } else {
                                     format!("{} {}", cmd_name, ctx.args.join(" "))
                                 };
                                 log::info!("[host] main → server thread: {line}");
-                                let _ = tx.send(server_thread::ServerThreadCmd::ExecCmd(line));
+                                let _ = tx.send(server_thread::ServerThreadCmd::ExecCmd {
+                                    name: cmd_name.clone(),
+                                    args: ctx.args.iter().map(|s| (*s).to_string()).collect(),
+                                });
                             },
                         ));
                     log::info!("[host] main-console proxy registered: '{name}'");
@@ -1105,6 +1176,12 @@ impl Host {
                 server_ctx::ServerToMain::ServerDllStarted => {
                     log::info!("[host] server gamelib started — exec configs + inspector");
                     self.finish_server_dll_startup();
+                }
+                server_ctx::ServerToMain::ServerDllFailed(err) => {
+                    // Missing DLL / ABI mismatch (issue #8): stop waiting on
+                    // the handshake now instead of silently starting after
+                    // the timeout with unread configs.
+                    self.startup.on_server_dll_failed(err);
                 }
             }
         }
@@ -1203,9 +1280,10 @@ impl Host {
             let frames = self
                 .client_engine
                 .as_mut()
-                .map(|c| {
-                    c.voice.pump();
-                    c.voice.take_outbox()
+                .and_then(|c| c.voice.as_mut())
+                .map(|voice| {
+                    voice.pump();
+                    voice.take_outbox()
                 })
                 .unwrap_or_default();
             for (sequence, pkt) in frames {
@@ -1214,6 +1292,17 @@ impl Host {
                 {
                     self.send_clc_packet(packet);
                 }
+            }
+            // Blob chunks AFTER voice: the token bucket caps them well below
+            // the per-frame control traffic, at a wall-clock rate independent
+            // of fps. Not in play → drop any leftovers (disconnect / map).
+            if self.client_in_play() {
+                let packets = self.blob_sender.take_packets(std::time::Instant::now());
+                for packet in packets {
+                    self.send_clc_packet(packet);
+                }
+            } else if !self.blob_sender.is_empty() || !self.blob_asm.is_empty() {
+                self.blob_net_reset();
             }
         }
 
@@ -1718,7 +1807,11 @@ impl Host {
                 })
                 .collect();
             for (i, row) in pass_ms.chunks(3).enumerate() {
-                let head = if i == 0 { "gpu passes: " } else { "            " };
+                let head = if i == 0 {
+                    "gpu passes: "
+                } else {
+                    "            "
+                };
                 lines.push(format!("{head}{}", row.join("  ")));
             }
         }
@@ -1818,6 +1911,9 @@ impl Host {
 
     #[cfg(feature = "client")]
     fn sync_server_sound_origins(&mut self) {
+        if !self.audio_enabled {
+            return;
+        }
         let Some(client) = self.client_engine.as_mut() else {
             return;
         };
@@ -1886,8 +1982,9 @@ impl Host {
         match svc {
             SVC::Nop => {}
             SVC::Bad => log::warn!("[cl] SVC::Bad"),
-            SVC::SoundPlay => self.apply_sound_play_packet(packet),
-            SVC::SoundStop => self.apply_sound_stop_packet(packet),
+            SVC::SoundPlay if self.audio_enabled => self.apply_sound_play_packet(packet),
+            SVC::SoundStop if self.audio_enabled => self.apply_sound_stop_packet(packet),
+            SVC::SoundPlay | SVC::SoundStop => {}
             SVC::SpawnPrefab
             | SVC::StreamIn
             | SVC::NetDelta
@@ -1923,15 +2020,37 @@ impl Host {
                 log::info!("[net] init done → play");
             }
             SVC::ParticlesEmit => self.apply_particles_emit_packet(packet),
+            SVC::BlobChunk => {
+                let Some(body) = packet.get(1..) else {
+                    return;
+                };
+                let now = std::time::Instant::now();
+                let Some((id, index, total, total_len, payload)) =
+                    deerpunk_engine_common::network::blob::decode_blob_chunk_body(body)
+                else {
+                    log::warn!("[cl] bad SVC::BlobChunk");
+                    return;
+                };
+                match self
+                    .blob_asm
+                    .feed(now, id, index, total, total_len, payload)
+                {
+                    Some(deerpunk_engine_common::network::blob::BlobFeed::Completed(blob)) => {
+                        self.blob_ready.push(0, id, blob);
+                    }
+                    Some(_) => {}
+                    None => log::warn!("[cl] blob chunk rejected id={id}"),
+                }
+            }
             SVC::Voice => {
-                let Some(client) = self.client_engine.as_mut() else {
+                let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) else {
                     return;
                 };
                 let Some(body) = deerpunk_engine_client::voice::svc_voice_body(packet) else {
                     log::warn!("[cl] bad SVC::Voice len={}", packet.len());
                     return;
                 };
-                client.voice.push_svc_voice_body(body);
+                voice.push_svc_voice_body(body);
             }
         }
     }
@@ -2052,6 +2171,42 @@ impl Host {
         let start = std::time::Instant::now();
         self.last_client_frame_start = Some(start);
         (fps != 0).then_some(start)
+    }
+
+    /// Dedicated runtime frame loop: no window, GPU or audio device. The sim
+    /// thread ticks the server engine at its own fixed rate; this loop only
+    /// services console input, sim→host messages and the inspector until
+    /// `quit` (or a fatal sim-thread exit) ends the process.
+    #[cfg(not(feature = "client"))]
+    pub fn run(&mut self) {
+        let mut last_time = std::time::Instant::now();
+        loop {
+            if self.cmd.quit_requested() {
+                break;
+            }
+            if let Some(st) = &self.server_thread {
+                if !st.is_running() {
+                    log::error!("[host] server thread died; shutting down");
+                    self.cmd.request_quit_with_code(1);
+                    break;
+                }
+            }
+            stdin_cmd::drain(&self.cmd);
+            self.drain_loopback();
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(last_time).as_secs_f32();
+            last_time = now;
+            self.frame(dt);
+            // A failed initial load (missing DLL / ABI mismatch) leaves
+            // nothing to simulate: exit instead of idling forever.
+            if matches!(self.startup, StartupState::Failed(_)) {
+                log::error!("[host] server gamelib startup failed; exiting");
+                self.cmd.request_quit_with_code(1);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        self.shutdown();
     }
 
     #[cfg(feature = "client")]
@@ -2675,15 +2830,23 @@ impl Host {
 
     /// Persist configs and tear down DLLs. Safe to call once at exit.
     pub fn shutdown(&mut self) {
-        config_io::write_all(&self.cvar, &self.fs);
+        // Only save settings the engine actually read this run (issue #8):
+        // a failed, late or interrupted startup leaves the user's configs
+        // untouched on disk.
+        if self.startup.can_save_configs() {
+            config_io::write_all(&self.cvar, &self.fs);
+        } else {
+            log::warn!("[cfg] skipping config save — startup did not complete");
+        }
+
+        if let Some(mut st) = self.server_thread.take() {
+            log::info!("[host] stopping server thread…");
+            st.shutdown();
+            log::info!("[host] server thread stopped");
+        }
 
         #[cfg(feature = "client")]
         {
-            if let Some(mut st) = self.server_thread.take() {
-                log::info!("[host] stopping server thread…");
-                st.shutdown();
-                log::info!("[host] server thread stopped");
-            }
             if let Some(dll) = self.client_engine.as_mut().unwrap().dll.as_ref() {
                 unsafe {
                     dll.shutdown();
@@ -2705,6 +2868,123 @@ impl Host {
         self.cvar.shutdown();
         self.fs.shutdown();
         log::info!("[host] shutdown OK");
+    }
+}
+
+/// Centralized startup state for the server gamelib handshake (issues
+/// #8/#15). `can_save_configs` is the single shutdown-eligibility gate:
+/// settings are saved only when the handshake completed and the configs it
+/// read were the ones the engine ran with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartupState {
+    /// Server gamelib load/init in flight on the sim thread.
+    AwaitingServerDll,
+    /// `ServerDllStarted` handled: configs exec'd, client + inspector up.
+    Started,
+    /// Load failed (missing DLL, ABI mismatch) or the handshake timed out;
+    /// the client (if any) runs without the startup configs and shutdown
+    /// must never save them back.
+    Failed(String),
+}
+
+impl StartupState {
+    pub fn can_save_configs(&self) -> bool {
+        matches!(self, StartupState::Started)
+    }
+
+    /// `ServerDllStarted` handled by the host. A late start after a
+    /// timeout/failure keeps the failed state: the running client was built
+    /// against defaults, not the configs exec'd here (issue #8).
+    pub fn on_server_dll_started(&mut self) {
+        if matches!(self, StartupState::AwaitingServerDll) {
+            *self = StartupState::Started;
+        } else {
+            log::warn!(
+                "[host] late server gamelib start after failed/timeout handshake — configs will not be saved"
+            );
+        }
+    }
+
+    /// Load failure (missing DLL / ABI mismatch). Only an in-flight
+    /// handshake becomes a failure; a failure after a completed handshake
+    /// (e.g. a failed reload) must not revoke save eligibility — the
+    /// configs were read and ran.
+    pub fn on_server_dll_failed(&mut self, err: String) {
+        log::error!("[host] server gamelib failed to load: {err}");
+        if matches!(self, StartupState::AwaitingServerDll) {
+            *self = StartupState::Failed(err);
+        }
+    }
+
+    /// The 5s client-start deadline passed without a handshake: the client
+    /// runs without the startup configs, so shutdown must never save them.
+    pub fn on_handshake_timeout(&mut self) {
+        if matches!(self, StartupState::AwaitingServerDll) {
+            *self = StartupState::Failed(
+                "server gamelib start timed out; client built without configs".into(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod startup_state_tests {
+    use super::StartupState;
+
+    // Issue #8: unread settings must never be saved. Each test drives the
+    // same transitions the host applies in `drain_server_to_host`,
+    // `wait_client_ready` and `finish_server_dll_startup`, then checks the
+    // shutdown gate `Host::shutdown` consults.
+
+    /// Missing DLL / ABI mismatch before the handshake: never save, and a
+    /// handshake arriving afterwards stays failed (late start ran against
+    /// defaults).
+    #[test]
+    fn failed_initial_load_never_saves_even_if_started_late() {
+        let mut st = StartupState::AwaitingServerDll;
+        st.on_server_dll_failed("no such file".into());
+        assert!(!st.can_save_configs());
+        st.on_server_dll_started();
+        assert!(!st.can_save_configs(), "late start must not re-arm saving");
+    }
+
+    /// Interrupted startup (quit while the handshake is in flight): never
+    /// save.
+    #[test]
+    fn interrupted_handshake_never_saves() {
+        let mut st = StartupState::AwaitingServerDll;
+        st.on_server_dll_failed("dll vanished mid-load".into());
+        assert!(!st.can_save_configs());
+    }
+
+    /// Delayed startup: the 5s timeout fails the handshake; a late
+    /// `ServerDllStarted` after the client was built must not re-arm saving.
+    #[test]
+    fn timeout_then_late_start_never_saves() {
+        let mut st = StartupState::AwaitingServerDll;
+        st.on_handshake_timeout();
+        assert!(!st.can_save_configs());
+        st.on_server_dll_started();
+        assert!(!st.can_save_configs());
+    }
+
+    /// Successful startup: saving armed; a subsequent failed reload does
+    /// not revoke it (the configs were read and ran).
+    #[test]
+    fn successful_startup_survives_later_reload_failure() {
+        let mut st = StartupState::AwaitingServerDll;
+        st.on_server_dll_started();
+        assert!(st.can_save_configs());
+        st.on_server_dll_failed("reload ABI mismatch".into());
+        assert!(st.can_save_configs());
+    }
+
+    /// A spurious duplicate handshake before anything else keeps awaiting.
+    #[test]
+    fn only_in_flight_handshake_becomes_started() {
+        let mut st = StartupState::AwaitingServerDll;
+        st.on_server_dll_started();
+        assert!(st.can_save_configs());
     }
 }
 

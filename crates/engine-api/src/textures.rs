@@ -2,22 +2,25 @@
 
 use crate::Resolver;
 
-fn resolve(r: Resolver, name: &str) -> *const () {
+fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {
-        panic!("[engine-api] unresolved method: {}", name);
+        None
+    } else {
+        Some(ptr)
     }
-    ptr
 }
 
 pub struct TexturesApi {
     ctx: *mut u8,
     /// Rewrite an uploaded texture's pixels by URI → 0 ok, -1 error.
-    update_fn: extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize) -> i32,
+    update_fn:
+        Option<extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize) -> i32>,
     /// [`Self::update_texture`] with the colour space declared for the
     /// materialization case → 0 ok, -1 error.
-    update_fmt_fn: extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize, u32) -> i32,
+    update_fmt_fn:
+        Option<extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize, u32) -> i32>,
 }
 
 unsafe impl Send for TexturesApi {}
@@ -27,10 +30,10 @@ impl TexturesApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            update_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:textures:update_texture")) },
-            update_fmt_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:textures:update_texture_fmt"))
-            },
+            update_fn: resolve(r, "v1:textures:update_texture")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            update_fmt_fn: resolve(r, "v1:textures:update_texture_fmt")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -54,7 +57,7 @@ impl TexturesApi {
         rgba: &[u8],
     ) -> Result<(), String> {
         let bytes = uri.as_bytes();
-        let code = (self.update_fn)(
+        let code = (crate::optional_fn(&self.update_fn, "v1:textures:update_texture"))(
             self.ctx,
             bytes.as_ptr(),
             bytes.len(),
@@ -87,7 +90,7 @@ impl TexturesApi {
         fmt: u32,
     ) -> Result<(), String> {
         let bytes = uri.as_bytes();
-        let code = (self.update_fmt_fn)(
+        let code = (crate::optional_fn(&self.update_fmt_fn, "v1:textures:update_texture_fmt"))(
             self.ctx,
             bytes.as_ptr(),
             bytes.len(),

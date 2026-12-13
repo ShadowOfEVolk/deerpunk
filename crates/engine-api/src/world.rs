@@ -9,6 +9,9 @@ pub type ComponentId = u64;
 /// `v1:world:system_register` callback. One call per matching Flecs table.
 /// `fields[term]` is the column for query term `term`. Row `i` starts at
 /// `fields[term] + i * sizes[term]`. Pointers are valid only for the call.
+/// `v1:world:query_execute` callback. One row per matching entity.
+pub type WorldQueryCallback = extern "C" fn(u64, *const *const c_void, usize, *mut c_void);
+
 pub type WorldProgressSystemFn = extern "C" fn(
     entities: *const u64,
     count: u32,
@@ -28,30 +31,46 @@ fn resolve(r: Resolver, name: &str) -> *const () {
     ptr
 }
 
+/// Engine ABI surface of `v1:world:*`. The field types are the single source
+/// of truth: `api_table` derives `WORLD_API_ABI` from them at compile time
+/// and the engine-host test `api_abi_matches_generated_trampolines` checks
+/// that list against the macro-generated trampoline signatures.
+/// `()`-returning binds return an i32 status in the tramp.
+#[deerpunk_engine_macro::api_table(WORLD_API_ABI)]
 pub struct WorldApiResolved {
     ctx: *mut u8,
+    #[api("v1:world:get")]
     get_fn: extern "C" fn(*mut u8, u64, u64) -> *mut c_void,
+    #[api("v1:world:set")]
     set_fn: extern "C" fn(*mut u8, u64, u64, *const c_void, usize),
+    #[api("v1:world:has")]
     has_fn: extern "C" fn(*mut u8, u64, u64) -> bool,
+    #[api("v1:world:remove")]
     remove_fn: extern "C" fn(*mut u8, u64, u64),
+    #[api("v1:world:spawn")]
     spawn_fn: extern "C" fn(*mut u8) -> u64,
-    spawn_bundle_fn: extern "C" fn(*mut u8, *const u64, *const *mut c_void, usize) -> u64,
+    #[api("v1:world:destroy")]
     destroy_fn: extern "C" fn(*mut u8, u64),
+    #[api("v1:world:destroy_deferred")]
     destroy_deferred_fn: extern "C" fn(*mut u8, u64),
+    #[api("v1:world:clear")]
     clear_fn: extern "C" fn(*mut u8),
+    #[api("v1:world:query")]
     query_fn:
         extern "C" fn(*mut u8, *const u64, usize, *const u64, usize, *mut u64, usize) -> usize,
+    #[api("v1:world:query_count")]
     query_count_fn: extern "C" fn(*mut u8, *const u64, usize, *const u64, usize) -> usize,
+    #[api("v1:world:query_matches")]
     query_matches_fn: extern "C" fn(*mut u8, u64, *const u64, usize, *const u64, usize) -> bool,
+    #[api("v1:world:query_prepare")]
     query_prepare_fn: extern "C" fn(*mut u8, *const u8, usize) -> u32,
-    query_execute_fn: extern "C" fn(
-        *mut u8,
-        u32,
-        extern "C" fn(u64, *const *const c_void, usize, *mut c_void),
-        *mut c_void,
-    ),
+    #[api("v1:world:query_execute")]
+    query_execute_fn: extern "C" fn(*mut u8, u32, WorldQueryCallback, *mut c_void),
+    #[api("v1:world:spawn_prefab")]
     spawn_prefab_fn: extern "C" fn(*mut u8, *const u8, usize) -> u64,
+    #[api("v1:world:component_register")]
     component_register_fn: extern "C" fn(*mut u8, *const ComponentRegisterDesc) -> u64,
+    #[api("v1:world:system_register")]
     system_register_fn: extern "C" fn(
         *mut u8,
         *const u8,
@@ -62,11 +81,21 @@ pub struct WorldApiResolved {
         *mut c_void,
         f32,
     ) -> u64,
+    #[api("v1:world:system_set_interval")]
     system_set_interval_fn: extern "C" fn(*mut u8, u64, f32) -> i32,
+    #[api("v1:world:system_set_stage")]
     system_set_stage_fn: extern "C" fn(*mut u8, u64, *const u8, usize) -> i32,
+    #[api("v1:world:set_entity_name")]
     set_entity_name_fn: extern "C" fn(*mut u8, u64, *const u8, usize),
+    #[api("v1:world:spawn_child")]
     spawn_child_fn: extern "C" fn(*mut u8, u64) -> u64,
-    set_parent_fn: extern "C" fn(*mut u8, u64, u64, bool),
+    #[api("v1:world:set_parent")]
+    set_parent_fn: extern "C" fn(*mut u8, u64, u64, i32),
+    /// Frees a value buffer the engine allocated for a `get`/query callback
+    /// (host-owned; declared so the ABI contract covers it).
+    #[allow(dead_code)]
+    #[api("v1:world:free_value")]
+    free_value_fn: extern "C" fn(*mut u8, *mut c_void),
 }
 
 unsafe impl Send for WorldApiResolved {}
@@ -81,7 +110,6 @@ impl WorldApiResolved {
             has_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:has")) },
             remove_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:remove")) },
             spawn_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:spawn")) },
-            spawn_bundle_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:spawn_bundle")) },
             destroy_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:destroy")) },
             destroy_deferred_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:world:destroy_deferred"))
@@ -116,6 +144,7 @@ impl WorldApiResolved {
             },
             spawn_child_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:spawn_child")) },
             set_parent_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:set_parent")) },
+            free_value_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:free_value")) },
         }
     }
 
@@ -158,32 +187,6 @@ impl WorldApiResolved {
 
     pub fn spawn(&self) -> EntityId {
         (self.spawn_fn)(self.ctx)
-    }
-
-    pub fn spawn_bundle_raw(&self, components: &[(ComponentId, *const c_void, usize)]) -> EntityId {
-        let count = components.len();
-        if count == 0 {
-            return self.spawn();
-        }
-        let ids: Vec<u64> = components.iter().map(|(id, _, _)| *id).collect();
-        let data: Vec<*mut c_void> = components
-            .iter()
-            .map(|(_, ptr, _)| *ptr as *mut c_void)
-            .collect();
-        (self.spawn_bundle_fn)(self.ctx, ids.as_ptr(), data.as_ptr(), count)
-    }
-
-    pub fn spawn_bundle(&self, components: Vec<(ComponentId, Box<dyn std::any::Any>)>) -> EntityId {
-        let count = components.len();
-        if count == 0 {
-            return self.spawn();
-        }
-        let ids: Vec<u64> = components.iter().map(|(id, _)| *id).collect();
-        let data: Vec<*mut c_void> = components
-            .into_iter()
-            .map(|(_, d)| Box::into_raw(d) as *const u8 as *mut c_void)
-            .collect();
-        (self.spawn_bundle_fn)(self.ctx, ids.as_ptr(), data.as_ptr(), count)
     }
 
     pub fn destroy(&self, entity: EntityId) {
@@ -330,12 +333,13 @@ impl WorldApiResolved {
     }
 
     /// Set or replace the native `(ChildOf, parent)` pair; `None` detaches.
+    /// Public API stays ergonomic; the tramp takes `i32` (`has_parent`).
     pub fn set_parent(&self, child: EntityId, parent: Option<EntityId>) {
         let (parent, has_parent) = match parent {
             Some(p) => (p, true),
             None => (0, false),
         };
-        (self.set_parent_fn)(self.ctx, child, parent, has_parent);
+        (self.set_parent_fn)(self.ctx, child, parent, has_parent as i32);
     }
 
     pub fn system_set_interval(&self, system_id: u64, interval_secs: f32) {
@@ -403,10 +407,23 @@ mod tests {
         written
     }
 
+    /// Records `(child, parent, has_parent)` calls through the boundary.
+    static SET_PARENT_CALLS: std::sync::Mutex<Vec<(u64, u64, i32)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn fake_set_parent(_ctx: *mut u8, child: u64, parent: u64, has_parent: i32) {
+        SET_PARENT_CALLS
+            .lock()
+            .unwrap()
+            .push((child, parent, has_parent));
+    }
+
     extern "C" fn resolve(name: *const u8, len: usize) -> *const () {
         let name = unsafe { std::slice::from_raw_parts(name, len) };
         if name == b"v1:world:query" {
             fake_query as *const ()
+        } else if name == b"v1:world:set_parent" {
+            fake_set_parent as *const ()
         } else {
             noop as *const ()
         }
@@ -434,6 +451,21 @@ mod tests {
             assert_eq!(n, out.len());
             assert_eq!(out, api.query(require, exclude));
         }
+    }
+
+    /// Issue #6: attach and detach must go through the MethodDB boundary with
+    /// the generated i32 `has_parent` ABI.
+    #[test]
+    fn set_parent_attach_detach_crosses_the_boundary() {
+        SET_PARENT_CALLS.lock().unwrap().clear();
+        let mut world = FakeWorld { entities: Vec::new() };
+        let api = api(&mut world);
+        api.set_parent(7, Some(9));
+        api.set_parent(7, None);
+        assert_eq!(
+            *SET_PARENT_CALLS.lock().unwrap(),
+            vec![(7, 9, 1), (7, 0, 0)]
+        );
     }
 
     #[test]

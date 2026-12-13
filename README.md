@@ -134,6 +134,9 @@ deerpunk --headless +exec /tmp/check.cfg \
 echo $?   # 0 = passed, 1 = the log line did not appear within 6000 frames
 ```
 
+Add **`-nosound`** to skip audio output, game audio middleware, and microphone capture
+for the launch. It does not require `--headless`.
+
 For an interactive session there is the **inspector** — a WebSocket service over the live
 engine (JSON-RPC 2.0, default `127.0.0.1:9000`) with collections, console, frame stepping
 and captures — and `deerpunk-studio`'s `deerpunk-mcp` exposes it to AI agents as MCP tools.
