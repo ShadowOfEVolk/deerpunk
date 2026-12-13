@@ -89,6 +89,11 @@
 
 const SCENE_FLAG_HIDDEN: u32 = 1u;
 const SCENE_FLAG_TRANSPARENT: u32 = 2u;
+/// Mirrors `SCENE_FLAG_SKINNED` (gpu_scene.rs): skinned slots deform through
+/// bone palettes the stored box cannot see (it is the reference-pose bounds),
+/// so every cull test runs on the box grown by its own diagonal — the same
+/// conservative stand-in the shadow schedule applies CPU-side.
+const SCENE_FLAG_SKINNED: u32 = 4u;
 // Mirrors DRAW_FX_PRESENT | DRAW_FX_ADDITIVE in engine-common.
 const DRAW_FX_ADDITIVE_PRESENT: u32 = 0xc0000000u;
 
@@ -354,6 +359,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let obj = scene_meta[geo.slot];
     let transparent = (obj.flags & SCENE_FLAG_TRANSPARENT) != 0u;
+    // Skinned geometry animates beyond its stored box; grow the box so the
+    // frustum/face/HiZ tests stay conservative for the pose actually drawn.
+    var box_min = obj.bounds_min;
+    var box_max = obj.bounds_max;
+    if ((obj.flags & SCENE_FLAG_SKINNED) != 0u) {
+        let d = box_max - box_min;
+        let grow = sqrt(dot(d, d));
+        box_min = box_min - vec3<f32>(grow);
+        box_max = box_max + vec3<f32>(grow);
+    }
     // Geos of the other stream belong to the other dispatch's run. Shadow
     // casters dispatch once for both streams and must still clear their slots.
     if (params.shadow == 0u && u32(transparent) != params.stream) {
@@ -373,8 +388,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         && (obj.draw_fx & DRAW_FX_ADDITIVE_PRESENT) == DRAW_FX_ADDITIVE_PRESENT;
     let visible = !additive_shadow && (obj.flags & SCENE_FLAG_HIDDEN) == 0u
         && (obj.layer_mask & params.layer_mask) != 0u
-        && aabb_in_frustum(obj.bounds_min, obj.bounds_max)
-        && cardinal_face_visible(geo.face, obj.bounds_min, obj.bounds_max);
+        && aabb_in_frustum(box_min, box_max)
+        && cardinal_face_visible(geo.face, box_min, box_max);
     // The transparent stream's order comes from the sort (binding 8); the
     // opaque stream keeps the plan's arena order. Shadow casters always use
     // arena order — the shadow pass issues the groups itself, no sort — and
@@ -408,7 +423,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // HiZ occlusion: the occlusion re-check dispatch only (`hiz_mips != 0`,
     // the primary camera after this frame's `hiz_build`).
     if (params.hiz_mips != 0u) {
-        if (hiz_occluded(obj.bounds_min, obj.bounds_max)) {
+        if (hiz_occluded(box_min, box_max)) {
             arena[cmd] = DrawIndexedIndirectArgs(0u, 0u, 0u, 0, 0u);
             atomicAdd(&stats[2u], 1u);
             return;

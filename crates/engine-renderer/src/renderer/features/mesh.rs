@@ -2656,6 +2656,31 @@ impl Renderer {
             // Per (camera, ring): the per-ring shadow/DDGI uniforms are
             // primary-produced; the lights/cluster buffers are per camera.
             let ring = i % FRAME_RING_SLOTS;
+            // Overlay cameras (camera index > 0 in the compose stack) draw
+            // with their own projection: the world AO texture, the sun-shadow
+            // cascade array and the SSIL scene color were all produced for
+            // the primary view, so sampling them with this camera's screen
+            // position reads unrelated pixels. The shader-level stand-ins
+            // (AO 1, shadow off, no scene color) are the correct values here.
+            let primary = i / FRAME_RING_SLOTS == 0;
+            let ao_view = if primary {
+                ao_view.clone()
+            } else {
+                self.ao_dummy_view.clone()
+            };
+            let sample_view = if primary {
+                sample_view.clone()
+            } else {
+                self.shadow_dummy_view.clone()
+            };
+            let scene_color_view = if primary {
+                self.hdr
+                    .scene_color_view
+                    .clone()
+                    .unwrap_or_else(|| self.scene_color_dummy_view.clone())
+            } else {
+                self.scene_color_dummy_view.clone()
+            };
             *bg = self
                 .gpu
                 .device
@@ -2721,12 +2746,7 @@ impl Renderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 13,
-                            resource: wgpu::BindingResource::TextureView(
-                                self.hdr
-                                    .scene_color_view
-                                    .as_ref()
-                                    .unwrap_or(&self.scene_color_dummy_view),
-                            ),
+                            resource: wgpu::BindingResource::TextureView(&scene_color_view),
                         },
                     ],
                 });
