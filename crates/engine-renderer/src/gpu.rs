@@ -211,11 +211,11 @@ mod tests {
     fn texture_page_fits_fragment_stage_and_array_limits() {
         for (sampled, array, expected) in [
             (96, 1_000_000, 90), // macOS Metal
-            (128, 64, 64),      // Binding array is the tighter limit.
-            (8192, 8192, 4096), // Do not request needlessly large pages.
-            (46, 40, 40),       // Exactly enough for defaults, one material, and cookies.
-            (45, 40, 39),       // The requested minimum will be rejected.
-            (4, 100, 0),        // No stage capacity remains.
+            (128, 64, 64),       // Binding array is the tighter limit.
+            (8192, 8192, 4096),  // Do not request needlessly large pages.
+            (46, 40, 40),        // Exactly enough for defaults, one material, and cookies.
+            (45, 40, 39),        // The requested minimum will be rejected.
+            (4, 100, 0),         // No stage capacity remains.
         ] {
             let limits = wgpu::Limits {
                 max_sampled_textures_per_shader_stage: sampled,

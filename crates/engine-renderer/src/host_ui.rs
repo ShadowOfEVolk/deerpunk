@@ -614,8 +614,7 @@ impl HostUi {
                     let x = cmd.x.max(0.0).floor();
                     let y = cmd.y.max(0.0).floor();
                     let bounds = [x, y, x + cmd.w.floor(), y + cmd.h.floor()];
-                    let Some([x, y, w, h]) =
-                        crate::ui_pass::target_scissor(bounds, scale, output)
+                    let Some([x, y, w, h]) = crate::ui_pass::target_scissor(bounds, scale, output)
                     else {
                         continue;
                     };

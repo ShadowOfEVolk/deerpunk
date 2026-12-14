@@ -16,7 +16,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
-use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_SHADER_MASK, DrawFx};
+use deerpunk_engine_common::components::draw_fx::{DrawFx, BATCH_KEY_SHADER_MASK};
 #[cfg(test)]
 use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED};
 use deerpunk_engine_common::material::ShaderId;
@@ -719,7 +719,12 @@ impl GpuScene {
         SceneEntry {
             meta: SceneMetaGpu {
                 model: rec.model,
-                material_data: [group.material_row, rec.aux, self.fullbright, GRID_INDEX_NONE],
+                material_data: [
+                    group.material_row,
+                    rec.aux,
+                    self.fullbright,
+                    GRID_INDEX_NONE,
+                ],
                 bounds_min,
                 aux: family_key_if_skinned(rec.family),
                 bounds_max,
@@ -727,7 +732,11 @@ impl GpuScene {
                 face_geo_count: 0,
                 layer_mask: rec.layer_mask,
                 flags: skinned_flag(rec.family)
-                    | if group.transparent { SCENE_FLAG_TRANSPARENT } else { 0 },
+                    | if group.transparent {
+                        SCENE_FLAG_TRANSPARENT
+                    } else {
+                        0
+                    },
                 draw_fx: 0,
             },
             mesh: rec.mesh,
@@ -877,7 +886,11 @@ impl GpuScene {
                 face_geo_count: rec.groups.len() as u32,
                 layer_mask: rec.layer_mask,
                 flags: skinned_flag(rec.family)
-                    | if base_transparent { SCENE_FLAG_TRANSPARENT } else { 0 },
+                    | if base_transparent {
+                        SCENE_FLAG_TRANSPARENT
+                    } else {
+                        0
+                    },
                 draw_fx: 0,
             },
             mesh: rec.mesh,
@@ -1233,7 +1246,10 @@ impl GpuScene {
         }
         let mut changed = self.apply_draw_fx(slot, fx);
         let mut i = 0;
-        while let Some(&carrier) = self.entry(slot).multimesh.as_ref()
+        while let Some(&carrier) = self
+            .entry(slot)
+            .multimesh
+            .as_ref()
             .and_then(|state| state.group_carriers.get(i))
         {
             changed |= self.apply_draw_fx(carrier, fx);
@@ -1270,7 +1286,12 @@ impl GpuScene {
                 };
                 let now_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
                 entry.meta.draw_fx = fx;
-                (was_transparent, now_transparent, entry.meta.face_geo_start, entry.meta.face_geo_count)
+                (
+                    was_transparent,
+                    now_transparent,
+                    entry.meta.face_geo_start,
+                    entry.meta.face_geo_count,
+                )
             })
         else {
             return false;
@@ -1376,7 +1397,11 @@ impl GpuScene {
         let was_transparent = entry.meta.flags & SCENE_FLAG_TRANSPARENT != 0;
         let now_transparent = transparent || fx_flags != 0;
         entry.meta.flags = (entry.meta.flags & !SCENE_FLAG_TRANSPARENT)
-            | if now_transparent { SCENE_FLAG_TRANSPARENT } else { 0 };
+            | if now_transparent {
+                SCENE_FLAG_TRANSPARENT
+            } else {
+                0
+            };
         let rekeyed = entry.shader_id != shader_id;
         if rekeyed {
             entry.shader_id = shader_id;
@@ -2307,10 +2332,14 @@ mod tests {
         let previous_epoch = scene.epoch();
         let additive = blended.with_additive();
         assert!(scene.update_draw_fx(slot, additive.packed));
-        assert!(scene.epoch() > previous_epoch, "alpha to additive must rebuild batch groups");
-        assert!(scene.geos(slot).iter().all(|geo| {
-            geo.gpu.batch_key == (11 | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE)
-        }));
+        assert!(
+            scene.epoch() > previous_epoch,
+            "alpha to additive must rebuild batch groups"
+        );
+        assert!(scene
+            .geos(slot)
+            .iter()
+            .all(|geo| { geo.gpu.batch_key == (11 | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE) }));
         assert!(scene.update_draw_fx(slot, blended.packed));
 
         scene.dirty_meta.clear();
@@ -2673,7 +2702,10 @@ mod tests {
         assert!(scene.update_mask(slot, &[0b11]));
         assert_eq!(scene.dirty_bytes(), (0, 2 * 32));
         for (geo, group) in scene.geos(slot).iter().zip(groups) {
-            assert_eq!(geo.gpu.batch_key, group.shader_id | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE);
+            assert_eq!(
+                geo.gpu.batch_key,
+                group.shader_id | BATCH_KEY_BLENDED | BATCH_KEY_ADDITIVE
+            );
             assert_eq!(scene.entry(geo.gpu.slot).meta.draw_fx, fx.packed);
         }
 
@@ -2682,8 +2714,13 @@ mod tests {
         for (geo, group) in scene.geos(slot).iter().zip(groups) {
             assert_eq!(geo.gpu.batch_key, group.shader_id);
             assert_eq!(
-                scene.entry(geo.gpu.slot).meta.flags & (SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT),
-                if group.transparent { SCENE_FLAG_TRANSPARENT } else { 0 }
+                scene.entry(geo.gpu.slot).meta.flags
+                    & (SCENE_FLAG_DRAW_FX | SCENE_FLAG_TRANSPARENT),
+                if group.transparent {
+                    SCENE_FLAG_TRANSPARENT
+                } else {
+                    0
+                }
             );
         }
     }

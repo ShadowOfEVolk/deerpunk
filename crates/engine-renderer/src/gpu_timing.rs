@@ -271,7 +271,8 @@ impl GpuTimer {
             let Ok(res) = rx.try_recv() else { continue };
             s.rx = None;
             if res.is_ok() {
-                if let Some(timing) = read_ticks(s).and_then(|t| compute(&t, s.group_mask, period)) {
+                if let Some(timing) = read_ticks(s).and_then(|t| compute(&t, s.group_mask, period))
+                {
                     self.last = Some(timing);
                 }
             }
@@ -297,7 +298,11 @@ fn read_ticks(slot: &TimerSlot) -> Option<[u64; QUERY_COUNT as usize]> {
 /// starts bound each group; the frame end bounds the last recorded group. A
 /// group that did not run stays `None`, and the gap it left is folded into the
 /// preceding group.
-fn compute(ticks: &[u64; QUERY_COUNT as usize], group_mask: u8, period_ns: f32) -> Option<GpuTimings> {
+fn compute(
+    ticks: &[u64; QUERY_COUNT as usize],
+    group_mask: u8,
+    period_ns: f32,
+) -> Option<GpuTimings> {
     let ms = |t: u64| t as f64 * period_ns as f64 / 1e6;
     let first = ticks[QUERY_FRAME_START as usize];
     let last = ticks[QUERY_FRAME_END as usize];

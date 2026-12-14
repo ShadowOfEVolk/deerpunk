@@ -57,6 +57,11 @@ pub struct Particle {
     /// Shade by the scene sun/ambient (`particle.lit`); unlit sprites keep
     /// their own color.
     pub lit: bool,
+    /// Trail length in seconds from `particle.trail_seconds` (0 = billboard).
+    /// Sampled once per pack as `vel * min(age, trail_seconds)`.
+    pub trail_seconds: f32,
+    /// Flicker strength `0..1` from `particle.flicker`; 0 = no flicker math.
+    pub flicker: f32,
     /// GPU light grid result slot reserved for this spawn batch at the
     /// emitter position; sampled once and held for the particle's life (see
     /// [`GpuParticle::ambient_index`](deerpunk_engine_common::particle_gpu::GpuParticle::ambient_index)).

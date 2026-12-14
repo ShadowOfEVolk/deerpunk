@@ -153,7 +153,11 @@ impl MaterialRows {
 
     fn page_occupancy(&self) -> (u32, u32, u32) {
         let pages = self.pages.len() as u32;
-        let used = self.pages.iter().map(|page| page.dynamic.len() as u32).sum();
+        let used = self
+            .pages
+            .iter()
+            .map(|page| page.dynamic.len() as u32)
+            .sum();
         (pages, used, pages * self.dynamic_capacity as u32)
     }
 
@@ -163,7 +167,8 @@ impl MaterialRows {
         let mut distinct = [0; 4];
         let mut count = 0;
         for slot in raw {
-            if slot_index(slot) as usize >= DEFAULT_SLOTS.len() && !distinct[..count].contains(&slot)
+            if slot_index(slot) as usize >= DEFAULT_SLOTS.len()
+                && !distinct[..count].contains(&slot)
             {
                 distinct[count] = slot;
                 count += 1;
@@ -200,7 +205,12 @@ impl MaterialRows {
             let index = page.retain(raw[i], &mut changed) as u32;
             (index << u16::BITS) | (packed[i] & SLOT_FLAGS)
         });
-        [entry.albedo_idx, entry.normal_idx, entry.orm_idx, entry.emissive_idx] = local;
+        [
+            entry.albedo_idx,
+            entry.normal_idx,
+            entry.orm_idx,
+            entry.emissive_idx,
+        ] = local;
         if changed {
             self.pages_generation += 1;
         }
@@ -402,8 +412,12 @@ mod tests {
 
     fn material(indices: [u32; 4]) -> MaterialGpuEntry {
         let mut entry = <MaterialGpuEntry as bytemuck::Zeroable>::zeroed();
-        [entry.albedo_idx, entry.normal_idx, entry.orm_idx, entry.emissive_idx] =
-            indices.map(|index| index << u16::BITS);
+        [
+            entry.albedo_idx,
+            entry.normal_idx,
+            entry.orm_idx,
+            entry.emissive_idx,
+        ] = indices.map(|index| index << u16::BITS);
         entry
     }
 

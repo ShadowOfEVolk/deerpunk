@@ -49,6 +49,10 @@ pub(crate) fn unpack_capture(
     out
 }
 
+/// Frames a queued texture capture waits for its handle to render before the
+/// request expires (a frame of headroom over the request → spawn gap).
+const TEXTURE_CAPTURE_TIMEOUT_FRAMES: u32 = 60;
+
 enum CapturePhase {
     /// Copy recorded on the frame encoder; waiting for the owning submit.
     Copied {
@@ -70,6 +74,12 @@ enum CapturePhase {
 pub(crate) struct CaptureState {
     /// Capture requested by the game, not yet recorded on an encoder.
     pending: bool,
+    /// Handle of a `CameraTextureTarget` whose next rendered frame should be
+    /// captured (`Renderer::capture_request_texture`).
+    pending_texture: Option<u32>,
+    /// Frames `pending_texture` waited without its handle rendering; the
+    /// request expires so a typoed handle cannot block later captures.
+    pending_texture_age: u32,
     /// Copy after the UI passes instead of before them
     /// ([`Renderer::capture_request_after_ui`]).
     after_ui: bool,
@@ -82,6 +92,8 @@ impl CaptureState {
     pub(crate) const fn new() -> Self {
         Self {
             pending: false,
+            pending_texture: None,
+            pending_texture_age: 0,
             after_ui: false,
             phase: None,
             captured: None,
@@ -89,7 +101,37 @@ impl CaptureState {
     }
 
     fn busy(&self) -> bool {
-        self.pending || self.phase.is_some()
+        self.pending || self.pending_texture.is_some() || self.phase.is_some()
+    }
+
+    /// Per-`render_camera_textures` tick of a queued texture capture: expires
+    /// the request when its handle rendered nowhere for
+    /// [`TEXTURE_CAPTURE_TIMEOUT_FRAMES`] frames (camera never spawned or the
+    /// handle is stale).
+    pub(crate) fn tick_texture_capture(&mut self) {
+        if let Some(handle) = self.pending_texture {
+            self.pending_texture_age += 1;
+            if self.pending_texture_age > TEXTURE_CAPTURE_TIMEOUT_FRAMES {
+                log::warn!(
+                    "[renderer] texture capture: handle {handle} never rendered, request dropped"
+                );
+                self.pending_texture = None;
+                self.pending_texture_age = 0;
+            }
+        }
+    }
+
+    /// A texture capture was queued for `handle` and not yet recorded.
+    pub(crate) fn wants_texture_capture(&self, handle: u32) -> bool {
+        self.pending_texture == Some(handle)
+    }
+
+    /// Cancel a queued texture capture (the camera disappeared before it
+    /// rendered). An already-copied frame still lands in `captured`.
+    pub(crate) fn cancel_texture_capture(&mut self, handle: u32) {
+        if self.pending_texture == Some(handle) {
+            self.pending_texture = None;
+        }
     }
 
     /// True when a capture is queued and not yet recorded on an encoder.
@@ -110,6 +152,21 @@ impl Renderer {
     /// passes: the frame comes out as presented, menu and HUD included.
     pub fn capture_request_after_ui(&mut self) -> bool {
         self.request_capture(true)
+    }
+
+    /// Queue a one-shot capture of the next frame rendered into the
+    /// `CameraTextureTarget` offscreen RT `handle`. Returns `false` when
+    /// `handle` is 0 or a capture is already in flight. The tonemapped sRGB
+    /// RGBA copy is recorded on the encoder that renders the RT (first frame
+    /// after the request, or the first frame of a freshly spawned camera);
+    /// read it with [`Self::capture_take`].
+    pub fn capture_request_texture(&mut self, handle: u32) -> bool {
+        if handle == 0 || self.capture.busy() {
+            return false;
+        }
+        self.capture.pending_texture = Some(handle);
+        self.capture.pending_texture_age = 0;
+        true
     }
 
     /// Block until an in-flight capture landed. Manual frame stepping has no
@@ -169,6 +226,17 @@ impl Renderer {
         let Some(texture) = self.frame_capture_texture.take() else {
             return;
         };
+        self.encode_capture_copy_from(encoder, &texture);
+    }
+
+    /// Record the staging copy of `texture` and move the capture to the
+    /// `Copied` phase. `swizzle` is false for texture captures (the tonemap
+    /// target is RGBA8) and derived from the surface format for surface ones.
+    pub(crate) fn encode_capture_copy_from(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        texture: &wgpu::Texture,
+    ) {
         let (width, height, format) = (texture.width(), texture.height(), texture.format());
         let bytes_per_row = padded_bytes_per_row(width);
         // One-shot: a fresh staging buffer per request, sized for this surface,
@@ -200,6 +268,8 @@ impl Renderer {
             wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
         );
         self.capture.pending = false;
+        self.capture.pending_texture = None;
+        self.capture.pending_texture_age = 0;
         self.capture.phase = Some(CapturePhase::Copied {
             buffer,
             width,

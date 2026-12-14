@@ -28,7 +28,7 @@ use crate::render_graph::ForwardPass;
 pub(crate) use self::ids::FeatureId;
 
 use crate::renderer::features::{
-    ao, bloom, clustered_lights, decals, ddgi, debug, depth_targets, gpu_cull, hiz, hud,
+    ao, bloom, clustered_lights, ddgi, debug, decals, depth_targets, gpu_cull, hiz, hud,
     light_markers, lightgrid, mesh, particles, post, prep, sky, sprites, ssil, surface,
     terrain_splat, texture_set, transparent,
 };
@@ -252,6 +252,16 @@ pub(crate) mod decls {
         &[P::UploadPrep, P::CullCompute],
         "render/geometry_prepass",
     )];
+    /// Camera-depth snapshot for the mesh lighting bind group (group 2 /
+    /// binding 14): copies the prepass depth into a separate texture while
+    /// no pass writes it. Skipped when no shader samples the binding or the
+    /// camera has no dynamic lights (the bind groups keep the dummy).
+    pub(crate) const MESH_SNAPSHOT: &[PassDecl] = &[PassDecl::camera(
+        P::DepthSnapshot,
+        cam_pass::MESH,
+        &[P::GeometryPrepass],
+        "render/depth_snapshot",
+    )];
     pub(crate) const MESH_OCCLUSION: &[PassDecl] = &[PassDecl::camera_primary(
         P::CullOcclusion,
         cam_pass::MESH,
@@ -267,6 +277,7 @@ pub(crate) mod decls {
             P::CullCompute,
             P::SunShadow,
             P::GeometryPrepass,
+            P::DepthSnapshot,
             P::HizBuild,
             P::CullOcclusion,
             P::AmbientOcclusion,
@@ -281,6 +292,7 @@ pub(crate) mod decls {
         MESH_CULL[0],
         MESH_SHADOW[0],
         MESH_PREPASS[0],
+        MESH_SNAPSHOT[0],
         MESH_OCCLUSION[0],
         MESH_DRAW[0],
     ];
@@ -442,6 +454,7 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Mesh, decls::MESH_CULL[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_SHADOW[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_PREPASS[0]),
+    pass_entry(FeatureId::Mesh, decls::MESH_SNAPSHOT[0]),
     entry(FeatureId::ClusteredLights, None),
     pass_entry(FeatureId::Hiz, decls::HIZ[0]),
     pass_entry(FeatureId::Mesh, decls::MESH_OCCLUSION[0]),
@@ -538,7 +551,7 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 31] = [
+        let expected: [ForwardPass; 32] = [
             ForwardPass::UploadPrep,
             ForwardPass::LightGridSample,
             ForwardPass::Sky,
@@ -547,6 +560,7 @@ mod tests {
             ForwardPass::CullCompute,
             ForwardPass::SunShadow,
             ForwardPass::GeometryPrepass,
+            ForwardPass::DepthSnapshot,
             ForwardPass::HizBuild,
             ForwardPass::CullOcclusion,
             ForwardPass::AmbientOcclusion,

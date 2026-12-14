@@ -17,6 +17,7 @@ pub struct RendererApiResolved {
     shader_vertex_size_fn: Option<unsafe extern "C" fn(*mut u8, u32) -> u32>,
     reload_shaders_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
     capture_request_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
+    capture_request_texture_fn: Option<unsafe extern "C" fn(*mut u8, u32) -> i32>,
     capture_take_fn:
         Option<unsafe extern "C" fn(*mut u8, *mut u8, usize, *mut u32, *mut u32) -> i32>,
 }
@@ -57,6 +58,11 @@ impl RendererApiResolved {
                 .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
             capture_take_fn: crate::resolve_fn_opt(resolver, "v1:renderer:capture_take")
                 .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            capture_request_texture_fn: crate::resolve_fn_opt(
+                resolver,
+                "v1:renderer:capture_request_texture",
+            )
+            .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
         }
     }
 
@@ -203,6 +209,16 @@ impl RendererApiResolved {
     pub fn capture_request(&self) -> i32 {
         match self.capture_request_fn {
             Some(f) => unsafe { f(self.ctx) },
+            None => 0,
+        }
+    }
+
+    /// Queue a one-shot capture of a `CameraTextureTarget` frame (keyed by the
+    /// game-chosen `handle`). Returns 1 if queued, 0 if unavailable (symbol
+    /// unresolved / no such target / already pending).
+    pub fn capture_request_texture(&self, handle: u32) -> i32 {
+        match self.capture_request_texture_fn {
+            Some(f) => unsafe { f(self.ctx, handle) },
             None => 0,
         }
     }

@@ -386,7 +386,8 @@ impl TexturePool {
             } else if tight_pitch.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) {
                 (data.as_slice(), Some(tight_pitch as u32))
             } else {
-                let pitch = tight_pitch.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+                let pitch =
+                    tight_pitch.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
                 padded.resize(pitch * blocks_y, 0);
                 for (row, src) in data.chunks_exact(tight_pitch).enumerate() {
                     padded[row * pitch..row * pitch + tight_pitch].copy_from_slice(src);

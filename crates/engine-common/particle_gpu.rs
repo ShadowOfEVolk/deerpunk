@@ -35,8 +35,12 @@ pub struct GpuParticle {
     /// `u32::MAX` = no request (grid off / miss / slot exhausted). Ignored
     /// when `lit` is 0.
     pub ambient_index: u32,
-    /// Alignment padding: keeps the stride 72 and the struct Pod-safe.
-    pub _pad: [u32; 3],
+    /// World displacement from the trail tail to the particle center,
+    /// `vel * min(age, trail_seconds)` computed on the CPU. Non-zero opts the
+    /// instance into a camera-facing streak (head at `center`, tail at
+    /// `center - trail`); zero keeps the ordinary billboard. The shader
+    /// rounds the head and tail caps.
+    pub trail: [f32; 3],
 }
 
 pub const GPU_PARTICLE_STRIDE: u32 = 72;

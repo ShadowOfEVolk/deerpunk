@@ -367,9 +367,10 @@ impl DdgiPipelines {
                             has_dynamic_offset: false,
                             // One `ClusterLightGpu`/`GpuLight` (64 B), not the
                             // old 32-byte point element.
-                            min_binding_size: wgpu::BufferSize::new(
-                                std::mem::size_of::<crate::renderer::GpuLight>() as u64,
-                            ),
+                            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<
+                                crate::renderer::GpuLight,
+                            >()
+                                as u64),
                         },
                         count: None,
                     },

@@ -225,6 +225,22 @@ pub(crate) struct ShadowMap {
 /// group-0 bind groups.
 const SHADOW_VIEW_SLOTS: usize = FRAME_RING_SLOTS * features::shadow::MAX_SHADOW_CASCADES;
 
+/// `camera_texture/capture_near_dof.wgsl`, embedded for the capture-only
+/// near-DoF preblur (`cam_pass::CAPTURE_NEAR_DOF`).
+const CAPTURE_NEAR_DOF_WGSL: &str = include_str!(
+    "../../../engine-resource/assets/internal/shaders/camera_texture/capture_near_dof.wgsl"
+);
+
+/// Rust mirror of the WGSL `DofGlobals` (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CaptureDofGlobals {
+    inv_view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    screen: [f32; 2],
+    _padding: [f32; 2],
+}
+
 pub struct ShaderSources {
     pub sprite: String,
     /// Built-in terrain splat pass (`terrain_splat.wgsl`), the pipeline of
@@ -377,8 +393,7 @@ pub(crate) struct LightsUniform {
 
 const _: () = assert!(std::mem::size_of::<GpuPointLight>() == 32);
 const _: () = assert!(
-    std::mem::size_of::<LightsUniform>()
-        == 64 + 32 * MAX_POINT_LIGHTS + 16 + 64 * MAX_SPOT_LIGHTS
+    std::mem::size_of::<LightsUniform>() == 64 + 32 * MAX_POINT_LIGHTS + 16 + 64 * MAX_SPOT_LIGHTS
 );
 
 /// GPU mirror of WGSL `ClusterGridUniform`
@@ -715,9 +730,9 @@ pub struct Renderer {
     /// flag or the depth array); the lights bind groups cache it.
     shadow_map_version: u64,
     /// `(shadow map version, ambient occlusion generation, cluster buffer
-    /// version, DDGI atlas version, scene color version)` the lights bind
-    /// groups were built at.
-    lights_bgs_version: (u64, u64, u64, u64, u64),
+    /// version, DDGI atlas version, scene color version, depth-snapshot
+    /// version)` the lights bind groups were built at.
+    lights_bgs_version: (u64, u64, u64, u64, u64, u64),
     /// Comparison sampler (LessEqual, linear, clamp-to-edge) receivers
     /// PCF/PCSS through.
     shadow_sampler: wgpu::Sampler,
@@ -734,6 +749,14 @@ pub struct Renderer {
     /// never read it. Refraction shaders are transparent-only, so no live
     /// draw samples it.
     scene_color_dummy_view: wgpu::TextureView,
+    /// Per-camera snapshot view bound at group 2 / binding 14 (`None` = the
+    /// 1×1 far-plane dummy: no shader samples the binding, the camera has no
+    /// dynamic lights, or its depth prepass did not run this frame). The
+    /// stored identity doubles as the rebuild state: any change (other
+    /// target, resize, bound→dummy flip) bumps `depth_snapshot_version`.
+    depth_snapshot_views: [Option<wgpu::TextureView>; CAMERA_ARENAS],
+    depth_snapshot_version: u64,
+    depth_snapshot_dummy_view: wgpu::TextureView,
     /// Per-(ring, cascade) light view uniforms of the caster pipelines
     /// (group 0 / binding 2).
     shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS],
@@ -825,6 +848,12 @@ pub struct Renderer {
     /// handle missing from this frame's texture snapshots is unlinked and its
     /// RT dropped — the "camera appeared/disappeared" path, no per-frame API.
     linked_camera_handles: std::collections::HashSet<u32>,
+    /// One-shot near-DoF preblur state for texture captures
+    /// (`cam_pass::CAPTURE_NEAR_DOF`), created lazily on the first opted-in
+    /// capture — no cost on any frame that does not capture.
+    capture_dof_bg_layout: Option<wgpu::BindGroupLayout>,
+    capture_dof_pipeline: Option<wgpu::RenderPipeline>,
+    capture_dof_uniform: Option<wgpu::Buffer>,
     offscreen: Option<Offscreen>,
 
     frame_buf: Vec<u8>,
@@ -1361,6 +1390,23 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Camera-depth snapshot (`depth_targets`): the prepass depth
+                // copied to a separate texture before the mesh pass opens, so
+                // screen-space local-light shaders can march it while the
+                // mesh pass writes the depth itself (opt in by declaring
+                // group 2 / binding 14). Same opt-in rule as the entries
+                // above. No snapshot this frame (no shader samples it, no
+                // dynamic lights, no prepass) binds the 1×1 far-plane dummy.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 // Scene-color snapshot of the opaque pass (`scene color` on
                 // the Hdr), the transparent mesh stream's refraction source
                 // (gamelib shaders opt in by declaring group 2 / binding 13).
@@ -1438,6 +1484,28 @@ impl Renderer {
         });
         let scene_color_dummy_view =
             scene_color_dummy.create_view(&wgpu::TextureViewDescriptor::default());
+        // Camera-depth snapshot stand-in for the lights bind groups (see the
+        // layout entry): 1×1 far plane, so a sampling shader sees no occlusion.
+        let depth_snapshot_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth snapshot dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_snapshot_dummy_view =
+            depth_snapshot_dummy.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("depth snapshot dummy view"),
+                aspect: wgpu::TextureAspect::DepthOnly,
+                ..Default::default()
+            });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &ao_dummy,
@@ -1568,6 +1636,10 @@ impl Renderer {
                         binding: 13,
                         resource: wgpu::BindingResource::TextureView(&scene_color_dummy_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(&depth_snapshot_dummy_view),
+                    },
                 ],
             });
             lights_bufs.push(lights_buf);
@@ -1633,6 +1705,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 13,
                         resource: wgpu::BindingResource::TextureView(&scene_color_dummy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::TextureView(&depth_snapshot_dummy_view),
                     },
                 ],
             })
@@ -2119,7 +2195,10 @@ impl Renderer {
             shadow_scheduler: features::shadow::ShadowScheduler::new(0),
             shadow_map: None,
             shadow_map_version: 0,
-            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            lights_bgs_version: (u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            depth_snapshot_views: std::array::from_fn(|_| None),
+            depth_snapshot_version: 0,
+            depth_snapshot_dummy_view,
             shadow_sampler,
             shadow_dummy_view,
             shadow_view_bufs,
@@ -2161,6 +2240,9 @@ impl Renderer {
             output_blit: None,
             camera_textures: HashMap::new(),
             linked_camera_handles: std::collections::HashSet::new(),
+            capture_dof_bg_layout: None,
+            capture_dof_pipeline: None,
+            capture_dof_uniform: None,
             offscreen: None,
             frame_buf: Vec::new(),
             readback_idx: 0,
@@ -3243,9 +3325,7 @@ impl Renderer {
 
         let output_size = self.output_size();
         let output_view = match &current {
-            Some(current)
-                if (current.texture.width(), current.texture.height()) == output_size =>
-            {
+            Some(current) if (current.texture.width(), current.texture.height()) == output_size => {
                 // Native path: compose directly into the drawable, without a blit.
                 if !self.benchmark {
                     self.output_target = None;
@@ -4163,6 +4243,9 @@ impl Renderer {
         shaders: &ShaderRegistry,
     ) {
         let mut rendered: std::collections::HashSet<u32> = Default::default();
+        // Expire a texture capture whose handle stopped rendering (or never
+        // rendered): without this a typoed handle would block later captures.
+        self.capture.tick_texture_capture();
         for snap in snapshots {
             let (handle, w, h) = match &snap.target {
                 RenderTarget::Texture {
@@ -4208,8 +4291,21 @@ impl Renderer {
             // Not the primary camera: camera_primary passes (sun shadow, HiZ,
             // occlusion cull, post) must not run for a small offscreen view,
             // and the geometry prepass degrades to a plain depth prepass.
-            let encoder = self.encode_frame(snap, &view, self.hdr.format, None, shaders, false);
+            // The ring slot this frame's passes write (`encode_frame` does not
+            // advance it — compose does); the capture's DoF reads the slot's
+            // final depth off the same encoder.
+            let ring = self.frame_ring();
+            let mut encoder = self.encode_frame(snap, &view, self.hdr.format, None, shaders, false);
+            // One-shot texture capture: tonemap the just-rendered HDR RT into
+            // a fresh sRGB RGBA8 texture on the same encoder, then stage the
+            // copy — the frame taken by `capture_take` is exactly the frame
+            // the RT was rendered this tick. No extra camera render.
+            if self.capture.wants_texture_capture(handle) {
+                let texture = self.camera_textures[&handle].texture.clone();
+                self.encode_texture_capture(&mut encoder, &texture, &view, snap, ring);
+            }
             self.gpu.queue.submit([encoder.finish()]);
+            self.queue_capture_readback_after_submit();
             // UI link under id = handle: the RmlUi document references
             // `preview://<handle>`; a stale id from a previous link is
             // replaced (idempotent per frame).
@@ -4225,10 +4321,304 @@ impl Renderer {
             .copied()
             .collect();
         for handle in gone {
+            self.capture.cancel_texture_capture(handle);
             self.ui_pass.unlink_texture(handle);
             self.camera_textures.remove(&handle);
         }
         self.linked_camera_handles = rendered;
+    }
+
+    /// Tonemap a rendered camera-texture RT into a fresh sRGB RGBA8 texture
+    /// and record its staging copy for the pending texture capture. Same
+    /// tonemap chain (exposure, mode, sun) as the composed surface frame,
+    /// without bloom (the RT never ran the post phase) and without the
+    /// UI/HUD overlays.
+    fn encode_texture_capture(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_texture: &wgpu::Texture,
+        hdr_view: &wgpu::TextureView,
+        snap: &RenderSnapshot,
+        ring: usize,
+    ) {
+        // Opt-in near-only DoF (`cam_pass::CAPTURE_NEAR_DOF`): preblur the
+        // HDR RT from the camera's own depth before tonemapping, on this
+        // capture frame only. The `invalidate_tonemap_bind()` calls below
+        // keep the source swap safe (the tonemap bind cache is size-keyed).
+        let dof_view =
+            if snap.pass_mask & deerpunk_engine_common::components::cam_pass::CAPTURE_NEAR_DOF != 0
+            {
+                Some(self.encode_capture_near_dof(encoder, hdr_view, ring, snap))
+            } else {
+                None
+            };
+        let tonemap_src: &wgpu::TextureView = dof_view.as_ref().unwrap_or(hdr_view);
+        let (w, h) = (hdr_texture.width(), hdr_texture.height());
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("camera_texture capture"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TEX_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // The surface and the camera may have identical dimensions but different HDR views.
+        self.postfx.invalidate_tonemap_bind();
+        self.ensure_tonemap_pipeline(TEX_FORMAT);
+        let pipeline = self
+            .hdr
+            .tonemap_pipeline
+            .as_ref()
+            .expect("tonemap pipeline ensured")
+            .clone();
+        self.postfx.encode_tonemap_chain(
+            &self.gpu.device,
+            &self.gpu.queue,
+            encoder,
+            tonemap_src,
+            None,
+            0.0,
+            w,
+            h,
+            TEX_FORMAT,
+            &view,
+            &pipeline,
+            &self.hdr.tonemap_uniform_buf,
+            self.hdr.exposure,
+            self.hdr.tonemap_mode,
+            self.scene_sun_dir,
+            snap.view_proj,
+            snap.camera_pos,
+            None,
+        );
+        self.postfx.invalidate_tonemap_bind();
+        self.encode_capture_copy_from(encoder, &texture);
+    }
+    /// Lazily creates the near-DoF capture pipeline: bind group layout,
+    /// pipeline (tonemap-style fullscreen triangle, target = the HDR RT
+    /// format) and the 96-byte uniform.
+    fn ensure_capture_dof_pipeline(&mut self) {
+        if self.capture_dof_pipeline.is_some() {
+            return;
+        }
+        let shader = self
+            .gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("capture near-dof shader"),
+                source: wgpu::ShaderSource::Wgsl(CAPTURE_NEAR_DOF_WGSL.into()),
+            });
+        let layout = self
+            .gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("capture near-dof bg layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Depth,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let pipeline_layout =
+            self.gpu
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("capture near-dof pipeline layout"),
+                    bind_group_layouts: &[Some(&layout)],
+                    immediate_size: 0,
+                });
+        let pipeline = self
+            .gpu
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("capture near-dof pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.hdr.format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+        let uniform = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("capture near-dof uniform"),
+            size: size_of::<CaptureDofGlobals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.capture_dof_bg_layout = Some(layout);
+        self.capture_dof_pipeline = Some(pipeline);
+        self.capture_dof_uniform = Some(uniform);
+    }
+
+    /// Records the one-shot near-DoF preblur (`cam_pass::CAPTURE_NEAR_DOF`)
+    /// on the capture encoder: the HDR RT blurred into a fresh same-format
+    /// texture, sampling this camera's own depth ring slot (the passes just
+    /// finished writing it on the same encoder). Returns the blurred view,
+    /// or the input view unchanged when the depth slot is not available —
+    /// a capture never blocks on the effect.
+    fn encode_capture_near_dof(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr_view: &wgpu::TextureView,
+        ring: usize,
+        snap: &RenderSnapshot,
+    ) -> wgpu::TextureView {
+        let Some(depth_view) = self
+            .depth_targets
+            .ring_slot_sample_view(ring, snap.depth.target)
+        else {
+            log::debug!(
+                "[renderer] capture near-dof: no depth slot for target {:?}, capture unblurred",
+                snap.depth.target
+            );
+            return hdr_view.clone();
+        };
+        self.ensure_capture_dof_pipeline();
+        // The depth slot is sized to the RT (`DepthTargets::prepare`); its
+        // dimensions are the blur's target size.
+        let (w, h) = (depth_view.texture().width(), depth_view.texture().height());
+        let globals = CaptureDofGlobals {
+            inv_view_proj: snap.inv_view_proj,
+            camera_pos: [
+                snap.camera_pos[0],
+                snap.camera_pos[1],
+                snap.camera_pos[2],
+                0.0,
+            ],
+            screen: [w as f32, h as f32],
+            _padding: [0.0; 2],
+        };
+        let uniform = self.capture_dof_uniform.as_ref().unwrap();
+        self.gpu
+            .queue
+            .write_buffer(uniform, 0, bytemuck::bytes_of(&globals));
+        let bg_layout = self.capture_dof_bg_layout.as_ref().unwrap();
+        let bind = self
+            .gpu
+            .device
+            .create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("capture near-dof bg"),
+                layout: bg_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(hdr_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.postfx.linear_sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: uniform.as_entire_binding(),
+                    },
+                ],
+            });
+        let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("camera_texture capture near_dof"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.hdr.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let pipeline = self.capture_dof_pipeline.as_ref().unwrap().clone();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("capture near-dof pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        view
     }
 
     fn draw_batched(
@@ -4271,3 +4661,30 @@ const _: () = {
     assert!(Shape::Solid as u32 == 1);
     assert!(Shape::Circle as u32 == 2);
 };
+#[cfg(test)]
+mod capture_near_dof_tests {
+    /// Parses and fully validates the capture near-DoF shader — validation
+    /// also enforces the WGSL uniformity rules (all `textureSample` calls
+    /// outside non-uniform control flow).
+    #[test]
+    fn capture_near_dof_wgsl_validates() {
+        let module = naga::front::wgsl::parse_str(super::CAPTURE_NEAR_DOF_WGSL)
+            .expect("parse capture_near_dof.wgsl");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        );
+        validator
+            .validate(&module)
+            .expect("validate capture_near_dof.wgsl");
+        let globals = module
+            .global_variables
+            .iter()
+            .find_map(|(_, var)| (var.space == naga::AddressSpace::Uniform).then_some(var.ty))
+            .unwrap();
+        let naga::TypeInner::Struct { span, .. } = module.types[globals].inner else {
+            panic!("expected a uniform struct");
+        };
+        assert_eq!(span as usize, size_of::<super::CaptureDofGlobals>());
+    }
+}

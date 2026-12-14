@@ -7,7 +7,9 @@
 use std::collections::HashMap;
 
 use bytemuck::Zeroable;
-use deerpunk_engine_common::components::draw_fx::{BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK};
+use deerpunk_engine_common::components::draw_fx::{
+    BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK,
+};
 use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
@@ -533,7 +535,10 @@ impl Renderer {
         if geo_count == 0 || plan.groups().is_empty() {
             return;
         }
-        let bases = [plan.run_base(STREAM_OPAQUE), plan.run_base(STREAM_TRANSPARENT)];
+        let bases = [
+            plan.run_base(STREAM_OPAQUE),
+            plan.run_base(STREAM_TRANSPARENT),
+        ];
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), self.frame_ring());
         // Exactly the matrix the mesh shaders clip with: the camera-rotation-only
         // mesh-clip form the snapshot carries (`MeshViewUniform.view_proj`).
@@ -561,8 +566,7 @@ impl Renderer {
             // the run's accounting itself or the opaque numbers vanish from
             // `r_speeds` and the death detector (which would then judge a
             // frame from the transparent run alone).
-            let recheck =
-                ctx.camera == 0 && stream == STREAM_OPAQUE && self.mesh_feature.occlusion;
+            let recheck = ctx.camera == 0 && stream == STREAM_OPAQUE && self.mesh_feature.occlusion;
             params.recheck = u32::from(recheck);
             // The re-check dispatch owns `PARAM_SLOT_OPAQUE_RECHECK`; the
             // provisional params must not land there too, or the later
@@ -862,6 +866,42 @@ impl Renderer {
         ctx.prof.mesh_stats.caster_commands = self.gpu_cull.last_shadow_visible_total();
     }
 
+    /// Frame-graph pass `depth_snapshot` (camera phase, `cam_pass::MESH`):
+    /// copies this camera's finished prepass depth into the per-target
+    /// snapshot texture the mesh lighting bind group binds (group 2 /
+    /// binding 14) — the mesh pass writes that depth itself, so a sampling
+    /// shader would race its own input. Skipped when no loaded shader
+    /// samples the binding or the camera has no dynamic lights (contact
+    /// shadows need a local light to occlude against); the bind groups keep
+    /// the 1×1 far-plane dummy then, and the mesh pass's view comparison
+    /// clears the stale per-camera view without a copy.
+    fn depth_snapshot_pass(&mut self, ctx: &mut FrameCtx<'_>, enc: &mut PassEncoder<'_>) {
+        if !ctx.depth_prepass_ran {
+            return;
+        }
+        let target = ctx.snapshot.depth.target;
+        let ring = self.frame_ring();
+        let Some((src, dst)) = self.depth_targets.snapshot_copy_pair(ring, target) else {
+            return;
+        };
+        let size = dst.size();
+        enc.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: dst,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            size,
+        );
+    }
+
     /// Frame-graph pass `mesh` (camera phase, `cam_pass::MESH`): the opaque
     /// + transparent streams through the persistent-geo command arena.
     fn mesh_pass(&mut self, ctx: &mut FrameCtx<'_>, encoder: &mut PassEncoder<'_>) {
@@ -898,6 +938,31 @@ impl Renderer {
 
         let ring = self.frame_ring();
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
+
+        // 3b. Binding-14 snapshot view for this camera: bound when the shader
+        //     actually samples it, dynamic lights exist (a contact shadow
+        //     needs a light to occlude) and the prepass ran; the
+        //     depth-snapshot pass copied the depth before this pass opened.
+        //     The bound view identity is the state: a different target's
+        //     snapshot, a resize or the bound→dummy flip must rebuild the
+        //     lights bind groups, a steady frame keeps them.
+        let snapshot_bound = ctx.depth_prepass_ran
+            && ctx.shaders.uses_camera_depth_snapshot()
+            && !(ctx.snapshot.point_lights.is_empty() && ctx.snapshot.spot_lights.is_empty());
+        let snapshot_view = snapshot_bound.then(|| {
+            ctx.res
+                .depth
+                .as_ref()
+                .expect("depth provider prepare must run before the mesh pass")
+                .snapshot
+                .clone()
+        });
+        if self.depth_snapshot_views[arena_slot] != snapshot_view {
+            // Store the new view even on rebuild: a resize or a camera change
+            // at this arena must bind the fresh texture, not the stale one.
+            self.depth_snapshot_views[arena_slot] = snapshot_view;
+            self.depth_snapshot_version += 1;
+        }
 
         // 4. Opaque stream (statics, skinned, terrain splat): one render pass,
         //    one indirect call per group. The depth prepass rendered this
@@ -1181,7 +1246,9 @@ impl Renderer {
 
     fn pass_command_groups(&self, groups: PassGroups) -> &[CommandGroup] {
         match groups {
-            PassGroups::Stream(STREAM_TRANSPARENT) if !self.transparent_sort.page_runs().is_empty() => {
+            PassGroups::Stream(STREAM_TRANSPARENT)
+                if !self.transparent_sort.page_runs().is_empty() =>
+            {
                 self.transparent_sort.page_runs()
             }
             PassGroups::Stream(stream) => self.gpu_cull.plan().run(stream),
@@ -1255,9 +1322,13 @@ impl Renderer {
             PassColor::Hdr(color_view) => begin_geometry_pass(
                 encoder, label, color_view, depth_view, color_load, depth_load,
             ),
-            PassColor::Gbuffer { normal, albedo, receiver } => {
-                begin_gbuffer_pass(encoder, label, normal, albedo, receiver, depth_view, depth_load)
-            }
+            PassColor::Gbuffer {
+                normal,
+                albedo,
+                receiver,
+            } => begin_gbuffer_pass(
+                encoder, label, normal, albedo, receiver, depth_view, depth_load,
+            ),
             PassColor::None => begin_depth_pass(encoder, label, depth_view, depth_load),
         };
         let ring = self.frame_ring();
@@ -1275,30 +1346,41 @@ impl Renderer {
         crate::bind_log::group(2, "lights");
         let lightgrid = self.lightgrid.result_buffer();
         let make_mesh_inputs = |view: &wgpu::TextureView, present: &wgpu::Buffer| {
-            self.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("mesh light grid and decals"),
-                layout: &self.decal_bg_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: lightgrid.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: present.as_entire_binding(),
-                    },
-                ],
-            })
+            self.gpu
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("mesh light grid and decals"),
+                    layout: &self.decal_bg_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: lightgrid.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: present.as_entire_binding(),
+                        },
+                    ],
+                })
         };
-        if let Some(slot) = ctx.res.decals.as_ref().filter(|slot| slot.present && opaque_color) {
+        if let Some(slot) = ctx
+            .res
+            .decals
+            .as_ref()
+            .filter(|slot| slot.present && opaque_color)
+        {
             let inputs = make_mesh_inputs(&slot.view, &self.decal_present);
             pass.set_bind_group(3, &inputs, &[]);
         } else {
-            if self.decal_dummy_bg.as_ref().is_none_or(|(bound, _)| bound != lightgrid) {
+            if self
+                .decal_dummy_bg
+                .as_ref()
+                .is_none_or(|(bound, _)| bound != lightgrid)
+            {
                 let inputs = make_mesh_inputs(&self.decal_dummy_view, &self.decal_absent);
                 self.decal_dummy_bg = Some((lightgrid.clone(), inputs));
             }
@@ -1330,7 +1412,9 @@ impl Renderer {
                 // cached by (path, defines)). The pipeline caches below key
                 // on the resolved id, so a cvar toggle rebuilds only the
                 // affected pipelines — materials and entities stay put.
-                let shader = ctx.shaders.variant_for(group.shader & BATCH_KEY_SHADER_MASK);
+                let shader = ctx
+                    .shaders
+                    .variant_for(group.shader & BATCH_KEY_SHADER_MASK);
                 let fx_blended = group.shader & BATCH_KEY_BLENDED != 0;
                 let fx_additive = group.shader & BATCH_KEY_ADDITIVE != 0;
                 let pipe_key = family.pipeline_key(ctx.shaders, shader, fx_blended, fx_additive);
@@ -1482,7 +1566,10 @@ impl Renderer {
                     }
                     pass.set_bind_group(1, self.texture_set.group(group.page), &[]);
                     crate::bind_log::group(1, "texture page");
-                    if last_material_page.replace(group.page).is_some_and(|page| page != group.page) {
+                    if last_material_page
+                        .replace(group.page)
+                        .is_some_and(|page| page != group.page)
+                    {
                         ctx.draw_acc.texture_pages.switches += 1;
                     }
                     bound_page = Some(group.page);
@@ -1868,7 +1955,14 @@ impl Renderer {
         let cull = resolve_mesh_cull(def.mesh_cull(), transparent);
         // Group 0 must match the bound family even when the shader does not
         // read the palette. The shader still specifies the vertex attributes.
-        let key = (shader_id, format, skinned_layout, transparent, fx_additive, cull);
+        let key = (
+            shader_id,
+            format,
+            skinned_layout,
+            transparent,
+            fx_additive,
+            cull,
+        );
         if !self.shader_mesh_pipelines.contains_key(&key) {
             // Keep authored additive output unchanged; only the override on
             // a regular material needs premultiplication by the blend unit.
@@ -2621,8 +2715,9 @@ impl Renderer {
 
     /// Rebuild the lights bind groups when the shadow map identity moved
     /// (enabled flag, size, layer count), the ambient occlusion texture
-    /// did (flag, scene size), the cluster buffers moved (scene size) or
-    /// the DDGI atlas did (`r_ddgi_dims` change / first enable). Called
+    /// did (flag, scene size), the cluster buffers moved (scene size), the
+    /// DDGI atlas did (`r_ddgi_dims` change / first enable) or the
+    /// camera-depth snapshot did (first copy, resize, dummy swap). Called
     /// where a mesh pass binds group 2; a version compare keeps
     /// steady-state frames free.
     fn ensure_lights_bind_groups(&mut self) {
@@ -2634,6 +2729,7 @@ impl Renderer {
                 self.clustered.buffers_version(),
                 self.ddgi.version(),
                 self.hdr.scene_color_version,
+                self.depth_snapshot_version,
             )
         {
             return;
@@ -2681,6 +2777,13 @@ impl Renderer {
             } else {
                 self.scene_color_dummy_view.clone()
             };
+            // The snapshot copy is per camera (each camera's prepass depth);
+            // `depth_snapshot_views[arena]` is `None` when no snapshot ran
+            // for this camera this frame (no shader samples binding 14, no
+            // dynamic lights, no depth prepass) — the far-plane dummy then.
+            let depth_snapshot_view = self.depth_snapshot_views[i]
+                .clone()
+                .unwrap_or_else(|| self.depth_snapshot_dummy_view.clone());
             *bg = self
                 .gpu
                 .device
@@ -2747,6 +2850,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 13,
                             resource: wgpu::BindingResource::TextureView(&scene_color_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 14,
+                            resource: wgpu::BindingResource::TextureView(&depth_snapshot_view),
                         },
                     ],
                 });
@@ -2823,6 +2930,12 @@ impl Renderer {
                                     &self.scene_color_dummy_view,
                                 ),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 14,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.depth_snapshot_dummy_view,
+                                ),
+                            },
                         ],
                     });
         }
@@ -2832,6 +2945,7 @@ impl Renderer {
             self.clustered.buffers_version(),
             self.ddgi.version(),
             self.hdr.scene_color_version,
+            self.depth_snapshot_version,
         );
     }
 
@@ -3266,6 +3380,12 @@ impl RenderFeature for MeshFeature {
             }
             ForwardPass::SunShadow => r.shadows,
             ForwardPass::GeometryPrepass => !plan.run(STREAM_OPAQUE).is_empty(),
+            ForwardPass::DepthSnapshot => {
+                !plan.run(STREAM_OPAQUE).is_empty()
+                    && ctx.shaders.uses_camera_depth_snapshot()
+                    && !(ctx.snapshot.point_lights.is_empty()
+                        && ctx.snapshot.spot_lights.is_empty())
+            }
             ForwardPass::CullOcclusion => {
                 r.mesh_feature.occlusion
                     && ctx.res.hiz.is_some()
@@ -3289,6 +3409,7 @@ impl RenderFeature for MeshFeature {
             ForwardPass::CullCompute => r.cull_compute_pass(ctx, enc),
             ForwardPass::SunShadow => r.sun_shadow_pass(ctx, enc),
             ForwardPass::GeometryPrepass => r.geometry_prepass_pass(ctx, enc),
+            ForwardPass::DepthSnapshot => r.depth_snapshot_pass(ctx, enc),
             ForwardPass::CullOcclusion => r.cull_occlusion_pass(ctx, enc),
             ForwardPass::Mesh => r.mesh_pass(ctx, enc),
             _ => unreachable!("MeshFeature encodes only its declared passes"),

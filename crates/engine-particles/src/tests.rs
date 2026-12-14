@@ -44,6 +44,8 @@ fn test_def() -> EffectDef {
                 end: [1.0; 4],
             },
             lit: false,
+            trail_seconds: 0.0,
+            flicker: 0.0,
         },
         affectors: vec![],
         quota: 512,
@@ -69,6 +71,8 @@ fn test_particle() -> crate::Particle {
         tag: 0,
         state: ParticleState::Air,
         lit: false,
+        trail_seconds: 0.0,
+        flicker: 0.0,
         ambient_index: u32::MAX,
         ground_normal: Vec3::ZERO,
         phase: 0.0,
@@ -176,7 +180,12 @@ fn lit_defaults_false_and_parses_true() {
         "emitter": {"kind": "burst"},
         "particle": {"ttl": 1.0, "lit": true}
     }"#;
-    assert!(EffectDef::parse(lit_src, &reg(), false).unwrap().particle.lit);
+    assert!(
+        EffectDef::parse(lit_src, &reg(), false)
+            .unwrap()
+            .particle
+            .lit
+    );
 }
 
 #[test]
@@ -751,7 +760,7 @@ fn gpu_particle_layout_matches_stride() {
         GPU_PARTICLE_STRIDE
     );
     // center[12] normal[12] half[4] rot[4] uv_rect[16] tint[4] lit[4]
-    // ambient_index[4] + pad[12] — no padding.
+    // ambient_index[4] + trail[12] — no padding.
     assert_eq!(std::mem::offset_of!(GpuParticle, lit) as u32, 52);
     assert_eq!(
         std::mem::offset_of!(GpuParticle, ambient_index) as u32,
@@ -870,6 +879,70 @@ fn pack_alpha_fades_with_opacity_and_fade_out() {
     let mut frame = ParticleFrame::default();
     pool.pack_into(&mut frame);
     assert_eq!(frame.instances[0].tint, [255, 255, 255, 51]);
+}
+
+#[test]
+fn pack_trail_displaces_by_velocity_capped_at_trail_seconds() {
+    let mut pool = ParticlePool::new(2);
+    let mut moving = test_particle();
+    moving.vel = Vec3::new(2.0, 0.0, 0.0);
+    moving.trail_seconds = 0.5;
+    moving.ttl = 2.0;
+    assert!(pool.spawn(moving));
+    assert!(pool.spawn(test_particle())); // default: plain billboard
+    pool.integrate(0.1);
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].trail, [0.2, 0.0, 0.0]);
+    assert_eq!(frame.instances[1].trail, [0.0; 3]);
+    // Capped: age 1.0 × vel 2 would be 2.0, limited to 0.5s → 1.0.
+    pool.integrate(0.9);
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].trail, [1.0, 0.0, 0.0]);
+}
+
+#[test]
+fn pack_flicker_pulses_twice_per_lifetime_with_per_particle_phase() {
+    let mut pool = ParticlePool::new(2);
+    let mut a = test_particle();
+    a.ttl = 0.7;
+    a.flicker = 1.0;
+    a.phase = 0.0;
+    let mut b = test_particle();
+    b.ttl = 0.7;
+    b.flicker = 1.0;
+    b.phase = std::f32::consts::PI; // peaks later in life than a's
+    assert!(pool.spawn(a));
+    assert!(pool.spawn(b));
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    // Age 0, before any pulse: dim ember baseline (blue suppressed hardest),
+    // and Bayer coverage shrinks with it instead of leaving black flecks.
+    assert_eq!(frame.instances[0].tint, [115, 64, 13, 64]);
+    assert_eq!(frame.instances[1].tint, frame.instances[0].tint);
+    // Peak 1 of a sits at u = 0.18 (age 0.126): full brightness, full alpha.
+    pool.integrate(0.126);
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].tint, [255, 255, 255, 255]);
+    assert_ne!(frame.instances[1].tint, [255, 255, 255, 255]);
+    // Phase π staggers both pulses later: b peaks at u = 0.33 (age 0.231).
+    pool.integrate(0.7 * 0.33 - 0.126);
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[1].tint, [255, 255, 255, 255]);
+    assert_ne!(frame.instances[0].tint, [255, 255, 255, 255]);
+    // Between a's pulses: back to the dim ember baseline.
+    pool.integrate(0.7 * 0.35 - 0.7 * 0.33);
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].tint, [115, 64, 13, 64]);
+    // Second pulse of a at u = 0.52 (age 0.364).
+    pool.integrate(0.7 * (0.52 - 0.35));
+    let mut frame = ParticleFrame::default();
+    pool.pack_into(&mut frame);
+    assert_eq!(frame.instances[0].tint, [255, 255, 255, 255]);
 }
 
 #[test]

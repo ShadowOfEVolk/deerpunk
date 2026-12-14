@@ -248,6 +248,7 @@ Server-driven sounds are queued as `SVC::SoundPlay` packets; see [replication](.
 | `load_shader` / `reload_shaders` | Shader hot reload |
 | `shader_vertex_size` | Stride of the `#@vertex` layout a loaded shader parsed (`0` if unknown) |
 | `capture_request` / `capture_take` | One-shot clean-frame capture: request, then poll RGBA8 out |
+| `capture_request_texture` | Queue a one-shot capture of a `CameraTextureTarget` frame by handle (same `capture_take` poll) |
 | `postfx_var` | Register a named vec4 post-fx variable slot (`kind` 0) |
 | `postfx_set` | Stage a post-fx variable's vec4 value for the next frame |
 | `postfx_register` | Register a post-fx effect module from a WGSL URI (+ optional gate variable) |

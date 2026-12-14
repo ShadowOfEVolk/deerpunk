@@ -44,7 +44,12 @@ impl DepthTexture {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            // COPY_SRC: the depth-snapshot pass copies the finished prepass
+            // depth into the per-target snapshot texture before the mesh
+            // pass rewrites it.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -64,6 +69,48 @@ impl DepthTexture {
             view,
             sample_view,
         }
+    }
+}
+
+/// The camera-depth snapshot of one target id: the prepass depth copied
+/// here before the mesh pass opens, sampled by the mesh lighting bind group
+/// (group 2 / binding 14). One per target (not per ring slot): the view
+/// identity stays stable across the ring rotation, so the lights bind
+/// groups only rebuild when the arena's camera switches to a different
+/// target or the scene size moves.
+struct SnapshotTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+impl SnapshotTarget {
+    fn new(device: &wgpu::Device, w: u32, h: u32) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth snapshot"),
+            size: wgpu::Extent3d {
+                width: w.max(1),
+                height: h.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("depth snapshot view"),
+            format: Some(DEPTH_FORMAT),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            usage: None,
+            aspect: wgpu::TextureAspect::DepthOnly,
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+        });
+        Self { texture, view }
     }
 }
 
@@ -155,6 +202,7 @@ impl GbufferRing {
 pub(crate) struct DepthTargets {
     depth_pool: HashMap<DepthTargetId, DepthRing>,
     gbuffer_pool: HashMap<DepthTargetId, GbufferRing>,
+    snapshot_pool: HashMap<DepthTargetId, SnapshotTarget>,
 }
 
 impl DepthTargets {
@@ -162,6 +210,7 @@ impl DepthTargets {
         Self {
             depth_pool: HashMap::new(),
             gbuffer_pool: HashMap::new(),
+            snapshot_pool: HashMap::new(),
         }
     }
 
@@ -190,11 +239,49 @@ impl DepthTargets {
             let ring = DepthRing::new(device, w, h);
             self.depth_pool.insert(target, ring);
         }
+        let needs_snapshot = match self.snapshot_pool.get(&target) {
+            Some(s) => s.texture.width() != w || s.texture.height() != h,
+            None => true,
+        };
+        if needs_snapshot {
+            self.snapshot_pool
+                .insert(target, SnapshotTarget::new(device, w, h));
+        }
         let slot = &self.depth_pool.get(&target).unwrap().slots[ring];
         DepthViews {
             view: slot.view.clone(),
             sample_view: slot.sample_view.clone(),
+            snapshot: self.snapshot_pool.get(&target).unwrap().view.clone(),
         }
+    }
+
+    /// The just-rendered ring slot's depth-as-texture view for a target id
+    /// (`None` when the provider has not prepared the target yet). Read by
+    /// the one-shot capture near-DoF pass after this camera's frame finished
+    /// encoding (the slot's depth is final at that point; the capture runs
+    /// on the same encoder, before the submit).
+    pub(crate) fn ring_slot_sample_view(
+        &self,
+        ring: usize,
+        target: DepthTargetId,
+    ) -> Option<wgpu::TextureView> {
+        Some(
+            self.depth_pool.get(&target)?.slots[ring]
+                .sample_view
+                .clone(),
+        )
+    }
+
+    /// Source (this ring slot's depth) and destination (the snapshot) of the
+    /// depth-snapshot copy for a target id, `None` when no snapshot exists
+    /// yet (the depth provider has not prepared this camera).
+    pub(crate) fn snapshot_copy_pair(
+        &self,
+        ring: usize,
+        target: DepthTargetId,
+    ) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
+        let src = &self.depth_pool.get(&target)?.slots[ring].texture;
+        Some((src, &self.snapshot_pool.get(&target)?.texture))
     }
 
     /// Ensure (and return clones of) the geometry-prepass colour targets of
@@ -234,7 +321,8 @@ impl DepthTargets {
     pub(crate) fn vram_targets_bytes(&self) -> u64 {
         let tex_bytes = |tex: &wgpu::Texture| -> u64 {
             let bpp = match tex.format() {
-                wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::R8Snorm
+                wgpu::TextureFormat::R8Unorm
+                | wgpu::TextureFormat::R8Snorm
                 | wgpu::TextureFormat::R8Uint => 1,
                 wgpu::TextureFormat::Rg8Unorm | wgpu::TextureFormat::Rg8Snorm => 2,
                 wgpu::TextureFormat::Rgba16Float => 8,
@@ -248,6 +336,9 @@ impl DepthTargets {
             for slot in &ring.slots {
                 total += tex_bytes(&slot.texture);
             }
+        }
+        for snapshot in self.snapshot_pool.values() {
+            total += tex_bytes(&snapshot.texture);
         }
         for ring in self.gbuffer_pool.values() {
             for slot in &ring.slots {
@@ -264,6 +355,7 @@ impl DepthTargets {
     /// recreates them on the same scene-size change.
     pub(crate) fn clear_depth(&mut self) {
         self.depth_pool.clear();
+        self.snapshot_pool.clear();
     }
 }
 

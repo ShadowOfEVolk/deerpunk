@@ -226,6 +226,8 @@ impl ParticleSim {
                 tag: self.tag,
                 state: ParticleState::Air,
                 lit: self.def.particle.lit,
+                trail_seconds: self.def.particle.trail_seconds.max(0.0),
+                flicker: self.def.particle.flicker.clamp(0.0, 1.0),
                 ambient_index,
                 ground_normal: Vec3::ZERO,
                 phase,

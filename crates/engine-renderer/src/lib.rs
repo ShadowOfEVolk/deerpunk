@@ -87,9 +87,7 @@ pub use gpu_scene::{
     FAMILY_STATIC, FAMILY_TERRAIN, SCENE_FLAG_HIDDEN, SCENE_FLAG_SKINNED, SCENE_FLAG_TRANSPARENT,
     SHADER_TERRAIN_SPLAT,
 };
-pub use material_allocator::{
-    MaterialAllocator, MaterialGpuEntry, UploadStats, MATERIAL_WHITE_ID,
-};
+pub use material_allocator::{MaterialAllocator, MaterialGpuEntry, UploadStats, MATERIAL_WHITE_ID};
 pub use mesh_alloc_debug::{BufferView, MeshAllocReport, SideView};
 pub use mesh_allocator::{
     MeshBufferPool, MeshHandle, SlabMeshAllocator, MESH_INDEX_SIZE, MESH_VERTEX_SIZE,

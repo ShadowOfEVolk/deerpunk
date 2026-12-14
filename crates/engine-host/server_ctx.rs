@@ -1373,6 +1373,19 @@ impl ServerThreadCtx {
         self.engine.world.component_init_raw(&reg)
     }
 
+    /// Shared `RayCastHit` → `physics_trace::PhysicsTraceResult` conversion.
+    fn trace_hit_to_result(
+        h: deerpunk_engine_common::physics::backend::RayCastHit,
+    ) -> crate::physics_trace::PhysicsTraceResult {
+        crate::physics_trace::PhysicsTraceResult {
+            hit: 1,
+            entity: h.entity,
+            fraction: h.fraction,
+            point: h.point,
+            normal: h.normal,
+        }
+    }
+
     /// Rapier segment trace — returns hit entity + fraction/normal/point.
     #[allow(clippy::too_many_arguments)]
     pub fn physics_trace_line(
@@ -1406,13 +1419,7 @@ impl ServerThreadCtx {
             .cast_ray(origin, dir, len, exclude_entity)
         {
             Some(h) => {
-                *out = crate::physics_trace::PhysicsTraceResult {
-                    hit: 1,
-                    entity: h.entity,
-                    fraction: h.fraction,
-                    point: h.point,
-                    normal: h.normal,
-                };
+                *out = Self::trace_hit_to_result(h);
                 1
             }
             None => {
@@ -1427,6 +1434,69 @@ impl ServerThreadCtx {
             }
         }
     }
+
+    /// Segment trace with a multi-entity exclusion list. Same result
+    /// conversion as [`ServerThreadCtx::physics_trace_line`]; an empty list
+    /// excludes nothing.
+    pub fn physics_trace_line_excluding(
+        &mut self,
+        origin: [f32; 3],
+        end: [f32; 3],
+        excluded: &[u64],
+        out: &mut crate::physics_trace::PhysicsTraceResult,
+    ) -> i32 {
+        let delta = [end[0] - origin[0], end[1] - origin[1], end[2] - origin[2]];
+        let len = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        if len < 1e-6 {
+            *out = crate::physics_trace::PhysicsTraceResult {
+                hit: 0,
+                entity: 0,
+                fraction: 1.0,
+                point: origin,
+                normal: [0.0, 0.0, 1.0],
+            };
+            return 0;
+        }
+        let dir = [delta[0] / len, delta[1] / len, delta[2] / len];
+        match self
+            .engine
+            .physics
+            .cast_ray_excluding(origin, dir, len, excluded)
+        {
+            Some(h) => {
+                *out = Self::trace_hit_to_result(h);
+                1
+            }
+            None => {
+                *out = crate::physics_trace::PhysicsTraceResult {
+                    hit: 0,
+                    entity: 0,
+                    fraction: 1.0,
+                    point: end,
+                    normal: [0.0, 0.0, 1.0],
+                };
+                0
+            }
+        }
+    }
+}
+
+/// Bounded id-list validation for the `v1:physics:*_excluding` binds: null
+/// only with zero length, 8-byte aligned, at most
+/// [`deerpunk_engine_api::physics::MAX_EXCLUDED`] entries.
+///
+/// # Safety
+/// `ptr` must be valid for `len` reads of `u64` when non-null.
+unsafe fn excluded_ids<'a>(ptr: *const u64, len: usize) -> Option<&'a [u64]> {
+    if ptr.is_null() {
+        return if len == 0 { Some(&[]) } else { None };
+    }
+    if len > deerpunk_engine_api::physics::MAX_EXCLUDED
+        || ptr as usize % std::mem::align_of::<u64>() != 0
+    {
+        return None;
+    }
+    Some(std::slice::from_raw_parts(ptr, len))
 }
 
 // ── Facade MethodDB binds (server DLL ctx) ───────────────────
@@ -1507,7 +1577,6 @@ impl ServerThreadCtx {
             }
         }
     }
-
 }
 
 #[methoddb::namespace(name = "v1:world", on_host, ctx = "server", scope = ["server"])]
@@ -1898,6 +1967,73 @@ impl ServerThreadCtx {
             )
         };
         self.engine.physics.pop_contacts(buf) as i32
+    }
+}
+
+/// Server-only multi-exclusion variants. Not registered for client scope:
+/// client callers resolve to nothing and the engine-api wrappers degrade to
+/// `None`.
+#[methoddb::namespace(name = "v1:physics", on_host, ctx = "server", scope = ["server"])]
+impl ServerThreadCtx {
+    #[methoddb::bind(name = "trace_line_excluding")]
+    pub fn api_physics_trace_line_excluding(
+        &mut self,
+        ox: f32,
+        oy: f32,
+        oz: f32,
+        ex: f32,
+        ey: f32,
+        ez: f32,
+        excluded_ptr: *const u64,
+        excluded_len: usize,
+        out: &mut crate::physics_trace::PhysicsTraceResult,
+    ) -> i32 {
+        let Some(excluded) = (unsafe { excluded_ids(excluded_ptr, excluded_len) }) else {
+            return -1;
+        };
+        self.physics_trace_line_excluding([ox, oy, oz], [ex, ey, ez], excluded, out)
+    }
+
+    #[methoddb::bind(name = "cast_capsule_excluding")]
+    pub fn api_physics_cast_capsule_excluding(
+        &mut self,
+        center: *const f32,
+        half_height: f32,
+        radius: f32,
+        dir: *const f32,
+        max_dist: f32,
+        excluded_ptr: *const u64,
+        excluded_len: usize,
+        out: &mut crate::engine_api::physics::CapsuleCastHitOut,
+    ) -> i32 {
+        let Some(excluded) = (unsafe { excluded_ids(excluded_ptr, excluded_len) }) else {
+            return -1;
+        };
+        if center.is_null() || dir.is_null() {
+            return -1;
+        }
+        let center = unsafe { [*center, *center.add(1), *center.add(2)] };
+        let dir = unsafe { [*dir, *dir.add(1), *dir.add(2)] };
+        *out = crate::engine_api::physics::CapsuleCastHitOut::default();
+        match self.engine.physics.cast_capsule_excluding(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            excluded,
+        ) {
+            Some(hit) => {
+                out.hit = 1;
+                out.start_solid = u32::from(hit.start_solid);
+                out.toi = hit.toi;
+                out.normal = hit.normal;
+                out.point = hit.point;
+                out.entity = hit.entity;
+                1
+            }
+            None => 0,
+        }
     }
 }
 
@@ -2685,10 +2821,10 @@ mod cmd_dispatch_tests {
 
         ctx.exec_console_args("spawn", &["Big World".to_string(), "42".to_string()]);
 
-        assert_eq!(*captured.lock().unwrap(), vec![vec![
-            "Big World".to_string(),
-            "42".to_string()
-        ]]);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![vec!["Big World".to_string(), "42".to_string()]]
+        );
     }
 
     /// The string ABI path (`v1:cmd:execute`) still dispatches.
@@ -2703,9 +2839,9 @@ mod cmd_dispatch_tests {
         });
 
         ctx.exec_console_line("spawn a 42");
-        assert_eq!(*captured.lock().unwrap(), vec![vec![
-            "a".to_string(),
-            "42".to_string()
-        ]]);
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![vec!["a".to_string(), "42".to_string()]]
+        );
     }
 }

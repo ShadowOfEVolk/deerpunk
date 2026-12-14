@@ -1334,7 +1334,8 @@ impl ClusteredLights {
         let lights_bufs: [wgpu::Buffer; CAMERA_ARENAS] = std::array::from_fn(|slot| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("cluster lights {slot}")),
-                size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuLight>()) as u64,
+                size: (MAX_CLUSTER_LIGHTS * std::mem::size_of::<crate::renderer::GpuLight>())
+                    as u64,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })

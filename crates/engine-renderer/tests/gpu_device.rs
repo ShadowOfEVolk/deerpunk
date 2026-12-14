@@ -261,15 +261,26 @@ fn material_allocator_upload_accounting() {
     assert_eq!(first, 1);
     assert_eq!(
         alloc.upload_stats,
-        UploadStats { row_writes: 1, full_writes: 1, growths: 0 }
+        UploadStats {
+            row_writes: 1,
+            full_writes: 1,
+            growths: 0
+        }
     );
 
     // Row reuse after free: also a single-row write, no growth, no full table.
     alloc.free_row(first);
-    assert_eq!(alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry), 1);
+    assert_eq!(
+        alloc.ensure_uploaded_raw(&gpu.device, &gpu.queue, &entry),
+        1
+    );
     assert_eq!(
         alloc.upload_stats,
-        UploadStats { row_writes: 2, full_writes: 1, growths: 0 }
+        UploadStats {
+            row_writes: 2,
+            full_writes: 1,
+            growths: 0
+        }
     );
 
     // Growth past the initial capacity: buffer doubles, one full upload
@@ -292,6 +303,10 @@ fn material_allocator_upload_accounting() {
     // the 64th plus the trailing append are single-row writes: 2 + 62 + 2.
     assert_eq!(
         alloc.upload_stats,
-        UploadStats { row_writes: 66, full_writes: 2, growths: 1 }
+        UploadStats {
+            row_writes: 66,
+            full_writes: 2,
+            growths: 1
+        }
     );
 }

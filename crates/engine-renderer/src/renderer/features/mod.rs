@@ -42,10 +42,10 @@ pub mod transparent;
 pub(crate) mod prelude {
     pub(crate) use super::ao::AmbientOcclusion;
     pub(crate) use super::bloom::Bloom;
-    pub(crate) use super::decals::DecalsFeature;
     pub(crate) use super::clustered_lights::ClusteredLights;
     pub(crate) use super::ddgi::Ddgi;
     pub(crate) use super::debug::DebugLines;
+    pub(crate) use super::decals::DecalsFeature;
     pub(crate) use super::depth_targets::DepthTargets;
     pub(crate) use super::gpu_cull::GpuCull;
     pub(crate) use super::hiz::Hiz;

@@ -119,7 +119,9 @@ headless `shot` statement rides the identical one-shot capture.
 
 There is also `v1:renderer:capture_request` for gamelib-driven captures, and a
 post-UI variant (`capture_request_after_ui`) used where the composite should include
-the interface.
+the interface. `v1:renderer:capture_request_texture(handle)` captures a
+`CameraTextureTarget` frame instead of the window surface; the result is polled
+through the same `capture_take`.
 
 The shader-side bind layout and the material format are content topics — see the links
 below.

@@ -46,7 +46,11 @@ struct VsIn {
     // none). The shader fetches the result once per instance; validity 0
     // falls back to the scene ambient. Per-instance constant.
     @location(9) ambient_index: u32,
-};
+    // World displacement from the trail tail to the particle center. Non-zero
+    // opts into a camera-facing streak (head at `center`, tail at
+    // `center - trail`); zero keeps the ordinary billboard.
+    @location(10) trail: vec3<f32>,
+ };
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -71,6 +75,8 @@ fn vs_main(in: VsIn) -> VsOut {
     ) * in.size;
     var world: vec3<f32>;
     var normal: vec3<f32>;
+    let view = pv.camera_pos.xyz - in.center;
+    let side = cross(in.trail, view);
     if dot(in.normal, in.normal) > 1e-6 {
         // Ground-aligned: lie the quad in the surface plane (its normal is the
         // captured hit normal) instead of facing the camera. Pick a tangent
@@ -81,6 +87,15 @@ fn vs_main(in: VsIn) -> VsOut {
         let b = cross(n, t);
         world = in.center + corner.x * t + corner.y * b;
         normal = n;
+    } else if dot(side, side) > 1e-8 * dot(view, view) {
+        // The texture defines the taper, with v=0 at the head. Motion directly
+        // towards the eye has no projected trail and uses the regular billboard.
+        normal = normalize(view);
+        let right = normalize(side);
+        let along = cross(normal, right);
+        let uv = in.quad_uv;
+        world = in.center - in.trail * uv.y
+            + in.size * ((2.0 * uv.x - 1.0) * right + (1.0 - 2.0 * uv.y) * along);
     } else {
         // Cylindrical Z-up billboard basis toward the rendering camera
         // (fallback +X when degenerate). One instance buffer serves every

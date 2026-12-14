@@ -363,7 +363,7 @@ impl Renderer {
         };
         // Mirrors `GpuParticle` exactly: center @2 off 0, normal @3 off 12,
         // half @4 off 24, rot @5 off 28, uv_rect @6 off 32, tint unorm8x4 @7 off 48,
-        // lit @8 off 52, ambient_index u32 @9 off 56.
+        // lit @8 off 52, ambient_index u32 @9 off 56, trail @10 off 60.
         let instance_layout = wgpu::VertexBufferLayout {
             array_stride: GPU_PARTICLE_STRIDE as u64,
             step_mode: wgpu::VertexStepMode::Instance,
@@ -407,6 +407,11 @@ impl Renderer {
                     format: wgpu::VertexFormat::Uint32,
                     offset: 56,
                     shader_location: 9,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 60,
+                    shader_location: 10,
                 },
             ],
         };

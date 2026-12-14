@@ -10,11 +10,12 @@ use deerpunk_engine_common::input::{
     KEY_RIGHT, KEY_RSHIFT,
 };
 use deerpunk_engine_common::material::{MaterialHandle, ShaderPreprocessor};
-use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
+use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
+use deerpunk_engine_common::resource::{ResourceManager, ShaderSource, path_to_file_uri};
 use deerpunk_engine_common::world::{ComponentId, QueryId, World};
+use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
@@ -22,7 +23,6 @@ use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
     BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget,
 };
-use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::{COLOR_TEX_FORMAT, DATA_TEX_FORMAT};
 
 use crate::camera_compose::pack_surface_camera;
@@ -660,10 +660,12 @@ impl ClientEngine {
             return;
         }
         let mut pending = Vec::new();
-        self.world.for_each_child(entity, |child| pending.push(child));
+        self.world
+            .for_each_child(entity, |child| pending.push(child));
         while let Some(child) = pending.pop() {
             self.release_resolved_draw_material(child);
-            self.world.for_each_child(child, |descendant| pending.push(descendant));
+            self.world
+                .for_each_child(child, |descendant| pending.push(descendant));
         }
     }
 
@@ -797,29 +799,30 @@ impl ClientEngine {
         // Transient query: collect candidates inside the scoped call, resolve
         // world poses after it (the closure cannot borrow `self.world`).
         let mut candidates: Vec<(u8, u64, TransformComponent)> = Vec::new();
-        self.world.query_scoped_filtered(&[t_id, c_id], &[], |batches| {
-            if let Some(batches) = batches {
-                for batch in batches {
-                    let entities =
-                        unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
-                    let ts = unsafe {
-                        std::slice::from_raw_parts(
-                            batch.columns[0] as *const TransformComponent,
-                            batch.count,
-                        )
-                    };
-                    let cs = unsafe {
-                        std::slice::from_raw_parts(
-                            batch.columns[1] as *const CameraComponent,
-                            batch.count,
-                        )
-                    };
-                    for i in 0..batch.count {
-                        candidates.push((cs[i].order, entities[i], ts[i]));
+        self.world
+            .query_scoped_filtered(&[t_id, c_id], &[], |batches| {
+                if let Some(batches) = batches {
+                    for batch in batches {
+                        let entities =
+                            unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                        let ts = unsafe {
+                            std::slice::from_raw_parts(
+                                batch.columns[0] as *const TransformComponent,
+                                batch.count,
+                            )
+                        };
+                        let cs = unsafe {
+                            std::slice::from_raw_parts(
+                                batch.columns[1] as *const CameraComponent,
+                                batch.count,
+                            )
+                        };
+                        for i in 0..batch.count {
+                            candidates.push((cs[i].order, entities[i], ts[i]));
+                        }
                     }
                 }
-            }
-        });
+            });
         for (order, ent, t) in candidates {
             if !crate::camera_util::camera_entity_in_view(&self.world, view_entity, ent) {
                 continue;
@@ -2309,10 +2312,9 @@ impl ClientEngine {
         // only while a camera entity carries `CameraTextureTarget` ("only
         // when shown" — no entity, no snapshot, no pass). Submitted before the
         // surface frame so the UI pass reads the RT after it is written.
-        if self
-            .camera_build_scratch
-            .iter()
-            .any(|s| matches!(s.target, RenderTarget::Texture { .. }))
+        // Pumped every frame even with no texture cameras: the empty call is
+        // the reconcile that unlinks and drops the RT the frame after the
+        // camera (or a one-shot capture's subject) despawns.
         {
             self.camera_compose_scratch.clear();
             for cam in self
@@ -2669,7 +2671,10 @@ impl ClientEngine {
             // Frame URI changes only replace the material. The camera mask belongs
             // to the entity, even before its first quad or when the UVs change.
             let previous = self.sprite_sync_cache.remove(&entity);
-            if previous.as_ref().is_none_or(|s| s.uv_rect != sprite.uv_rect) {
+            if previous
+                .as_ref()
+                .is_none_or(|s| s.uv_rect != sprite.uv_rect)
+            {
                 let layer = self
                     .world
                     .get::<Mesh3D>(entity, mesh3d_id)
@@ -2812,13 +2817,9 @@ impl ClientEngine {
         }
         // `file://` is the resource scheme's absolute form; a bare path
         // resolves against the content root like other gamelib URIs.
-        let path = uri
-            .strip_prefix("file://")
-            .unwrap_or(uri);
-        let path = deerpunk_engine_common::resource::resolve_content_path(
-            &resources.base_dir(),
-            path,
-        );
+        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        let path =
+            deerpunk_engine_common::resource::resolve_content_path(&resources.base_dir(), path);
         let data = std::fs::read(&path).map_err(|e| format!("lut '{}': {e}", path.display()))?;
         let lut = crate::lut::parse_lut(&data)?;
         self.renderer.postfx_set_lut(Some(&lut.rgba))

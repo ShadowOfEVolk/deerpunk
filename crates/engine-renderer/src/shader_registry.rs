@@ -402,6 +402,18 @@ impl ShaderRegistry {
         self.cvar_variants.get(&id).copied().unwrap_or(id)
     }
 
+    /// Any loaded mesh shader samples `@group(2) @binding(14)` — the camera
+    /// depth snapshot the mesh lighting bind group binds. The depth-snapshot
+    /// pass skips when this is false (a game whose shaders never declare the
+    /// binding never pays the copy).
+    pub fn uses_camera_depth_snapshot(&self) -> bool {
+        self.defs.iter().any(|d| {
+            d.bindings.iter().any(|b| {
+                b.group == 2 && b.binding == 14 && b.visibility != BindingVisibility::Vertex
+            })
+        })
+    }
+
     /// Get a shader def by id.
     pub fn get(&self, id: ShaderId) -> Option<&Arc<ShaderDef>> {
         if id == 0 {
@@ -1106,7 +1118,7 @@ mod billboard_gpu_tests {
         super::compile_shader_source(path, &[], &src, &root).map(|_| ())
     }
 
-    /// The native instanced particle shader (static quad + 52-byte
+    /// The native instanced particle shader (static quad + 72-byte
     /// `GpuParticle` instances) must survive preprocess + naga reflect.
     #[test]
     fn internal_billboard_instanced_shader_reflects() {

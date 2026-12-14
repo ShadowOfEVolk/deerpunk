@@ -27,7 +27,7 @@ struct QuadVertex {
     uv: [f32; 2],
 }
 
-/// Instance payload, mirroring `GpuParticle` (72 bytes, `ambient_index` last).
+/// Instance payload, mirroring `GpuParticle` (72 bytes, `trail` last).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct GpuParticle {
@@ -39,7 +39,7 @@ struct GpuParticle {
     tint: [u8; 4],
     lit: f32,
     ambient_index: u32,
-    _pad: [u32; 3],
+    trail: [f32; 3],
 }
 
 const _: () = assert!(std::mem::size_of::<ParticleView>() == 112);
@@ -202,11 +202,13 @@ fn render_one(gpu: &Gpu, lit: f32, grid: [f32; 4]) -> [u8; 4] {
 
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: None,
-        layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&view_bgl), Some(&tex_bgl), Some(&grid_bgl)],
-            immediate_size: 0,
-        })),
+        layout: Some(
+            &device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&view_bgl), Some(&tex_bgl), Some(&grid_bgl)],
+                immediate_size: 0,
+            }),
+        ),
         vertex: wgpu::VertexState {
             module: &shader,
             entry_point: Some("vs_main"),
@@ -271,6 +273,11 @@ fn render_one(gpu: &Gpu, lit: f32, grid: [f32; 4]) -> [u8; 4] {
                             format: wgpu::VertexFormat::Uint32,
                             offset: 56,
                             shader_location: 9,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 60,
+                            shader_location: 10,
                         },
                     ],
                 }),
@@ -339,7 +346,7 @@ fn render_one(gpu: &Gpu, lit: f32, grid: [f32; 4]) -> [u8; 4] {
             tint: [128, 128, 128, 255],
             lit,
             ambient_index: 0,
-            _pad: [0; 3],
+            trail: [0.0; 3],
         }),
         usage: wgpu::BufferUsages::VERTEX,
     });
@@ -413,15 +420,13 @@ fn render_one(gpu: &Gpu, lit: f32, grid: [f32; 4]) -> [u8; 4] {
     readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    device.poll(wgpu::PollType::wait_indefinitely())
+    device
+        .poll(wgpu::PollType::wait_indefinitely())
         .expect("poll");
     rx.recv().expect("map callback").expect("map");
 
     // Center pixel of an 8×8 target: byte offset (4 * 256) + 4 * 4.
-    let data = readback
-        .slice(..)
-        .get_mapped_range()
-        .expect("mapped range");
+    let data = readback.slice(..).get_mapped_range().expect("mapped range");
     let px: [u8; 4] = data[4 * 256 + 4 * 4..4 * 256 + 4 * 4 + 4]
         .try_into()
         .unwrap();

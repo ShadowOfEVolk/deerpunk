@@ -129,7 +129,10 @@ pub enum SetTextureOutcome {
     /// `prop_name` is not one of the four texture slots.
     UnknownProp,
     /// Updated; free `row` if nonzero and `freed` if present.
-    Updated { row: u32, freed: Option<MeshTexture> },
+    Updated {
+        row: u32,
+        freed: Option<MeshTexture>,
+    },
 }
 
 /// Occupancy snapshot ([`MaterialStore::stats`]) for `memreport`.
@@ -770,9 +773,10 @@ impl MaterialStore {
         let still_referenced = [entry.albedo, entry.normal, entry.orm, entry.emissive]
             .into_iter()
             .any(|s| raw_slot(s) == old_raw)
-            || entry.props.iter().any(|p| {
-                matches!(p, PropertyValue::Texture(s) if raw_slot(*s) == old_raw)
-            });
+            || entry
+                .props
+                .iter()
+                .any(|p| matches!(p, PropertyValue::Texture(s) if raw_slot(*s) == old_raw));
         let mut freed = None;
         if !is_default_slot(old_raw) && !still_referenced {
             entry.texture_slots.retain(|s| s.0 != old_raw);
@@ -1474,16 +1478,25 @@ fn fs_main() -> @location(0) vec4<f32> {
         store.get_mut(handle).unwrap().gpu_index = 11;
         assert_eq!(
             store.set_texture(handle, "_BaseMap", old),
-            SetTextureOutcome::Updated { row: 0, freed: None },
+            SetTextureOutcome::Updated {
+                row: 0,
+                freed: None
+            },
         );
         assert_eq!(
             store.set_texture(handle, "_BaseMap", MeshTexture::WHITE),
-            SetTextureOutcome::Updated { row: 11, freed: None },
+            SetTextureOutcome::Updated {
+                row: 11,
+                freed: None
+            },
         );
         assert_eq!(store.get(handle).unwrap().emissive, old);
         assert_eq!(
             store.set_texture(handle, "_EmissionMap", MeshTexture::WHITE),
-            SetTextureOutcome::Updated { row: 0, freed: Some(old) },
+            SetTextureOutcome::Updated {
+                row: 0,
+                freed: Some(old)
+            },
         );
         let loaded = store
             .create_runtime(&shared, &mut shaders, &mut resolver)

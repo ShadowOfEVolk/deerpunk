@@ -45,6 +45,13 @@ pub enum ForwardPass {
     /// by the `DEERPUNK_GBUFFER` shader variants; every other camera, and
     /// `r_gbuffer 0`, keeps the pass depth-only.
     GeometryPrepass,
+    /// Camera-depth snapshot: one whole-texture copy of the prepass depth
+    /// into a separate `Depth32Float` texture, before the mesh pass opens
+    /// (the lit mesh shaders sample the snapshot while the mesh pass writes
+    /// the depth itself). Skipped when no loaded mesh shader declares
+    /// group 2 / binding 14 or the camera has no dynamic lights; the lights
+    /// bind groups fall back to a 1×1 far-plane dummy then.
+    DepthSnapshot,
     /// HiZ depth pyramid build for the primary camera: fragment downsample
     /// passes over the depth the prepass just wrote (`max` per texel; the
     /// same frame's `cull_occlusion` reads it).
@@ -139,6 +146,7 @@ impl ForwardPass {
             ForwardPass::CullCompute => "cull_compute",
             ForwardPass::SunShadow => "sun_shadow",
             ForwardPass::GeometryPrepass => "geometry_prepass",
+            ForwardPass::DepthSnapshot => "depth_snapshot",
             ForwardPass::HizBuild => "hiz_build",
             ForwardPass::CullOcclusion => "cull_occlusion",
             ForwardPass::AmbientOcclusion => "ambient_occlusion",
@@ -170,10 +178,10 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 31] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; 32] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 31] {
-    let mut out = [ForwardPass::UploadPrep; 31];
+const fn forward_passes() -> [ForwardPass; 32] {
+    let mut out = [ForwardPass::UploadPrep; 32];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

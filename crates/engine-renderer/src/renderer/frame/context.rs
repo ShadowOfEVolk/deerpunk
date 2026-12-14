@@ -87,10 +87,14 @@ pub struct FrameResources {
 }
 
 /// Depth views of one ring slot: the render-attachment view the mesh passes
-/// render into and the depth-as-texture view the HiZ level-0 pass samples.
+/// render into, the depth-as-texture view the HiZ level-0 pass samples, and
+/// the snapshot copy the mesh lighting bind group binds (group 2 / binding
+/// 14) — the mesh pass writes the depth itself, so shaders that need the
+/// prepass depth sample the copy instead.
 pub struct DepthViews {
     pub view: wgpu::TextureView,
     pub sample_view: wgpu::TextureView,
+    pub snapshot: wgpu::TextureView,
 }
 
 /// The geometry-prepass material data and decal receiver bits.

@@ -171,11 +171,11 @@ impl ParticlePool {
                 );
                 if settled {
                     remove_at(
-                    &mut self.particles,
-                    &mut self.tag_counts,
-                    &mut self.released_ambient,
-                    i,
-                );
+                        &mut self.particles,
+                        &mut self.tag_counts,
+                        &mut self.released_ambient,
+                        i,
+                    );
                     continue;
                 }
             }
@@ -280,16 +280,54 @@ fn pack_one(p: &Particle) -> GpuParticle {
             alpha *= 1.0 - k;
         }
     }
+    // Reuse the spawn phase so sparks in a burst don't flash in sync.
+    let (mut br, mut bg, mut bb) = (1.0, 1.0, 1.0);
+    if p.flicker > 0.0 {
+        // Opt-in ember sparkle: a dim baseline with two short (~80 ms) hot
+        // peaks per lifetime, staggered by the spawn phase. Blue is suppressed
+        // hardest while dim, so a pale ember tint reads orange in between and
+        // near-white at the peaks.
+        const PULSE_HALF_SECONDS: f32 = 0.04;
+        let stag = p.phase / std::f32::consts::TAU;
+        let c1 = 0.18 + 0.30 * stag;
+        let c2 = c1 + 0.34;
+        let pulse_at = |c: f32| {
+            let d = (p.age - c * p.ttl) / PULSE_HALF_SECONDS;
+            (1.0 - d * d).max(0.0)
+        };
+        let pulse = pulse_at(c1).max(pulse_at(c2));
+        let dim_r = 1.0 - 0.55 * p.flicker;
+        let dim_g = 1.0 - 0.75 * p.flicker;
+        let dim_b = 1.0 - 0.95 * p.flicker;
+        br = dim_r + (1.0 - dim_r) * pulse;
+        bg = dim_g + (1.0 - dim_g) * pulse;
+        bb = dim_b + (1.0 - dim_b) * pulse;
+        // Cutout particles write opaque pixels; dimming RGB alone leaves black
+        // flecks, so shrink the Bayer coverage with the dim baseline instead.
+        alpha *= (br + bg + bb) / 3.0;
+    }
     let enc = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    // Trail: world displacement from the tail to the center. Zero = plain
+    // billboard (also the default when trail_seconds is 0).
+    let trail = if p.trail_seconds > 0.0 {
+        (p.vel * p.age.min(p.trail_seconds)).to_array()
+    } else {
+        [0.0; 3]
+    };
     GpuParticle {
         center: p.pos.to_array(),
         normal: p.ground_normal.to_array(),
         half: p.size,
         rot: p.rot,
         uv_rect: p.uv_rect,
-        tint: [enc(base[0]), enc(base[1]), enc(base[2]), enc(alpha)],
+        tint: [
+            enc(base[0] * br),
+            enc(base[1] * bg),
+            enc(base[2] * bb),
+            enc(alpha),
+        ],
         lit: if p.lit { 1.0 } else { 0.0 },
         ambient_index: p.ambient_index,
-        _pad: [0; 3],
+        trail,
     }
 }

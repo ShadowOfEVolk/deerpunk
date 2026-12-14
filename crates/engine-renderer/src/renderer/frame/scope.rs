@@ -61,6 +61,7 @@ mod tests {
             (ForwardPass::CullCompute, FeatureId::Mesh),
             (ForwardPass::SunShadow, FeatureId::Mesh),
             (ForwardPass::GeometryPrepass, FeatureId::Mesh),
+            (ForwardPass::DepthSnapshot, FeatureId::Mesh),
             (ForwardPass::HizBuild, FeatureId::Hiz),
             (ForwardPass::CullOcclusion, FeatureId::Mesh),
             (ForwardPass::AmbientOcclusion, FeatureId::Ao),

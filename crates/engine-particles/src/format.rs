@@ -232,6 +232,15 @@ pub struct ParticleDef {
     /// normal; billboards use the camera-facing normal.
     #[serde(default)]
     pub lit: bool,
+    /// Velocity trail length in seconds; 0 (the default) keeps the plain
+    /// billboard. Non-zero packs a `vel * min(age, trail_seconds)`
+    /// displacement into the instance trail slot.
+    #[serde(default)]
+    pub trail_seconds: f32,
+    /// Two phase-staggered flashes over a warm, dim baseline. Strength in
+    /// `0..1`; 0 (the default) leaves color and coverage untouched.
+    #[serde(default)]
+    pub flicker: f32,
 }
 
 fn default_size() -> OneOrRange {

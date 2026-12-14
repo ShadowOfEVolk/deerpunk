@@ -215,7 +215,7 @@ struct SyncedTerrain {
 /// Mirror of one synced multimesh slot (one per `MultiMesh3D` entity).
 /// The group array is caller-owned and immutable while its identity
 /// `(groups ptr, count)` holds (the component contract), so the diff keys on
-/// the identity, never on group values. The mask is NOT mirrored here: the
+/// the identity, never on group values. The group mask is NOT mirrored here: the
 /// set path applies mask writes straight into the slot's `scene_masks` range.
 #[derive(Clone)]
 struct SyncedMultimesh {
@@ -223,6 +223,7 @@ struct SyncedMultimesh {
     stamp: u64,
     model: [[f32; 4]; 4],
     mesh: MeshHandle,
+    layer_mask: u32,
     /// Packed bind family the slot was built/updated with (`FAMILY_STATIC`,
     /// or `FAMILY_SKINNED | palette` for skinned multimesh entities).
     family: u32,
@@ -1168,6 +1169,7 @@ impl SceneSync {
                         None => true,
                         Some(synced) => {
                             synced.mesh != m.mesh
+                                || synced.layer_mask != m.layer_mask
                                 || synced.groups_ptr != m.groups
                                 || synced.groups_count != m.group_count
                                 || synced.material_row_revision != material_row_revision
@@ -1291,6 +1293,7 @@ impl SceneSync {
                                 stamp,
                                 model,
                                 mesh: m.mesh,
+                                layer_mask: m.layer_mask,
                                 family,
                                 aux,
                                 draw_fx,

@@ -37,9 +37,8 @@ use deerpunk_engine_ffi::lightgrid::{LightGridChunkCoord, LightGridConfig};
 use crate::renderer::{per_slot, FRAME_RING_SLOTS};
 
 /// Embedded compute shader (`gpu_scene/lightgrid_sample.wgsl`).
-pub(crate) const LIGHTGRID_SAMPLE_WGSL: &str = include_str!(
-    "../../engine-resource/assets/internal/shaders/gpu_scene/lightgrid_sample.wgsl"
-);
+pub(crate) const LIGHTGRID_SAMPLE_WGSL: &str =
+    include_str!("../../engine-resource/assets/internal/shaders/gpu_scene/lightgrid_sample.wgsl");
 
 /// Persistent (particle) result slots: one per spawn event, reused.
 pub const PERSIST_CAP: u32 = 16384;
@@ -268,7 +267,7 @@ impl LightGridGpu {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<GridUniform>() as u64,
+                            std::mem::size_of::<GridUniform>() as u64
                         ),
                     },
                     count: None,
@@ -664,9 +663,7 @@ impl LightGridGpu {
         }
         // The dispatch covers every index up to the high-water mark; inactive
         // slots are skipped in the shader via their `w` flag.
-        let request_count = self
-            .persist_high_water
-            .max(PERSIST_CAP + self.trans_count);
+        let request_count = self.persist_high_water.max(PERSIST_CAP + self.trans_count);
         let uniform = GridUniform {
             chunk_size: self.config.chunk_size,
             probe_spacing: self.config.probe_spacing,
@@ -777,12 +774,18 @@ impl LightGridGpu {
         let probe_total: u32 = chunk.layers.iter().map(|l| l.probes.len() as u32).sum();
         let constant_total: u32 = chunk.layers.iter().map(|l| l.constants.len() as u32).sum();
         let Some(node_base) = self.node_pool.alloc(node_total) else {
-            log::warn!("[lightgrid] node pool full; chunk {:?} dropped", chunk.coord);
+            log::warn!(
+                "[lightgrid] node pool full; chunk {:?} dropped",
+                chunk.coord
+            );
             return false;
         };
         let Some(probe_base) = self.probe_pool.alloc(probe_total) else {
             self.node_pool.free(node_base, node_total);
-            log::warn!("[lightgrid] probe pool full; chunk {:?} dropped", chunk.coord);
+            log::warn!(
+                "[lightgrid] probe pool full; chunk {:?} dropped",
+                chunk.coord
+            );
             return false;
         };
         let Some(constant_base) = self.constant_pool.alloc(constant_total) else {
@@ -810,10 +813,7 @@ impl LightGridGpu {
                 crate::render_profile::note_upload(node_len as u64 * NODE_BYTES);
             }
             let padded = |colors: &[[f32; 3]]| -> Vec<[f32; 4]> {
-                colors
-                    .iter()
-                    .map(|c| [c[0], c[1], c[2], 0.0])
-                    .collect()
+                colors.iter().map(|c| [c[0], c[1], c[2], 0.0]).collect()
             };
             let probe_len = layer.probes.len() as u32;
             if probe_len > 0 {

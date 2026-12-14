@@ -115,7 +115,7 @@ impl DecalPipelines {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<DecalUniform>() as u64
+                            std::mem::size_of::<DecalUniform>() as u64,
                         ),
                     },
                     count: None,
@@ -147,7 +147,7 @@ impl DecalPipelines {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
                         has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<GpuDecalInstance>() as u64
+                            std::mem::size_of::<GpuDecalInstance>() as u64,
                         ),
                     },
                     count: None,
@@ -412,9 +412,8 @@ impl Renderer {
         // Alpha compositing is ordered: batch adjacent projectors only.
         let count = instances.len() as u32;
         let mut first = 0;
-        let page = |instance: &GpuDecalInstance| {
-            self.material_allocator.page_for(instance.material_row)
-        };
+        let page =
+            |instance: &GpuDecalInstance| self.material_allocator.page_for(instance.material_row);
         for run in instances.chunk_by(|a, b| page(a) == page(b)) {
             let end = first + run.len() as u32;
             pass.set_bind_group(1, self.texture_set.group(page(&run[0])), &[]);

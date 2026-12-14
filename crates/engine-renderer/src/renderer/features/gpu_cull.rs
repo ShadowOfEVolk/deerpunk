@@ -650,7 +650,11 @@ pub struct DrawnFrame {
 /// Count the emitted commands of every plan group over the arena's
 /// `index_count` column (the cull zeroes culled commands completely).
 /// `image` holds one `index_count` per copied command slot, arena order.
-fn drawn_frame(image: &[u32], plan: &CommandGroups, transparent_runs: &[CommandGroup]) -> DrawnFrame {
+fn drawn_frame(
+    image: &[u32],
+    plan: &CommandGroups,
+    transparent_runs: &[CommandGroup],
+) -> DrawnFrame {
     let mut frame = DrawnFrame::default();
     let transparent = if transparent_runs.is_empty() {
         plan.run(STREAM_TRANSPARENT)
@@ -1102,7 +1106,9 @@ impl GpuCull {
             // dispatch; keep the transparent ranges recorded by that dispatch.
             if param_slot != PARAM_SLOT_OPAQUE_RECHECK {
                 arena.drawn_transparent_runs.clear();
-                arena.drawn_transparent_runs.extend_from_slice(transparent_runs);
+                arena
+                    .drawn_transparent_runs
+                    .extend_from_slice(transparent_runs);
             }
             arena.commands_copy_pending = true;
         }
@@ -2338,26 +2344,11 @@ impl RenderFeature for GpuCull {
         // array matches the plan before this camera's cull dispatch. Stable
         // scenes reuse the plan and queue nothing (the sync is then a no-op).
         let materials = &r.material_allocator;
-        r.gpu_cull.plan.build(
-            &mut r.scene,
-            materials.pages_generation(),
-            |row| materials.page_for(row),
-        );
-        {
-            static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = r.gpu_cull.plan.run(STREAM_OPAQUE).len() as u32;
-            let t = r.gpu_cull.plan.run(STREAM_TRANSPARENT).len() as u32;
-            let key = u64::from(n)
-                | (u64::from(t) << 16)
-                | (u64::from(r.scene.persistent_geo_count() as u32) << 32);
-            let prev = LAST.swap(key, std::sync::atomic::Ordering::Relaxed);
-            if prev != key {
-                log::info!(
-                    "[gpu-cull] plan changed: opaque {n} groups, transparent {t} groups, geos {}",
-                    r.scene.persistent_geo_count(),
-                );
-            }
-        }
+        r.gpu_cull
+            .plan
+            .build(&mut r.scene, materials.pages_generation(), |row| {
+                materials.page_for(row)
+            });
         validate_scene_mirror(&r.scene, &r.gpu_cull.plan);
         r.scene_sync_and_bind();
     }

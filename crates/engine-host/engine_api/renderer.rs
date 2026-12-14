@@ -223,6 +223,17 @@ impl crate::Host {
         ce.renderer_mut().capture_request() as i32
     }
 
+    /// Queue a one-shot capture of a `CameraTextureTarget` frame (keyed by the
+    /// game-chosen `handle`). Returns 1 if queued, 0 if unavailable (no such
+    /// target / already pending).
+    #[methoddb::bind(name = "capture_request_texture")]
+    pub fn api_renderer_capture_request_texture(&mut self, handle: u32) -> i32 {
+        let Some(ce) = self.client_engine.as_mut() else {
+            return 0;
+        };
+        ce.renderer_mut().capture_request_texture(handle) as i32
+    }
+
     /// Take the captured RGBA8 frame. 1 = written to `out` (dims in `w`/`h`),
     /// 0 = nothing ready yet, -1 = `out` too small (`w`/`h` get required dims).
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -309,6 +320,11 @@ impl crate::Host {
 
     #[methoddb::bind(name = "capture_request")]
     pub fn api_renderer_capture_request(&mut self) -> i32 {
+        0
+    }
+
+    #[methoddb::bind(name = "capture_request_texture")]
+    pub fn api_renderer_capture_request_texture(&mut self, _handle: u32) -> i32 {
         0
     }
 

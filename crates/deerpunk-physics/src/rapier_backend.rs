@@ -52,6 +52,19 @@ const VOXEL_HANDLE_FLAG: u32 = 1 << 31;
 /// `upsert_body`).
 const VOXEL_POSE_EPSILON: f32 = 1e-3;
 
+/// Voxel DDA exclusion list for the casts: the old single-entity API becomes a
+/// one-element slice, the list API passes through (no allocation either way).
+/// Expands in the caller's frame so it can borrow the `exclude_entity` param.
+macro_rules! voxel_excluded {
+    ($ee:expr, $list:expr) => {
+        if $list.is_empty() && $ee != 0 {
+            std::slice::from_ref(&$ee)
+        } else {
+            $list
+        }
+    };
+}
+
 fn tag_voxel_shape_handle(handle: ShapeHandle) -> ShapeHandle {
     handle | VOXEL_HANDLE_FLAG
 }
@@ -1279,17 +1292,61 @@ impl RapierPhysicsBackend {
         self.sys_rigid_body_writeback = rigid_body_writeback;
     }
 
+    /// Query filter for the scene casts. An empty `excluded` list keeps the fast
+    /// single-body path (direct `exclude_rigid_body`, no per-collider closure);
+    /// otherwise a predicate skips every body whose ECS entity id is listed.
+    /// Entity `0` (world/tile bodies) is never skipped, matching `exclude_entity: 0`.
+    fn cast_query_filter<'a>(
+        &'a self,
+        exclude_entity: u64,
+        excluded: &'a [u64],
+        predicate: Option<
+            &'a dyn Fn(rapier3d::geometry::ColliderHandle, &rapier3d::geometry::Collider) -> bool,
+        >,
+    ) -> QueryFilter<'a> {
+        let mut filter = QueryFilter::default().groups(player_collision_groups());
+        if excluded.is_empty() {
+            // Fast old path: direct body-handle exclusion, no per-collider closure.
+            if exclude_entity != 0 {
+                if let Some(&rb) = self.world.body_map.get(&exclude_entity) {
+                    filter = filter.exclude_rigid_body(rb);
+                }
+            }
+        } else {
+            // The caller owns the predicate closure (it borrows `self.body_entity`).
+            filter.predicate = predicate;
+        }
+        filter
+    }
+
+    /// Predicate skipping every body whose ECS entity id is in `excluded`.
+    /// Entity `0` (world/tile bodies) is never skipped, matching `exclude_entity: 0`.
+    fn not_excluded_predicate<'a>(
+        &'a self,
+        excluded: &'a [u64],
+    ) -> impl Fn(rapier3d::geometry::ColliderHandle, &rapier3d::geometry::Collider) -> bool + 'a
+    {
+        let body_entity = &self.body_entity;
+        move |_, collider: &rapier3d::geometry::Collider| match collider.parent() {
+            Some(parent) => match body_entity.get(&parent).copied().unwrap_or(0) {
+                0 => true,
+                entity => !excluded.contains(&entity),
+            },
+            None => true,
+        }
+    }
+
     /// Sweep all registered voxel volumes with a ray; return the closest hit.
     fn cast_ray_volumes(
         &self,
         origin: [f32; 3],
         dir: [f32; 3],
         max_dist: f32,
-        exclude_entity: u64,
+        excluded: &[u64],
     ) -> Option<RayCastHit> {
         let mut best: Option<RayCastHit> = None;
         for (entity, handles) in &self.voxel_entities {
-            if *entity == exclude_entity {
+            if excluded.contains(entity) {
                 continue;
             }
             for &h in handles {
@@ -1321,11 +1378,11 @@ impl RapierPhysicsBackend {
         radius: f32,
         dir: [f32; 3],
         max_dist: f32,
-        exclude_entity: u64,
+        excluded: &[u64],
     ) -> Option<CapsuleCastHit> {
         let mut best: Option<CapsuleCastHit> = None;
         for (entity, handles) in &self.voxel_entities {
-            if *entity == exclude_entity {
+            if excluded.contains(entity) {
                 continue;
             }
             for &h in handles {
@@ -1352,6 +1409,149 @@ impl RapierPhysicsBackend {
             }
         }
         best
+    }
+
+    /// Shared core of [`PhysicsBackend::cast_capsule`] /
+    /// [`PhysicsBackend::cast_capsule_excluding`]: exactly one of
+    /// `exclude_entity` (single-body fast path) / `excluded` (list) is active.
+    fn cast_capsule_impl(
+        &mut self,
+        center: [f32; 3],
+        half_height: f32,
+        radius: f32,
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: u64,
+        excluded: &[u64],
+    ) -> Option<CapsuleCastHit> {
+        let half_height = half_height.max(0.1);
+        let radius = radius.max(0.1);
+        let max_dist = max_dist.max(0.0);
+        if max_dist < 1e-8 {
+            return None;
+        }
+        let mut d = Vec3::from_array(dir);
+        let dlen = d.length();
+        if dlen < 1e-8 {
+            return None;
+        }
+        d /= dlen;
+
+        // Player sweep hull: a cylinder, not a capsule. HL-style pmove needs a
+        // flat bottom to rest on step treads — a capsule's round bottom
+        // tangent-lands on tread edges, reports slope-like corner normals and
+        // reads as airborne. Same envelope as the old capsule: total height
+        // 2 * (half_height + radius). Rapier cylinders are Y-aligned; the cast
+        // pose rotates the shape onto world Z (the sweep direction stays
+        // world-space). ABI keeps the `cast_capsule` name and parameters.
+        let shape = SharedShape::cylinder(half_height + radius, radius);
+        let pose = Pose::from_parts(
+            Vec3::from_array(center),
+            Quat::from_rotation_x(core::f32::consts::FRAC_PI_2),
+        );
+        // Same groups as character colliders: hit terrain/etc., skip other players.
+        let skip = self.not_excluded_predicate(excluded);
+        let filter = self.cast_query_filter(
+            exclude_entity,
+            excluded,
+            (!excluded.is_empty()).then_some(&skip),
+        );
+        let queries = self.world.inner.query_pipeline_with_filter(filter);
+        // Contact skin so slide casts don't leave the capsule embedded
+        // (HL DIST_EPSILON / Rapier KCC offset). stop_at_penetration=false lets
+        // shallow overlaps resolve instead of toi=0 forever.
+        //
+        // The skin is configurable via cvar `ph_capsule_skin` (default 0.5).
+        // HL scale: 0.5 is a tiny fraction of a ~72-unit player. Voxel scale
+        // (1 block = 1 unit): 0.5 is half a block — far too large, it makes
+        // every ground trace report `start_solid` and floats the player ~1
+        // unit above the floor. A voxel game sets a small skin (e.g. 0.02).
+        let skin = self.capsule_skin.max(0.0);
+        let opts = ShapeCastOptions {
+            max_time_of_impact: max_dist,
+            target_distance: skin,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+        };
+        // QueryPipeline: normal1/witness1 = hit collider, world space.
+        let rapier_hit = queries
+            .cast_shape(&pose, d, shape.as_ref(), opts)
+            .map(|(ch, hit)| {
+                let toi = hit.time_of_impact;
+                let start_solid =
+                    matches!(hit.status, ShapeCastStatus::PenetratingOrWithinTargetDist);
+                let n = hit.normal1;
+                let point = hit.witness1;
+                CapsuleCastHit {
+                    toi,
+                    normal: [n.x, n.y, n.z],
+                    point: [point.x, point.y, point.z],
+                    start_solid,
+                    entity: self.entity_for_collider(ch),
+                }
+            });
+        // Merge with voxel-volume hits (DDA, no Rapier).
+        let voxel_hit = self.cast_capsule_volumes(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            voxel_excluded!(exclude_entity, excluded),
+        );
+        merge_capsule(rapier_hit, voxel_hit)
+    }
+
+    /// Shared core of [`PhysicsBackend::cast_ray`] /
+    /// [`PhysicsBackend::cast_ray_excluding`].
+    fn cast_ray_impl(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: u64,
+        excluded: &[u64],
+    ) -> Option<RayCastHit> {
+        let max_dist = max_dist.max(0.0);
+        if max_dist < 1e-8 {
+            return None;
+        }
+        let mut d = Vec3::from_array(dir);
+        let dlen = d.length();
+        if dlen < 1e-8 {
+            return None;
+        }
+        d /= dlen;
+
+        let skip = self.not_excluded_predicate(excluded);
+        let filter = self.cast_query_filter(
+            exclude_entity,
+            excluded,
+            (!excluded.is_empty()).then_some(&skip),
+        );
+        let queries = self.world.inner.query_pipeline_with_filter(filter);
+        let ray = Ray::new(Vec3::from_array(origin), d);
+        let rapier_hit = queries
+            .cast_ray_and_get_normal(&ray, max_dist, true)
+            .map(|(ch, hit)| {
+                let toi = hit.time_of_impact;
+                let n = hit.normal;
+                let point = ray.point_at(toi);
+                RayCastHit {
+                    fraction: if max_dist > 0.0 { toi / max_dist } else { 1.0 },
+                    normal: [n.x, n.y, n.z],
+                    point: [point.x, point.y, point.z],
+                    entity: self.entity_for_collider(ch),
+                }
+            });
+        // Merge with voxel-volume hits (DDA, no Rapier).
+        let voxel_hit = self.cast_ray_volumes(
+            origin,
+            dir,
+            max_dist,
+            voxel_excluded!(exclude_entity, excluded),
+        );
+        merge_ray(rapier_hit, voxel_hit)
     }
 }
 
@@ -1613,76 +1813,27 @@ impl PhysicsBackend for RapierPhysicsBackend {
         max_dist: f32,
         exclude_entity: u64,
     ) -> Option<CapsuleCastHit> {
-        let half_height = half_height.max(0.1);
-        let radius = radius.max(0.1);
-        let max_dist = max_dist.max(0.0);
-        if max_dist < 1e-8 {
-            return None;
-        }
-        let mut d = Vec3::from_array(dir);
-        let dlen = d.length();
-        if dlen < 1e-8 {
-            return None;
-        }
-        d /= dlen;
+        self.cast_capsule_impl(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            exclude_entity,
+            &[],
+        )
+    }
 
-        // Player sweep hull: a cylinder, not a capsule. HL-style pmove needs a
-        // flat bottom to rest on step treads — a capsule's round bottom
-        // tangent-lands on tread edges, reports slope-like corner normals and
-        // reads as airborne. Same envelope as the old capsule: total height
-        // 2 * (half_height + radius). Rapier cylinders are Y-aligned; the cast
-        // pose rotates the shape onto world Z (the sweep direction stays
-        // world-space). ABI keeps the `cast_capsule` name and parameters.
-        let shape = SharedShape::cylinder(half_height + radius, radius);
-        let pose = Pose::from_parts(
-            Vec3::from_array(center),
-            Quat::from_rotation_x(core::f32::consts::FRAC_PI_2),
-        );
-        let exclude = if exclude_entity != 0 {
-            self.world.body_map.get(&exclude_entity).copied()
-        } else {
-            None
-        };
-        // Same groups as character colliders: hit terrain/etc., skip other players.
-        let filter = player_query_filter(exclude);
-        let queries = self.world.inner.query_pipeline_with_filter(filter);
-        // Contact skin so slide casts don't leave the capsule embedded
-        // (HL DIST_EPSILON / Rapier KCC offset). stop_at_penetration=false lets
-        // shallow overlaps resolve instead of toi=0 forever.
-        //
-        // The skin is configurable via cvar `ph_capsule_skin` (default 0.5).
-        // HL scale: 0.5 is a tiny fraction of a ~72-unit player. Voxel scale
-        // (1 block = 1 unit): 0.5 is half a block — far too large, it makes
-        // every ground trace report `start_solid` and floats the player ~1
-        // unit above the floor. A voxel game sets a small skin (e.g. 0.02).
-        let skin = self.capsule_skin.max(0.0);
-        let opts = ShapeCastOptions {
-            max_time_of_impact: max_dist,
-            target_distance: skin,
-            stop_at_penetration: false,
-            compute_impact_geometry_on_penetration: true,
-        };
-        // QueryPipeline: normal1/witness1 = hit collider, world space.
-        let rapier_hit = queries
-            .cast_shape(&pose, d, shape.as_ref(), opts)
-            .map(|(ch, hit)| {
-                let toi = hit.time_of_impact;
-                let start_solid =
-                    matches!(hit.status, ShapeCastStatus::PenetratingOrWithinTargetDist);
-                let n = hit.normal1;
-                let point = hit.witness1;
-                CapsuleCastHit {
-                    toi,
-                    normal: [n.x, n.y, n.z],
-                    point: [point.x, point.y, point.z],
-                    start_solid,
-                    entity: self.entity_for_collider(ch),
-                }
-            });
-        // Merge with voxel-volume hits (DDA, no Rapier).
-        let voxel_hit =
-            self.cast_capsule_volumes(center, half_height, radius, dir, max_dist, exclude_entity);
-        merge_capsule(rapier_hit, voxel_hit)
+    fn cast_capsule_excluding(
+        &mut self,
+        center: [f32; 3],
+        half_height: f32,
+        radius: f32,
+        dir: [f32; 3],
+        max_dist: f32,
+        excluded: &[u64],
+    ) -> Option<CapsuleCastHit> {
+        self.cast_capsule_impl(center, half_height, radius, dir, max_dist, 0, excluded)
     }
 
     fn cast_ray(
@@ -1692,41 +1843,17 @@ impl PhysicsBackend for RapierPhysicsBackend {
         max_dist: f32,
         exclude_entity: u64,
     ) -> Option<RayCastHit> {
-        let max_dist = max_dist.max(0.0);
-        if max_dist < 1e-8 {
-            return None;
-        }
-        let mut d = Vec3::from_array(dir);
-        let dlen = d.length();
-        if dlen < 1e-8 {
-            return None;
-        }
-        d /= dlen;
+        self.cast_ray_impl(origin, dir, max_dist, exclude_entity, &[])
+    }
 
-        let exclude = if exclude_entity != 0 {
-            self.world.body_map.get(&exclude_entity).copied()
-        } else {
-            None
-        };
-        let filter = player_query_filter(exclude);
-        let queries = self.world.inner.query_pipeline_with_filter(filter);
-        let ray = Ray::new(Vec3::from_array(origin), d);
-        let rapier_hit = queries
-            .cast_ray_and_get_normal(&ray, max_dist, true)
-            .map(|(ch, hit)| {
-                let toi = hit.time_of_impact;
-                let n = hit.normal;
-                let point = ray.point_at(toi);
-                RayCastHit {
-                    fraction: if max_dist > 0.0 { toi / max_dist } else { 1.0 },
-                    normal: [n.x, n.y, n.z],
-                    point: [point.x, point.y, point.z],
-                    entity: self.entity_for_collider(ch),
-                }
-            });
-        // Merge with voxel-volume hits (DDA, no Rapier).
-        let voxel_hit = self.cast_ray_volumes(origin, dir, max_dist, exclude_entity);
-        merge_ray(rapier_hit, voxel_hit)
+    fn cast_ray_excluding(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        excluded: &[u64],
+    ) -> Option<RayCastHit> {
+        self.cast_ray_impl(origin, dir, max_dist, 0, excluded)
     }
 
     fn upsert_body(
@@ -2522,7 +2649,11 @@ mod tests {
         backend.step(0.0);
         assert!(face_at(&mut backend) > closed_face + 0.0005);
 
-        for (angle, closed) in [(0.0, true), (std::f32::consts::FRAC_PI_2, false), (0.0, true)] {
+        for (angle, closed) in [
+            (0.0, true),
+            (std::f32::consts::FRAC_PI_2, false),
+            (0.0, true),
+        ] {
             pose.rotation = Quat::from_rotation_z(angle);
             world.set(entity, backend.transform_id, pose);
             backend.prepare(&world, 0.0);
@@ -3386,7 +3517,11 @@ mod tests {
         // Rebuild (rescue-style remove + re-upsert) keeps reporting.
         backend.remove_body(ball);
         let mut buf = [PhysContactPair::default(); 8];
-        assert_eq!(backend.pop_contacts(&mut buf), 0, "remove flushes pending pairs");
+        assert_eq!(
+            backend.pop_contacts(&mut buf),
+            0,
+            "remove flushes pending pairs"
+        );
         spawn_ball(&mut backend, ball, 5.0);
         assert!(
             run_and_collect(&mut backend, &world, 150).is_some(),
@@ -3506,7 +3641,9 @@ mod tests {
             ORIGIN[1] as f32 + 5.5,
             ORIGIN[2] as f32 + 5.0,
         ];
-        let hit = backend.cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0).unwrap();
+        let hit = backend
+            .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0)
+            .unwrap();
         assert_eq!(hit.entity, ENTITY, "nearest volume without exclusion");
         let hit = backend
             .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, ENTITY)
@@ -3523,7 +3660,9 @@ mod tests {
             "excluding the deeper owner still returns the nearer volume"
         );
         assert!(
-            backend.cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0).is_some(),
+            backend
+                .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0)
+                .is_some(),
             "sanity: an unexcluded ray hits"
         );
 
@@ -3541,6 +3680,80 @@ mod tests {
                 .map(|h| h.entity)
                 == Some(ENTITY),
             "capsule: excluding the deeper owner returns the nearer one"
+        );
+    }
+
+    /// `*_excluding`: two overlapping voxel leaves in front of a Rapier wall
+    /// along -z. Cover rays and capsule sweeps, empty list (fast old path)
+    /// and a multi-entry exclusion list skipping both leaves.
+    #[test]
+    fn excluding_overlapping_leaves_falls_through_to_wall() {
+        let mut backend = RapierPhysicsBackend::new();
+        upsert_floor_chunk(&mut backend, ENTITY);
+        // Leaf B one unit nearer along -z, volumes overlap in space.
+        const ENTITY_B: u64 = 0xB0B;
+        const ORIGIN_B: [i32; 3] = [ORIGIN[0], ORIGIN[1], ORIGIN[2] + 1];
+        let abi_b = encode_shape_voxel_volume(ORIGIN_B, &solid_bitset(&[[5, 5, 0]]));
+        let shape_b = backend.create_shape(&abi_b);
+        let parts_b = backend.create_parts(&[ColliderPart::identity(shape_b)]);
+        backend.upsert_body(
+            ENTITY_B,
+            [ORIGIN_B[0] as f32, ORIGIN_B[1] as f32, ORIGIN_B[2] as f32],
+            [0.0, 0.0, 0.0, 1.0],
+            &Collider::static_parts(parts_b, 1, 0xFFFF),
+        );
+        // Rapier wall behind both leaves.
+        let wall = 0x1DEA;
+        let wall_shape = backend.create_shape(&encode_shape_box([4.0, 4.0, 4.0]));
+        let wall_parts = backend.create_parts(&[ColliderPart::identity(wall_shape)]);
+        backend.upsert_body(
+            wall,
+            [105.5, 205.5, -80.0],
+            [0.0, 0.0, 0.0, 1.0],
+            &Collider::static_parts(wall_parts, 1, 0xFFFF),
+        );
+        backend.step(1.0 / 60.0);
+
+        let ray_origin = [105.5, 205.5, -40.0];
+        let ray = |backend: &mut RapierPhysicsBackend, excluded: &[u64]| {
+            backend
+                .cast_ray_excluding(ray_origin, [0.0, 0.0, -1.0], 200.0, excluded)
+                .map(|h| h.entity)
+        };
+        assert_eq!(ray(&mut backend, &[]), Some(ENTITY_B), "nearest leaf wins");
+        assert_eq!(ray(&mut backend, &[ENTITY]), Some(ENTITY_B));
+        assert_eq!(ray(&mut backend, &[ENTITY_B]), Some(ENTITY));
+        assert_eq!(
+            ray(&mut backend, &[ENTITY, ENTITY_B]),
+            Some(wall),
+            "both leaves excluded: wall behind wins"
+        );
+        assert_eq!(
+            backend
+                .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, 0)
+                .map(|h| h.entity),
+            Some(ENTITY_B),
+            "old unfiltered path unchanged"
+        );
+        assert_eq!(
+            backend
+                .cast_ray(ray_origin, [0.0, 0.0, -1.0], 200.0, ENTITY_B)
+                .map(|h| h.entity),
+            Some(ENTITY),
+            "old single-exclude path unchanged"
+        );
+
+        let center = [ray_origin[0], ray_origin[1], ray_origin[2]];
+        let capsule = |backend: &mut RapierPhysicsBackend, excluded: &[u64]| {
+            backend
+                .cast_capsule_excluding(center, 0.5, 0.5, [0.0, 0.0, -1.0], 200.0, excluded)
+                .map(|h| h.entity)
+        };
+        assert_eq!(capsule(&mut backend, &[]), Some(ENTITY_B));
+        assert_eq!(
+            capsule(&mut backend, &[ENTITY, ENTITY_B]),
+            Some(wall),
+            "capsule sweep skips both leaves too"
         );
     }
 
@@ -3633,7 +3846,13 @@ mod tests {
             &collider,
         );
         let &new_handle = backend.world.body_map.get(&ENTITY).unwrap();
-        let new_ch = backend.world.inner.bodies.get(new_handle).unwrap().colliders()[0];
+        let new_ch = backend
+            .world
+            .inner
+            .bodies
+            .get(new_handle)
+            .unwrap()
+            .colliders()[0];
         assert_eq!(backend.entity_for_collider(new_ch), ENTITY, "after rebuild");
         assert!(
             !backend.body_entity.contains_key(&handle),

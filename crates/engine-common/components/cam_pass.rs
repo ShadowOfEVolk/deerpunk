@@ -11,6 +11,11 @@ pub const MESH: u32 = 1 << 2;
 pub const TERRAIN: u32 = 1 << 3;
 pub const DEBUG: u32 = 1 << 4;
 
+/// Reserved opt-in for one-shot `CameraTextureTarget` captures: the renderer
+/// runs a near-only depth-of-field preblur (sampled from the camera's own
+/// depth buffer) on the captured frame only — no cost on any other frame.
+pub const CAPTURE_NEAR_DOF: u32 = 1 << 5;
+
 /// Typical primary world view: sky + 3D sprites + mesh + terrain + debug.
 pub const DEFAULT_WORLD: u32 = SKY | SPRITES_3D | MESH | TERRAIN | DEBUG;
 
@@ -38,7 +43,12 @@ mod tests {
 
     #[test]
     fn pass_bits_are_disjoint() {
-        let all = SKY | SPRITES_3D | MESH | TERRAIN | DEBUG;
-        assert_eq!(all.count_ones(), 5);
+        let all = SKY | SPRITES_3D | MESH | TERRAIN | DEBUG | CAPTURE_NEAR_DOF;
+        assert_eq!(all.count_ones(), 6);
+        // The reserved capture-only bit stays disjoint from the scene passes.
+        assert_eq!(
+            CAPTURE_NEAR_DOF & (SKY | SPRITES_3D | MESH | TERRAIN | DEBUG),
+            0
+        );
     }
 }

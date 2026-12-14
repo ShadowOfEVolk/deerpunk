@@ -19,7 +19,7 @@ use crate::renderer::feature::{FeatureId, PassDecl, REGISTRY};
 /// those stay attributed to the nearest earlier group by the timestamp spans.
 fn gpu_group(pass: ForwardPass) -> Option<u8> {
     match pass {
-        ForwardPass::GeometryPrepass => Some(0),
+        ForwardPass::GeometryPrepass | ForwardPass::DepthSnapshot => Some(0),
         ForwardPass::HizBuild | ForwardPass::CullOcclusion => Some(1),
         ForwardPass::AmbientOcclusion => Some(2),
         ForwardPass::Mesh => Some(3),

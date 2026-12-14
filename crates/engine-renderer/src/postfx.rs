@@ -62,7 +62,7 @@ pub struct PostFx {
     full_w: u32,
     full_h: u32,
 
-    linear_sampler: wgpu::Sampler,
+    pub(crate) linear_sampler: wgpu::Sampler,
     tonemap_bg_layout: wgpu::BindGroupLayout,
     /// HDR → surface only.
     tonemap_bind: Option<wgpu::BindGroup>,
@@ -554,8 +554,7 @@ impl PostFxChain {
             accum_pipeline: None,
             decay_buf,
             lut_view: None,
-            identity_lut_view: identity_lut
-                .create_view(&wgpu::TextureViewDescriptor::default()),
+            identity_lut_view: identity_lut.create_view(&wgpu::TextureViewDescriptor::default()),
         }
     }
 

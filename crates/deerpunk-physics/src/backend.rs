@@ -227,6 +227,36 @@ pub trait PhysicsBackend: Send {
         None
     }
 
+    /// Multi-entity variant of [`PhysicsBackend::cast_capsule`] (server
+    /// `v1:physics:cast_capsule_excluding`). `excluded` lists ECS entity ids
+    /// whose bodies are skipped; entity `0` and unknown ids are never skipped.
+    fn cast_capsule_excluding(
+        &mut self,
+        center: [f32; 3],
+        half_height: f32,
+        radius: f32,
+        dir: [f32; 3],
+        max_dist: f32,
+        excluded: &[u64],
+    ) -> Option<CapsuleCastHit> {
+        let _ = (center, half_height, radius, dir, max_dist, excluded);
+        None
+    }
+
+    /// Multi-entity variant of [`PhysicsBackend::cast_ray`] (server
+    /// `v1:physics:trace_line_excluding` converts `origin`/`end` to
+    /// `dir`/`max_dist` before calling this).
+    fn cast_ray_excluding(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_dist: f32,
+        excluded: &[u64],
+    ) -> Option<RayCastHit> {
+        let _ = (origin, dir, max_dist, excluded);
+        None
+    }
+
     /// Create or rebuild the body for `entity` from [`Collider`] + world transform.
     fn upsert_body(
         &mut self,

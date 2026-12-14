@@ -328,7 +328,9 @@ impl TextureSet {
             used += 1;
         }
         if overflow && !self.overflow {
-            log::warn!("[renderer] more than {COOKIE_SLOTS} distinct spotlight cookies; excess lights use white");
+            log::warn!(
+                "[renderer] more than {COOKIE_SLOTS} distinct spotlight cookies; excess lights use white"
+            );
         }
         self.overflow = overflow;
         let changed = self.cookies != cookies;
@@ -366,7 +368,8 @@ impl RenderFeature for TextureSet {
 
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
         let set = &mut r.texture_set;
-        let cookies_changed = set.collect_cookies(ctx.snapshot.spot_lights.iter().map(|s| s.cookie));
+        let cookies_changed =
+            set.collect_cookies(ctx.snapshot.spot_lights.iter().map(|s| s.cookie));
         let key = (
             r.texture_pool.generation(),
             r.material_allocator.generation,
@@ -400,9 +403,10 @@ impl RenderFeature for TextureSet {
             // in place. Do not retain thousands of padding handles on large adapters.
             let live_views = slot_views.iter().copied().chain(cookie_views);
             if !buffer_changed
-                && set.pages.get(id).is_some_and(|page| {
-                    page.views.iter().eq(live_views.clone())
-                })
+                && set
+                    .pages
+                    .get(id)
+                    .is_some_and(|page| page.views.iter().eq(live_views.clone()))
             {
                 continue;
             }

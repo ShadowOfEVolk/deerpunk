@@ -99,7 +99,9 @@ impl<'de> Deserialize<'de> for PitchRange {
             // Reject rather than repair: a reversed pair like `[1.2, 0.8]`
             // is authoring data with an empty sampling range; fail loudly.
             if !min.is_finite() || !max.is_finite() {
-                Err(serde::de::Error::custom("pitch range bounds must be finite"))
+                Err(serde::de::Error::custom(
+                    "pitch range bounds must be finite",
+                ))
             } else if min > max {
                 Err(serde::de::Error::custom(format!(
                     "pitch range min {min} > max {max} (reversed bounds)"
@@ -222,10 +224,12 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("reversed"));
-        assert!(serde_json::from_str::<PitchRange>("{ \"min\": 2.0, \"max\": 1.0 }")
-            .unwrap_err()
-            .to_string()
-            .contains("reversed"));
+        assert!(
+            serde_json::from_str::<PitchRange>("{ \"min\": 2.0, \"max\": 1.0 }")
+                .unwrap_err()
+                .to_string()
+                .contains("reversed")
+        );
         assert!(serde_json::from_str::<PitchRange>("NaN").is_err());
     }
 
@@ -246,7 +250,10 @@ mod tests {
         }
 
         // Direct construction with bad bounds still cannot panic at playback.
-        let r = PitchRange { min: 1.2, max: f32::NAN };
+        let r = PitchRange {
+            min: 1.2,
+            max: f32::NAN,
+        };
         assert_eq!(r.normalized(), (1.2, 1.2));
         assert_eq!(r.sample(&mut rng), 1.2);
     }
