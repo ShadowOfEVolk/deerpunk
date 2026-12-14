@@ -437,14 +437,25 @@ fn copy_library_file(src_path: &Path, target_path: &Path) {
     //  * deps directory: as comment example testing doesn't pick up the library search path
     //    otherwise and fails.
     let deps_path = target_path.join("deps");
+    // A narrow or clean build can run this script before Cargo has created
+    // `deps/`, so create the destination explicitly rather than relying on it
+    // existing (upstream assumes Cargo pre-created it).
+    fs::create_dir_all(&deps_path).unwrap_or_else(|e| {
+        panic!(
+            "Failed to create SDL2 library directory {}: {}",
+            deps_path.to_string_lossy(),
+            e
+        )
+    });
     for path in &[target_path, &deps_path] {
         let dst_path = path.join(src_path.file_name().expect("Path missing filename"));
 
-        fs::copy(src_path, &dst_path).unwrap_or_else(|_| {
+        fs::copy(src_path, &dst_path).unwrap_or_else(|e| {
             panic!(
-                "Failed to copy SDL2 dynamic library from {} to {}",
+                "Failed to copy SDL2 dynamic library from {} to {}: {}",
                 src_path.to_string_lossy(),
-                dst_path.to_string_lossy()
+                dst_path.to_string_lossy(),
+                e
             )
         });
     }
