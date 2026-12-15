@@ -995,6 +995,14 @@ pub struct Renderer {
     visible_seen_marks: Vec<u32>,
     /// Current epoch id for `visible_seen_marks`.
     visible_seen_epoch: u32,
+    /// Epoch marks for the multimesh dedupe of the same walk; separate from
+    /// `visible_seen_marks` so a mesh shared by a plain and a multimesh slot
+    /// uploads through BOTH paths.
+    mm_seen_marks: Vec<u32>,
+    /// Current epoch id for `mm_seen_marks`.
+    mm_seen_epoch: u32,
+    /// Reused scratch: deduped multimesh mesh ids (upload_prep).
+    multimesh_ids_scratch: Vec<deerpunk_engine_common::resource::mesh_handle::MeshHandle>,
     /// Reused scratch: deduped visible mesh ids (upload_prep).
     visible_ids_scratch: Vec<(
         deerpunk_engine_common::resource::mesh_handle::MeshHandle,
@@ -2307,6 +2315,9 @@ impl Renderer {
             uploaded_mesh_revs: Vec::new(),
             visible_seen_marks: Vec::new(),
             visible_seen_epoch: 0,
+            mm_seen_marks: Vec::new(),
+            mm_seen_epoch: 0,
+            multimesh_ids_scratch: Vec::new(),
             visible_ids_scratch: Vec::new(),
             upload_list_scratch: Vec::new(),
             light_order_scratch: Vec::new(),

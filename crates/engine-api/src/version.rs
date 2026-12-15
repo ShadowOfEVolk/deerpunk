@@ -175,6 +175,17 @@ pub fn gamelib_abi_fingerprint() -> u64 {
     );
     abi_type!(&mut hash, "AnimParams", common::components::AnimParams);
     abi_type!(&mut hash, "PoseOverride", common::components::PoseOverride);
+    // MeshGroup is written by the game as a raw array behind
+    // `MultiMesh3D::groups`; its field offsets changed with the new
+    // per-group vertex layout, so it must be fingerprinted to refuse a stale
+    // DLL (MultiMesh3D itself is the registered-by-name component).
+    abi_type!(
+        &mut hash,
+        "MeshGroup",
+        common::components::MeshGroup,
+        [first_index, index_count, material, bounds_min, bounds_max, vertex_offset]
+    );
+    abi_type!(&mut hash, "MultiMesh3D", common::components::MultiMesh3D);
 
     // Dynamic-loader payload types (`v1:resources:register` loaders hand
     // these to the host by raw pointer; the host reconstructs the box with

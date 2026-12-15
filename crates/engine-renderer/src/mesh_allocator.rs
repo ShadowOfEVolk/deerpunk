@@ -38,6 +38,34 @@ pub const MIN_SLAB_IDX_CAP: u32 = 8192;
 pub const MAX_SLAB_VERT_CAP: u32 = 1 << 20;
 /// Largest slab the pool creates (indices) — 2M indices = 8 MB.
 pub const MAX_SLAB_IDX_CAP: u32 = 1 << 21;
+/// Byte floor of one vertex slab: the standard minimum (4096 × 80 B).
+/// Mixed meshes allocate at a storage quantum (the LCM of their group
+/// strides), so keeping the VERTEX minimum would mint multi-megabyte slabs
+/// for tiny meshes; `min_vert_cap` divides this floor by the stride instead.
+pub const MIN_SLAB_BYTES: u64 = (MIN_SLAB_VERT_CAP as u64) * (MESH_VERTEX_SIZE as u64);
+/// Byte ceiling of one vertex slab: the standard maximum (1M × 80 B = 80 MB),
+/// so a quantum-wide slab cannot balloon past the standard byte budget.
+pub const MAX_SLAB_BYTES: u64 = (MAX_SLAB_VERT_CAP as u64) * (MESH_VERTEX_SIZE as u64);
+
+/// Minimum vertex capacity of a new slab of `stride`: the standard 4096 for
+/// the usual ≤ 80 B strides, `MIN_SLAB_BYTES / stride` for wider
+/// (storage-quantum) ones — a small mixed mesh never forces a huge slab.
+pub fn min_vert_cap(stride: u32) -> u32 {
+    let s = u64::from(stride.max(1));
+    if s <= MESH_VERTEX_SIZE as u64 {
+        MIN_SLAB_VERT_CAP
+    } else {
+        (MIN_SLAB_BYTES / s).clamp(1, u64::from(MIN_SLAB_VERT_CAP)) as u32
+    }
+}
+
+/// Maximum vertex capacity of a new slab of `stride`: `MAX_SLAB_BYTES`
+/// divided by the stride, so a quantum-wide slab stays within the standard
+/// byte budget.
+pub fn max_vert_cap(stride: u32) -> u32 {
+    let s = u64::from(stride.max(1));
+    (MAX_SLAB_BYTES / s).clamp(1, u64::from(MAX_SLAB_VERT_CAP)) as u32
+}
 
 /// Size class for new slabs: `request` plus 25% headroom, rounded up to a
 /// power of two, never below `min_cap`. Meshes larger than any class get a
@@ -49,23 +77,25 @@ pub fn slab_size_class(request: u32, min_cap: u32) -> u32 {
 }
 
 /// Caps for a new slab given the largest existing pair of the same stride:
-/// at least the request's size class, at least double the current largest
-/// (geometric growth, so repeated streaming growth lands in few buffers —
-/// MDI batch runs split per buffer), capped by [`MAX_SLAB_VERT_CAP`] /
+/// at least the request's size class (with the stride's [`min_vert_cap`]
+/// floor), at least double the current largest (geometric growth, so
+/// repeated streaming growth lands in few buffers — MDI batch runs split per
+/// buffer), capped by the stride's byte budget ([`max_vert_cap`]) /
 /// [`MAX_SLAB_IDX_CAP`].
 pub fn slab_grow_caps_from(
     largest_vert: u32,
     largest_idx: u32,
     request_verts: u32,
     request_idx: u32,
+    stride: u32,
 ) -> (u32, u32) {
-    let v_class = slab_size_class(request_verts, MIN_SLAB_VERT_CAP);
+    let v_class = slab_size_class(request_verts, min_vert_cap(stride));
     let i_class = slab_size_class(request_idx, MIN_SLAB_IDX_CAP);
     // The ceiling only limits geometric growth; a request larger than the
     // ceiling still gets a slab of its own class so it can never fail to fit.
     let vert = v_class
         .max(largest_vert.saturating_mul(2))
-        .min(MAX_SLAB_VERT_CAP.max(v_class));
+        .min(max_vert_cap(stride).max(v_class));
     let idx = i_class
         .max(largest_idx.saturating_mul(2))
         .min(MAX_SLAB_IDX_CAP.max(i_class));
@@ -217,7 +247,7 @@ impl MeshBufferPool {
                 idx = idx.max(b.idx_cap);
             }
         }
-        slab_grow_caps_from(vert, idx, request_verts, request_idx)
+        slab_grow_caps_from(vert, idx, request_verts, request_idx, stride)
     }
 }
 
@@ -399,25 +429,45 @@ mod tests {
     #[test]
     fn grow_caps_double_largest_and_cap_out() {
         // Empty pool: just the request's size class.
-        assert_eq!(slab_grow_caps_from(0, 0, 3_000, 6_000), (4096, 8192));
+        assert_eq!(slab_grow_caps_from(0, 0, 3_000, 6_000, 80), (4096, 8192));
         // Existing 4k pair: growth doubles it instead of minting another tiny slab.
-        assert_eq!(slab_grow_caps_from(4096, 8192, 3_000, 6_000), (8192, 16384));
+        assert_eq!(
+            slab_grow_caps_from(4096, 8192, 3_000, 6_000, 80),
+            (8192, 16384)
+        );
         // Ladder continues geometrically...
         assert_eq!(
-            slab_grow_caps_from(262_144, 524_288, 3_000, 6_000),
+            slab_grow_caps_from(262_144, 524_288, 3_000, 6_000, 80),
             (524_288, 1_048_576)
         );
         // ...but never past the hard caps.
         assert_eq!(
-            slab_grow_caps_from(1 << 20, 1 << 21, 3_000, 6_000),
+            slab_grow_caps_from(1 << 20, 1 << 21, 3_000, 6_000, 80),
             (MAX_SLAB_VERT_CAP, MAX_SLAB_IDX_CAP)
         );
         // An oversized one-off mesh still gets a class of its own.
-        let (big_v, _) = slab_grow_caps_from(4096, 8192, 300_000, 600_000);
+        let (big_v, _) = slab_grow_caps_from(4096, 8192, 300_000, 600_000, 80);
         assert_eq!(big_v, 524_288);
         // A mesh larger than the ceiling still gets a slab that fits it.
-        let (huge_v, _) = slab_grow_caps_from(1 << 20, 1 << 21, 2_000_000, 4_000_000);
+        let (huge_v, _) = slab_grow_caps_from(1 << 20, 1 << 21, 2_000_000, 4_000_000, 80);
         assert!(huge_v >= 2_000_000);
+    }
+
+    #[test]
+    fn quantum_stride_slabs_scale_by_bytes() {
+        // A mixed mesh at a storage quantum keeps the standard BYTE floor,
+        // not the 4096-vertex minimum: 1024 × 320 B ≈ 4096 × 80 B.
+        assert_eq!(min_vert_cap(320), 1024);
+        assert_eq!(max_vert_cap(320), (MAX_SLAB_BYTES / 320) as u32);
+        // Standard strides keep the exact 4096-vertex floor.
+        assert_eq!(min_vert_cap(80), MIN_SLAB_VERT_CAP);
+        assert_eq!(min_vert_cap(64), MIN_SLAB_VERT_CAP);
+        // Growth doubles within the stride's byte budget like any other.
+        assert_eq!(slab_grow_caps_from(0, 0, 100, 200, 320), (1024, 8192));
+        assert_eq!(
+            slab_grow_caps_from(1024, 8192, 100, 200, 320),
+            (2048, 16384)
+        );
     }
 
     #[test]

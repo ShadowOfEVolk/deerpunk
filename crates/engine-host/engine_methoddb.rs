@@ -1708,6 +1708,10 @@ impl crate::Host {
     #[methoddb::bind(name = "destroy")]
     pub fn api_client_world_destroy(&mut self, entity: u64) {
         if let Some(ce) = self.client_engine.as_mut() {
+            // A scene flush can precede the gamelib's map-leave cleanup.
+            if !ce.world.is_alive(entity) {
+                return;
+            }
             ce.mesh_release_entity(&mut self.mesh_registry, entity);
             ce.drop_heap_mesh_components(&mut self.mesh_registry, entity);
             ce.release_resolved_draw_material_tree(entity);

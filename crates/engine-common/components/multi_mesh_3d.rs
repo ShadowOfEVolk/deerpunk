@@ -75,9 +75,15 @@ pub struct MeshGroup {
     /// Model-space AABB relative to the entity transform (see the type doc).
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// The group's actual vertex stride is the one its shader's vertex layout
+    /// declares (per group of a mixed-layout mesh, whose `vertex_size` is the
+    /// LCM of the participating strides with vertex bytes padded to a
+    /// multiple of it so a pooled base address stays divisible by every
+    /// stride). This offset is byte-aligned to that stride.
+    pub vertex_offset: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<MeshGroup>() == 36);
+const _: () = assert!(std::mem::size_of::<MeshGroup>() == 40);
 
 /// POD scene component: one mesh + one group array + one visibility mask.
 ///
@@ -213,6 +219,7 @@ mod tests {
             material: MaterialHandle(i + 1),
             bounds_min: [0.0; 3],
             bounds_max: [1.0; 3],
+            vertex_offset: 0,
         }
     }
 

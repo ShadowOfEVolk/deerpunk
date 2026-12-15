@@ -439,11 +439,9 @@ pub(in crate::renderer) fn build_gbuffer_mesh_pipeline(
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: wgpu::StencilState::default(),
-                // Keep the Metal coplanar margin, but not a slope bias: screen-space
-                // passes reconstruct positions from this depth. A slope bias moves
-                // grazing surfaces outside thin projectors at low resolutions.
+                // Test invariant vertex positions without the Metal depth margin.
                 bias: wgpu::DepthBiasState {
-                    constant: 8,
+                    // constant: 8,
                     ..Default::default()
                 },
             }),
@@ -1844,8 +1842,8 @@ impl Renderer {
     /// `discard`s (`ShaderDef::fragment_discards`) — cutout texels must not
     /// write depth; wgpu ignores fragment outputs without color targets.
     ///
-    /// The prepass renders with back-face culling and a small positive bias
-    /// (see below); shadow casters pass `cull_mode: None` (thin two-sided
+    /// The prepass renders with back-face culling and no depth bias;
+    /// shadow casters pass `cull_mode: None` (thin two-sided
     /// geometry must cast from both sides) and zero bias (biasing happens on
     /// the receiver side).
     pub(in crate::renderer) fn build_depth_mesh_pipeline(
@@ -1917,15 +1915,6 @@ impl Renderer {
                     depth_write_enabled: Some(depth_test),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: wgpu::StencilState::default(),
-                    // Push occluder depth a few ULPs farther than the mesh
-                    // pass rasterizes the same triangles: the depth-only
-                    // pipelines compile to a slightly different z path on
-                    // Metal, and an exact `LessEqual` against the prepass
-                    // rejects coplanar fragments of the main pass (large
-                    // near triangles reject in blocks). A tiny positive bias
-                    // keeps the prepass conservative — occluder depth reads
-                    // a hair farther, so HiZ culls strictly less. Shadow
-                    // casters pass zero: receivers bias instead.
                     bias,
                 }),
                 multisample: wgpu::MultisampleState::default(),
@@ -2014,10 +2003,11 @@ impl Renderer {
                 def.fragment_discards,
                 def.mesh_depth_test(),
                 cull,
+                // Test @invariant alone against Metal's cross-pipeline rounding.
                 wgpu::DepthBiasState {
-                    constant: 8,
-                    slope_scale: 8.0,
-                    clamp: 0.0,
+                    // constant: 8,
+                    // slope_scale: 8.0,
+                    ..Default::default()
                 },
             );
             self.depth_mesh_pipelines.insert(key, p);
@@ -2226,10 +2216,41 @@ impl Renderer {
         );
         let layout_key = vertex_layout.layout_key();
         self.free_stale_mesh_uploads(content_id, revision);
+        let (vertices, indices) = if self.mesh_gpu.needs_upload(content_id, layout_key, revision) {
+            self.copy_mesh_upload(*mesh, vertex_layout)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        Ok(self.upload_mesh_region(
+            content_id,
+            revision,
+            allocator_id,
+            layout_key,
+            *mesh,
+            &vertices,
+            &indices,
+            vertex_layout.stride,
+        ))
+    }
+
+    /// Upload `vertices`/`indices` under `layout_key` unless a fresh region
+    /// for `(content_id, revision)` already exists, then return that region's
+    /// handle — the shared tail of the single-mesh and mixed-multimesh
+    /// upload paths (records the upload/cache counters, the revision and the
+    /// asset).
+    fn upload_mesh_region(
+        &mut self,
+        content_id: u64,
+        revision: u64,
+        allocator_id: u32,
+        layout_key: u64,
+        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+        vertices: &[u8],
+        indices: &[u32],
+        stride: u32,
+    ) -> crate::mesh_allocator::MeshHandle {
         if self.mesh_gpu.needs_upload(content_id, layout_key, revision) {
-            let (vertices, indices) = self.copy_mesh_upload(*mesh, vertex_layout)?;
-            let handle =
-                self.allocate_and_upload(allocator_id, &vertices, &indices, vertex_layout.stride);
+            let handle = self.allocate_and_upload(allocator_id, vertices, indices, stride);
             self.record_mesh_asset_upload(handle, content_id);
             self.mesh_gpu
                 .set_uploaded(content_id, layout_key, handle, revision);
@@ -2237,12 +2258,59 @@ impl Renderer {
         } else {
             self.frame_mesh_gpu_cached += 1;
         }
-        let revision_key = self.mesh_revision(*mesh);
-        self.note_mesh_revision_uploaded(*mesh, revision_key);
-        Ok(self
-            .mesh_gpu
+        let revision_key = self.mesh_revision(mesh);
+        self.note_mesh_revision_uploaded(mesh, revision_key);
+        self.mesh_gpu
             .handle(content_id, layout_key)
-            .expect("mesh upload missing after needs_upload"))
+            .expect("mesh upload missing after needs_upload")
+    }
+
+    /// Upload a mixed-layout multimesh mesh: the game packed `vertex_bytes`
+    /// at the storage quantum (`vertex_size` = LCM of the group strides),
+    /// padded to a multiple of it, and every group of every slot using this
+    /// content slices its own stream from the ONE GPU region — keyed by
+    /// [`crate::mesh_gpu_pool::mixed_layout_key`], never a group's shader
+    /// layout.
+    pub(in crate::renderer) fn mixed_mesh_for_draw(
+        &mut self,
+        mesh: deerpunk_engine_common::resource::mesh_handle::MeshHandle,
+        quantum: u32,
+    ) -> crate::mesh_allocator::MeshHandle {
+        render_scope!("render/mixed_mesh_for_draw");
+        let (content_id, revision, allocator_id) = self.mesh_upload_key(mesh);
+        assert_ne!(content_id, 0, "Mesh.content_id unset");
+        assert!(
+            self.mesh_gpu.is_retained(content_id),
+            "mesh content_id={content_id} not retained (entity lifecycle)"
+        );
+        let layout_key = crate::mesh_gpu_pool::mixed_layout_key(quantum);
+        self.free_stale_mesh_uploads(content_id, revision);
+        let (vertices, indices) = if self.mesh_gpu.needs_upload(content_id, layout_key, revision) {
+            let m = self.registry_mesh(mesh);
+            assert_eq!(
+                m.vertex_size, quantum,
+                "mixed mesh quantum moved between validation and upload"
+            );
+            assert_eq!(
+                m.vertex_bytes.len() % quantum as usize,
+                0,
+                "mixed mesh vertex blob {} is not a multiple of the storage quantum {quantum}",
+                m.vertex_bytes.len()
+            );
+            (m.vertex_bytes.clone(), m.indices.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        self.upload_mesh_region(
+            content_id,
+            revision,
+            allocator_id,
+            layout_key,
+            mesh,
+            &vertices,
+            &indices,
+            quantum,
+        )
     }
 
     /// `mesh_revisions[idx]` differs from the revision last sent to the GPU.

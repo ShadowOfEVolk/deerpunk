@@ -1261,6 +1261,13 @@ impl SceneSync {
                             // matrix, re-derived on every transform update.
                             bounds_min: group.bounds_min,
                             bounds_max: group.bounds_max,
+                            // The group's vertex stream offset (mixed-layout
+                            // meshes); the per-group stride is the one its
+                            // shader's vertex layout declares — not derivable
+                            // at build time, so `vertex_stride` stays 0 and
+                            // the renderer reads the layout from shader_id.
+                            vertex_offset: group.vertex_offset,
+                            vertex_stride: 0,
                         });
                     }
                     if !all_resolved {

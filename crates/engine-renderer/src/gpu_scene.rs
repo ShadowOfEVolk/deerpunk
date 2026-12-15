@@ -176,6 +176,14 @@ pub struct SceneGeo {
     pub index_count: u32,
     /// Cardinal face; `0` is always drawn.
     pub face: u8,
+    /// Stream metadata of the group this geo was filled from (multimesh
+    /// only; `0` for plain records): the vertex byte offset within the mesh
+    /// and the group's shader stride. Re-resolves ([`GpuScene::resolve`])
+    /// recompute `base_vertex` from these, so a mask rewrite that refills the
+    /// row from the stored group never loses them.
+    pub vertex_offset: u32,
+    /// Explicit shader stride; `0` = standard homogeneous (mesh vertex_size).
+    pub vertex_stride: u32,
     /// GPU range; meaningful once the slot was resolved against a GPU handle.
     pub gpu: SceneGeoGpu,
 }
@@ -323,6 +331,14 @@ pub struct MultimeshState {
     pub group_carriers: Vec<SceneSlot>,
     /// The mask words the list was last built from (u64, bit `g` = group `g`).
     pub mask: Vec<u64>,
+    /// Revision of `mesh` a mixed-layout stream was rejected at (see
+    /// `Renderer::resolve_multimesh_slot`). Lives on this ONE slot's state —
+    /// dropped with it on removal and reset on a fresh insert — so a rejected
+    /// group plan on a reveal/settle slot never poisons another slot that
+    /// inserts the same content+revision. `None` = not rejected, or the
+    /// revision moved (a repaired mesh re-validates once, then is rejected
+    /// again).
+    pub rejected_revision: Option<u64>,
 }
 
 /// One resolved submesh of a multimesh slot: index range + material. The
@@ -343,6 +359,14 @@ pub struct MultimeshGroup {
     /// own box; see [`GpuScene::insert_multimesh`]).
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    /// Byte offset of the group's vertices within the mesh's vertex stream,
+    /// aligned to the group stride. `0` for a standard homogeneous mesh.
+    pub vertex_offset: u32,
+    /// Bytes per vertex this group's shader reads (`#@vertex` stride). `0`
+    /// means the standard homogeneous layout — the mesh's own vertex_size
+    /// (and `vertex_offset` is then `0`); nonzero is an explicit shader
+    /// stride for one group of a mixed-layout mesh.
+    pub vertex_stride: u32,
 }
 
 /// One multimesh slot: `groups` are submeshes (index ranges into `mesh`, one
@@ -660,6 +684,26 @@ impl GpuScene {
             .expect("checked by is_live")
     }
 
+    /// The revision a live multimesh slot's mixed stream was rejected at
+    /// (per-slot marker; see [`MultimeshState::rejected_revision`]).
+    pub fn multimesh_rejected_revision(&self, slot: SceneSlot) -> Option<u64> {
+        self.entry(slot)
+            .multimesh
+            .as_ref()
+            .and_then(|s| s.rejected_revision)
+    }
+
+    /// Set (or clear with `None`) the per-slot mixed-stream rejection marker.
+    pub fn set_multimesh_rejected_revision(&mut self, slot: SceneSlot, revision: Option<u64>) {
+        if let Some(state) = self
+            .entry_mut(slot)
+            .multimesh
+            .as_mut()
+        {
+            state.rejected_revision = revision;
+        }
+    }
+
     /// Geos of a live slot, one per face bin.
     pub fn geos(&self, slot: SceneSlot) -> &[SceneGeo] {
         let entry = self.entry(slot);
@@ -760,6 +804,8 @@ impl GpuScene {
             first_index: bin.first_index,
             index_count: bin.index_count,
             face: bin.face,
+            vertex_offset: 0,
+            vertex_stride: 0,
             gpu: SceneGeoGpu {
                 batch_key: shader_id,
                 face: u32::from(bin.face),
@@ -907,6 +953,7 @@ impl GpuScene {
                 groups: rec.groups.to_vec(),
                 group_carriers: Vec::with_capacity(rec.groups.len()),
                 mask: rec.mask_words.to_vec(),
+                rejected_revision: None,
             }),
             // The draw list's geos batch under the groups' shaders; any
             // transparent group routes the slot blended even without fx.
@@ -974,6 +1021,10 @@ impl GpuScene {
         row.first_index = group.bin.first_index;
         row.index_count = group.bin.index_count;
         row.face = 0;
+        // The CPU row is the source of truth for a later re-resolve
+        // (`[Self::resolve]` recomputes base_vertex from these two).
+        row.vertex_offset = group.vertex_offset;
+        row.vertex_stride = group.vertex_stride;
         row.gpu = match handle {
             None => SceneGeoGpu {
                 batch_key: shader_id,
@@ -989,6 +1040,8 @@ impl GpuScene {
                     shader_id,
                     handle,
                     carrier,
+                    group.vertex_offset,
+                    group.vertex_stride,
                 );
                 resolved.cmd_index = row.gpu.cmd_index;
                 resolved
@@ -1114,7 +1167,11 @@ impl GpuScene {
                         // One carrier serves the draw, so its material (and page) must match.
                         && head.material_row == cand.material_row
                         && head.shader_id == cand.shader_id
-                        && head.transparent == cand.transparent;
+                        && head.transparent == cand.transparent
+                        // One stream (vertex layout/offset) per command: different
+                        // strides share no base_vertex, so never coalesce them.
+                        && head.vertex_offset == cand.vertex_offset
+                        && head.vertex_stride == cand.vertex_stride;
                     if !merges {
                         break;
                     }
@@ -1628,6 +1685,40 @@ impl GpuScene {
         })
     }
 
+    /// The renderer's upload prep writes each group's REAL shader stride
+    /// (scene sync ships `vertex_stride` 0) so a later [`Self::resolve`]
+    /// computes group-correct `base_vertex` before the mesh is on the GPU.
+    /// Patches the persisted groups and rewrites the slot's draw list from
+    /// them — the same rewrite a mask update runs — so future mask changes
+    /// keep the derived strides. Returns `false` for a non-multimesh slot or
+    /// a mis-sized `strides` slice.
+    pub(crate) fn set_multimesh_group_strides(&mut self, slot: SceneSlot, strides: &[u32]) -> bool {
+        let (list_start, list_count) = {
+            let entry = match self.slots.get_mut(slot as usize).and_then(|e| e.as_mut()) {
+                Some(entry) => entry,
+                None => return false,
+            };
+            let Some(state) = entry.multimesh.as_mut() else {
+                return false;
+            };
+            if state.groups.len() != strides.len() {
+                return false;
+            }
+            for (group, &stride) in state.groups.iter_mut().zip(strides) {
+                group.vertex_stride = stride;
+            }
+            (entry.meta.face_geo_start, entry.meta.face_geo_count)
+        };
+        let handle = self
+            .slots
+            .get(slot as usize)
+            .and_then(|e| e.as_ref())
+            .and_then(|e| e.gpu_handle);
+        self.write_multimesh_rows(slot, handle);
+        self.dirty_geo.mark(list_start, list_count);
+        true
+    }
+
     /// Fill the geos of `slot` from the GPU `handle`. A no-op when they were
     /// already resolved with it, so callers may resolve every frame.
     ///
@@ -1666,6 +1757,8 @@ impl GpuScene {
                 geo.gpu.batch_key,
                 handle,
                 geo.gpu.slot,
+                geo.vertex_offset,
+                geo.vertex_stride,
             );
             drawable_changed |= was_drawable != (resolved.index_count != 0);
             buffer_moved |= was_drawable && resolved.buffer_id != geo.gpu.buffer_id;
@@ -1837,6 +1930,8 @@ fn empty_geo() -> SceneGeo {
         first_index: 0,
         index_count: 0,
         face: 0,
+        vertex_offset: 0,
+        vertex_stride: 0,
         gpu: SceneGeoGpu::zeroed(),
     }
 }
@@ -1860,11 +1955,27 @@ fn resolve_geo(
     shader_id: ShaderId,
     handle: GpuMeshHandle,
     slot: SceneSlot,
+    vertex_offset: u32,
+    vertex_stride: u32,
 ) -> SceneGeoGpu {
+    // `base_vertex` is a vertex index in the pipeline's stride units, so it
+    // is the group's pool byte address divided by the stride the shader reads
+    // at. For a standard homogeneous mesh (`vertex_stride == 0`, offset 0)
+    // that collapses to `vert_offset`. Mixed meshes pool every group at a
+    // storage quantum (handle.stride = LCM), so the mesh base byte
+    // `vert_offset * handle.stride` plus the group's `vertex_offset` is
+    // divisible by each group's stride and the quotient is integral.
+    let base_byte =
+        i64::from(handle.vert_offset) * i64::from(handle.stride) + i64::from(vertex_offset);
+    let stride = if vertex_stride != 0 {
+        vertex_stride
+    } else {
+        handle.stride
+    };
     SceneGeoGpu {
         first_index: handle.idx_offset.saturating_add(first_index),
         index_count: mesh_index_span(first_index, index_count, handle.idx_count),
-        base_vertex: handle.vert_offset as i32,
+        base_vertex: (base_byte / i64::from(stride)) as i32,
         buffer_id: handle.buffer_id,
         batch_key: shader_id,
         face: u32::from(face),
@@ -2465,7 +2576,24 @@ mod tests {
             // Distinct per-group boxes (the cull target per carrier row).
             bounds_min: [-10.0 + first as f32, -10.0, -10.0],
             bounds_max: [first as f32, 10.0, 10.0],
+            vertex_offset: 0,
+            vertex_stride: 0,
         }
+    }
+
+    /// A mixed-layout variant: the group's vertices live at `vertex_offset`
+    /// bytes into the mesh's vertex stream and the shader reads them at
+    /// `vertex_stride` bytes per vertex.
+    fn mixed_group(
+        first: u32,
+        count: u32,
+        vertex_offset: u32,
+        vertex_stride: u32,
+    ) -> MultimeshGroup {
+        let mut g = multimesh_group(first, count, 3, 7);
+        g.vertex_offset = vertex_offset;
+        g.vertex_stride = vertex_stride;
+        g
     }
 
     fn multimesh_record<'a>(
@@ -2681,6 +2809,63 @@ mod tests {
             rows[1].gpu,
             SceneGeoGpu::zeroed(),
             "hidden row must stay zeroed, not resolve to the rest of the mesh"
+        );
+    }
+
+    /// Mixed vertex layouts in one buffer: each group carries its own byte
+    /// offset into the mesh vertex stream and shader stride; `base_vertex`
+    /// is their pool byte address ÷ their stride, survives a mask rewrite,
+    /// and groups of different strides never coalesce.
+    #[test]
+    fn mixed_stride_base_vertex_resolves_at_pool_offset_and_survives_mask() {
+        let mut scene = GpuScene::new();
+        scene.set_merge_bins(true);
+        // One mixed mesh pooled at the storage quantum (LCM 20, 40) = 40.
+        let handle = GpuMeshHandle {
+            buffer_id: 2,
+            vert_offset: 100, // nonzero pool offset: byte base = 100 * 40 = 4000
+            vert_count: 200,
+            idx_offset: 500,
+            idx_count: 2000,
+            stride: 40,
+        };
+        let groups = [
+            mixed_group(0, 8, 0, 20),   // base_vertex = (4000 + 0) / 20 = 200
+            mixed_group(8, 4, 320, 40), // base_vertex = (4000 + 320) / 40 = 108
+        ];
+        let slot = scene
+            .insert_multimesh(multimesh_record(&groups, &[0b11]))
+            .unwrap();
+        // Same material/shader/touch but different strides: never one command.
+        assert_eq!(commands(&scene, slot), 2);
+        scene.resolve(slot, handle);
+
+        let geos = scene.geos(slot);
+        assert_eq!(geos[0].gpu.base_vertex, 200);
+        assert_eq!(geos[1].gpu.base_vertex, 108);
+        assert_eq!(geos[0].gpu.first_index, 500);
+        assert_eq!(
+            geos[1].gpu.first_index, 508,
+            "stream index stays 0-based, pool-absolute after resolve"
+        );
+
+        // Mask rewrite refills the rows from the stored groups and re-resolves
+        // them with the same stream metadata (no leaked old base_vertex).
+        assert!(scene.update_mask(slot, &[0b01]));
+        assert_eq!(scene.geos(slot)[1].index_count, 0, "hidden group drops");
+        assert_eq!(scene.geos(slot)[0].gpu.base_vertex, 200);
+        assert!(scene.update_mask(slot, &[0b11]));
+        assert_eq!(scene.geos(slot)[1].gpu.base_vertex, 108);
+        assert_eq!(scene.geos(slot)[0].gpu.base_vertex, 200);
+        // The stored groups expose the layout a mixed upload must bind with.
+        let state = scene.entry(slot).multimesh.as_ref().unwrap();
+        assert_eq!(
+            (state.groups[0].vertex_offset, state.groups[0].vertex_stride),
+            (0, 20)
+        );
+        assert_eq!(
+            (state.groups[1].vertex_offset, state.groups[1].vertex_stride),
+            (320, 40)
         );
     }
 

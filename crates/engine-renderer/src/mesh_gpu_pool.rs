@@ -17,6 +17,14 @@ use crate::mesh_allocator::MeshHandle;
 /// default built-in slab allocator.
 pub type AllocatorId = u32;
 
+/// Upload key for a mixed-layout multimesh mesh: ONE GPU region per content,
+/// shared by every group of every slot using the mesh. The tag lives in the
+/// high 32 bits, so the key can never collide with a shader `#@vertex`
+/// layout key (a 64-bit hash of the layout spec).
+pub fn mixed_layout_key(quantum: u32) -> u64 {
+    (0x6D69_7865u64 << 32) | u64::from(quantum)
+}
+
 #[derive(Clone, Debug)]
 struct Slot {
     allocator_id: AllocatorId,
