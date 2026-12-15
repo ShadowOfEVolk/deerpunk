@@ -48,12 +48,12 @@ fn main() {
 
     cc::Build::new()
         .file("src/host_ui_bind.c")
-        .include("third_party")
+        .include("../../3rdparty")
         .include("src")
         .define("_CRT_SECURE_NO_WARNINGS", None)
         .warnings(false)
         .compile("host_ui");
     println!("cargo:rerun-if-changed=src/host_ui_bind.c");
-    println!("cargo:rerun-if-changed=third_party/nuklear.h");
+    println!("cargo:rerun-if-changed=../../3rdparty/nuklear.h");
     println!("cargo:rerun-if-changed=assets/internal/fonts/ProggyClean.ttf");
 }

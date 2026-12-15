@@ -2,7 +2,7 @@
 
 Skeletal animation runtime for deerpunk: the vendored
 [ozz-animation](https://github.com/guillaumeblanc/ozz-animation) C++ runtime
-(`third_party/ozz-animation`, MIT) compiled by `build.rs` through the `cc`
+(`3rdparty/ozz-animation`, MIT) compiled by `build.rs` through the `cc`
 crate, behind a small C ABI wrapper (`ozz_c.h` / `ozz_c.cpp`), exposed as a
 safe Rust API.
 

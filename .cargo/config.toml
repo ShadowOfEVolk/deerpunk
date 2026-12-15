@@ -1,3 +1,0 @@
-[env]
-# FMOD Engine SDK root (2.03.x). Same as darkdemo-lib.
-FMOD_SDK_DIR = { value = "C:/Program Files (x86)/FMOD SoundSystem/FMOD Studio API Windows", force = false }

@@ -31,7 +31,7 @@ panic on the event types it emits. That is why the workspace builds SDL2 itself:
 pinned with the `bundled` feature in `crates/engine-client`, which compiles real SDL2 from
 source. You do not need a system SDL2 on macOS or Linux — just let the bundled build run.
 The same pinned dependency is why the root manifest carries a `[patch.crates-io]` entry:
-`sdl2-sys` points at a vendored copy in `third_party/` whose only change is
+`sdl2-sys` points at a vendored copy in `3rdparty/` whose only change is
 `CMAKE_POLICY_VERSION_MINIMUM`, so the bundled SDL2 still configures under CMake 4.x.
 </Aside>
 

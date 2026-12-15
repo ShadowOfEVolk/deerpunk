@@ -1,4 +1,8 @@
 /target
+*.rmeta
+/.metadata_never_index
+/.cbmignore
+/maps/
 crash_world_dump.txt
 /deerpunk
 .semantic-code/index/code_chunks.lance/
@@ -6,6 +10,8 @@ crash_world_dump.txt
 # Runtime logs (latest.log is rewritten on every launch)
 /logs/
 .cortexkit/
+/.omp/
+/.opencode/
 .cargo/
 tools/
 !/examples/showcase/tools/

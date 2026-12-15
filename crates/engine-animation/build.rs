@@ -23,7 +23,7 @@ fn collect_cc_sources(root: &Path, dir: &Path, sources: &mut Vec<std::path::Path
 }
 
 fn main() {
-    let ozz = Path::new("third_party/ozz-animation");
+    let ozz = Path::new("../../3rdparty/ozz-animation");
 
     let mut sources = Vec::new();
     collect_cc_sources(ozz, Path::new("src/base"), &mut sources);
