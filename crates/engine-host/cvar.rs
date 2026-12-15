@@ -13,6 +13,57 @@ deerpunk_engine_common::cvar_def!(
     "Maximum client frames per second, including headless and inspector steps (whole FPS; 0 = unlimited)."
 );
 
+const TIME_SCALE: &str = "sys_timescale";
+const PAUSED: &str = "sys_paused";
+
+deerpunk_engine_common::cvar_def!(
+    TIME_SCALE,
+    "1",
+    "Local single-player simulation speed (finite, >= 0; 0 freezes). Use pause for a reversible freeze."
+);
+
+deerpunk_engine_common::cvar_def!(PAUSED, "0", "Local single-player simulation pause.");
+
+fn is_valid_timescale(scale: f32) -> bool {
+    scale.is_finite() && scale >= 0.0
+}
+
+pub(crate) fn simulation_scale(cvar: &CvarSystem) -> f32 {
+    if cvar.get_bool_or(PAUSED, false) {
+        return 0.0;
+    }
+    let scale = cvar.get_f32_or(TIME_SCALE, 1.0);
+    if is_valid_timescale(scale) {
+        scale
+    } else {
+        1.0
+    }
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn resume(cvar: &CvarSystem) {
+    cvar.set_or_create(PAUSED, "0");
+}
+
+#[cfg(feature = "client")]
+pub(crate) fn register_pause(
+    cmd: &mut crate::cmd::CmdSystem,
+    solo: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    cmd.register(
+        crate::cmd::CommandRegistration::new("pause").execute(move |ctx| {
+            if !solo.load(std::sync::atomic::Ordering::Relaxed) {
+                log::info!("[host] pause requires a local single-player session");
+                return;
+            }
+            let cvar = ctx.cmd.cvar_sys();
+            let paused = !cvar.get_bool_or(PAUSED, false);
+            cvar.set_or_create(PAUSED, if paused { "1" } else { "0" });
+            log::info!("[host] {}", if paused { "paused" } else { "resumed" });
+        }),
+    );
+}
+
 pub(crate) const MAX_PLAYERS: &str = "maxplayers";
 pub(crate) const RESERVE_LOCAL_PLAYER: bool = cfg!(feature = "client");
 pub(crate) const DEFAULT_MAX_PLAYERS: u32 = if RESERVE_LOCAL_PLAYER { 1 } else { 16 };
@@ -32,6 +83,10 @@ pub(crate) fn configured_max_players(cvar: &CvarSystem) -> Option<u32> {
 }
 
 pub(crate) fn set_cvar(cvar: &CvarSystem, name: &str, value: &str) -> bool {
+    if name == TIME_SCALE && !value.parse::<f32>().is_ok_and(is_valid_timescale) {
+        log::warn!("[cvar] sys_timescale: expected a finite non-negative number, got {value:?}");
+        return false;
+    }
     if name == MAX_PLAYERS && parse_max_players(value).is_none() {
         log::warn!("[cvar] maxplayers: expected an integer from 1 to 16, got {value:?}");
         return false;

@@ -61,7 +61,8 @@ struct ClusterLightGpu {
     cos_inner: f32,
     kind: u32,
     cookie: u32,
-    _pad: f32,
+    /// Shadow strength, sign-encoded: negative = virtual (skip, never relight).
+    shadow_strength: f32,
 };
 
 @group(0) @binding(0) var depth_tex: texture_depth_2d;
@@ -306,6 +307,11 @@ fn ddgi_direct_irradiance(pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     let count = min(u.counts.x, arrayLength(&cluster_lights));
     for (var i = 0u; i < count; i++) {
         let l = cluster_lights[i];
+        // Virtual lights (negative strength) shade nothing — their shadows
+        // belong to the baked-diffuse modulation in the surface shaders.
+        if (l.shadow_strength < 0.0) {
+            continue;
+        }
         let to_light = l.position - pos;
         let dist = length(to_light);
         if (dist >= l.range || dist < 0.001) {

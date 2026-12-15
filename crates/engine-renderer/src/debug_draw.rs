@@ -395,6 +395,8 @@ mod light_marker_tests {
             color,
             intensity: 1.0,
             range: 10.0,
+            flags: deerpunk_engine_common::components::LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 

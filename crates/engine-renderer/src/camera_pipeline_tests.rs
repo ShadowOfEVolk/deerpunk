@@ -101,6 +101,8 @@ fn snapshots_share_palettes_and_lights_without_cloning() {
         color: [1.0, 1.0, 1.0],
         intensity: 1.0,
         range: 10.0,
+        flags: deerpunk_engine_common::components::LightFlags::ALL,
+        shadow_strength: 1.0,
     });
 
     let snaps = scene.build_snapshots(16.0 / 9.0);
@@ -153,6 +155,8 @@ fn test_light(position: [f32; 3], range: f32) -> PointLightDraw {
         color: [1.0; 3],
         intensity: 1.0,
         range,
+        flags: deerpunk_engine_common::components::LightFlags::ALL,
+        shadow_strength: 1.0,
     }
 }
 

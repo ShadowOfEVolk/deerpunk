@@ -30,7 +30,7 @@ pub(crate) use self::ids::FeatureId;
 use crate::renderer::features::{
     ao, bloom, clustered_lights, ddgi, debug, decals, depth_targets, gpu_cull, hiz, hud,
     light_markers, lightgrid, mesh, particles, post, prep, sky, sprites, ssil, surface,
-    terrain_splat, texture_set, transparent,
+    terrain_splat, texture_set, transparent, volumetric,
 };
 
 pub mod ids {
@@ -53,6 +53,7 @@ pub mod ids {
         Ao,
         Decals,
         Ssil,
+        Volumetric,
         Ddgi,
         Particles,
         Debug,
@@ -345,6 +346,25 @@ pub(crate) mod decls {
         &[P::SsilDenoise],
         "render/ssil_apply",
     )];
+    /// Runs for every world-view camera (the mesh mask guarantees the depth
+    /// prepass; the feature's `enabled` additionally requires the sky bit, so
+    /// mesh-only overlay views — viewmodel, UI previews — never run it).
+    /// The primary frame and offscreen world captures (photo cameras) each
+    /// trace + apply against their own depth before their next consumer.
+    pub(crate) const VOLUME: &[PassDecl] = &[
+        PassDecl::camera(
+            P::VolumeTrace,
+            cam_pass::MESH,
+            &[P::Mesh],
+            "render/volume_trace",
+        ),
+        PassDecl::camera(
+            P::VolumeApply,
+            cam_pass::MESH,
+            &[P::VolumeTrace],
+            "render/volume_apply",
+        ),
+    ];
     /// `r_ssil_debug`: the tonemap slot draws the trace's output raw (like
     /// this feature's own debug views; the tonemap skips when it runs).
     pub(crate) const SSIL_DEBUG: &[PassDecl] = &[PassDecl::post(
@@ -464,6 +484,8 @@ pub(crate) const REGISTRY: &[RegistryEntry] = &[
     pass_entry(FeatureId::Ssil, decls::SSIL_TRACE[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_DENOISE[0]),
     pass_entry(FeatureId::Ssil, decls::SSIL_APPLY[0]),
+    pass_entry(FeatureId::Volumetric, decls::VOLUME[0]),
+    pass_entry(FeatureId::Volumetric, decls::VOLUME[1]),
     pass_entry(FeatureId::Ddgi, decls::DDGI_TRACE[0]),
     pass_entry(FeatureId::Ddgi, decls::DDGI_BLEND[0]),
     pass_entry(FeatureId::Ddgi, decls::DDGI_BORDER[0]),
@@ -503,6 +525,7 @@ pub(crate) const fn decls_of(id: FeatureId) -> &'static [PassDecl] {
         FeatureId::Ao => <ao::AmbientOcclusion as RenderFeature>::DECLS,
         FeatureId::Decals => <decals::DecalsFeature as RenderFeature>::DECLS,
         FeatureId::Ssil => <ssil::Ssilvb as RenderFeature>::DECLS,
+        FeatureId::Volumetric => <volumetric::VolumetricLighting as RenderFeature>::DECLS,
         FeatureId::Ddgi => <ddgi::Ddgi as RenderFeature>::DECLS,
         FeatureId::Particles => <particles::Particles as RenderFeature>::DECLS,
         FeatureId::Debug => <debug::DebugLines as RenderFeature>::DECLS,
@@ -551,7 +574,7 @@ mod tests {
     /// published FORWARD_PASSES order (guards accidental reordering).
     #[test]
     fn registry_covers_every_pass_once_in_published_order() {
-        let expected: [ForwardPass; 32] = [
+        let expected = [
             ForwardPass::UploadPrep,
             ForwardPass::LightGridSample,
             ForwardPass::Sky,
@@ -569,6 +592,8 @@ mod tests {
             ForwardPass::SsilTrace,
             ForwardPass::SsilDenoise,
             ForwardPass::SsilApply,
+            ForwardPass::VolumeTrace,
+            ForwardPass::VolumeApply,
             ForwardPass::DdgiTrace,
             ForwardPass::DdgiBlend,
             ForwardPass::DdgiBorder,

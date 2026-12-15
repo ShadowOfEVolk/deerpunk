@@ -254,6 +254,7 @@ fn material_allocator_upload_accounting() {
         custom0: [0.0; 4],
         custom1: [0.0; 4],
         custom2: [0.0; 4],
+        data_maps: [0; 4],
     };
 
     // Append: single-row write, table stays clean.

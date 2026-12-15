@@ -4,7 +4,7 @@
 //! [`crate::system_profiler`]: that one holds a global lock shared with the
 //! main thread's puffin/tracy zones, and wrapping the long server phases in
 //! it stalls every main-thread zone (see the doc comment on
-//! [`crate::server_ctx::ServerThreadCtx::tick_sim`]). This module has its
+//! [`crate::server_ctx::ServerThreadCtx::tick_sim_step`]). This module has its
 //! own lock with no main-thread readers unless the infobox section is on.
 //!
 //! What is a system row: a ROOT-level named zone of one server tick — the
@@ -297,7 +297,7 @@ pub fn tick_begin(enabled: bool) {
 }
 
 /// Finish the tick started by [`tick_begin`]. `ran` = the simulation
-/// actually stepped (`tick_sim` returned true); skipped ticks are dropped
+/// actually stepped (`tick_sim_step` returned true); skipped ticks are dropped
 /// from the window instead of diluting the averages. Leftover open zones
 /// (a gamelib begin without its end) are abandoned here, so the ring never
 /// carries zones across a tick boundary.

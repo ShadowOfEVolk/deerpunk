@@ -22,6 +22,12 @@ struct MaterialData {
     custom0: vec4<f32>,
     custom1: vec4<f32>,
     custom2: vec4<f32>,
+    // Extra linear data maps (`_DataMap0..2`: normal, height, PBR), packed
+    // page-local slots like the four indices above (see `texture_set.wgsl`).
+    // `w` is spare. Appended after `custom2`; every earlier offset is
+    // unchanged, but the row stride grew — shaders that inline this struct
+    // must append the field too (see `gpu_scene/decal_project.wgsl`).
+    data_maps: vec4<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> materials: array<MaterialData>;

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
+use deerpunk_engine_common::components::LightFlags;
 
 pub use deerpunk_engine_common::material::ShaderId;
 pub use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -208,6 +209,10 @@ pub struct RenderSnapshot {
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
     /// Forward spot lights (own slot array, capped like the point list).
     pub spot_lights: std::sync::Arc<[SpotLightDraw]>,
+    /// Volumetric-only lights (fog/light-shaft pass). [`VolumeLightDraw`] rows
+    /// (shaped as [`SpotLightDraw`] with `cookie = 0`, plus an optional baked
+    /// shadow volume); never contribute surface lighting.
+    pub volume_lights: std::sync::Arc<[VolumeLightDraw]>,
     /// Фоновое небо (если задано — рисуется перед 3D-сценой).
     pub sky: Option<SkyDraw>,
     /// Debug-примитивы (линии, сферы, текст) — рисуются поверх 3D-сцены.
@@ -240,6 +245,7 @@ impl RenderSnapshot {
             bone_palettes: Vec::new().into(),
             point_lights: Vec::new().into(),
             spot_lights: Vec::new().into(),
+            volume_lights: Vec::new().into(),
             sky: None,
             debug_draw: Vec::new(),
             game_time: 0.0,
@@ -389,6 +395,10 @@ pub struct PointLightDraw {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    /// Which render passes this light contributes to (see [`LightFlags`]).
+    pub flags: LightFlags,
+    /// Surface-shadow strength multiplier (0..1); `1.0` = full shadows.
+    pub shadow_strength: f32,
 }
 
 /// One forward spot light for the frame. `direction` is the world-space cone
@@ -405,6 +415,20 @@ pub struct SpotLightDraw {
     pub inner_angle: f32,
     pub outer_angle: f32,
     pub cookie: u32,
+    /// Which render passes this light contributes to (see [`LightFlags`]).
+    pub flags: LightFlags,
+    /// Surface-shadow strength multiplier (0..1); `1.0` = full shadows.
+    pub shadow_strength: f32,
+}
+
+/// One volumetric-pass light: a [`SpotLightDraw`]-shaped row plus an optional
+/// baked shadow volume (`None` = unshadowed). The shadow `Arc` is interned by
+/// the extractor per distinct shadow content, so per-camera snapshots share
+/// it by refcount instead of copying 1 KiB per light.
+#[derive(Clone, Debug)]
+pub struct VolumeLightDraw {
+    pub light: SpotLightDraw,
+    pub shadow: Option<std::sync::Arc<[u32; 256]>>,
 }
 
 /// One screen-space decal draw.
@@ -429,6 +453,8 @@ pub struct CameraRenderSnapshot {
     pub bone_palettes: std::sync::Arc<[BonePaletteUpload]>,
     pub point_lights: std::sync::Arc<[PointLightDraw]>,
     pub spot_lights: std::sync::Arc<[SpotLightDraw]>,
+    /// Volumetric-only lights (see [`RenderSnapshot::volume_lights`]).
+    pub volume_lights: std::sync::Arc<[VolumeLightDraw]>,
     pub sky: Option<SkyDraw>,
     /// Scene-level clear color (driven by sky compositor). Used when
     /// [`color_load`] is [`ColorLoad::Clear`].
@@ -453,6 +479,8 @@ pub struct RenderScene {
     pub sky: Option<SkyDraw>,
     pub point_lights: Vec<PointLightDraw>,
     pub spot_lights: Vec<SpotLightDraw>,
+    /// Volumetric-only lights ([`VolumeLightDraw`] rows, volume pass only).
+    pub volume_lights: Vec<VolumeLightDraw>,
     /// Raw world-space decal draws (unculled, unsorted, one per projector
     /// entity); each camera's snapshot culls + sorts its own subset.
     pub decals: Vec<DecalDraw>,
@@ -468,6 +496,7 @@ impl RenderScene {
             sky: None,
             point_lights: Vec::new(),
             spot_lights: Vec::new(),
+            volume_lights: Vec::new(),
             decals: Vec::new(),
             // Void за камерой: чёрный по умолчанию (студийный серо-голубой
             // [0.1, 0.1, 0.15] читался как «серый фон» в играх без скайбокса).
@@ -498,6 +527,8 @@ impl RenderScene {
             std::sync::Arc::from(self.point_lights.as_slice());
         let spot_lights: std::sync::Arc<[SpotLightDraw]> =
             std::sync::Arc::from(self.spot_lights.as_slice());
+        let volume_lights: std::sync::Arc<[VolumeLightDraw]> =
+            std::sync::Arc::from(self.volume_lights.as_slice());
         for cam in &self.cameras {
             let view = cam.view_matrix();
             // Texture-target cameras project with their own aspect, not the
@@ -527,6 +558,7 @@ impl RenderScene {
                 bone_palettes: bone_palettes.clone(),
                 point_lights: point_lights.clone(),
                 spot_lights: spot_lights.clone(),
+                volume_lights: volume_lights.clone(),
                 sky: self.sky,
                 clear: self.clear,
                 color_load: cam.color_load,

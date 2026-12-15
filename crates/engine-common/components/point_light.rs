@@ -1,4 +1,6 @@
-/// Forward point light (position from [`super::TransformComponent`]).
+///! Forward point light (position from [`super::TransformComponent`]).
+use super::LightFlags;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PointLight {
@@ -7,7 +9,10 @@ pub struct PointLight {
     pub intensity: f32,
     /// Falloff radius (world units). Outside → no contribution.
     pub range: f32,
-    pub _pad: [f32; 3],
+    /// Which passes this light contributes to.
+    pub flags: LightFlags,
+    /// Surface-shadow strength multiplier (0..1); `1.0` = full shadows.
+    pub shadow_strength: f32,
 }
 
 impl Default for PointLight {
@@ -16,7 +21,8 @@ impl Default for PointLight {
             color: [1.0, 0.85, 0.55],
             intensity: 0.28,
             range: 550.0,
-            _pad: [0.0; 3],
+            flags: LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 }
@@ -27,7 +33,8 @@ impl PointLight {
             color,
             intensity,
             range,
-            _pad: [0.0; 3],
+            flags: LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 }

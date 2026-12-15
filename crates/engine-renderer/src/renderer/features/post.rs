@@ -23,6 +23,10 @@ pub(crate) struct Post {
     /// `r_shadow_debug` — 0 off, else the 1-based sun cascade whose depth
     /// layer the tonemap slot shows (clamped to `MAX_SHADOW_CASCADES`).
     shadow_debug: u32,
+    /// `r_ao 2` — the tonemap slot shows the AO feature's denoised
+    /// visibility as grayscale (white = unoccluded) instead of the scene;
+    /// only while `r_gbuffer_debug` is 0 (that view keeps the slot).
+    ao_debug: bool,
     /// G-buffer debug view (`r_gbuffer_debug`, `features/gbuffer.rs`): the
     /// fullscreen pass that replaces the tonemap slot.
     gbuffer_debug_view: crate::renderer::features::gbuffer::GbufferDebug,
@@ -39,6 +43,7 @@ impl Post {
             chain_start: std::time::Instant::now(),
             gbuffer_debug: 0,
             shadow_debug: 0,
+            ao_debug: false,
             gbuffer_debug_view: crate::renderer::features::gbuffer::GbufferDebug::new(device),
             shadow_debug_view: crate::renderer::features::shadow::ShadowDebugView::new(device),
         }
@@ -54,9 +59,18 @@ impl Post {
         &mut self.chain
     }
 
+    fn raw_ao(&self, ctx: &FrameCtx<'_>) -> bool {
+        self.gbuffer_debug == 0 && self.ao_debug && ctx.res.ao_ready
+    }
+
     /// `r_gbuffer_debug` setter (0 off, 1 normals, 2 albedo; clamped).
     pub(crate) fn set_gbuffer_debug(&mut self, mode: u32) {
         self.gbuffer_debug = mode.min(2);
+    }
+
+    /// `r_ao 2` setter: show the denoised AO in the tonemap slot.
+    pub(crate) fn set_ao_debug(&mut self, on: bool) {
+        self.ao_debug = on;
     }
 
     /// `r_shadow_debug` setter (0 off, else the 1-based cascade; clamped —
@@ -67,6 +81,12 @@ impl Post {
 }
 
 impl Renderer {
+    /// `r_ao 2` — show the AO feature's denoised visibility in the tonemap
+    /// slot (see [`Post::set_ao_debug`]).
+    pub fn set_ao_debug(&mut self, on: bool) {
+        self.post.set_ao_debug(on);
+    }
+
     /// The tonemap slot's destination: the output-sized LDR intermediate
     /// while the post-fx chain is active (the compositor reads it and writes
     /// the surface afterwards), else the surface itself. Shared by the tonemap
@@ -80,7 +100,7 @@ impl Renderer {
         // Rebuild the compositor pipeline before deciding the tonemap target:
         // the post pass runs in registry order, so frame 1 must already know.
         self.post.chain.ensure(&self.gpu.device, ctx.surface_format);
-        let chain_active = self.post.chain.active();
+        let chain_active = self.post.chain.active() && !self.post.raw_ao(ctx);
         let target_format = if chain_active {
             wgpu::TextureFormat::Rgba16Float
         } else {
@@ -111,12 +131,31 @@ impl Renderer {
         format: wgpu::TextureFormat,
     ) {
         let (w, h) = self.output_size();
-        let gbuffer = ctx
-            .res
-            .gbuffer
-            .as_ref()
-            .expect("gbuffer debug gated on the frame's G-buffer slot");
         let mode = self.post.gbuffer_debug;
+        // `r_ao 2`: the AO feature's denoised visibility takes the slot
+        // only when the primary camera produced a result this frame.
+        let ao_debug = mode == 0 && self.post.ao_debug;
+        let (src, uniform_mode) = if ao_debug {
+            (
+                self.ao
+                    .result_view()
+                    .expect("AO debug gated on the AO feature being enabled")
+                    .clone(),
+                crate::renderer::features::gbuffer::DEBUG_AO,
+            )
+        } else {
+            let gbuffer = ctx
+                .res
+                .gbuffer
+                .as_ref()
+                .expect("gbuffer debug gated on the frame's G-buffer slot");
+            let src = if mode == crate::renderer::features::gbuffer::DEBUG_ALBEDO {
+                gbuffer.albedo.clone()
+            } else {
+                gbuffer.normal.clone()
+            };
+            (src, mode)
+        };
         self.post
             .gbuffer_debug_view
             .ensure_pipeline(&self.gpu.device, format);
@@ -126,11 +165,6 @@ impl Renderer {
             .as_ref()
             .expect("pipeline ensured above")
             .clone();
-        let src = if mode == crate::renderer::features::gbuffer::DEBUG_ALBEDO {
-            &gbuffer.albedo
-        } else {
-            &gbuffer.normal
-        };
         let bg = self
             .gpu
             .device
@@ -140,11 +174,7 @@ impl Renderer {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(src),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&debug.linear_sampler),
+                        resource: wgpu::BindingResource::TextureView(&src),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -157,7 +187,7 @@ impl Renderer {
             0,
             bytemuck::bytes_of(&crate::renderer::features::gbuffer::DebugUniform {
                 screen: [w as f32, h as f32],
-                mode,
+                mode: uniform_mode,
                 _pad: 0,
             }),
         );
@@ -321,7 +351,7 @@ impl Renderer {
             return;
         };
 
-        if self.post.chain().active() {
+        if self.post.chain().active() && !self.post.raw_ao(ctx) {
             let (w, h) = self.output_size();
             let time = self.post.chain_start.elapsed().as_secs_f32();
             // riteg's iFrame advances at the 30 fps authoring rate regardless
@@ -440,8 +470,12 @@ impl RenderFeature for Post {
         match pass {
             // The debug views replace the tonemap slot: first come first
             // served in declaration order (G-buffer before shadow, as
-            // before), and the tonemap skips when one took the slot.
-            ForwardPass::GbufferDebug => r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some(),
+            // before), and the tonemap skips when one took the slot. The
+            // AO debug view (`r_ao 2`) yields to `r_gbuffer_debug`.
+            ForwardPass::GbufferDebug => {
+                (r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some())
+                    || r.post.raw_ao(ctx)
+            }
             ForwardPass::ShadowDebug => {
                 r.post.shadow_debug != 0
                     && !ctx.res.tonemap_replaced

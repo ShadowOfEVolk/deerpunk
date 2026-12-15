@@ -9,8 +9,7 @@
 // bits; the visible fraction of all slices' bitmasks is the visibility.
 //
 // Deviations from Bevy:
-// - Normals come from the depth buffer (the exact level's five texels): the
-//   engine has no normal prepass.
+// - Prefer the G-buffer normal, falling back to five depth texels.
 // - The depth chain holds linear view-space distance, so positions rebuild
 //   analytically instead of through an inverse view-projection.
 // - No temporal jitter: nothing resolves a per-frame pattern without a TAA,
@@ -20,11 +19,7 @@
 //   offset snaps to whole texels (the depth texel is a texel-center value,
 //   so an off-center reconstruction slides the point off the surface by
 //   the depth gradient and same-surface texels become phantom occluders),
-//   and the horizon band is clamped to the open hemisphere in front of
-//   the pixel's own surface plane (bands at or beyond the plane - the
-//   surface edge-on, silhouette mip blends, the far background through an
-//   opening - would otherwise round up to a full bit at the bitmask edge
-//   and draw hard camera-dependent boundaries).
+//   and each sample must clear the receiver plane by the depth precision.
 
 const PI: f32 = 3.141592653589793;
 const HALF_PI: f32 = 1.57079632679;
@@ -109,49 +104,39 @@ fn updateSectors(
     samples_per_slice: f32,
     bitmask: u32,
 ) -> u32 {
-    let start_horizon = u32(min_horizon * samples_per_slice);
-    let angle_horizon = u32(ceil((max_horizon - min_horizon) * samples_per_slice));
-
-    return insertBits(bitmask, 0xFFFFFFFFu, start_horizon, angle_horizon);
+    // Quantize both ends identically: a vanishing arc must not claim a full sector.
+    let first = u32(round(min_horizon * samples_per_slice));
+    let last = u32(round(max_horizon * samples_per_slice));
+    if (last <= first) { return bitmask; }
+    return insertBits(bitmask, 0xFFFFFFFFu, first, last - first);
 }
 
 fn processSample(
-    delta_position: vec3<f32>,
+    sample_uv: vec2<f32>,
+    mip: f32,
+    origin: vec3<f32>,
+    normal: vec3<f32>,
     view_vec: vec3<f32>,
     sampling_direction: f32,
     n: vec2<f32>,
     samples_per_slice: f32,
     bitmask: ptr<function, u32>,
 ) {
-    // A sample on the pixel itself has no direction to sweep.
-    if (dot(delta_position, delta_position) < 1e-10) {
+    if (any(abs(sample_uv - 0.5) > vec2<f32>(0.5))) { return; }
+    let delta_position = load_and_reconstruct_view_space_position(sample_uv, mip) - origin;
+    // Reject coplanar samples within the half-float linear depth tolerance.
+    if (dot(delta_position, normal) <= -origin.z * 0.001 ||
+        dot(delta_position, delta_position) >= u.settings.x * u.settings.x) {
         return;
     }
     let delta_position_back_face = delta_position - view_vec * u.settings.y;
 
-    // XeGTAO's horizon clamp (its `h0 = n + clamp(h0 - n, -PI/2, PI/2)`
-    // line, which the bitmask port dropped): the pixel's own surface plane
-    // cuts the direction circle at `PI * min(n, 1 - n)` toward the camera
-    // - the tangent direction nearer than the plane's far edge. Everything
-    // at or beyond it is the surface seen edge-on or behind it: the
-    // surface's own coplanar texels, mip blends at silhouettes, and the
-    // far background rays escape into through an opening. Such a band
-    // would survive `saturate` as a sliver at the bitmask edge, which the
-    // `ceil` in `updateSectors` rounds up to a full bit - a hard,
-    // camera-dependent boundary between "sample reads scene" and "sample
-    // reads background". Clipping the band to the open hemisphere in
-    // front of the plane contributes exactly zero for them and leaves
-    // nearer occluders untouched (their arc to the plane's edge is the
-    // GTAO integral's clamped horizon arc). `h_back >= h_front` holds
-    // before the clip (pushing the sample toward the camera only opens
-    // the angle), and clipping both by the same bound keeps it, so the
-    // `max - min` in `updateSectors` stays non-negative.
-    let plane_horizon = PI * min(n.x, 1.0 - n.x);
+    // Each side of a tilted surface has its own horizon; saturating after
+    // the signed rotation clips to the correct half of the hemisphere.
     var front_back_horizon = vec2<f32>(
-        min(fast_acos(dot(normalize(delta_position), view_vec)), plane_horizon),
-        min(fast_acos(dot(normalize(delta_position_back_face), view_vec)), plane_horizon),
+        fast_acos(dot(normalize(delta_position), view_vec)),
+        fast_acos(dot(normalize(delta_position_back_face), view_vec)),
     );
-
     front_back_horizon = saturate(fma(
         vec2<f32>(sampling_direction),
         -front_back_horizon * (1.0 / PI),
@@ -240,7 +225,8 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
     let noise = load_noise(pixel);
     let safe_radius = max(u.settings.x, 0.0001);
-    let sample_scale = (-0.5 * safe_radius * u.proj.x) / pixel_position.z;
+    let sample_scale = (-0.5 * safe_radius * u.proj.xy) / pixel_position.z;
+    let sectors = 32.0;
 
     var occluded_sample_count = 0u;
     for (var slice_t = 0.0; slice_t < SLICE_COUNT; slice_t += 1.0) {
@@ -250,9 +236,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
         let direction = vec3<f32>(omega.xy, 0.0);
         let orthographic_direction = direction - (dot(direction, view_vec) * view_vec);
-        let axis = cross(direction, view_vec);
+        let axis = normalize(cross(direction, view_vec));
         let projected_normal = facing_normal - axis * dot(facing_normal, axis);
-        let projected_normal_length = length(projected_normal);
+        let projected_normal_length = max(length(projected_normal), 1e-6);
 
         let sign_norm = sign(dot(orthographic_direction, projected_normal));
         let cos_norm = saturate(dot(projected_normal, view_vec) / projected_normal_length);
@@ -290,20 +276,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
                 0.0,
                 DEPTH_MIPS - 1.0,
             );
-            let sample_position_1 = load_and_reconstruct_view_space_position(uv + sample, sample_mip_level);
-            let sample_position_2 = load_and_reconstruct_view_space_position(uv - sample, sample_mip_level);
-
-            let sample_difference_1 = sample_position_1 - pixel_position;
-            let sample_difference_2 = sample_position_2 - pixel_position;
-
-            processSample(sample_difference_1, view_vec, -1.0, n, SAMPLES_PER_SLICE_SIDE * 2.0, &bitmask);
-            processSample(sample_difference_2, view_vec, 1.0, n, SAMPLES_PER_SLICE_SIDE * 2.0, &bitmask);
+            processSample(uv + sample, sample_mip_level, pixel_position, facing_normal, view_vec, -1.0, n, sectors, &bitmask);
+            processSample(uv - sample, sample_mip_level, pixel_position, facing_normal, view_vec, 1.0, n, sectors, &bitmask);
         }
 
         occluded_sample_count += countOneBits(bitmask);
     }
 
-    var visibility = 1.0 - f32(occluded_sample_count) / (SLICE_COUNT * 2.0 * SAMPLES_PER_SLICE_SIDE);
+    var visibility = 1.0 - f32(occluded_sample_count) / (SLICE_COUNT * sectors);
     visibility = clamp(visibility, 0.03, 1.0);
 
     textureStore(ambient_occlusion, pixel, vec4<f32>(visibility, 0.0, 0.0, 0.0));

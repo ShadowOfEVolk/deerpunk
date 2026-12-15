@@ -128,13 +128,19 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "r_ao",
     "0",
-    "Screen-space ambient occlusion (0/1): Bevy's Visibility Bitmask AO between the depth prepass and the mesh pass of the primary camera. Off by default; a gamedir opts in with internal://shaders/inc/ao.wgsl in its lit shaders.",
+    "Screen-space ambient occlusion (0=off, 1=on, 2=debug view): Bevy's Visibility Bitmask AO between the depth prepass and the mesh pass of the primary camera. Mode 2 keeps the AO running and shows its denoised visibility in the tonemap slot as grayscale, white=unoccluded (r_gbuffer_debug wins while nonzero). Off by default; a gamedir opts in with internal://shaders/inc/ao.wgsl in its lit shaders.",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
     "r_ao_radius",
     "0.7285",
     "Ambient occlusion radius in world units (r_ao): the maximum sample distance; the object thickness scales with it.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_volumetric_lighting",
+    "1",
+    "Depth-aware light scattering and floating dust around local lights (0=off, 1=on).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

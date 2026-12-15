@@ -702,10 +702,14 @@ impl ClientEngine {
 
     /// Single client [`ecs_progress`] for this frame (after net apply, before gamelib `pre_render`).
     pub fn tick_world(&mut self, dt: f32) {
+        self.particle_dt = dt.max(0.0);
+        // Flecs treats zero as a request to measure wall time, not as a pause.
+        if dt <= 0.0 {
+            return;
+        }
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.ecs.simulate");
         self.sample_net_interp();
-        self.particle_dt = dt.max(0.0);
-        self.world.simulate(dt.max(0.0));
+        self.world.simulate(dt);
         // Skeletal animation after the gamelib tick + ECS simulate: players
         // set this frame are current, and the palettes are in place before
         // the render extract uploads them.
@@ -2184,6 +2188,9 @@ impl ClientEngine {
             return false;
         }
 
+        if let Some(output) = &mut self.audio_output {
+            output.report_faults();
+        }
         deerpunk_engine_renderer::gamelib_profile::zone_begin("client.tick.input");
         let wheel = self.input.take_mouse_wheel();
         {

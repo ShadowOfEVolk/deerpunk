@@ -37,6 +37,7 @@ pub mod surface;
 pub mod terrain_splat;
 pub mod texture_set;
 pub mod transparent;
+pub mod volumetric;
 
 /// The feature types the executor dispatches on (one `use` in the executor).
 pub(crate) mod prelude {
@@ -63,4 +64,5 @@ pub(crate) mod prelude {
     pub(crate) use super::terrain_splat::TerrainSplatFeature;
     pub(crate) use super::texture_set::TextureSet;
     pub(crate) use super::transparent::TransparentSort;
+    pub(crate) use super::volumetric::VolumetricLighting;
 }

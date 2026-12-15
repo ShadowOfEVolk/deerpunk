@@ -1,7 +1,8 @@
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::WorldTransformComponent;
 use deerpunk_engine_common::components::{
-    CameraComponent, CameraTextureTarget, PointLight, SpotLight, TransformComponent,
+    CameraComponent, CameraTextureTarget, LightFlags, PointLight, SpotLight, TransformComponent,
+    VolumeShadow,
 };
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::transform_hierarchy::camera_world_pose;
@@ -14,10 +15,15 @@ use deerpunk_engine_renderer::material_allocator::MaterialAllocator;
 use deerpunk_engine_renderer::material_store::MaterialStore;
 use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
-    CameraDefinition, PointLightDraw, RenderScene, RenderTarget, SpotLightDraw,
+    CameraDefinition, PointLightDraw, RenderScene, RenderTarget, SpotLightDraw, VolumeLightDraw,
 };
 use deerpunk_engine_renderer::SceneExtractGpuStats;
 use deerpunk_engine_renderer::TerrainFamilies;
+
+/// Cap on interned shadow entries. Static lights bake once, so steady state
+/// stays small; the clear keeps the map bounded if shadows are re-baked or
+/// removed/reset repeatedly.
+const SHADOW_CACHE_MAX: usize = 512;
 
 pub struct RenderExtractor {
     q_cameras: QueryId,
@@ -31,6 +37,9 @@ pub struct RenderExtractor {
     /// terrain splats (see [`SceneSync`]).
     scene_sync: SceneSync,
     camera_list_scratch: Vec<(u64, TransformComponent, CameraComponent)>,
+    /// Interned baked shadows by light entity; per-frame snapshot rows share
+    /// one `Arc` per distinct shadow instead of copying 1 KiB per light.
+    shadow_cache: std::collections::HashMap<u64, std::sync::Arc<[u32; 256]>>,
 }
 
 impl RenderExtractor {
@@ -42,6 +51,7 @@ impl RenderExtractor {
         let _ = world.component_init::<SkinnedMesh3D>();
         let _ = world.component_init::<PointLight>();
         let _ = world.component_init::<SpotLight>();
+        let _ = world.component_init::<VolumeShadow>();
         let _ = world.component_init::<deerpunk_engine_common::components::DecalProjector>();
         let world_transform_id =
             world.component_init::<deerpunk_engine_common::components::WorldTransformComponent>();
@@ -59,15 +69,32 @@ impl RenderExtractor {
         );
         Self {
             q_cameras: world.query_prepare("TransformComponent, CameraComponent"),
-            q_lights: world.query_prepare("WorldTransformComponent, PointLight"),
-            q_spots: world.query_prepare("WorldTransformComponent, SpotLight"),
+            q_lights: world.query_prepare("WorldTransformComponent, PointLight, ?VolumeShadow"),
+            q_spots: world.query_prepare("WorldTransformComponent, SpotLight, ?VolumeShadow"),
             q_decals: world.query_prepare("WorldTransformComponent, DecalProjector"),
             world_transform_id,
             q_world_sync_roots,
             q_world_sync_parented,
             scene_sync,
             camera_list_scratch: Vec::new(),
+            shadow_cache: std::collections::HashMap::new(),
         }
+    }
+
+    /// Interns a baked shadow by content so per-frame snapshot rows share one
+    /// `Arc` per distinct shadow instead of copying 1 KiB per light per frame.
+    fn intern_shadow(&mut self, key: u64, depth: &[u32; 256]) -> std::sync::Arc<[u32; 256]> {
+        if let Some(arc) = self.shadow_cache.get(&key) {
+            if &**arc == depth {
+                return arc.clone();
+            }
+        }
+        if self.shadow_cache.len() >= SHADOW_CACHE_MAX {
+            self.shadow_cache.clear();
+        }
+        let arc: std::sync::Arc<[u32; 256]> = std::sync::Arc::from(*depth);
+        self.shadow_cache.insert(key, arc.clone());
+        arc
     }
 
     /// The set path's view into [`Self::scene_sync`]'s bookkeeping (see
@@ -222,12 +249,52 @@ impl RenderExtractor {
                 let lights = unsafe {
                     std::slice::from_raw_parts(batch.columns[1] as *const PointLight, batch.count)
                 };
-                for (t, l) in transforms.iter().zip(lights.iter()) {
+                // Optional `?VolumeShadow` term: the column pointer is null for
+                // batches whose entities carry no shadow component.
+                let shadows = batch.columns.get(2).and_then(|&p| {
+                    // SAFETY: same per-batch contiguous-column layout as the
+                    // required terms above; non-null only when every entity in
+                    // the batch has a `VolumeShadow`.
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const VolumeShadow, batch.count)
+                    })
+                });
+                // SAFETY: batch entity IDs have the same row indices as the component columns.
+                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                for (i, (t, l)) in transforms.iter().zip(lights.iter()).enumerate() {
+                    // Virtual lights never enter the surface-light arrays, so
+                    // they cannot crowd out real dynamic lights on the GPU.
+                    if !l.flags.contains(LightFlags::SURFACES) {
+                        if !l.flags.is_virtual() && !l.flags.contains(LightFlags::VOLUMETRICS) {
+                            continue;
+                        }
+                        // Point-shaped volume row: `inner_angle == outer_angle == 0.0`.
+                        let dir = t.rotation * glam::Vec3::Y;
+                        scene.volume_lights.push(VolumeLightDraw {
+                            light: SpotLightDraw {
+                                position: [t.position.x, t.position.y, t.position.z],
+                                direction: [dir.x, dir.y, dir.z],
+                                color: l.color,
+                                intensity: l.intensity,
+                                range: l.range,
+                                inner_angle: 0.0,
+                                outer_angle: 0.0,
+                                cookie: 0,
+                                flags: l.flags,
+                                shadow_strength: l.shadow_strength,
+                            },
+                            shadow: shadows
+                                .map(|s| self.intern_shadow(entities[i], &s[i].depth)),
+                        });
+                        continue;
+                    }
                     scene.point_lights.push(PointLightDraw {
                         position: [t.position.x, t.position.y, t.position.z],
                         color: l.color,
                         intensity: l.intensity,
                         range: l.range,
+                        flags: l.flags,
+                        shadow_strength: l.shadow_strength,
                     });
                 }
             }
@@ -243,7 +310,8 @@ impl RenderExtractor {
                 };
                 let projectors = unsafe {
                     std::slice::from_raw_parts(
-                        batch.columns[1] as *const deerpunk_engine_common::components::DecalProjector,
+                        batch.columns[1]
+                            as *const deerpunk_engine_common::components::DecalProjector,
                         batch.count,
                     )
                 };
@@ -252,16 +320,14 @@ impl RenderExtractor {
                     // The decal shader reads materials[row] straight from the
                     // texture-set SSBO, so the draw carries the GPU row, not
                     // the handle (row 0 = white/default).
-                    projector.material.0 = material_store.resolve_gpu(
-                        p.material,
-                        material_allocator,
-                        device,
-                        queue,
-                    );
-                    scene.decals.push(deerpunk_engine_renderer::snapshot::DecalDraw {
-                        world: p.world_matrix(t),
-                        projector,
-                    });
+                    projector.material.0 =
+                        material_store.resolve_gpu(p.material, material_allocator, device, queue);
+                    scene
+                        .decals
+                        .push(deerpunk_engine_renderer::snapshot::DecalDraw {
+                            world: p.world_matrix(t),
+                            projector,
+                        });
                 }
             }
         }
@@ -277,10 +343,44 @@ impl RenderExtractor {
                 let lights = unsafe {
                     std::slice::from_raw_parts(batch.columns[1] as *const SpotLight, batch.count)
                 };
-                for (t, l) in transforms.iter().zip(lights.iter()) {
+                // Optional `?VolumeShadow` term: the column pointer is null for
+                // batches whose entities carry no shadow component.
+                let shadows = batch.columns.get(2).and_then(|&p| {
+                    // SAFETY: same per-batch contiguous-column layout as the
+                    // required terms above; non-null only when every entity in
+                    // the batch has a `VolumeShadow`.
+                    (!p.is_null()).then(|| unsafe {
+                        std::slice::from_raw_parts(p as *const VolumeShadow, batch.count)
+                    })
+                });
+                // SAFETY: batch entity IDs have the same row indices as the component columns.
+                let entities = unsafe { std::slice::from_raw_parts(batch.entities, batch.count) };
+                for (i, (t, l)) in transforms.iter().zip(lights.iter()).enumerate() {
                     // Cone axis is the entity's local +Y forward basis
                     // (same convention as the camera view matrix).
                     let dir = t.rotation * glam::Vec3::Y;
+                    if !l.flags.contains(LightFlags::SURFACES) {
+                        if !l.flags.is_virtual() && !l.flags.contains(LightFlags::VOLUMETRICS) {
+                            continue;
+                        }
+                        scene.volume_lights.push(VolumeLightDraw {
+                            light: SpotLightDraw {
+                                position: [t.position.x, t.position.y, t.position.z],
+                                direction: [dir.x, dir.y, dir.z],
+                                color: l.color,
+                                intensity: l.intensity,
+                                range: l.range,
+                                inner_angle: l.inner_angle,
+                                outer_angle: l.outer_angle,
+                                cookie: l.cookie,
+                                flags: l.flags,
+                                shadow_strength: l.shadow_strength,
+                            },
+                            shadow: shadows
+                                .map(|s| self.intern_shadow(entities[i], &s[i].depth)),
+                        });
+                        continue;
+                    }
                     scene.spot_lights.push(SpotLightDraw {
                         position: [t.position.x, t.position.y, t.position.z],
                         direction: [dir.x, dir.y, dir.z],
@@ -290,6 +390,8 @@ impl RenderExtractor {
                         inner_angle: l.inner_angle,
                         outer_angle: l.outer_angle,
                         cookie: l.cookie,
+                        flags: l.flags,
+                        shadow_strength: l.shadow_strength,
                     });
                 }
             }

@@ -4,6 +4,7 @@ pub mod audio_clip;
 mod fbx;
 mod file;
 mod internal;
+pub mod ktx2;
 pub mod obj;
 mod shader;
 mod texgen;

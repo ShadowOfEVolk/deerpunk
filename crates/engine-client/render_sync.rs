@@ -70,8 +70,11 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     r.set_occlusion(cvar.get_bool_or("r_occlusion", true));
     r.set_gbuffer(cvar.get_bool_or("r_gbuffer", true));
     r.set_gbuffer_debug(cvar.get_f32_or("r_gbuffer_debug", 0.0).round().max(0.0) as u32);
-    r.set_ao(cvar.get_bool_or("r_ao", false));
+    let ao_mode = cvar.get_f32_or("r_ao", 0.0).round().max(0.0) as u32;
+    r.set_ao(ao_mode != 0);
+    r.set_ao_debug(ao_mode == 2);
     r.set_ao_radius(cvar.get_f32_or("r_ao_radius", 0.7285));
+    r.set_volumetric_lighting(cvar.get_bool_or("r_volumetric_lighting", true));
     r.set_ssil(cvar.get_bool_or("r_ssil", false));
     r.set_ssil_intensity(cvar.get_f32_or("r_ssil_intensity", 6.0));
     r.set_ssil_thickness(cvar.get_f32_or("r_ssil_thickness", 0.5));

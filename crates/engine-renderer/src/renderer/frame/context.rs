@@ -71,6 +71,10 @@ pub struct FrameResources {
     /// view both). `None` = no trace ran (`r_ssil 0`, or the gated-off
     /// conditions — frame-scoped like `bloom`).
     pub ssil: Option<SsilSlot>,
+    /// Scattering and linear eye depth from this frame's volume trace.
+    pub volume: Option<wgpu::TextureView>,
+    /// Only a completed primary AO dispatch can feed the debug view.
+    pub ao_ready: bool,
     /// Bloom chain output for the tonemap (`view: None` = the 1×1 black
     /// dummy with intensity 0).
     pub bloom: BloomInput,

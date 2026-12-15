@@ -206,6 +206,7 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
         | FeatureId::Hiz
         | FeatureId::Ao
         | FeatureId::Ssil
+        | FeatureId::Volumetric
         | FeatureId::Particles
         | FeatureId::Debug
         | FeatureId::Bloom
@@ -245,6 +246,7 @@ fn dispatch_enabled(
         FeatureId::Ao => AmbientOcclusion::enabled(pass, r, ctx),
         FeatureId::Decals => DecalsFeature::enabled(pass, r, ctx),
         FeatureId::Ssil => Ssilvb::enabled(pass, r, ctx),
+        FeatureId::Volumetric => VolumetricLighting::enabled(pass, r, ctx),
         FeatureId::Ddgi => Ddgi::enabled(pass, r, ctx),
         FeatureId::Particles => Particles::enabled(pass, r, ctx),
         FeatureId::Debug => DebugLines::enabled(pass, r, ctx),
@@ -285,6 +287,7 @@ fn dispatch_encode(
         FeatureId::Ao => AmbientOcclusion::encode(pass, r, ctx, enc, token),
         FeatureId::Decals => DecalsFeature::encode(pass, r, ctx, enc, token),
         FeatureId::Ssil => Ssilvb::encode(pass, r, ctx, enc, token),
+        FeatureId::Volumetric => VolumetricLighting::encode(pass, r, ctx, enc, token),
         FeatureId::Ddgi => Ddgi::encode(pass, r, ctx, enc, token),
         FeatureId::Particles => Particles::encode(pass, r, ctx, enc, token),
         FeatureId::Debug => DebugLines::encode(pass, r, ctx, enc, token),

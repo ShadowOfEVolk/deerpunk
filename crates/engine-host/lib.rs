@@ -282,6 +282,11 @@ pub struct Host {
     /// Mirrored `enabled` state of the sim-thread engine (written by the
     /// facade each tick; read from the main thread without crossing over).
     server_enabled_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Map-start slot count, not the cvar being edited for the next map.
+    #[cfg(feature = "client")]
+    solo_map: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "client")]
+    simulation_scale: f32,
     /// Server-world inspector snapshots (published by the sim thread).
     server_inspector_share: Arc<inspector::ServerInspectShare>,
     /// `phys_speeds` infobox feed, published by the sim thread each tick.
@@ -455,6 +460,10 @@ impl Host {
             time_secs: 0.0,
             next_client_sound_id: 1,
             server_enabled_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "client")]
+            solo_map: Arc::default(),
+            #[cfg(feature = "client")]
+            simulation_scale: 1.0,
             server_inspector_share: Arc::new(inspector::ServerInspectShare::new()),
             server_phys_stats: Arc::new(server_ctx::PhysStatsShare::new()),
             server_phys_debug: Arc::new(server_ctx::PhysDebugShare::new()),
@@ -509,19 +518,21 @@ impl Host {
         #[cfg(not(feature = "client"))]
         if let Some(st) = &self.server_thread {
             let tx = st.cmd_sender().clone();
-            self.cmd.register(cmd::CommandRegistration::new("map").execute(move |ctx| {
-                let [world] = ctx.args[..] else {
-                    log::warn!("usage: map <world>");
-                    return;
-                };
-                let Some(start) = server_thread::MapStart::new(ctx.cmd.cvar_sys(), world, -1) else {
-                    log::error!("[host] invalid maxplayers");
-                    return;
-                };
-                if let Err(e) = tx.send(server_thread::ServerThreadCmd::StartMap(start)) {
-                    log::error!("[host] map request failed: {e}");
-                }
-            }));
+            self.cmd
+                .register(cmd::CommandRegistration::new("map").execute(move |ctx| {
+                    let [world] = ctx.args[..] else {
+                        log::warn!("usage: map <world>");
+                        return;
+                    };
+                    let Some(start) = server_thread::MapStart::new(ctx.cmd.cvar_sys(), world, -1)
+                    else {
+                        log::error!("[host] invalid maxplayers");
+                        return;
+                    };
+                    if let Err(e) = tx.send(server_thread::ServerThreadCmd::StartMap(start)) {
+                        log::error!("[host] map request failed: {e}");
+                    }
+                }));
         }
         self.exec_game_rc();
         #[cfg(feature = "client")]
@@ -553,6 +564,12 @@ impl Host {
             );
             return -1;
         };
+        #[cfg(feature = "client")]
+        {
+            cvar::resume(&self.cvar);
+            self.solo_map
+                .store(start.max_players == 1, std::sync::atomic::Ordering::Relaxed);
+        }
         log::info!("[host] start_listen_map '{world}' (main → server thread)");
         if let Err(e) = st
             .cmd_sender()
@@ -611,6 +628,8 @@ impl Host {
         hooks::register_commands(&mut self.cmd);
         move_state::register_commands(&mut self.cmd);
         net_console::register_commands(&mut self.cmd);
+        #[cfg(feature = "client")]
+        cvar::register_pause(&mut self.cmd, self.solo_map.clone());
         crate::particles_net::register_commands(&mut self.cmd);
         profile::register_commands(&mut self.cmd);
         #[cfg(feature = "client")]
@@ -979,6 +998,11 @@ impl Host {
     fn flush_client_scene(&mut self) {
         let cvar = self.cvar.clone();
         if let Some(client) = self.client_engine.as_mut() {
+            // Disconnect / map change must never leave a voice_playfile
+            // running into the next session.
+            if let Some(voice) = client.voice.as_mut() {
+                voice.stop_file();
+            }
             client.lightgrid.apply_config(&cvar);
             client.flush_client_scene(&mut self.mesh_registry);
             deerpunk_engine_client::draw_material_resolve::invalidate_all_draw_material_handles(
@@ -1033,6 +1057,9 @@ impl Host {
         #[cfg(feature = "client")]
         if self.client_engine.is_some() {
             if !on {
+                self.solo_map
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                cvar::resume(&self.cvar);
                 if let Some(client) = self.client_engine.as_mut() {
                     client.join_phase = ClientSessionPhase::Idle;
                     client.stop_haptics();
@@ -1072,6 +1099,9 @@ impl Host {
         #[cfg(feature = "client")]
         if let Some(c) = self.client_engine.as_mut() {
             c.join_phase = ClientSessionPhase::Idle;
+            if let Some(voice) = c.voice.as_mut() {
+                voice.stop_file();
+            }
         }
         self.blob_net_reset();
         #[cfg(feature = "client")]
@@ -1234,6 +1264,18 @@ impl Host {
         {
             let _g = system_profiler::scope("host.net");
             self.tick_net_client(delta_time);
+            let solo = self.solo_map.load(std::sync::atomic::Ordering::Relaxed)
+                && self.listen_server_enabled()
+                && !self.client_net_active()
+                && self
+                    .client_engine
+                    .as_ref()
+                    .is_some_and(|c| c.demo_player.is_none());
+            self.simulation_scale = if solo {
+                cvar::simulation_scale(&self.cvar)
+            } else {
+                1.0
+            };
         }
 
         {
@@ -1248,6 +1290,9 @@ impl Host {
             #[cfg(not(feature = "client"))]
             self.sync_client_world();
         }
+
+        #[cfg(feature = "client")]
+        let simulation_dt = delta_time * self.simulation_scale;
 
         // Client physics: flush colliders applied by this frame's replication
         // into the query structure before the gamelib frame casts (zero-dt
@@ -1268,7 +1313,7 @@ impl Host {
                 client.clear_game_debug();
                 if let Some(ref dll) = client.dll {
                     unsafe {
-                        dll.frame(delta_time);
+                        dll.frame(simulation_dt);
                     }
                 }
             }
@@ -1310,7 +1355,7 @@ impl Host {
         {
             let _g = system_profiler::scope("client.ecs");
             if let Some(client) = self.client_engine.as_mut() {
-                client.tick_world(delta_time);
+                client.tick_world(simulation_dt);
             }
         }
 
@@ -1337,7 +1382,7 @@ impl Host {
             if let Some(client) = self.client_engine.as_mut() {
                 if let Some(ref dll) = client.dll {
                     unsafe {
-                        dll.post_frame(delta_time);
+                        dll.post_frame(simulation_dt);
                     }
                 }
             }
@@ -2405,7 +2450,8 @@ impl Host {
     /// `set_manual_stepping` the renderer never acquires or presents the
     /// swapchain, so the same path renders offscreen.
     #[cfg(feature = "client")]
-    fn render_frame(&mut self, dt: f32, render_pipeline: usize) -> bool {
+    fn render_frame(&mut self, real_dt: f32, render_pipeline: usize) -> bool {
+        let dt = real_dt * self.simulation_scale;
         // Wait for the pipelined submit only after the game frame: while
         // console/net/sim run, the submit thread performs queue.submit
         // instead of the main thread blocking on it at the top of the
@@ -2574,7 +2620,7 @@ impl Host {
                 Some(&scene),
                 Some(host_frame_ui_trampoline),
                 host_ptr,
-                dt,
+                real_dt,
                 false,
             )
         };

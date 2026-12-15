@@ -92,6 +92,7 @@ macro_rules! native_components {
 
 native_components! {
     deerpunk_engine_common::components::TransformComponent = "TransformComponent",
+    deerpunk_engine_common::components::WorldTransformComponent = "WorldTransformComponent",
     deerpunk_engine_common::components::CameraComponent = "CameraComponent",
     // Client-local only (UI preview): never listed in the DPK1 layout
     // registry, so it stays out of the replicated wire layout.
@@ -107,6 +108,7 @@ native_components! {
     deerpunk_engine_common::components::PointLight = "PointLight",
     deerpunk_engine_common::components::DecalProjector = "DecalProjector",
     deerpunk_engine_common::components::SpotLight = "SpotLight",
+    deerpunk_engine_common::components::VolumeShadow = "VolumeShadow",
     deerpunk_engine_common::material::DrawMaterial = "DrawMaterial",
     deerpunk_engine_common::components::MeshDrawHidden = "MeshDrawHidden",
     deerpunk_engine_common::components::MultiMesh3D = "MultiMesh3D",

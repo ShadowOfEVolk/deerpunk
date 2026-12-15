@@ -5,6 +5,8 @@
 /// The cone axis is the entity's local **+Y forward** basis vector
 /// (`rotation * Vec3::Y`, the same convention as the camera view matrix) —
 /// no Euler angles anywhere in the extract or render path.
+use super::LightFlags;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct SpotLight {
@@ -19,6 +21,10 @@ pub struct SpotLight {
     pub outer_angle: f32,
     /// Projected-cookie texture slot (`0` = no cookie, sampled as white).
     pub cookie: u32,
+    /// Which passes this light contributes to.
+    pub flags: LightFlags,
+    /// Surface-shadow strength multiplier (0..1); `1.0` = full shadows.
+    pub shadow_strength: f32,
 }
 
 impl Default for SpotLight {
@@ -30,6 +36,8 @@ impl Default for SpotLight {
             inner_angle: 0.31,
             outer_angle: 0.56,
             cookie: 0,
+            flags: LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 }
@@ -49,6 +57,8 @@ impl SpotLight {
             inner_angle,
             outer_angle,
             cookie: 0,
+            flags: LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 }

@@ -7,6 +7,7 @@
 //! both land in the same SDL callback, so there is exactly one mixer and one
 //! device no matter which middleware is installed.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Device format the engine asks SDL for (`allowed_changes = 0`, so the
@@ -37,7 +38,7 @@ impl RenderState {
     /// Renders `out.len() / 2` interleaved-stereo frames: the source fills
     /// the block (zeroes where absent), the mixer adds on top. A plain
     /// function on the state so it is testable without a device.
-    fn render(&mut self, out: &mut [f32]) {
+    fn render(&mut self, out: &mut [f32], invalid: &AtomicBool) {
         let frames = out.len() / 2;
         if self.block.len() != frames {
             // No-op once the device callback settled on its block size.
@@ -56,9 +57,18 @@ impl RenderState {
         if let Some(mixer) = self.mixer.as_mut() {
             mixer(block);
         }
-        for (frame, out) in block.iter().zip(out.chunks_exact_mut(2)) {
-            out[0] = frame[0];
-            out[1] = frame[1];
+        // Validate the final sum, not individual sources. Never log on the device thread.
+        let mut bad = false;
+        for (dst, &sample) in out.iter_mut().zip(block.as_flattened()) {
+            *dst = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                bad = true;
+                0.0
+            };
+        }
+        if bad {
+            invalid.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -84,6 +94,7 @@ struct OutputSpec {
 struct Shared {
     spec: OutputSpec,
     state: Mutex<RenderState>,
+    invalid: AtomicBool,
 }
 
 struct DeviceCallback {
@@ -94,8 +105,12 @@ impl sdl2::audio::AudioCallback for DeviceCallback {
     type Channel = f32;
 
     fn callback(&mut self, out: &mut [Self::Channel]) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.render(out);
+        // Swapping a provider must not block a hardware deadline.
+        if let Ok(mut state) = self.shared.state.try_lock() {
+            state.render(out, &self.shared.invalid);
+        } else {
+            out.fill(0.0);
+        }
     }
 }
 
@@ -139,14 +154,18 @@ impl AudioOutputHandle {
                     buffer_frames: BUFFER_FRAMES,
                 },
                 state: Mutex::new(RenderState::default()),
+                invalid: AtomicBool::new(false),
             }),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn test_render(&self, out: &mut [f32]) {
-        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.render(out);
+        use sdl2::audio::AudioCallback;
+        DeviceCallback {
+            shared: self.shared.clone(),
+        }
+        .callback(out);
     }
 
     #[cfg(test)]
@@ -168,6 +187,7 @@ pub struct AudioOutput {
     device: sdl2::audio::AudioDevice<DeviceCallback>,
     shared: Arc<Shared>,
     spec: sdl2::audio::AudioSpec,
+    warned_invalid: bool,
 }
 
 impl AudioOutput {
@@ -190,6 +210,7 @@ impl AudioOutput {
                     buffer_frames: (obtained.samples as u32).max(1),
                 },
                 state: Mutex::new(RenderState::default()),
+                invalid: AtomicBool::new(false),
             });
             shared_slot = Some(Arc::clone(&shared));
             DeviceCallback { shared }
@@ -208,9 +229,17 @@ impl AudioOutput {
             _sdl: sdl,
             audio,
             device,
+            warned_invalid: false,
             shared,
             spec,
         })
+    }
+
+    pub(crate) fn report_faults(&mut self) {
+        if !self.warned_invalid && self.shared.invalid.load(Ordering::Relaxed) {
+            self.warned_invalid = true;
+            log::warn!("[client] non-finite audio in final mix; silenced affected samples");
+        }
     }
 
     pub fn handle(&self) -> AudioOutputHandle {
@@ -253,8 +282,24 @@ mod tests {
         handle.test_render(&mut out);
         assert_eq!(
             out,
-            vec![1.25, 0.75, 1.25, 0.75, 1.25, 0.75, 1.25, 0.75, 1.25, 0.75]
+            vec![1.0, 0.75, 1.0, 0.75, 1.0, 0.75, 1.0, 0.75, 1.0, 0.75]
         );
+    }
+
+    #[test]
+    fn device_isolates_bad_samples_and_never_waits_for_a_swap() {
+        let handle = AudioOutputHandle::detached();
+        handle.set_mixer(Some(Box::new(|block| {
+            block.copy_from_slice(&[[f32::NAN, -0.25], [f32::INFINITY, -2.0]]);
+        })));
+        let mut out = [1.0; 4];
+        let swap = handle.shared.state.lock().unwrap();
+        handle.test_render(&mut out);
+        assert_eq!(out, [0.0; 4]);
+        drop(swap);
+        handle.test_render(&mut out);
+        assert_eq!(out, [0.0, -0.25, 0.0, -1.0]);
+        assert!(handle.shared.invalid.load(Ordering::Relaxed));
     }
 
     #[test]

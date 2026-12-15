@@ -104,7 +104,7 @@ pub use renderer::{
 pub use snapshot::{
     cam_features, rgba_u8, rgba_u8_4, BonePaletteUpload, CameraDefinition, CameraRenderSnapshot,
     Instance, MeshTexture, PointLightDraw, RenderScene, RenderSnapshot, RenderTarget, Shape,
-    SkyDraw, TexSel,
+    SkyDraw, TexSel, VolumeLightDraw,
 };
 pub use text_util::{
     color_f32, push_rect, push_text_centered, push_text_centered_f32, push_text_centered_parts,

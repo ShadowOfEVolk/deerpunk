@@ -732,6 +732,7 @@ version = "0.1.0"
 dependencies = [
  "deerpunk-engine-api",
  "deerpunk-engine-common",
+ "deerpunk-engine-resource",
  "glam 0.33.3",
  "gltf",
  "image",

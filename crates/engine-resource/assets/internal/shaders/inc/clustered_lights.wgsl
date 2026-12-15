@@ -27,6 +27,10 @@
 
 // 64 B: a point light (`kind = 0`) or a spot (`kind = 1`) with its cone.
 // Layout must match `engine-renderer` `GpuLight` and `inc/spot_lights.wgsl`.
+// `_pad` carries the light's shadow strength, sign-encoded: NEGATIVE marks a
+// virtual light (`-strength`) that only soft screen-space shadows consume —
+// every light loop must skip it (never add its colour); positive scales a
+// dynamic light's shadowing; zero disables its shadows.
 struct ClusterLightGpu {
     position: vec3<f32>,
     range: f32,
@@ -41,6 +45,7 @@ struct ClusterLightGpu {
 };
 
 /// One light for shading (the `cluster_lights` fields unpacked).
+/// `shadow_strength` < 0 marks a virtual light (see `ClusterLightGpu`).
 struct ClusteredLight {
     position: vec3<f32>,
     range: f32,
@@ -51,6 +56,7 @@ struct ClusteredLight {
     cos_inner: f32,
     kind: u32,
     cookie: u32,
+    shadow_strength: f32,
 };
 
 struct ClusterGridUniform {
@@ -120,5 +126,6 @@ fn clustered_light(cluster: u32, i: u32) -> ClusteredLight {
         l.cos_inner,
         l.kind,
         l.cookie,
+        l._pad,
     );
 }

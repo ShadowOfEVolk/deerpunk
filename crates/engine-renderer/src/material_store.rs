@@ -45,6 +45,9 @@ pub struct MaterialEntry {
     pub normal: MeshTexture,
     pub orm: MeshTexture,
     pub emissive: MeshTexture,
+    /// Extra linear data maps (`_DataMap0..2`), defaulting to the pool's
+    /// linear white (`DEFAULT_ORM`).
+    pub data_maps: [MeshTexture; 3],
     /// Resolved scalar params for the GPU SSBO entry.
     pub color: [f32; 4],
     pub metallic: f32,
@@ -65,8 +68,9 @@ pub struct MaterialEntry {
     /// Distinct raw slots this material references (see
     /// [`entry_texture_slots`]); drives the texture-slot refcounts.
     texture_slots: Vec<MeshTexture>,
-    /// Shader property indices for albedo, normal, ORM and emissive.
-    texture_props: [Option<usize>; 4],
+    /// Shader property indices for albedo, normal, ORM, emissive and
+    /// `_DataMap0..2` (roles 4..6).
+    texture_props: [Option<usize>; 7],
 }
 
 impl MaterialEntry {
@@ -83,6 +87,7 @@ impl MaterialEntry {
             normal: DEFAULT_NORMAL,
             orm: DEFAULT_ORM,
             emissive: DEFAULT_EMISSIVE,
+            data_maps: [DEFAULT_ORM; 3],
             color: [1.0; 4],
             metallic: 0.0,
             roughness: 0.5,
@@ -91,7 +96,7 @@ impl MaterialEntry {
             emission: [0.0; 4],
             render_pass: RenderPass::MeshOpaque,
             texture_slots: Vec::new(),
-            texture_props: [None; 4],
+            texture_props: [None; 7],
         }
     }
 }
@@ -194,7 +199,7 @@ fn raw_slot(slot: MeshTexture) -> u32 {
 /// this mapping decides it from the material schema.
 fn prop_texture_format(prop_name: &str) -> wgpu::TextureFormat {
     match prop_name {
-        "_NormalMap" | "_ORMMap" => DATA_TEX_FORMAT,
+        "_NormalMap" | "_ORMMap" | "_DataMap0" | "_DataMap1" | "_DataMap2" => DATA_TEX_FORMAT,
         _ => COLOR_TEX_FORMAT,
     }
 }
@@ -228,6 +233,9 @@ fn entry_texture_slots(props: &[PropertyValue], entry: &MaterialEntry) -> Vec<Me
     push(entry.normal);
     push(entry.orm);
     push(entry.emissive);
+    push(entry.data_maps[0]);
+    push(entry.data_maps[1]);
+    push(entry.data_maps[2]);
     for value in props.iter() {
         if let PropertyValue::Texture(slot) = value {
             push(*slot);
@@ -619,6 +627,12 @@ impl MaterialStore {
             orm_idx: entry.orm.0,
             emissive_idx: entry.emissive.0,
             emission: entry.emission,
+            data_maps: [
+                entry.data_maps[0].0,
+                entry.data_maps[1].0,
+                entry.data_maps[2].0,
+                0,
+            ],
             sun_dir: [0.0, 0.0, 1.0, 0.0],
             ambient: [0.0; 4],
             custom0: entry.custom[0..4].try_into().expect("custom0 slice"),
@@ -739,6 +753,9 @@ impl MaterialStore {
             "_NormalMap" => (1, &mut entry.normal),
             "_ORMMap" => (2, &mut entry.orm),
             "_EmissionMap" => (3, &mut entry.emissive),
+            "_DataMap0" => (4, &mut entry.data_maps[0]),
+            "_DataMap1" => (5, &mut entry.data_maps[1]),
+            "_DataMap2" => (6, &mut entry.data_maps[2]),
             _ => return SetTextureOutcome::UnknownProp,
         };
         // A replacement keeps the material's filtering: the flag lives in the slot.
@@ -772,6 +789,7 @@ impl MaterialStore {
         }
         let still_referenced = [entry.albedo, entry.normal, entry.orm, entry.emissive]
             .into_iter()
+            .chain(entry.data_maps)
             .any(|s| raw_slot(s) == old_raw)
             || entry
                 .props
@@ -919,6 +937,18 @@ fn fill_draw_fields(entry: &mut MaterialEntry, meta: &ShaderMeta) {
                 entry.emissive = *slot;
                 entry.texture_props[3] = Some(i);
             }
+            ("_DataMap0", PropertyValue::Texture(slot)) => {
+                entry.data_maps[0] = *slot;
+                entry.texture_props[4] = Some(i);
+            }
+            ("_DataMap1", PropertyValue::Texture(slot)) => {
+                entry.data_maps[1] = *slot;
+                entry.texture_props[5] = Some(i);
+            }
+            ("_DataMap2", PropertyValue::Texture(slot)) => {
+                entry.data_maps[2] = *slot;
+                entry.texture_props[6] = Some(i);
+            }
             // Float props outside the PBR convention land in the free
             // `params.zw` slots of the GPU row, in declaration order
             // (shader-defined extras, e.g. the sprite's `_SpriteScreen`).
@@ -980,6 +1010,12 @@ fn default_value(
         (PropDefault::Vec4(v), K::Vec4) => PropertyValue::Vec4(*v),
         (PropDefault::Texture(name), K::Texture2d)
         | (PropDefault::Texture(name), K::TextureCube) => {
+            // Data-map defaults stay on the pool's fixed linear white slot:
+            // resolving "white" per material would mint a page slot and a
+            // refcount for a texture nobody customizes.
+            if matches!(prop_name, "_DataMap0" | "_DataMap1" | "_DataMap2") {
+                return PropertyValue::Texture(crate::texture_pool::DEFAULT_ORM);
+            }
             let uri = deerpunk_engine_common::resource::fallback_name_to_texgen_uri(name)
                 .unwrap_or(name.as_str());
             let slot = tex_resolver

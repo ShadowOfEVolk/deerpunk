@@ -815,6 +815,8 @@ mod tests {
             color: [1.0, 1.0, 1.0],
             intensity: 1.0,
             range,
+            flags: deerpunk_engine_common::components::LightFlags::ALL,
+            shadow_strength: 1.0,
         }
     }
 
@@ -1414,10 +1416,15 @@ impl ClusteredLights {
     /// the lights bind groups before the next mesh pass binds them. The
     /// fixed-capacity light/index/grid buffers never move.
     fn ensure_buffers(&mut self, device: &wgpu::Device, size: (u32, u32)) {
-        if self.buffers_size == Some(size) {
-            return;
-        }
         let (tiles_x, tiles_y) = ClusterGrid::tile_counts([size.0, size.1]);
+        // Cameras may alternate resolutions in a single submission. Only grow
+        // the backing storage; each camera still has its own exact grid.
+        if let Some((w, h)) = self.buffers_size {
+            let (x, y) = ClusterGrid::tile_counts([w, h]);
+            if x * y >= tiles_x * tiles_y {
+                return;
+            }
+        }
         let ranges_size = ((tiles_x * tiles_y * CLUSTER_SLICES) as u64)
             .saturating_mul(std::mem::size_of::<[u32; 2]>() as u64);
         for slot in 0..CAMERA_ARENAS {
@@ -1469,7 +1476,8 @@ impl RenderFeature for ClusteredLights {
         if ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0 {
             return;
         }
-        let (scene_w, scene_h) = r.scene_size();
+        let target = ctx.hdr_view.texture();
+        let (scene_w, scene_h) = (target.width(), target.height());
         let ring = r.frame_ring();
         // Per (camera, ring): the cluster storage is written by every camera's
         // prepare before the frame's single submit, so a ring-shared buffer
@@ -1487,13 +1495,23 @@ impl RenderFeature for ClusteredLights {
         // range sphere and the cone is applied in the shader.
         cluster.bounds_scratch.clear();
         cluster.light_scratch.clear();
+        // Surface paths carry real lights with a positive `shadow_strength`;
+        // pure-volumetric rows (no SURFACES, no screen-space shadows) never
+        // enter the cluster list at all — the flag gates, not the sign.
+        use deerpunk_engine_common::components::LightFlags;
+        let surfaces = LightFlags::SURFACES;
+        let strength = |flags: LightFlags, value: f32| {
+            if flags.contains(LightFlags::SCREEN_SPACE_SHADOWS) {
+                value.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         for pl in ctx.snapshot.point_lights.iter() {
-            cluster.bounds_scratch.push(PointLightDraw {
-                position: pl.position,
-                color: pl.color,
-                intensity: pl.intensity,
-                range: pl.range,
-            });
+            if !pl.flags.contains(surfaces) {
+                continue;
+            }
+            cluster.bounds_scratch.push(pl.clone());
             cluster.light_scratch.push(crate::renderer::GpuLight {
                 position: pl.position,
                 range: pl.range.max(1.0),
@@ -1504,15 +1522,20 @@ impl RenderFeature for ClusteredLights {
                 cos_inner: 0.0,
                 kind: 0,
                 cookie: 0,
-                _pad: 0.0,
+                shadow_strength: strength(pl.flags, pl.shadow_strength),
             });
         }
         for s in ctx.snapshot.spot_lights.iter() {
+            if !s.flags.contains(surfaces) {
+                continue;
+            }
             cluster.bounds_scratch.push(PointLightDraw {
                 position: s.position,
                 color: s.color,
                 intensity: s.intensity,
                 range: s.range,
+                flags: s.flags,
+                shadow_strength: s.shadow_strength,
             });
             cluster.light_scratch.push(crate::renderer::GpuLight {
                 position: s.position,
@@ -1524,7 +1547,36 @@ impl RenderFeature for ClusteredLights {
                 cos_inner: s.inner_angle.cos(),
                 kind: 1,
                 cookie: r.texture_set.cookie(s.cookie),
-                _pad: 0.0,
+                shadow_strength: strength(s.flags, s.shadow_strength),
+            });
+        }
+        // Virtual lights join the cluster list only (never the fixed arrays):
+        // negative `shadow_strength` marks them. Never upload negative zero.
+        for vl in ctx.snapshot.volume_lights.iter() {
+            let l = &vl.light;
+            if !l.flags.is_virtual() || l.shadow_strength <= 0.0 || l.intensity <= 0.0 {
+                continue;
+            }
+            let is_point = l.inner_angle == 0.0 && l.outer_angle == 0.0;
+            cluster.bounds_scratch.push(PointLightDraw {
+                position: l.position,
+                color: l.color,
+                intensity: l.intensity,
+                range: l.range,
+                flags: l.flags,
+                shadow_strength: l.shadow_strength,
+            });
+            cluster.light_scratch.push(crate::renderer::GpuLight {
+                position: l.position,
+                range: l.range.max(1.0),
+                color: l.color,
+                intensity: l.intensity,
+                direction: l.direction,
+                cos_outer: if is_point { 0.0 } else { l.outer_angle.cos() },
+                cos_inner: if is_point { 0.0 } else { l.inner_angle.cos() },
+                kind: if is_point { 0 } else { 1 },
+                cookie: r.texture_set.cookie(l.cookie),
+                shadow_strength: -l.shadow_strength.min(1.0),
             });
         }
         assign(

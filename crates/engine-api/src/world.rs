@@ -45,6 +45,8 @@ pub struct WorldApiResolved {
     set_fn: extern "C" fn(*mut u8, u64, u64, *const c_void, usize),
     #[api("v1:world:has")]
     has_fn: extern "C" fn(*mut u8, u64, u64) -> bool,
+    #[api("v1:world:is_alive")]
+    is_alive_fn: extern "C" fn(*mut u8, u64) -> bool,
     #[api("v1:world:remove")]
     remove_fn: extern "C" fn(*mut u8, u64, u64),
     #[api("v1:world:spawn")]
@@ -108,6 +110,7 @@ impl WorldApiResolved {
             get_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:get")) },
             set_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:set")) },
             has_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:has")) },
+            is_alive_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:is_alive")) },
             remove_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:remove")) },
             spawn_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:spawn")) },
             destroy_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:world:destroy")) },
@@ -175,6 +178,11 @@ impl WorldApiResolved {
         let size = std::mem::size_of::<T>();
         (self.set_fn)(self.ctx, entity, comp, ptr, size);
         std::mem::forget(value);
+    }
+
+    /// Checks the full server entity ID, including its generation, without reading components.
+    pub fn is_alive(&self, entity: EntityId) -> bool {
+        (self.is_alive_fn)(self.ctx, entity)
     }
 
     pub fn has(&self, entity: EntityId, comp: ComponentId) -> bool {

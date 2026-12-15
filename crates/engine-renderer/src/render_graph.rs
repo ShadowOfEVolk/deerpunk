@@ -87,6 +87,10 @@ pub enum ForwardPass {
     /// after the trace, so bloom and the exposure probe meter the indirect
     /// light. Skipped without a trace this frame.
     SsilApply,
+    /// Integrate local light scattering to a half-resolution texture.
+    VolumeTrace,
+    /// Depth-aware upsample into the primary HDR camera.
+    VolumeApply,
     /// Dynamic diffuse GI (DDGI, `r_ddgi 1`, primary camera only): the
     /// probe-grid trace — each card texel marches its random rays against
     /// the scene depth, summing the clustered lights and the previous
@@ -155,6 +159,8 @@ impl ForwardPass {
             ForwardPass::SsilTrace => "ssil_trace",
             ForwardPass::SsilDenoise => "ssil_denoise",
             ForwardPass::SsilApply => "ssil_apply",
+            ForwardPass::VolumeTrace => "volume_trace",
+            ForwardPass::VolumeApply => "volume_apply",
             ForwardPass::DdgiTrace => "ddgi_trace",
             ForwardPass::DdgiBlend => "ddgi_blend",
             ForwardPass::DdgiBorder => "ddgi_border",
@@ -178,10 +184,12 @@ use crate::renderer::feature::REGISTRY;
 
 /// The forward frame (HDR → … → surface), in execution order — flattened
 /// from the feature registry, never maintained by hand here.
-pub const FORWARD_PASSES: [ForwardPass; 32] = forward_passes();
+pub const FORWARD_PASSES: [ForwardPass; PASS_COUNT] = forward_passes();
 
-const fn forward_passes() -> [ForwardPass; 32] {
-    let mut out = [ForwardPass::UploadPrep; 32];
+const PASS_COUNT: usize = 34;
+
+const fn forward_passes() -> [ForwardPass; PASS_COUNT] {
+    let mut out = [ForwardPass::UploadPrep; PASS_COUNT];
     let mut i = 0;
     let mut e = 0;
     while e < REGISTRY.len() {

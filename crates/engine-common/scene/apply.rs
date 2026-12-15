@@ -160,6 +160,12 @@ pub fn apply_component(
             if let Some(r) = value.get("range").and_then(|v| v.as_f64()) {
                 light.range = (r as f32).max(1.0);
             }
+            if let Some(f) = value.get("flags").and_then(|v| v.as_u64()) {
+                light.flags = crate::components::LightFlags(f as u32);
+            }
+            if let Some(s) = value.get("shadow_strength").and_then(|v| v.as_f64()) {
+                light.shadow_strength = (s as f32).clamp(0.0, 1.0);
+            }
             let id = world.component_init::<PointLight>();
             world.set(entity, id, light);
             Ok(())
@@ -188,6 +194,12 @@ pub fn apply_component(
             }
             if let Some(a) = value.get("outer_angle").and_then(|v| v.as_f64()) {
                 light.outer_angle = (a as f32).to_radians();
+            }
+            if let Some(f) = value.get("flags").and_then(|v| v.as_u64()) {
+                light.flags = crate::components::LightFlags(f as u32);
+            }
+            if let Some(s) = value.get("shadow_strength").and_then(|v| v.as_f64()) {
+                light.shadow_strength = (s as f32).clamp(0.0, 1.0);
             }
             let id = world.component_init::<SpotLight>();
             world.set(entity, id, light);

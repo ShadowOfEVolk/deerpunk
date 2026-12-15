@@ -75,6 +75,7 @@ pub struct VoiceApi {
     capture_stop_fn: Option<CaptureFn>,
     set_transmit_fn: Option<SetTransmitFn>,
     level_fn: Option<LevelFn>,
+    transmit_peak_fn: Option<extern "C" fn(*mut u8) -> f32>,
     read_pcm_fn: Option<ReadPcmFn>,
     receive_fn: Option<ReceiveFn>,
     send_fn: Option<SendFn>,
@@ -105,6 +106,7 @@ impl VoiceApi {
             capture_stop_fn: opt_fn(r, "v1:voice:capture_stop"),
             set_transmit_fn: opt_fn(r, "v1:voice:set_transmit"),
             level_fn: opt_fn(r, "v1:voice:level"),
+            transmit_peak_fn: opt_fn(r, "v1:voice:transmit_peak"),
             read_pcm_fn: opt_fn(r, "v1:voice:read_pcm"),
             receive_fn: opt_fn(r, "v1:voice:receive"),
             send_fn: opt_fn(r, "v1:voice:send"),
@@ -135,6 +137,11 @@ impl VoiceApi {
             .set_transmit_fn
             .ok_or(VoiceError::Unsupported("v1:voice:set_transmit"))?;
         self.rc("set_transmit", f(self.ctx, on as i32))
+    }
+
+    /// CLIENT — peak of outgoing audio (mic or file), zero when silent.
+    pub fn transmit_peak(&self) -> Option<f32> {
+        self.transmit_peak_fn.map(|f| f(self.ctx))
     }
 
     /// CLIENT — current capture level (RMS, peak), 0..1; zero before the

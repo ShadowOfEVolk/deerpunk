@@ -10,6 +10,7 @@ use bytemuck::Zeroable;
 use deerpunk_engine_common::components::draw_fx::{
     BATCH_KEY_ADDITIVE, BATCH_KEY_BLENDED, BATCH_KEY_SHADER_MASK,
 };
+use deerpunk_engine_common::components::LightFlags;
 use deerpunk_engine_common::material::{shader_meta::CullMode, ShaderId, VertexLayoutSpec};
 
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MESH};
@@ -499,8 +500,10 @@ pub(crate) fn nearest_light_order(
     out: &mut Vec<u32>,
 ) {
     out.clear();
-    out.extend(0..point_lights.len() as u32);
-    if point_lights.len() <= MAX_POINT_LIGHTS {
+    out.extend(point_lights.iter().enumerate().filter_map(|(i, light)| {
+        light.flags.contains(LightFlags::SURFACES).then_some(i as u32)
+    }));
+    if out.len() <= MAX_POINT_LIGHTS {
         return;
     }
     out.sort_by(|&a, &b| {
@@ -944,9 +947,21 @@ impl Renderer {
         //     The bound view identity is the state: a different target's
         //     snapshot, a resize or the bound→dummy flip must rebuild the
         //     lights bind groups, a steady frame keeps them.
-        let snapshot_bound = ctx.depth_prepass_ran
-            && ctx.shaders.uses_camera_depth_snapshot()
-            && !(ctx.snapshot.point_lights.is_empty() && ctx.snapshot.spot_lights.is_empty());
+        // Virtual lights count too: their screen-space shadow traces march
+        // the same snapshot depth even with no dynamic lights on the camera.
+        let has_lit_rows = ctx
+            .snapshot
+            .point_lights
+            .iter()
+            .any(|l| l.flags.contains(LightFlags::SURFACES))
+            || ctx
+                .snapshot
+                .spot_lights
+                .iter()
+                .any(|l| l.flags.contains(LightFlags::SURFACES))
+            || !ctx.snapshot.volume_lights.is_empty();
+        let snapshot_bound =
+            ctx.depth_prepass_ran && ctx.shaders.uses_camera_depth_snapshot() && has_lit_rows;
         let snapshot_view = snapshot_bound.then(|| {
             ctx.res
                 .depth
@@ -955,7 +970,15 @@ impl Renderer {
                 .snapshot
                 .clone()
         });
-        if self.depth_snapshot_views[arena_slot] != snapshot_view {
+        let receiver_view = if snapshot_bound && ctx.gbuffer_prepass_ran {
+            ctx.res.gbuffer.as_ref().map(|g| g.receiver.clone())
+        } else {
+            None
+        };
+        if self.depth_snapshot_views[arena_slot] != snapshot_view
+            || self.receiver_views[arena_slot] != receiver_view
+        {
+            self.receiver_views[arena_slot] = receiver_view;
             // Store the new view even on rebuild: a resize or a camera change
             // at this arena must bind the fresh texture, not the stale one.
             self.depth_snapshot_views[arena_slot] = snapshot_view;
@@ -1103,15 +1126,14 @@ impl Renderer {
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
         // Visible decals force the geometry prepass on the primary camera:
         // the decal pass reads the G-buffer normals beside the depth.
+        let capture = matches!(ctx.snapshot.target, crate::snapshot::RenderTarget::Texture { .. })
+            && ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::SKY != 0;
         if prepass_flavour(
-            ctx.primary,
+            ctx.primary || capture,
             self.mesh_feature.gbuffer || !ctx.snapshot.decals.is_empty(),
         ) == MeshPassFlavour::GeometryPrepass
         {
-            let (w, h) = self.scene_size();
-            // The G-buffer targets are allocated exactly where the prepass
-            // runs (only the primary camera's geometry pass creates them);
-            // the views are published for the AO pass and the debug view.
+            let (w, h) = (depth_view.texture().width(), depth_view.texture().height());
             let gbuffer = {
                 let device = &self.gpu.device;
                 let ring = self.frame_ring();
@@ -1192,8 +1214,7 @@ impl Renderer {
             ctx.snapshot.camera_pos,
             &mut self.light_order_scratch,
         );
-        let n = self.light_order_scratch.len();
-        lights.count = n as u32;
+        lights.count = self.light_order_scratch.len() as u32;
         lights.scene_time_bits = ctx.snapshot.game_time.to_bits();
         lights._pad[0] = self.scene_fog[0].to_bits();
         lights._pad[1] = self.scene_fog[1].to_bits();
@@ -1210,9 +1231,12 @@ impl Renderer {
         ];
         lights.sun_dir = self.scene_sun_dir;
         lights.ambient = self.scene_ambient;
-        for (i, &light_idx) in self.light_order_scratch.iter().enumerate() {
+        // Fixed arrays carry real surface lights only: virtuals travel in the
+        // cluster buffers alone (negative `shadow_strength` marks them), and
+        // pure-volumetric rows never enter a surface path at all.
+        for (fixed, &light_idx) in self.light_order_scratch.iter().enumerate() {
             let pl = &ctx.snapshot.point_lights[light_idx as usize];
-            lights.lights[i] = GpuPointLight {
+            lights.lights[fixed] = GpuPointLight {
                 position: pl.position,
                 range: pl.range.max(1.0),
                 color: pl.color,
@@ -1221,10 +1245,12 @@ impl Renderer {
         }
         // Spots keep their extract order (few per frame; the fixed array is
         // not distance-sorted like the points).
-        let spot_count = ctx.snapshot.spot_lights.len().min(MAX_SPOT_LIGHTS);
-        lights.spot_header[0] = spot_count as u32;
-        for (i, s) in ctx.snapshot.spot_lights[..spot_count].iter().enumerate() {
-            lights.spots[i] = GpuLight {
+        let mut spot_count = 0usize;
+        for s in ctx.snapshot.spot_lights.iter() {
+            if !s.flags.contains(LightFlags::SURFACES) || spot_count >= MAX_SPOT_LIGHTS {
+                continue;
+            }
+            lights.spots[spot_count] = GpuLight {
                 position: s.position,
                 range: s.range.max(1.0),
                 color: s.color,
@@ -1234,9 +1260,11 @@ impl Renderer {
                 cos_inner: s.inner_angle.cos(),
                 kind: 1,
                 cookie: self.texture_set.cookie(s.cookie),
-                _pad: 0.0,
+                shadow_strength: s.shadow_strength,
             };
+            spot_count += 1;
         }
+        lights.spot_header[0] = spot_count as u32;
         self.gpu
             .queue
             .write_buffer(&self.lights_bufs[slot], 0, bytemuck::bytes_of(&lights));
@@ -1337,7 +1365,9 @@ impl Renderer {
         // written by this very pass (depth write is exclusive with the
         // RESOURCE usage the receiver binding would force).
         let lights_bg = match flavour {
-            MeshPassFlavour::SunShadow => &self.lights_caster_bgs[ring],
+            MeshPassFlavour::SunShadow | MeshPassFlavour::GeometryPrepass => {
+                &self.lights_caster_bgs[ring]
+            }
             _ => &self.lights_bgs[arena_slot],
         };
         pass.set_bind_group(2, lights_bg, &[]);
@@ -2852,6 +2882,9 @@ impl Renderer {
             let depth_snapshot_view = self.depth_snapshot_views[i]
                 .clone()
                 .unwrap_or_else(|| self.depth_snapshot_dummy_view.clone());
+            let receiver_view = self.receiver_views[i]
+                .as_ref()
+                .unwrap_or(&self.receiver_dummy_view);
             *bg = self
                 .gpu
                 .device
@@ -2922,6 +2955,10 @@ impl Renderer {
                         wgpu::BindGroupEntry {
                             binding: 14,
                             resource: wgpu::BindingResource::TextureView(&depth_snapshot_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 15,
+                            resource: wgpu::BindingResource::TextureView(receiver_view),
                         },
                     ],
                 });
@@ -3002,6 +3039,12 @@ impl Renderer {
                                 binding: 14,
                                 resource: wgpu::BindingResource::TextureView(
                                     &self.depth_snapshot_dummy_view,
+                                ),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 15,
+                                resource: wgpu::BindingResource::TextureView(
+                                    &self.receiver_dummy_view,
                                 ),
                             },
                         ],
@@ -3448,11 +3491,22 @@ impl RenderFeature for MeshFeature {
             }
             ForwardPass::SunShadow => r.shadows,
             ForwardPass::GeometryPrepass => !plan.run(STREAM_OPAQUE).is_empty(),
+            // Virtual lights need the copy too even with no dynamic lights:
+            // their screen-space shadow traces march the snapshot depth.
             ForwardPass::DepthSnapshot => {
                 !plan.run(STREAM_OPAQUE).is_empty()
                     && ctx.shaders.uses_camera_depth_snapshot()
-                    && !(ctx.snapshot.point_lights.is_empty()
-                        && ctx.snapshot.spot_lights.is_empty())
+                    && (ctx
+                        .snapshot
+                        .point_lights
+                        .iter()
+                        .any(|l| l.flags.contains(LightFlags::SURFACES))
+                        || ctx
+                            .snapshot
+                            .spot_lights
+                            .iter()
+                            .any(|l| l.flags.contains(LightFlags::SURFACES))
+                        || !ctx.snapshot.volume_lights.is_empty())
             }
             ForwardPass::CullOcclusion => {
                 r.mesh_feature.occlusion

@@ -125,21 +125,18 @@ impl ClientWorldApi {
     }
 
     pub fn system_set_interval(&self, system_id: u64, interval_secs: f32) {
-        let _ = (crate::optional_fn(&self.system_set_interval_fn, "v1:client_world:system_set_interval"))(
-            self.ctx,
-            system_id,
-            interval_secs,
-        );
+        let _ = (crate::optional_fn(
+            &self.system_set_interval_fn,
+            "v1:client_world:system_set_interval",
+        ))(self.ctx, system_id, interval_secs);
     }
 
     /// Move a client system onto a named phase (`renderer.prepare` runs after extract).
     pub fn system_set_stage(&self, system_id: u64, stage: &str) -> i32 {
-        (crate::optional_fn(&self.system_set_stage_fn, "v1:client_world:system_set_stage"))(
-            self.ctx,
-            system_id,
-            stage.as_ptr(),
-            stage.len(),
-        )
+        (crate::optional_fn(
+            &self.system_set_stage_fn,
+            "v1:client_world:system_set_stage",
+        ))(self.ctx, system_id, stage.as_ptr(), stage.len())
     }
 
     /// Flecs observer on the client world. `events`: bit0 OnAdd, bit1 OnSet.
@@ -158,7 +155,10 @@ impl ClientWorldApi {
             flags |= 2;
         }
         let cb_ptr: u64 = callback as u64;
-        (crate::optional_fn(&self.register_observer_fn, "v1:client_world:register_observer"))(
+        (crate::optional_fn(
+            &self.register_observer_fn,
+            "v1:client_world:register_observer",
+        ))(
             self.ctx,
             query.as_ptr() as *mut u8,
             query.len(),
@@ -208,8 +208,7 @@ impl ClientWorldApi {
     /// Native flecs parent of `entity`, if any (`(ChildOf, _)` pair target).
     pub fn get_parent(&self, entity: EntityId) -> Option<EntityId> {
         let parent = (crate::optional_fn(&self.get_parent_fn, "v1:client_world:get_parent"))(
-            self.ctx,
-            entity,
+            self.ctx, entity,
         );
         if parent == 0 {
             None
@@ -252,19 +251,15 @@ impl ClientWorldApi {
         }
     }
 
-    pub fn set_raw(
-        &self,
-        entity: EntityId,
-        comp: ComponentId,
-        ptr: *const c_void,
-        size: usize,
-    ) {
+    pub fn set_raw(&self, entity: EntityId, comp: ComponentId, ptr: *const c_void, size: usize) {
         deerpunk_engine_common::ecs_validate::assert_component_id(comp, "ClientWorldApi::set_raw");
         deerpunk_engine_common::ecs_validate::assert_set_payload(size, "ClientWorldApi::set_raw");
         if ptr.is_null() {
             panic!("ClientWorldApi::set_raw: null data pointer");
         }
-        (crate::optional_fn(&self.set_fn, "v1:client_world:set"))(self.ctx, entity, comp, ptr, size);
+        (crate::optional_fn(&self.set_fn, "v1:client_world:set"))(
+            self.ctx, entity, comp, ptr, size,
+        );
     }
 
     pub fn set<T>(&self, entity: EntityId, comp: ComponentId, value: T) {
@@ -278,10 +273,10 @@ impl ClientWorldApi {
     }
 
     pub fn component_register(&self, desc: &ComponentRegisterDesc) -> Result<ComponentId, String> {
-        let id = (crate::optional_fn(&self.component_register_fn, "v1:client_world:component_register"))(
-            self.ctx,
-            desc,
-        );
+        let id = (crate::optional_fn(
+            &self.component_register_fn,
+            "v1:client_world:component_register",
+        ))(self.ctx, desc);
         if id == 0 {
             Err("client component_register returned 0 (see host log / panic above)".into())
         } else {
@@ -307,8 +302,21 @@ impl ClientWorldApi {
     }
 
     pub fn query(&self, require: &[ComponentId], exclude: &[ComponentId]) -> Vec<EntityId> {
+        let mut buf = Vec::new();
+        self.query_into(require, exclude, &mut buf);
+        buf
+    }
+
+    /// Reuse caller-owned space for repeated queries, with the same cap as `query`.
+    pub fn query_into(
+        &self,
+        require: &[ComponentId],
+        exclude: &[ComponentId],
+        buf: &mut Vec<EntityId>,
+    ) {
         let max = 16384;
-        let mut buf = vec![0u64; max];
+        buf.clear();
+        buf.reserve(max);
         let count = (crate::optional_fn(&self.query_fn, "v1:client_world:query"))(
             self.ctx,
             require.as_ptr(),
@@ -318,8 +326,8 @@ impl ClientWorldApi {
             buf.as_mut_ptr(),
             max,
         );
-        buf.truncate(count);
-        buf
+        // SAFETY: the host writes `count` consecutive ids, bounded by the supplied capacity.
+        unsafe { buf.set_len(count.min(max)) };
     }
 }
 
@@ -356,6 +364,9 @@ mod tests {
         let api = ClientWorldApi::new(std::ptr::null_mut::<u8>(), resolve);
         api.set_parent(7, Some(9));
         api.set_parent(7, None);
-        assert_eq!(*SET_PARENT_CALLS.lock().unwrap(), vec![(7, 9, 1), (7, 0, 0)]);
+        assert_eq!(
+            *SET_PARENT_CALLS.lock().unwrap(),
+            vec![(7, 9, 1), (7, 0, 0)]
+        );
     }
 }

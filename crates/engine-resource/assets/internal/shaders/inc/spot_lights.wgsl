@@ -22,6 +22,9 @@ struct SpotLight {
     cos_inner: f32,
     kind: u32,
     cookie: u32,
+    /// Light shadow strength: positive scales the light's shadowing, zero
+    /// disables it. (Cluster storage sign-encodes virtuals here — negative;
+    /// the fixed `lights_u` arrays never carry virtuals.)
     _pad: f32,
 };
 

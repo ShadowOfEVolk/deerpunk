@@ -90,7 +90,7 @@ impl PhysStatsShare {
 /// shape as [`PhysStatsShare`].
 ///
 /// The snapshot is culled on the sim thread around the local pawn's
-/// authoritative `TransformComponent` position (see `tick_sim`), not the
+/// authoritative `TransformComponent` position (see `tick_sim_step`), not the
 /// client camera: server geometry is server-side, so it must not depend on
 /// the client's presentation view (which a freecam can move anywhere).
 pub struct PhysDebugShare {
@@ -348,9 +348,31 @@ impl ServerThreadCtx {
             .store(self.engine.enabled, Ordering::Relaxed);
     }
 
-    /// Pre-drain half of one fixed server tick: loopback drain → net →
-    /// inspector publish → gamelib DLL → schedule → sim. Returns `true` when
-    /// the server is enabled and the signal drain phase plus replication
+    /// Real-time half of one server frame slot: loopback drain → net →
+    /// inspector publish. The frame loop runs this once per wall-clock slot
+    /// (period from `sv_tickrate`) regardless of the simulation scale, so
+    /// networking and inspector/management stay responsive while the
+    /// simulation runs slower, faster, or not at all (paused).
+    pub fn tick_realtime(&mut self, dt: f32) {
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.net");
+            self.drain_loopback_client_packets();
+            self.tick_net_server(dt);
+        }
+        // Publish server-world inspector snapshots when the main-thread poll
+        // asked for them (same per-tick cadence the old poll had).
+        {
+            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.inspector");
+            self.pump_server_inspector();
+        }
+        self.enabled_flag
+            .store(self.engine.enabled, Ordering::Relaxed);
+    }
+
+    /// Simulation half of one fixed server step: enabled gate → gamelib DLL →
+    /// schedule → sim. `dt` is always the fixed `1/sv_tickrate`; the frame
+    /// loop decides how many steps the wall slot gets from the simulation
+    /// scale. Returns `true` when the signal drain phase plus replication
     /// ([`Self::signal_phase_begin`] / [`Self::signal_phase_end`] /
     /// [`Self::tick_replicate`]) should follow.
     ///
@@ -367,20 +389,7 @@ impl ServerThreadCtx {
     /// schedule keeps its `system_profiler::scope("gamelib.schedule")` (same
     /// name as ever): it feeds the host-collector systems rows the inspector
     /// serves, on top of being a puffin zone.
-    pub fn tick_sim(&mut self, dt: f32) -> bool {
-        {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.net");
-            self.drain_loopback_client_packets();
-            self.tick_net_server(dt);
-        }
-        // Publish server-world inspector snapshots when the main-thread poll
-        // asked for them (same per-tick cadence the old poll had).
-        {
-            let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.inspector");
-            self.pump_server_inspector();
-        }
-        self.enabled_flag
-            .store(self.engine.enabled, Ordering::Relaxed);
+    pub fn tick_sim_step(&mut self, dt: f32) -> bool {
         if !self.engine.enabled {
             return false;
         }
@@ -1524,6 +1533,11 @@ impl ServerThreadCtx {
         self.engine
             .world
             .set_parent(child, if has_parent { Some(parent) } else { None });
+    }
+
+    #[methoddb::bind(name = "is_alive")]
+    pub fn api_world_is_alive(&self, entity: u64) -> bool {
+        self.engine.world.is_alive(entity)
     }
 
     #[methoddb::bind(name = "has")]

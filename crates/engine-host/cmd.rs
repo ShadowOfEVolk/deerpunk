@@ -332,6 +332,8 @@ impl CmdSystem {
         #[cfg(feature = "client")]
         self.register_s_play_command();
         #[cfg(feature = "client")]
+        self.register_voice_playfile_command();
+        #[cfg(feature = "client")]
         self.register_reload_shaders_command();
     }
 
@@ -371,6 +373,45 @@ impl CmdSystem {
             if let Some(client) = ctx.cmd.client_engine_mut() {
                 client.set_audio_volume(vol);
                 client.audio_play_2d(&event, vol, &[], 0);
+            }
+        }));
+    }
+
+    /// Local trusted WAV playback on this client's own voice path
+    /// (`v1` outbox → server relay → local `read_pcm` consumers). The path is
+    /// resolved against the process working directory (absolute paths pass
+    /// through); nothing is uploaded — only Opus frames on the voice channel.
+    /// Only reachable from this machine's console/stdin: there is no SVC that
+    /// feeds remote text into the local command buffer.
+    #[cfg(feature = "client")]
+    fn register_voice_playfile_command(&mut self) {
+        self.register(CommandRegistration::new("voice_playfile").execute(|ctx| {
+            match ctx.args.as_slice() {
+                ["stop"] => {
+                    if let Some(voice) = ctx
+                        .cmd
+                        .client_engine_mut()
+                        .and_then(|c| c.voice.as_mut())
+                    {
+                        voice.stop_file();
+                        log::info!("[voice_playfile] stopped");
+                    }
+                }
+                [path] => {
+                    let Some(voice) = ctx
+                        .cmd
+                        .client_engine_mut()
+                        .and_then(|c| c.voice.as_mut())
+                    else {
+                        log::warn!("[voice_playfile] no client audio");
+                        return;
+                    };
+                    match voice.play_file(std::path::Path::new(path)) {
+                        Ok(()) => log::info!("[voice_playfile] playing {path}"),
+                        Err(e) => log::error!("[voice_playfile] {e}"),
+                    }
+                }
+                _ => log::info!("[voice_playfile] usage: voice_playfile <path.wav|stop>"),
             }
         }));
     }

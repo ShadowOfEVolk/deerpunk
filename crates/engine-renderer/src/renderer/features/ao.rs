@@ -65,23 +65,14 @@ pub(crate) struct AoUniform {
     /// x/y scale of the projection, z = the distance the cleared depth maps
     /// to (also the cap).
     pub proj: [f32; 4],
-    /// The world→view rotation as the WGSL `mat3x3`'s three columns (each
-    /// padded to a vec4): column i holds row i of the rotation, so a shader
-    /// `world_to_view * world_normal` maps a world-space normal into the
-    /// view space the depth chain addresses (see `new`).
+    /// World-to-view rotation, column-major with WGSL's padded vec3 stride.
     pub world_to_view: [[f32; 4]; 3],
 }
 
 impl AoUniform {
     /// The frame's uniform from the camera's mesh-clip matrix `view_proj`
-    /// (`clip = view_proj * (world_pos - camera_pos)`) and its inverse.
-    fn new(
-        view_proj: [[f32; 4]; 4],
-        inv_view_proj: [[f32; 4]; 4],
-        width: u32,
-        height: u32,
-        radius: f32,
-    ) -> Self {
+    /// (`clip = view_proj * (world_pos - camera_pos)`).
+    fn new(view_proj: [[f32; 4]; 4], width: u32, height: u32, radius: f32) -> Self {
         // Row i of the column-major matrix is (m[0][i], m[1][i], m[2][i]).
         // For `view_proj = proj * view_rotation` the first two are the
         // projection's x/y scale (times a unit axis) and the third lies
@@ -89,7 +80,6 @@ impl AoUniform {
         let row = |r: usize| glam::Vec3::new(view_proj[0][r], view_proj[1][r], view_proj[2][r]);
         let proj_x = row(0).length();
         let proj_y = row(1).length();
-        let axis = row(2).normalize_or_zero();
 
         // The world→view rotation: rows 0/1 of `view_proj` are the view
         // rotation's rows 0/1 scaled by the (positive) projection x/y scales,
@@ -100,22 +90,11 @@ impl AoUniform {
         let rot_r1 = row(1).normalize_or_zero();
         let rot_r2 = rot_r0.cross(rot_r1);
 
-        // `1 / distance` is linear in depth, so two probes through the
-        // inverse fix it: clip = (0, 0, depth, 1) gives p = col2 * depth +
-        // col3, and the view-space distance of p.xyz / p.w is its component
-        // along the view axis (either orientation: the probes sit on it).
-        let col = |c: usize| glam::Vec4::from_array(inv_view_proj[c]);
-        let reciprocal = |p: glam::Vec4| -> f32 {
-            let distance = axis.dot(p.truncate()).abs() / p.w.abs();
-            // A degenerate probe (zero, or NaN behind an endless projection)
-            // maps to infinity.
-            if !distance.is_finite() || distance <= 1e-6 {
-                return 0.0;
-            }
-            (1.0 / distance).clamp(0.0, 1.0e6)
-        };
-        let near_reciprocal = reciprocal(col(3));
-        let far_reciprocal = reciprocal(col(2) + col(3));
+        // Homogeneous w from inverse projection is reciprocal eye depth.
+        // Never measure the distance of an unprojected world point from (0,0,0).
+        let inv = glam::Mat4::from_cols_array_2d(&view_proj).inverse();
+        let near_reciprocal = inv.w_axis.w;
+        let far_reciprocal = inv.w_axis.w + inv.z_axis.w;
         let far = if far_reciprocal > 1e-12 {
             (1.0 / far_reciprocal).clamp(1.0, FAR_DISTANCE)
         } else {
@@ -133,12 +112,10 @@ impl AoUniform {
                 far_reciprocal,
             ],
             proj: [proj_x, proj_y, far, 0.0],
-            // WGSL matrix columns = the rotation's rows, so `mat * normal`
-            // dots each row with the normal (the math `R * n`).
             world_to_view: [
-                [rot_r0.x, rot_r0.y, rot_r0.z, 0.0],
-                [rot_r1.x, rot_r1.y, rot_r1.z, 0.0],
-                [rot_r2.x, rot_r2.y, rot_r2.z, 0.0],
+                [rot_r0.x, rot_r1.x, rot_r2.x, 0.0],
+                [rot_r0.y, rot_r1.y, rot_r2.y, 0.0],
+                [rot_r0.z, rot_r1.z, rot_r2.z, 0.0],
             ],
         }
     }
@@ -630,13 +607,7 @@ impl Renderer {
         let targets = ao.targets.as_ref().expect("ensured above");
         let gbuffer_normal = gbuffer_normal.unwrap_or_else(|| ao.gbuffer_off_view.clone());
 
-        let uniform = AoUniform::new(
-            ctx.snapshot.view_proj,
-            ctx.snapshot.inv_view_proj,
-            width,
-            height,
-            ao.radius,
-        );
+        let uniform = AoUniform::new(ctx.snapshot.view_proj, width, height, ao.radius);
         gpu.queue
             .write_buffer(&ao.uniform_bufs[ring], 0, bytemuck::bytes_of(&uniform));
         let uniform_buf = ao.uniform_bufs[ring].as_entire_binding();
@@ -772,6 +743,7 @@ impl Renderer {
             pass.set_bind_group(0, denoise_bg, &[]);
             pass.dispatch_workgroups(x, y, 1);
         }
+        ctx.res.ao_ready = true;
     }
 
     /// `r_ao` — screen-space ambient occlusion (see [`AmbientOcclusion`]).
@@ -823,13 +795,11 @@ mod tests {
                 glam::Vec3::Z,
             );
         let cols = view_proj.to_cols_array_2d();
-        let u = AoUniform::new(
-            cols,
-            view_proj.inverse().to_cols_array_2d(),
-            1920,
-            1080,
-            DEFAULT_RADIUS,
-        );
+        let u = AoUniform::new(cols, 1920, 1080, DEFAULT_RADIUS);
+        let normal_matrix =
+            glam::Mat3::from_cols_array_2d(&u.world_to_view.map(|[x, y, z, _]| [x, y, z]));
+        let forward = glam::Vec3::new(0.0, 0.3, -1.0).normalize();
+        assert!((normal_matrix * forward - glam::Vec3::NEG_Z).length() < 1e-5);
 
         let p00 = proj.col(0).x;
         let p11 = proj.col(1).y;
@@ -854,7 +824,7 @@ impl RenderFeature for AmbientOcclusion {
     fn enabled(_pass: ForwardPass, r: &Renderer, ctx: &FrameCtx<'_>) -> bool {
         // The AO texture is the primary camera's; it needs the depth (and,
         // when available, the G-buffer normals) this frame's prepass wrote.
-        r.ao.enabled && ctx.depth_prepass_ran
+        r.ao.enabled && ctx.depth_prepass_ran && ctx.snapshot.view_proj[3][3] == 0.0
     }
 
     fn encode(

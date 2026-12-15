@@ -10,6 +10,14 @@
 //! slots it missed — the server never catches up. The grid starts at the
 //! ticker's first wait, so loading a gamelib does not deliver a burst.
 //!
+//! Each wall slot is split in two halves: a real-time half (net + inspector,
+//! once per slot, always) and the simulation — a fixed-dt accumulator runs
+//! `scale * sv_tickrate` steps of exactly `1/sv_tickrate` each (local
+//! single-player only; dedicated/remote servers are pinned to scale 1).
+//! Pausing accrues nothing, so there is no catch-up debt; each actual step
+//! repeats the signal drain phase and replication. At the default scale of
+//! 1 this is exactly one tick per slot — the old behavior.
+//!
 //! Profiling: every stage is a puffin zone nested under one `server.frame`
 //! root per iteration. Nested zone closes stay in the thread-local
 //! profiler stream, so only the root's close crosses the global profiler
@@ -27,6 +35,13 @@ use crate::server_thread::ServerThreadCmd;
 
 /// Wall-clock length of one server performance window.
 const PERF_WINDOW: Duration = Duration::from_secs(1);
+
+/// Count in fractional ticks: even very small scales accumulate, and very
+/// large ones never have to fit in a Duration.
+fn accrue_steps(fraction: f64, scale: f64) -> (f64, u32) {
+    let ticks = fraction + scale;
+    (ticks.fract(), ticks as u32)
+}
 
 /// One closed server performance window, handed to
 /// [`ServerThreadCtx::publish_perf`].
@@ -97,6 +112,8 @@ pub(crate) struct ServerFrame {
     ticker: Ticker,
     /// Wall time of the last [`Self::run_frame`], read by the pacing check.
     last_tick_wall: Duration,
+    /// Fraction of a simulation tick carried into the next wall slot.
+    sim_acc: f64,
     /// Per-window perf accumulator, folded in once per tick.
     perf: PerfWindow,
     /// Start of the open perf window; `None` until the first tick (so load
@@ -120,6 +137,7 @@ impl ServerFrame {
             // which is also where the grid starts.
             ticker: Ticker::new(Duration::from_millis(50)),
             last_tick_wall: Duration::ZERO,
+            sim_acc: 0.0,
             perf: PerfWindow::default(),
             perf_window_start: None,
         }
@@ -152,34 +170,63 @@ impl ServerFrame {
             }
             return;
         }
-        let tick_dt = self.tick_period();
-        self.ticker.set_period(tick_dt);
+        let slot_dt = self.tick_period();
+        self.ticker.set_period(slot_dt);
         let skipped = {
             let _z = gamelib_profile::zone_scope("server.wait");
             self.ticker.wait()
         };
-        self.run_frame(tick_dt);
-        self.ticks += 1;
-        self.tick_health(tick_dt, skipped);
-        self.accumulate_perf(tick_dt, skipped);
+        // Real-time half: net + inspector run once per wall slot no matter
+        // what the simulation does, so networking and management stay
+        // responsive while paused or scaled.
+        self.ctx.tick_realtime(slot_dt.as_secs_f32());
+        // Simulation: each step consumes exactly `1/sv_tickrate` of game
+        // time, so the step rate is `scale * sv_tickrate`. Dedicated/remote
+        // servers (more than one slot, or no local seat reserved) always
+        // simulate at full rate — the scale is a local single-player feature.
+        let scale = if crate::cvar::RESERVE_LOCAL_PLAYER && self.ctx.engine.max_players() == 1 {
+            f64::from(crate::cvar::simulation_scale(&self.ctx.cvar))
+        } else {
+            1.0
+        };
+        let (fraction, requested) = accrue_steps(self.sim_acc, scale);
+        self.sim_acc = fraction;
+        // Drop excess work rather than starving pause, shutdown and networking.
+        let start = Instant::now();
+        let mut steps = 0;
+        while steps < requested {
+            self.run_frame(slot_dt);
+            self.ticks += 1;
+            steps += 1;
+            if steps < requested && start.elapsed() >= slot_dt {
+                break;
+            }
+        }
+        self.tick_health(slot_dt, skipped);
+        self.accumulate_perf(steps, scale / slot_dt.as_secs_f64(), skipped);
     }
 
-    /// Fold this tick into the perf window and publish it when the window
-    /// closes (once per [`PERF_WINDOW`] of wall time), like the `mem` feed.
-    fn accumulate_perf(&mut self, tick_dt: Duration, skipped: u32) {
+    /// Fold the slot's simulation steps into the perf window and publish it
+    /// when the window closes (once per [`PERF_WINDOW`] of wall time), like
+    /// the `mem` feed. `steps` may be zero (paused / sub-step scale): no tick
+    /// is recorded, so `tps` honestly reports the achieved step rate.
+    fn accumulate_perf(&mut self, steps: u32, step_rate: f64, skipped: u32) {
         let now = Instant::now();
         let start = *self.perf_window_start.get_or_insert(now);
-        self.perf.record(self.last_tick_wall.as_secs_f64() * 1000.0);
+        if steps > 0 {
+            let tick_ms = self.last_tick_wall.as_secs_f64() * 1000.0;
+            for _ in 0..steps {
+                self.perf.record(tick_ms);
+            }
+        }
         self.perf.add_skipped(skipped);
         let elapsed = now.duration_since(start);
         if elapsed < PERF_WINDOW {
             return;
         }
-        let report = self.perf.close(
-            elapsed.as_secs_f64(),
-            self.ticks,
-            1.0 / tick_dt.as_secs_f64(),
-        );
+        let report = self
+            .perf
+            .close(elapsed.as_secs_f64(), self.ticks, step_rate);
         self.perf_window_start = Some(now);
         self.ctx.publish_perf(report);
     }
@@ -283,10 +330,11 @@ impl ServerFrame {
         }
     }
 
-    /// One fixed tick, in the order the old inline body ran it: the
-    /// `sv_showsystems` tick window opens, sim → signal drain phase →
+    /// One fixed simulation step, in the order the old inline body ran it:
+    /// the `sv_showsystems` tick window opens, sim → signal drain phase →
     /// replication run inside it, the window closes. Wall time is stored
-    /// for the scheduler's pacing checks.
+    /// for the scheduler's pacing checks. Net and inspector already ran in
+    /// the caller's real-time half; they do not repeat per step.
     fn run_frame(&mut self, dt: Duration) {
         let tick_t0 = Instant::now();
         // `sv_showsystems` read once per tick: while off the systems
@@ -294,7 +342,7 @@ impl ServerFrame {
         let systems_cvar = self.ctx.cvar.get_bool_or("sv_showsystems", false);
         crate::server_systems::tick_begin(systems_cvar);
         let mut sim_ran = false;
-        if self.ctx.tick_sim(dt.as_secs_f32()) {
+        if self.ctx.tick_sim_step(dt.as_secs_f32()) {
             sim_ran = true;
             // Signal drain phase between completed ctx borrows: the
             // copied drain fn runs with no live borrow into the facade,
@@ -359,5 +407,14 @@ mod tests {
         let empty = window.close(1.0, 4, 60.0);
         assert_eq!(empty.tps, 0.0);
         assert_eq!(empty.skipped_ticks, 0);
+    }
+
+    #[test]
+    fn accumulator_preserves_fraction_across_pause_and_speed_changes() {
+        let (fraction, steps) = accrue_steps(0.0, 0.015625);
+        assert_eq!(steps, 0);
+        assert_eq!(accrue_steps(fraction, 0.0), (fraction, 0));
+        assert_eq!(accrue_steps(fraction, 32.984375), (0.0, 33));
+        assert_eq!(accrue_steps(0.0, 1.0), (0.0, 1));
     }
 }

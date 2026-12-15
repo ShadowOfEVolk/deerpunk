@@ -2578,6 +2578,11 @@ impl crate::Host {
         log::warn!("[world] set_parent on main host (server world is on the sim thread)");
     }
 
+    #[methoddb::bind(name = "is_alive")]
+    pub fn api_world_is_alive(&self, _entity: u64) -> bool {
+        false
+    }
+
     #[methoddb::bind(name = "has")]
     pub fn api_world_has(&self, _entity: u64, _comp: u64) -> bool {
         false

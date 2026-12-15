@@ -17,7 +17,12 @@ impl Host {
             client.local_sim.set_local_pawn(pawn, true);
             // Bridge `cl_interp` into the snapshot-interpolation clock.
             let delay = self.cvar.get_f32_or("cl_interp", 0.1).clamp(0.0, 0.25) as f64;
-            deerpunk_engine_client::network::interp::set_delay(delay);
+            // Snapshot arrivals use wall time, while cl_interp is in simulation seconds.
+            if self.simulation_scale > 0.0 {
+                deerpunk_engine_client::network::interp::set_delay(
+                    delay / f64::from(self.simulation_scale),
+                );
+            }
         }
 
         {

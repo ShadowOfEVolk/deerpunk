@@ -92,6 +92,8 @@ fn dump_point_light(world: &World, entity: EntityId, comp: ComponentId) -> Resul
         "color": l.color,
         "intensity": l.intensity,
         "range": l.range,
+        "flags": l.flags.0,
+        "shadow_strength": l.shadow_strength,
     }))
 }
 
@@ -106,6 +108,8 @@ fn dump_spot_light(world: &World, entity: EntityId, comp: ComponentId) -> Result
         "inner_angle": l.inner_angle,
         "outer_angle": l.outer_angle,
         "cookie": l.cookie,
+        "flags": l.flags.0,
+        "shadow_strength": l.shadow_strength,
     }))
 }
 

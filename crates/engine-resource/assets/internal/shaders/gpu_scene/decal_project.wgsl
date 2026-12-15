@@ -68,6 +68,8 @@ struct MaterialData {
     custom0: vec4<f32>,
     custom1: vec4<f32>,
     custom2: vec4<f32>,
+    // Appended to match `inc/material_data.wgsl` (row stride 160).
+    data_maps: vec4<u32>,
 };
 
 @group(1) @binding(0) var<storage, read> materials: array<MaterialData>;

@@ -361,7 +361,12 @@ pub(crate) struct GpuLight {
     cos_inner: f32,
     kind: u32,
     cookie: u32,
-    _pad: f32,
+    /// Light shadowing strength, sign-encoded: negative marks a *virtual*
+    /// light (`-strength`) that only soft screen-space shadows consume —
+    /// surface light loops must skip it; positive scales a dynamic light's
+    /// shadowing; `0` disables its shadows. Mirrors `_pad` of WGSL
+    /// `ClusterLightGpu` / `SpotLight`.
+    shadow_strength: f32,
 }
 
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 64);
@@ -757,6 +762,9 @@ pub struct Renderer {
     depth_snapshot_views: [Option<wgpu::TextureView>; CAMERA_ARENAS],
     depth_snapshot_version: u64,
     depth_snapshot_dummy_view: wgpu::TextureView,
+    /// Receiver classification from the same camera and ring as binding 14.
+    receiver_views: [Option<wgpu::TextureView>; CAMERA_ARENAS],
+    receiver_dummy_view: wgpu::TextureView,
     /// Per-(ring, cascade) light view uniforms of the caster pipelines
     /// (group 0 / binding 2).
     shadow_view_bufs: [wgpu::Buffer; SHADOW_VIEW_SLOTS],
@@ -886,6 +894,7 @@ pub struct Renderer {
     /// Screen-space indirect lighting with visibility bitmask
     /// (`features/ssil.rs`, `r_ssil`).
     ssil: features::ssil::Ssilvb,
+    volumetric: features::volumetric::VolumetricLighting,
 
     /// Dynamic diffuse GI feature (`features/ddgi.rs`, `r_ddgi*`): the
     /// probe-grid atlases the lights bind group carries (group 2 bindings
@@ -1415,6 +1424,22 @@ impl Renderer {
                     },
                     count: None,
                 },
+                // Decal receiver bits of the geometry prepass (group 2 /
+                // binding 15, R8Uint as rendered). Virtual-light screen-space
+                // shadow traces read it to skip static-BSP receivers. Bound
+                // on the primary camera while its geometry prepass ran this
+                // frame, the 1×1 dummy otherwise (opt in by declaring
+                // group 2 / binding 15).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
                 // Scene-color snapshot of the opaque pass (`scene color` on
                 // the Hdr), the transparent mesh stream's refraction source
                 // (gamelib shaders opt in by declaring group 2 / binding 13).
@@ -1514,6 +1539,26 @@ impl Renderer {
                 aspect: wgpu::TextureAspect::DepthOnly,
                 ..Default::default()
             });
+        // Receiver-bits stand-in for binding 15 (see the layout entry):
+        // 1×1 zeroed — "no receiver bits", traces skip nothing.
+        let receiver_dummy = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gbuffer receiver dummy"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let receiver_dummy_view = receiver_dummy.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("gbuffer receiver dummy view"),
+            ..Default::default()
+        });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &ao_dummy,
@@ -1648,6 +1693,10 @@ impl Renderer {
                         binding: 14,
                         resource: wgpu::BindingResource::TextureView(&depth_snapshot_dummy_view),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&receiver_dummy_view),
+                    },
                 ],
             });
             lights_bufs.push(lights_buf);
@@ -1717,6 +1766,10 @@ impl Renderer {
                     wgpu::BindGroupEntry {
                         binding: 14,
                         resource: wgpu::BindingResource::TextureView(&depth_snapshot_dummy_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&receiver_dummy_view),
                     },
                 ],
             })
@@ -2136,6 +2189,7 @@ impl Renderer {
         let bloom = features::bloom::Bloom::new(device);
         let ao = features::ao::AmbientOcclusion::new(device, queue);
         let ssil = features::ssil::Ssilvb::new(device);
+        let volumetric = features::volumetric::VolumetricLighting::new(device);
         let texture_set = features::texture_set::TextureSet::new();
         let depth_targets = features::depth_targets::DepthTargets::new();
         let mesh_feature = crate::renderer::features::mesh::MeshFeature::new();
@@ -2207,6 +2261,8 @@ impl Renderer {
             depth_snapshot_views: std::array::from_fn(|_| None),
             depth_snapshot_version: 0,
             depth_snapshot_dummy_view,
+            receiver_views: std::array::from_fn(|_| None),
+            receiver_dummy_view,
             shadow_sampler,
             shadow_dummy_view,
             shadow_view_bufs,
@@ -2263,6 +2319,7 @@ impl Renderer {
             bloom,
             ao,
             ssil,
+            volumetric,
             ao_dummy_view,
             scene_color_dummy_view,
 
@@ -4083,7 +4140,8 @@ impl Renderer {
             draw_acc: &mut draw_acc,
             lap: &mut lap,
             primary,
-            camera: 0,
+            // A standalone texture camera must not sample the primary view's AO.
+            camera: usize::from(!primary),
             sprite_pipeline: pipeline.clone(),
             hud_vp,
             depth_prepass_ran: false,
@@ -4301,7 +4359,7 @@ impl Renderer {
             let view = self.camera_textures[&handle].view.clone();
             // Not the primary camera: camera_primary passes (sun shadow, HiZ,
             // occlusion cull, post) must not run for a small offscreen view,
-            // and the geometry prepass degrades to a plain depth prepass.
+            // even when a capture uses its own geometry prepass.
             // The ring slot this frame's passes write (`encode_frame` does not
             // advance it — compose does); the capture's DoF reads the slot's
             // final depth off the same encoder.

@@ -1183,7 +1183,7 @@ impl SceneLoad {
                     color: light.color,
                     intensity: light.intensity,
                     range: light.range,
-                    _pad: [0.0; 3],
+                    ..PointLight::default()
                 },
             );
         }
@@ -1914,6 +1914,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     pixels: vec![0; 4],
+                    max_mips: None,
                 },
             )),
         );

@@ -33,22 +33,40 @@ pub struct MaterialGpuEntry {
     pub custom0: [f32; 4],
     pub custom1: [f32; 4],
     pub custom2: [f32; 4],
+    /// Extra linear data maps (`_DataMap0..2`), page-local packed slots.
+    /// `w` is spare.
+    pub data_maps: [u32; 4],
 }
 
 // Row layout is fixed by `internal://shaders/inc/material_data.wgsl`.
-const _: () = assert!(std::mem::size_of::<MaterialGpuEntry>() == 144);
+const _: () = assert!(std::mem::size_of::<MaterialGpuEntry>() == 160);
 
 /// Invalid material ID sentinel.
 pub const MATERIAL_WHITE_ID: u32 = 0;
 
 impl MaterialGpuEntry {
-    fn texture_slots(&self) -> [u32; 4] {
+    fn texture_slots(&self) -> [u32; 7] {
         [
             self.albedo_idx,
             self.normal_idx,
             self.orm_idx,
             self.emissive_idx,
+            self.data_maps[0],
+            self.data_maps[1],
+            self.data_maps[2],
         ]
+    }
+
+    fn set_texture_slots(&mut self, slots: [u32; 7]) {
+        [
+            self.albedo_idx,
+            self.normal_idx,
+            self.orm_idx,
+            self.emissive_idx,
+            self.data_maps[0],
+            self.data_maps[1],
+            self.data_maps[2],
+        ] = slots;
     }
 }
 
@@ -147,6 +165,7 @@ impl MaterialRows {
             custom0: [0.0; 4],
             custom1: [0.0; 4],
             custom2: [0.0; 4],
+            data_maps: [0; 4],
         });
         rows
     }
@@ -164,7 +183,7 @@ impl MaterialRows {
     fn insert(&mut self, mut entry: MaterialGpuEntry) -> u32 {
         let packed = entry.texture_slots();
         let raw = packed.map(|slot| slot & !SLOT_FLAGS);
-        let mut distinct = [0; 4];
+        let mut distinct = [0; 7];
         let mut count = 0;
         for slot in raw {
             if slot_index(slot) as usize >= DEFAULT_SLOTS.len()
@@ -205,12 +224,7 @@ impl MaterialRows {
             let index = page.retain(raw[i], &mut changed) as u32;
             (index << u16::BITS) | (packed[i] & SLOT_FLAGS)
         });
-        [
-            entry.albedo_idx,
-            entry.normal_idx,
-            entry.orm_idx,
-            entry.emissive_idx,
-        ] = local;
+        entry.set_texture_slots(local);
         if changed {
             self.pages_generation += 1;
         }
@@ -412,12 +426,15 @@ mod tests {
 
     fn material(indices: [u32; 4]) -> MaterialGpuEntry {
         let mut entry = <MaterialGpuEntry as bytemuck::Zeroable>::zeroed();
-        [
-            entry.albedo_idx,
-            entry.normal_idx,
-            entry.orm_idx,
-            entry.emissive_idx,
-        ] = indices.map(|index| index << u16::BITS);
+        entry.set_texture_slots([
+            indices[0] << u16::BITS,
+            indices[1] << u16::BITS,
+            indices[2] << u16::BITS,
+            indices[3] << u16::BITS,
+            0,
+            0,
+            0,
+        ]);
         entry
     }
 
@@ -508,5 +525,39 @@ mod tests {
         assert_eq!(rows.insert(material([5, 20, 21, 22])), first);
         assert_eq!(page_of(&rows, first), 0);
         assert_eq!(rows.pages[0].slots[local], 5 << u16::BITS);
+    }
+
+    /// `_DataMap0..2` slots are page-packed, remapped with their filter flag,
+    /// refcounted and freed like the four convenience slots.
+    #[test]
+    fn data_map_slots_page_pack_and_release() {
+        let mut rows = MaterialRows::new(PAGE_SIZE);
+        let mut entry = material([4, 0, 0, 0]);
+        entry.data_maps = [30 << u16::BITS, 31 << u16::BITS, 32 << u16::BITS | FILTER_LINEAR_BIT, 0];
+        let id = rows.insert(entry);
+        let page_id = page_of(&rows, id);
+        let stored = rows.entries[id as usize];
+        assert_eq!(
+            &rows.pages[page_id].slots[DEFAULT_SLOTS.len() + 1..DEFAULT_SLOTS.len() + 4],
+            &[30 << u16::BITS, 31 << u16::BITS, 32 << u16::BITS],
+            "data map slots land in the page in order"
+        );
+        assert_ne!(stored.data_maps[2] & SLOT_FLAGS, 0, "filter flag survives");
+        assert_eq!(
+            rows.pages[page_id].slots[slot_index(stored.data_maps[2]) as usize],
+            32 << u16::BITS
+        );
+        assert_eq!(
+            rows.pages[page_id].dynamic.len(),
+            4,
+            "albedo and three distinct data maps"
+        );
+
+        // Releasing the row frees the data map slots for reuse.
+        rows.release(id);
+        assert!(rows.pages[page_id].dynamic.is_empty());
+        assert!(rows.pages[page_id].slots[DEFAULT_SLOTS.len()..]
+            .iter()
+            .all(|&slot| slot == MeshTexture::WHITE.0));
     }
 }

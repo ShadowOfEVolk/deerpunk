@@ -62,6 +62,16 @@ impl Host {
         }
     }
 
+    /// Peak of the last outgoing voice burst, independent of mic monitoring.
+    #[methoddb::bind(name = "transmit_peak")]
+    pub fn api_voice_transmit_peak(&mut self) -> f32 {
+        #[cfg(feature = "client")]
+        if let Some(voice) = self.client_engine.as_ref().and_then(|c| c.voice.as_ref()) {
+            return voice.transmit_peak();
+        }
+        0.0
+    }
+
     /// Current capture level into `(out_rms, out_peak)`, 0..1; `0` while
     /// capture is open (initially zero), `-1` otherwise.
     #[methoddb::bind(name = "level")]

@@ -96,6 +96,17 @@ impl VoiceEncoder {
         }
     }
 
+    /// Peak of complete blocks awaiting transmission, excluding the partial tail.
+    pub fn pending_peak(&self) -> f32 {
+        let end = self.pending.len() / FRAME_SAMPLES * FRAME_SAMPLES;
+        self.pending[..end]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0) as f32
+            / 32768.0
+    }
+
     /// Encodes exactly one frame from the backlog. `Err` means the codec
     /// rejected the block — the caller should reset the backlog rather than
     /// retry the same samples.
@@ -140,7 +151,6 @@ impl VoiceEncoder {
     pub fn reset(&mut self) {
         self.pending.clear();
     }
-
 }
 
 // ── Receive / jitter ─────────────────────────────────────────
@@ -252,6 +262,20 @@ impl VoiceJitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_follows_complete_frames_across_capture_callbacks() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        enc.push_samples(&[16384]);
+        assert_eq!(enc.pending_peak(), 0.0);
+        enc.push_samples(&[0; FRAME_SAMPLES - 1]);
+        enc.push_samples(&[i16::MIN]);
+        assert_eq!(enc.pending_peak(), 0.5);
+        enc.encode_frame().unwrap().unwrap();
+        assert_eq!(enc.pending_peak(), 0.0);
+        enc.push_samples(&[0; FRAME_SAMPLES - 1]);
+        assert_eq!(enc.pending_peak(), 1.0);
+    }
 
     fn tone(buf: &mut [i16], freq: f32) {
         for (i, s) in buf.iter_mut().enumerate() {

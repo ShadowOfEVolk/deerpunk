@@ -13,6 +13,11 @@ pub(crate) const GBUFFER_DEBUG_WGSL: &str =
 /// the normal target; the WGSL mirrors both values).
 pub(crate) const DEBUG_ALBEDO: u32 = 2;
 
+/// Debug-view mode showing the AO feature's denoised visibility as
+/// grayscale, white = unoccluded (`r_ao 2` drives it through the same
+/// slot; the WGSL mirrors the value).
+pub(crate) const DEBUG_AO: u32 = 3;
+
 /// Mirrors `DebugUniform` of `gbuffer_debug.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -27,7 +32,6 @@ pub(crate) struct DebugUniform {
 pub(crate) struct GbufferDebug {
     pub(crate) bg_layout: wgpu::BindGroupLayout,
     pub(crate) uniform_buf: wgpu::Buffer,
-    pub(crate) linear_sampler: wgpu::Sampler,
     pub(crate) pipeline: Option<wgpu::RenderPipeline>,
     pipeline_format: Option<wgpu::TextureFormat>,
 }
@@ -41,16 +45,10 @@ impl GbufferDebug {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
                         multisampled: false,
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -71,18 +69,9 @@ impl GbufferDebug {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("gbuffer debug sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
         Self {
             bg_layout,
             uniform_buf,
-            linear_sampler,
             pipeline: None,
             pipeline_format: None,
         }

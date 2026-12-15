@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 deerpunk-engine-api = { path = "../engine-api" }
 deerpunk-engine-common = { path = "../engine-common" }
+deerpunk-engine-resource = { path = "../engine-resource" }
 # KHR features keep `extensionsRequired` files passing the crate's validation;
 # what the loader itself does with each extension is decided in `lib.rs`.
 gltf = { workspace = true, features = [
