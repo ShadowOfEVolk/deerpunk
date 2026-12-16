@@ -9,6 +9,12 @@
 
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 
+mod budget;
+pub use budget::{VoiceBudget, VoiceQuality};
+
+mod wsola;
+pub use wsola::Wsola;
+
 /// Fixed voice sample rate (capture, codec, playback).
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples per frame: 20 ms at [`SAMPLE_RATE`].
@@ -18,6 +24,8 @@ pub const MAX_OPUS_BYTES: usize = 512;
 /// Voice is speech: VoIP application profile with a bounded bitrate keeps a
 /// 20 ms frame far below [`MAX_OPUS_BYTES`].
 const VOIP_BITRATE_BPS: i32 = 32_000;
+/// In-band FEC level the encoder starts with (~5% expected loss).
+const DEFAULT_LOSS_PERCENT: i32 = 5;
 /// Samples of capture backlog tolerated before the capture-side ring starts
 /// dropping (~120 ms — a stuck caller must not grow memory).
 pub const MAX_CAPTURE_FRAMES: usize = 6;
@@ -50,6 +58,7 @@ fn meter_block(block: &[i16]) -> (f32, f32) {
 /// PTT thresholds). Sequence numbers are assigned by the caller.
 pub struct VoiceEncoder {
     enc: Encoder,
+    quality: Option<VoiceQuality>,
     pending: Vec<i16>,
     last_rms: f32,
     last_peak: f32,
@@ -58,17 +67,21 @@ pub struct VoiceEncoder {
 
 impl VoiceEncoder {
     pub fn new() -> Result<Self, String> {
-        let mut enc = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)
+        let enc = Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)
             .map_err(|e| format!("opus encoder: {}", e.description()))?;
-        enc.set_bitrate(Bitrate::Bits(VOIP_BITRATE_BPS))
-            .map_err(|e| format!("opus bitrate: {}", e.description()))?;
-        Ok(Self {
+        let mut encoder = Self {
             enc,
+            quality: None,
             pending: Vec::new(),
             last_rms: 0.0,
             last_peak: 0.0,
             has_level: false,
-        })
+        };
+        encoder.set_quality(VoiceQuality {
+            kbps: VOIP_BITRATE_BPS / 1000,
+            loss_percent: DEFAULT_LOSS_PERCENT,
+        })?;
+        Ok(encoder)
     }
 
     /// Appends capture samples (no encoding). RMS/peak update per completed
@@ -151,6 +164,26 @@ impl VoiceEncoder {
     pub fn reset(&mut self) {
         self.pending.clear();
     }
+
+    /// Switches bitrate and in-band FEC to match a new network budget.
+    /// Live encoder state (analyzed signal, backlog) is never reset; nothing
+    /// changes on the wire for the already-queued frame.
+    pub fn set_quality(&mut self, quality: VoiceQuality) -> Result<(), String> {
+        if self.quality == Some(quality) {
+            return Ok(());
+        }
+        if !(12..=64).contains(&quality.kbps) || !(0..=100).contains(&quality.loss_percent) {
+            return Err("invalid voice quality".into());
+        }
+        self.quality = None;
+        self.enc
+            .set_bitrate(Bitrate::Bits(quality.kbps * 1000))
+            .and_then(|_| self.enc.set_inband_fec(quality.loss_percent > 0))
+            .and_then(|_| self.enc.set_packet_loss_perc(quality.loss_percent))
+            .map_err(|e| format!("opus quality: {}", e.description()))?;
+        self.quality = Some(quality);
+        Ok(())
+    }
 }
 
 // ── Receive / jitter ─────────────────────────────────────────
@@ -202,14 +235,17 @@ impl VoiceJitter {
     }
 
     /// Delivers the next frame in order into `out` (needs ≥ [`FRAME_SAMPLES`]
-    /// capacity). Returns `(sequence, samples, talkspurt)`; PLC covers gaps
-    /// ≤ [`MAX_PLC_GAP`], larger gaps jump forward (lost speech is never
+    /// capacity). Returns `(sequence, samples, talkspurt)`; a one-frame gap is
+    /// recovered in place from the next packet's in-band FEC (the packet stays
+    /// queued), longer gaps ≤ [`MAX_PLC_GAP`] get PLC then FEC for the last
+    /// lost frame, and anything larger jumps forward (lost speech is never
     /// replayed later).
     pub fn pop(&mut self, out: &mut [i16]) -> Option<(u32, usize, bool)> {
         assert!(out.len() >= FRAME_SAMPLES, "read_pcm buffer too small");
 
         let front_seq = self.buffered.front().map(|&(s, _)| s);
         let next = self.next_seq;
+        let out = &mut out[..FRAME_SAMPLES];
 
         // First-ever frame: adopt the sender's clock.
         let (seq, packet) = match (front_seq, next) {
@@ -225,7 +261,20 @@ impl VoiceJitter {
                     self.since_voice = self.since_voice.max(TALKSPURT_GAP_FRAMES);
                     (s2, pkt)
                 } else {
-                    (n, Vec::new()) // empty packet = PLC
+                    // Only the immediately following packet can carry this frame.
+                    // Leave it queued for normal decoding on the next read.
+                    let recovered = if gap == 1 {
+                        self.dec
+                            .decode(&self.buffered.front()?.1, out, true)
+                            .ok()
+                            .filter(|&n| n > 0)
+                    } else {
+                        None
+                    };
+                    let samples = recovered.or_else(|| self.dec.decode(&[], out, false).ok())?;
+                    self.next_seq = Some(n.wrapping_add(1));
+                    self.since_voice = self.since_voice.saturating_add(1);
+                    return Some((n, samples, false));
                 }
             }
             (Some(_), Some(_)) => {
@@ -403,5 +452,117 @@ mod tests {
         let mut enc = VoiceEncoder::new().unwrap();
         enc.push_samples(&[100i16; 10]);
         assert!(enc.encode_frame().is_none());
+    }
+
+    #[test]
+    fn encoder_starts_at_32kbps_with_five_percent_fec() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        assert_eq!(
+            enc.enc.get_bitrate().unwrap(),
+            Bitrate::Bits(VOIP_BITRATE_BPS)
+        );
+        assert!(enc.enc.get_inband_fec().unwrap());
+        assert_eq!(enc.enc.get_packet_loss_perc().unwrap(), 5);
+    }
+
+    #[test]
+    fn set_quality_updates_codec_settings_without_reset() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        enc.push_samples(&[0; FRAME_SAMPLES]); // queued frame must survive
+        enc.set_quality(VoiceQuality {
+            kbps: 48,
+            loss_percent: 0,
+        })
+        .unwrap();
+        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(48_000));
+        assert!(!enc.enc.get_inband_fec().unwrap());
+        assert_eq!(enc.enc.get_packet_loss_perc().unwrap(), 0);
+        assert!(enc.encode_frame().unwrap().is_ok());
+        // Idempotent: same quality applies nothing but still succeeds.
+        enc.set_quality(VoiceQuality {
+            kbps: 48,
+            loss_percent: 0,
+        })
+        .unwrap();
+        assert_eq!(enc.enc.get_bitrate().unwrap(), Bitrate::Bits(48_000));
+    }
+
+    #[test]
+    fn recovers_redundant_speech_without_consuming_the_next_packet() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        enc.set_quality(VoiceQuality {
+            kbps: 24,
+            loss_percent: 25,
+        })
+        .unwrap();
+        enc.enc.set_signal(opus::Signal::Voice).unwrap();
+        let mut jitter = VoiceJitter::new().unwrap();
+        let mut reference = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
+        let mut plc = Decoder::new(SAMPLE_RATE, Channels::Mono).unwrap();
+        let mut expected = [0; FRAME_SAMPLES];
+        let mut concealed = [0; FRAME_SAMPLES];
+        let mut actual = [0; FRAME_SAMPLES];
+        let mut input = [0; FRAME_SAMPLES];
+        for seq in 0..22 {
+            tone(&mut input, 160. + seq as f32 * 5.);
+            enc.push_samples(&input);
+            let packet = enc.encode_frame().unwrap().unwrap();
+            if seq == 20 {
+                continue;
+            }
+            jitter.push(seq, &packet);
+            if seq == 21 {
+                reference.decode(&packet, &mut expected, true).unwrap();
+                plc.decode(&[], &mut concealed, false).unwrap();
+                assert_ne!(expected, concealed, "test packet must contain redundancy");
+                assert_eq!(jitter.pop(&mut actual).unwrap().0, 20);
+                assert_eq!(actual, expected);
+            }
+            reference.decode(&packet, &mut expected, false).unwrap();
+            plc.decode(&packet, &mut concealed, false).unwrap();
+            assert_eq!(jitter.pop(&mut actual).unwrap().0, seq);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn two_frame_gap_plcs_then_fec_recovers_last_lost_frame() {
+        let (_enc, frames) = encoded_frames(4);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0]);
+        jit.push(4, &frames[3]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert_eq!(jit.pop(&mut out).unwrap().0, 1);
+        assert_eq!(jit.pop(&mut out).unwrap().0, 2); // PLC
+        let (s3, n3, _) = jit.pop(&mut out).unwrap();
+        assert_eq!((s3, n3), (3, FRAME_SAMPLES)); // FEC from frame 4
+        assert_eq!(jit.pop(&mut out).unwrap().0, 4);
+    }
+
+    #[test]
+    fn sequence_gap_across_wrap_delivers_in_wrapped_order() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(u32::MAX, &frames[0]);
+        jit.push(1, &frames[1]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        assert_eq!(jit.pop(&mut out).unwrap().0, u32::MAX);
+        let (s, n, _) = jit.pop(&mut out).unwrap(); // seq 0 lost, gap of one
+        assert_eq!((s, n), (0, FRAME_SAMPLES));
+        assert_eq!(jit.pop(&mut out).unwrap().0, 1);
+    }
+
+    #[test]
+    fn corrupt_packet_falls_back_without_poisoning_the_stream() {
+        let (_enc, frames) = encoded_frames(2);
+        let mut jit = VoiceJitter::new().unwrap();
+        jit.push(1, &frames[0][..3]); // truncated → decode error → PLC
+        jit.push(2, &frames[1]);
+        let mut out = vec![0i16; FRAME_SAMPLES];
+        let (s1, n1, _) = jit.pop(&mut out).unwrap();
+        assert_eq!(s1, 1);
+        assert!((1..=FRAME_SAMPLES).contains(&n1));
+        let (s2, n2, _) = jit.pop(&mut out).unwrap();
+        assert_eq!((s2, n2), (2, FRAME_SAMPLES));
     }
 }

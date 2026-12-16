@@ -134,7 +134,7 @@ deerpunk --headless +exec /tmp/check.cfg \
 echo $?   # 0 = passed, 1 = the log line did not appear within 6000 frames
 ```
 
-Add **`-nosound`** to skip audio output, game audio middleware, and microphone capture
+Add **`-nosound`** (alias **`-noaudio`**) to skip audio output, game audio middleware, and microphone capture
 for the launch. It does not require `--headless`.
 
 For an interactive session there is the **inspector** — a WebSocket service over the live

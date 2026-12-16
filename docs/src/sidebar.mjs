@@ -44,6 +44,7 @@ export const SIDEBAR = [
       { slug: 'guide/networking/replication', label: 'Replication' },
       { slug: 'guide/networking/prediction-and-interpolation', label: 'Prediction and interpolation' },
       { slug: 'guide/networking/user-messages', label: 'User messages' },
+      { slug: 'guide/networking/voice', label: 'Voice' },
     ],
   },
   {

@@ -19,12 +19,20 @@ struct LaunchArgs {
 }
 
 /// Hand-rolled parser for `--gamedir`, `--svlib`, `--cllib`, `--inspector-port`,
-/// `--inspector-host` and the valueless `--headless` and `-nosound`.
+/// `--inspector-host` and the valueless `--headless` and `-nosound` (alias
+/// `-noaudio`).
 ///
 /// Unknown flags and flags missing a following value are collected instead of
 /// rejected so they can be reported once logging is initialized (parsing runs
 /// before that).
 ///
+/// `-nosound` and its `-noaudio` alias disable audio for this launch; both are
+/// recognized everywhere the parser touches raw argv, so they terminate `+cmd`
+/// argument runs and are never eaten as a following flag's value.
+fn is_nosound_flag(arg: &str) -> bool {
+    arg == "-nosound" || arg == "-noaudio"
+}
+
 /// Quake-style `+cmd args ...` sequences are skipped silently: the host
 /// captures the raw argv itself (`CmdSystem::set_cmdline`) and replays them
 /// via the `stuffcmds` console command after config exec.
@@ -47,13 +55,13 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
             // Consume the command's arguments up to the next command or launch flag.
             while argv
                 .get(i)
-                .is_some_and(|a| !a.starts_with('+') && !a.starts_with("--") && a != "-nosound")
+                .is_some_and(|a| !a.starts_with('+') && !a.starts_with("--") && !is_nosound_flag(a))
             {
                 i += 1;
             }
             continue;
         }
-        if arg == "-nosound" {
+        if is_nosound_flag(arg) {
             launch.nosound = true;
             continue;
         }
@@ -70,7 +78,7 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
         }
         // Inspector flags carry string values (not paths); port validated here.
         if name == "inspector-port" || name == "inspector-host" {
-            match argv.get(i).filter(|value| value.as_str() != "-nosound") {
+            match argv.get(i).filter(|value| !is_nosound_flag(value)) {
                 Some(v) => {
                     i += 1;
                     if name == "inspector-host" {
@@ -99,7 +107,7 @@ fn parse_args(argv: &[String]) -> (LaunchArgs, Vec<String>) {
             }
         };
         // Last occurrence wins if a flag repeats.
-        match argv.get(i).filter(|value| value.as_str() != "-nosound") {
+        match argv.get(i).filter(|value| !is_nosound_flag(value)) {
             Some(v) => {
                 i += 1;
                 *flag = Some(PathBuf::from(v));
@@ -353,6 +361,30 @@ mod tests {
         assert!(problems.is_empty());
         assert!(!launch.headless);
         assert!(!launch.nosound);
+    }
+
+    #[test]
+    fn noaudio_alias_behaves_like_nosound() {
+        let (launch, problems) = parse_args(&args(&["-noaudio"]));
+        assert!(problems.is_empty(), "unexpected problems: {problems:?}");
+        assert!(launch.nosound);
+    }
+
+    #[test]
+    fn noaudio_alias_terminates_plus_command_and_is_not_eaten_as_a_value() {
+        let (launch, problems) = parse_args(&args(&[
+            "+map",
+            "school",
+            "-noaudio",
+            "--inspector-port",
+            "9123",
+            "--gamedir",
+            "-noaudio",
+        ]));
+        assert!(launch.nosound);
+        assert_eq!(launch.inspector_port, Some(9123));
+        assert_eq!(launch.gamedir, None);
+        assert_eq!(problems, ["--gamedir requires a value"]);
     }
 
     #[test]

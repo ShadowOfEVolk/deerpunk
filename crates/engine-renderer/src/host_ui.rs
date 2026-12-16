@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn host_ui_group_scroll_get(ui: *mut HostUiOpaque, id: *const i8, x: *mut u32, y: *mut u32);
     fn host_ui_group_scroll_set(ui: *mut HostUiOpaque, id: *const i8, x: u32, y: u32);
     fn host_ui_console_font_height(ui: *mut HostUiOpaque) -> f32;
+    fn host_ui_alert_label(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32);
     fn host_ui_console_wrap_lines(ui: *mut HostUiOpaque, text: *const i8, avail: f32) -> i32;
     fn host_ui_label_wrap(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32, a: f32);
     fn host_ui_console_edit(
@@ -712,6 +713,16 @@ pub fn label_colored(text: &str, rgba: [f32; 4]) {
     unsafe {
         host_ui_layout_dynamic(ui, 14.0, 1);
         host_ui_label(ui, t.as_ptr().cast(), rgba[0], rgba[1], rgba[2], rgba[3]);
+    }
+}
+
+/// One screen-scaled alert row, console font height plus two pixels.
+pub fn alert_label(text: &str, rgb: [f32; 3]) {
+    let ui = current();
+    if !ui.is_null() {
+        let text = cstr(text);
+        // SAFETY: the current UI and terminated label are live for this call.
+        unsafe { host_ui_alert_label(ui, text.as_ptr(), rgb[0], rgb[1], rgb[2]) };
     }
 }
 

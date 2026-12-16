@@ -392,6 +392,14 @@ void host_ui_label(struct HostUi *ui, const char *text, float r, float g, float 
     if (!ui || !text) return;
     nk_label_colored(&ui->ctx, text, NK_TEXT_LEFT, nk_rgba_f(r, g, b, a));
 }
+/* Use the existing screen-scaled atlas for alerts, not the small debug font. */
+void host_ui_alert_label(struct HostUi *ui, const char *text, float r, float g, float b) {
+    const struct nk_user_font *saved = ui->ctx.style.font;
+    ui->ctx.style.font = &ui->console_font->handle;
+    nk_layout_row_dynamic(&ui->ctx, ui->ctx.style.font->height + 2.0f, 1);
+    host_ui_label(ui, text, r, g, b, 1.0f);
+    ui->ctx.style.font = saved;
+}
 void host_ui_separator(struct HostUi *ui) {
     if (!ui) return;
     nk_layout_row_dynamic(&ui->ctx, 7.0f, 1);

@@ -1,0 +1,292 @@
+---
+description: "Engine voice transport: capture, Opus encoding, the CLC/SVC voice wire, the server relay, PCM pull on the client, and what the game implements on top."
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+# Voice
+
+To add voice to a game, implement three things: **when to transmit, who can
+listen, and where to play the sound**. The engine handles microphone capture,
+Opus compression, network transport, packet reordering and loss concealment.
+The server relays compressed audio without decoding it.
+
+## First conversation
+
+1. On the talking client, call `capture_start()` on a user action. Hold
+   `set_transmit(true)` while push-to-talk is pressed and call
+   `set_transmit(false)` on release. Call `capture_stop()` when the user
+   disables the microphone.
+2. On each server tick, drain `receive()`. For every packet, choose the
+   listeners on the server and call `send()` once per listener.
+3. On the listening client, drain `read_pcm()` into playback queues. The
+   engine does **not** play the frames automatically. Start a stream once it
+   has enough buffered samples to cover the gaps between client ticks.
+4. Test with two clients using `voice_playfile` on the sender. Once the
+   listener hears the recording, switch to the microphone. This isolates
+   permission and capture problems from routing and playback problems.
+
+The gamelib API is `v1:voice:*`, exposed as
+[`api.voice`](../gamelib/methoddb-api.mdx) (`VoiceApi` in
+[crates/engine-api/src/voice.rs](../../../crates/engine-api/src/voice.rs)). Client
+methods and server methods live in the same namespace but resolve per scope: a server
+gamelib has no capture methods and a client gamelib has no relay methods — calling one
+outside its scope returns `VoiceError::Unsupported` for fallible calls and
+`None` for the optional meters.
+
+## Fixed audio format
+
+Both endpoints use the same format without negotiation.
+
+| Constant | Value | Source |
+|---|---|---|
+| Sample rate | 48 000 Hz | `VOICE_SAMPLE_RATE` |
+| Channels | 1 (mono) | encoder/decoder construction |
+| Frame size | 960 samples = 20 ms | `FRAME_SAMPLES` |
+| Wire cap per frame | 512 bytes | `MAX_VOICE_OPUS_BYTES` |
+| Opus profile | `Application::Voip` | capture-side and file playback alike |
+
+Source: [crates/engine-voice/src/lib.rs](../../../crates/engine-voice/src/lib.rs)
+(DSP core — no devices, no network) and
+[crates/engine-network/src/voice.rs](../../../crates/engine-network/src/voice.rs)
+(wire packets).
+
+## Codec and bandwidth adaptation
+
+The encoder starts at 32 kbit/s with in-band FEC set for ~5 % expected loss. A
+per-connection budget controller (`VoiceBudget`, sampled at 4 Hz from the host's
+uplink statistics — RTT, loss, congestion) picks a rung on a fixed ladder:
+
+- Rungs are 32 / 24 / 16 / 12 kbit/s; FEC is enabled whenever the loss estimate is
+  above zero.
+- Pressure comes from loss (≥ 2 % / ≥ 5 % / ≥ 12 %), RTT excess over the link's
+  baseline, and local queue overflow. Any trigger drops the rung **immediately**;
+  recovery climbs back one rung per ten stable seconds.
+- The `voice_bitrate` cvar overrides the ladder: `0` (default) = adaptive,
+  `12`–`64` = manual kbit/s. Manual bitrate does not disable loss-aware FEC.
+
+Quality changes are applied live with `set_quality`; encoder analysis state is never
+reset, and already-queued frames leave with the old setting. On disconnect or map
+change the engine resets the budget so congestion and an old route's RTT baseline
+never carry into the next session.
+
+## Capture, transmit and push-to-talk
+
+Capture is **explicit start, explicit stop**. The engine never opens the microphone
+on its own.
+
+| Client method | Behavior |
+|---|---|
+| `capture_start()` | Opens the SDL capture device (48 kHz mono i16). Return codes: `0` ok, `-1` already open, `-2` encoder init failed, `-3` device open failed, `-4` window unfocused. |
+| `capture_stop()` | Closes the device and clears the transmit gate. Does **not** stop `voice_playfile`. |
+| `set_transmit(on)` | Gate, independent from capture. `false` drops frames at the encoder input — nothing is buffered while silent. Turning `on` clears the capture ring so queued samples predating the press are not sent. |
+| `level()` | RMS and peak (0..1) of the last completed 20 ms block. Metering runs even when transmit is off; `None` while capture is closed. This is what a PTT UI displays. |
+| `transmit_peak()` | Peak of the PCM behind the most recent pump that actually sent frames (mic or file); `0` when transmit is off. |
+| `read_pcm(out)` | Pull one decoded frame — see [PCM playback](#pcm-playback-and-wsola). |
+
+The engine enforces one privacy guarantee around capture: on window focus loss it
+stops capture, and while unfocused `capture_start` is refused — the mic can never
+stay or become open in a backgrounded window. PTT policy itself (thresholds, button
+bindings, voice menus) is game code built on `level()` / `transmit_peak()`.
+
+## Wire format and the server relay
+
+Two unreliable packet types carry voice; payloads are opaque Opus frames the relay
+validates only against the 512-byte cap and never decodes.
+
+| Packet | Direction | Body |
+|---|---|---|
+| `CLC::Voice` | client → server | `[u32 LE sequence][opus ≤ 512 B]` |
+| `SVC::Voice` | server → client | `[u8 sender_slot][u8 route][u32 LE sequence][opus ≤ 512 B]` |
+
+The client assigns one wrapping sequence number per encoded frame. Microphone
+capture and `voice_playfile` share the counter.
+Receivers key their jitter stream on the sender only.
+
+**Slot identity.** `sender_slot` and `recipient` are engine-internal connection
+slots, 0-based, the same identity `pop_client_command` reports. The engine never
+translates them into game entities; the game maps slot → player.
+
+**Routing policy.** The `route` byte is opaque to the engine — it rides on the
+packet and is reported verbatim by `read_pcm`. One decoder runs per sender, so route
+is pure metadata for the game's playback policy (spatial vs. 2D, listener groups,
+per-channel volume). Assigning meanings to route values, and the server-side decision
+of who receives a frame, are gamelib code.
+
+Server side, the engine buffers validated frames in a bounded queue (`voice_incoming`,
+max 32 frames; oldest dropped when the game falls behind — voice is lossy by design)
+and the game drains it. Here `listeners` is game code returning authorized
+`(recipient, route)` pairs. Send a frame at most once to each recipient:
+two routes with the same sender and sequence are **not** independent streams.
+
+```rust
+// server gamelib: pull validated frames and relay them
+let mut buf = [0u8; 4 + 512]; // sequence header + largest Opus payload
+while let Some(packet) = api.voice.receive(&mut buf)? {
+    // packet.sender: u8 slot, packet.sequence: u32, packet.len: u16
+    let opus = &buf[4..4 + packet.len as usize];
+    for (recipient, route) in listeners(packet.sender) {
+        api.voice.send(packet.sender, recipient, route, packet.sequence, opus)?;
+    }
+}
+```
+
+The native `send` binding reports `-1` for an unknown recipient slot and `-2`
+for an oversized payload. The Rust API wraps these in `VoiceError::Failed`;
+delivery is best-effort — a full connection queue drops the packet like any lossy
+transport.
+
+## Engine tick integration
+
+The host drives the send path once per client frame, in this order:
+
+1. `update_budget` — feed uplink statistics into the budget controller (internally
+   sampled at most every 250 ms).
+2. `pump` — pace `voice_playfile` against the wall clock, then drain the capture
+   ring into the encoder (or meter-only when transmit is off).
+3. `take_outbox` — drain queued `(sequence, opus)` frames and send each as a
+   `CLC::Voice` packet. Voice is emitted **before** blob chunks so file transfer can
+   never starve it.
+
+On the receive path the host parses `SVC::Voice` packets and pushes each body into
+the client's jitter streams (`push_svc_voice_body`); the game pulls decoded audio.
+
+Every queue in the pipeline is bounded — capture ring ~120 ms (6 frames), send outbox
+8 frames (oldest dropped, flagged into the budget controller), jitter window ~240 ms
+(12 frames), server relay 32 frames. A stuck caller can drop audio; it cannot grow
+memory.
+
+## PCM playback and WSOLA
+
+On the client, decoded audio is **pull-based**: the game calls
+`read_pcm(&mut [f32])` from its own pacing loop. The buffer needs at least 960
+samples; the call returns one frame from one sender, round-robin across simultaneous
+senders so none starves, as a `VoiceFrame { client, route, sequence, talkspurt,
+samples }` with mono f32 in −1..1. `Ok(None)` means every jitter stream is empty.
+
+The jitter buffer resolves everything ordering-related before `read_pcm`:
+reordered packets deliver in sequence order, stale/duplicate sequences are dropped,
+a one-frame gap is recovered from the next packet's in-band FEC, gaps up to 4 frames
+get Opus PLC, and anything larger **jumps forward** — lost speech is never replayed
+later. Because of that, `sequence` carries no decision for playback code.
+
+The `talkspurt` flag is `true` on the first real frame after ≥ 240 ms of gap/PLC
+silence. It is a playback hint, not audio: the typical use is flushing a sender's
+half-played tail so silence after a lost route does not linger.
+
+What the **game** implements on top:
+
+- A playback device/stream per sender (or per sender+sink), fed from `read_pcm`.
+- Prebuffering before the stream starts — the host tick delivers frames in bursts
+  per tick, so starting on one frame under-runs between bursts.
+- Fill adaptation. [`deerpunk-engine-voice::Wsola`](../../../crates/engine-voice/src/wsola.rs)
+  is the engine's pitch-preserving time stretch/squeeze for mono 48 kHz speech:
+  feed it each frame on the producer side (never from the audio callback) with the
+  queue fill and a target fill, and reset it at a new talkspurt or any playback
+  discontinuity. Using it is optional — the game can also drop or prebuffer.
+- Mixing, gain, spatialization by route, TTL teardown of idle streams.
+
+For example, `playback` below is a game-owned map of queues. The scratch
+buffer is reused on the next pull, so the queue must own any samples it keeps.
+
+```rust
+let mut pcm = [0.0_f32; 960];
+while let Some(frame) = api.voice.read_pcm(&mut pcm)? {
+    let stream = playback.for_sender(frame.client, frame.route);
+    if frame.talkspurt {
+        stream.wsola = Default::default();
+    }
+    let input = std::sync::Arc::from(&pcm[..usize::from(frame.samples)]);
+    let output = stream.wsola.adjust(input, stream.queued_samples(), stream.target_samples());
+    stream.enqueue(output);
+}
+```
+
+<Aside title="Count samples, not packets">
+`queued` is the number of unplayed samples **before** enqueueing this frame.
+At 48 kHz a target of 60 ms means 2,880 samples, not 60 or 3. WSOLA smooths
+the fill error, leaves a one-frame margin on either side of the target and
+corrects accumulated drift by splicing matching waveform segments. Enqueue
+the entire result: its length can differ from 960. WSOLA cannot recover a
+lost packet or fix a stalled audio callback.
+</Aside>
+
+## `voice_playfile`
+
+`voice_playfile <path.wav>` (console command, engine host, client only) plays a local
+WAV file **through the voice channel**: the file is decoded (mono or stereo, 8–192
+kHz, SDL converts), resampled to mono 48 kHz i16, padded to whole frames, and encoded
+by a dedicated encoder paced in real time. Frames ride the same outbox and sequence
+counter as the mic, so they reach other clients exactly like speech — the capture
+device is never opened.
+
+- `voice_playfile stop` stops playback; a new call replaces a running one.
+- Limits: regular files up to 64 MiB, decoded audio up to 10 minutes.
+- The path resolves against the process working directory (absolute paths pass
+  through). The command is only reachable from this machine's console/stdin — there
+  is no SVC that feeds remote text into the local command buffer.
+- Capture stop (PTT release, focus loss) never stops file playback; engine
+  disconnect and map change do (see below).
+
+## Reset, disconnect and errors
+
+| Event | Client | Server |
+|---|---|---|
+| Disconnect / map change | `voice_playfile` stopped, budget/quality reset; jitter streams persist until the client scene is flushed | frames of the leaving slot are dropped from `voice_incoming` |
+| Window focus lost | capture stopped; starts refused until focus returns | — |
+| Codec encode error | encoder backlog reset, warning logged (no content in the log) | — |
+| Empty or oversized payload | rejected at the wire boundary | rejected at the wire boundary |
+| Invalid Opus within the size limit | decoder handles the error | relay does not inspect the codec |
+| Method on the wrong scope | `VoiceError::Unsupported` | same |
+| Failed bind call | `VoiceError::Failed` with the return code | same |
+
+Malformed `CLC::Voice` is dropped silently on the server: it is unreliable traffic,
+and a log line per junk packet would be a griefing amplifier.
+
+## Privacy
+
+Voice content is never logged — not on capture, not on the wire, not in packet logs
+([crates/engine-common/network/packet_log.rs](../../../crates/engine-common/network/packet_log.rs)
+explicitly refuses to describe voice bytes). The mic opens only on an explicit game
+call and only in a focused window. `voice_playfile` uploads nothing to disk anywhere;
+it only emits Opus frames on the voice channel.
+
+## Cvar reference
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `voice_bitrate` | `0` | Outgoing Opus speech in kbit/s: `0` = adaptive (12/16/24/32 rungs), manual = 12–64. |
+
+## Debugging and testing voice
+
+- `voice_bitrate <12-64>` pins the encoder while testing bandwidth behavior; watch
+  the `[voice] target … kbit/s, RTT …, loss …` debug line for the ladder.
+- Capture problems show up as `[voice] capture open: …` / `[voice] encoder init: …`
+  warnings, overruns as `[voice] capture ring overrun` (a stuck tick thread), and a
+  full outbox as `[voice] outbox full, oldest frame dropped` (host tick too slow for
+  real time).
+- `voice_playfile <file.wav>` is the practical end-to-end probe: it exercises encode,
+  wire, relay, jitter, decode and the game's playback path **without touching the
+  microphone**. Check the other client; the sender only hears itself if the
+  game's routing policy explicitly enables loopback.
+- The DSP core and the client state machine are unit-tested headlessly (roundtrip,
+  PLC, reorder, jump, outbox bounds, WAV conversion/pacing) — see the `#[cfg(test)]`
+  modules in [crates/engine-voice/src/lib.rs](../../../crates/engine-voice/src/lib.rs)
+  and [crates/engine-client/voice.rs](../../../crates/engine-client/voice.rs).
+
+## Where to look
+
+| File | Role |
+|---|---|
+| [crates/engine-voice/src/lib.rs](../../../crates/engine-voice/src/lib.rs) | DSP core: Opus framing, metering, jitter/PLC |
+| [crates/engine-voice/src/wsola.rs](../../../crates/engine-voice/src/wsola.rs) | Pitch-preserving playout correction |
+| [crates/engine-voice/src/budget.rs](../../../crates/engine-voice/src/budget.rs) | Uplink ladder and FEC policy |
+| [crates/engine-network/src/voice.rs](../../../crates/engine-network/src/voice.rs) | `CLC`/`SVC` voice packets, wire bounds |
+| [crates/engine-client/voice.rs](../../../crates/engine-client/voice.rs) | Client state: capture, outbox, jitter, `voice_playfile` |
+| [crates/engine-api/src/voice.rs](../../../crates/engine-api/src/voice.rs) | `VoiceApi` — the gamelib-facing methods |
+| [crates/engine-host/voice_api.rs](../../../crates/engine-host/voice_api.rs) | Client-side `v1:voice` binds |
+| [crates/engine-host/server_ctx.rs](../../../crates/engine-host/server_ctx.rs) | Server relay binds, `voice_incoming` queue |
+
+For the transport around voice — reliable ordered channels, user messages, blob
+pacing — see [Replication](replication.mdx) and [User messages](user-messages.mdx);
+for the playback stack voice frames are fed into, see [Audio](../audio/audio.mdx).

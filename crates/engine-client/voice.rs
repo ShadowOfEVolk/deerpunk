@@ -10,7 +10,15 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use deerpunk_engine_voice::{VoiceEncoder, VoiceJitter, FRAME_SAMPLES, MAX_CAPTURE_FRAMES};
+use deerpunk_engine_voice::{
+    VoiceBudget, VoiceEncoder, VoiceJitter, VoiceQuality, FRAME_SAMPLES, MAX_CAPTURE_FRAMES,
+};
+
+deerpunk_engine_common::cvar_def!(
+    "voice_bitrate",
+    "0",
+    "Outgoing Opus speech in kbit/s: 0 = adaptive (12/16/24/32), manual = 12-64."
+);
 use sdl2::audio::{AudioCallback, AudioSpecDesired};
 
 use crate::common::network::{decode_svc_voice_body, encode_svc_voice_packet, protocol::SVC};
@@ -136,6 +144,10 @@ pub struct VoiceState {
     /// Peak (0..1) of the PCM behind the last pump that encoded sent frames;
     /// reset to 0 by any pump that sends none, and by capture stop.
     transmit_peak: f32,
+    budget: VoiceBudget,
+    last_budget: Option<std::time::Instant>,
+    quality: Option<VoiceQuality>,
+    outbox_overflow: bool,
 }
 
 struct FileVoice {
@@ -160,6 +172,10 @@ impl Default for VoiceState {
             window_focused: true,
             file: None,
             transmit_peak: 0.0,
+            budget: VoiceBudget::default(),
+            last_budget: None,
+            quality: None,
+            outbox_overflow: false,
         }
     }
 }
@@ -321,6 +337,43 @@ impl VoiceState {
         self.transmit_peak
     }
 
+    /// Never carry congestion or a route's baseline into another session.
+    pub fn reset_budget(&mut self) {
+        self.budget = VoiceBudget::default();
+        self.last_budget = None;
+        self.quality = None;
+        self.outbox_overflow = false;
+    }
+
+    /// Share one sender budget between the mic and file playback, including
+    /// when PTT restarts the capture encoder.
+    pub fn update_budget(
+        &mut self,
+        network: &mut deerpunk_engine_server::client_net::ClientNet,
+        manual_kbps: impl FnOnce() -> i32,
+    ) {
+        let now = std::time::Instant::now();
+        if self
+            .last_budget
+            .is_some_and(|last| now.duration_since(last).as_millis() < 250)
+        {
+            return;
+        }
+        self.last_budget = Some(now);
+        let (ping, loss, congested) = network.take_uplink_sample();
+        let overflow = std::mem::take(&mut self.outbox_overflow);
+        let quality = self
+            .budget
+            .update(now, ping, loss, congested || overflow, manual_kbps());
+        if self.quality.map(|q| q.kbps) != Some(quality.kbps) {
+            log::debug!(
+                "[voice] target {} kbit/s, RTT {ping:.0} ms, loss {loss:.1}%",
+                quality.kbps
+            );
+        }
+        self.quality = Some(quality);
+    }
+
     /// Per-client-frame pump: paces `voice_playfile`, then drains the
     /// capture ring into the encoder. Called from the host tick before
     /// draining the outbox.
@@ -369,6 +422,12 @@ impl VoiceState {
             ring.clear();
             encoder
         };
+        if let Some(quality) = self.quality {
+            if let Err(e) = encoder.set_quality(quality) {
+                log::warn!("[voice] failed to adjust Opus: {e}");
+                self.quality = None;
+            }
+        }
         let peak = encoder.pending_peak();
         self.transmit_peak = 0.0;
         while let Some(result) = encoder.encode_frame() {
@@ -378,6 +437,7 @@ impl VoiceState {
                     self.sequence = self.sequence.wrapping_add(1);
                     if self.outbox.len() >= MAX_OUTBOX_FRAMES {
                         self.outbox.pop_front();
+                        self.outbox_overflow = true;
                         log::warn!("[voice] outbox full, oldest frame dropped");
                     }
                     self.outbox.push_back((self.sequence, pkt));
@@ -664,10 +724,7 @@ mod tests {
         state.pump_at(start + std::time::Duration::from_millis(40));
         assert_eq!(state.take_outbox().len(), 1);
         let peak = state.transmit_peak();
-        assert!(
-            (peak - 29_000.0 / 32768.0).abs() < 1e-4,
-            "loud peak {peak}"
-        );
+        assert!((peak - 29_000.0 / 32768.0).abs() < 1e-4, "loud peak {peak}");
 
         // Quiet-but-encoded: frames still go out, peak stays near zero.
         let quiet = vec![0u8; 1920]; // one frame of true silence

@@ -402,6 +402,43 @@ mod tests {
     }
 
     #[test]
+    fn simulated_ping_delays_a_udp_round_trip() {
+        let mut server = ServerEngine::new();
+        server.configure_player_slots(1, false);
+        let addr = listen(&mut server);
+        let (mut transport, mut client) = join(&mut server, addr, 1);
+        assert!(client.is_connected());
+        transport.set_lag_simulation(100., 0., 0.);
+        let step = Duration::from_millis(2);
+        let start = std::time::Instant::now();
+        client.send_message(DefaultChannel::Unreliable, b"ping".to_vec());
+        transport.send_packets(&mut client).unwrap();
+        let slots = server.players.slots();
+        let mut sent = None;
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(2), "no UDP echo");
+            let (packets, _) = server.network.poll(step, &slots, None);
+            for (slot, packet) in packets {
+                assert_eq!(packet, b"ping");
+                assert!(start.elapsed() >= Duration::from_millis(50));
+                sent = Some(std::time::Instant::now());
+                server
+                    .network
+                    .send_s2c_to_slot(slot, &[vec![SVC::Voice as u8, 42]]);
+            }
+            client.update(step);
+            transport.update(step, &mut client).unwrap();
+            transport.send_packets(&mut client).unwrap();
+            if let Some(echo) = client.receive_message(DefaultChannel::Unreliable) {
+                assert_eq!(&echo[..], &[SVC::Voice as u8, 42]);
+                assert!(sent.unwrap().elapsed() >= Duration::from_millis(50));
+                break;
+            }
+            std::thread::sleep(step);
+        }
+    }
+
+    #[test]
     fn transport_enforces_listen_and_dedicated_map_capacities() {
         for max_players in [1, 2, 4] {
             for reserve_local in [false, true] {

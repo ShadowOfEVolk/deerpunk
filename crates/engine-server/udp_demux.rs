@@ -1,8 +1,9 @@
 //! Single UDP socket: GoldSrc-style OOB demux → netcode/renet.
+mod lag;
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use renet::{ClientId, RenetClient, RenetServer};
 use renet_netcode::{ClientAuthentication, NetcodeTransportError, ServerConfig};
@@ -173,7 +174,33 @@ impl DemuxServerTransport {
     }
 }
 
+#[derive(Default)]
+struct LagSimulation {
+    inbound: lag::Link,
+    outbound: lag::Link,
+    half_rtt: Duration,
+    jitter: Duration,
+    loss: f32,
+}
+
+impl LagSimulation {
+    fn delay_enabled(&self) -> bool {
+        !self.half_rtt.is_zero() || !self.jitter.is_zero()
+    }
+
+    fn send(&mut self, socket: &UdpSocket, addr: SocketAddr, data: &[u8]) -> io::Result<()> {
+        if !self
+            .outbound
+            .enqueue(Instant::now(), data, self.half_rtt, self.jitter, self.loss)
+        {
+            socket.send_to(data, addr)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct DemuxClientTransport {
+    lag: Option<Box<LagSimulation>>,
     socket: UdpSocket,
     netcode_client: NetcodeClient,
     buffer: [u8; NETCODE_MAX_PACKET_BYTES],
@@ -189,8 +216,58 @@ impl DemuxClientTransport {
         Ok(Self {
             socket,
             netcode_client: NetcodeClient::new(current_time, authentication)?,
+            lag: None,
             buffer: [0; NETCODE_MAX_PACKET_BYTES],
         })
+    }
+
+    pub(crate) fn set_lag_simulation(&mut self, rtt_ms: f32, jitter_ms: f32, loss_percent: f32) {
+        let half_rtt = Duration::from_micros((rtt_ms.clamp(0., 5000.) * 500.) as u64);
+        let jitter = Duration::from_micros((jitter_ms.clamp(0., 1000.) * 1000.) as u64);
+        let loss = if loss_percent.is_finite() {
+            loss_percent.clamp(0., 100.)
+        } else {
+            0.
+        };
+        if self.lag.is_none() && half_rtt.is_zero() && jitter.is_zero() && loss == 0. {
+            return;
+        }
+        let lag = self.lag.get_or_insert_with(Default::default);
+        lag.half_rtt = half_rtt;
+        lag.jitter = jitter;
+        lag.loss = loss;
+    }
+
+    fn deliver_due(&mut self, client: &mut RenetClient) -> io::Result<()> {
+        let Some(lag) = &mut self.lag else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let flush = !lag.delay_enabled();
+        let pop = |link: &mut lag::Link| {
+            if flush {
+                link.pop_next()
+            } else {
+                link.pop(now)
+            }
+        };
+        while let Some(packet) = pop(&mut lag.outbound) {
+            self.socket
+                .send_to(&packet, self.netcode_client.server_addr())?;
+        }
+        while let Some(mut packet) = pop(&mut lag.inbound) {
+            if let Some(payload) = self.netcode_client.process_packet(&mut packet) {
+                client.process_packet(payload);
+            }
+        }
+        if flush && lag.loss == 0. {
+            self.lag = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn receive_silence(&self) -> Duration {
+        self.netcode_client.time_since_last_received_packet()
     }
 
     pub fn client_addr(&self) -> io::Result<SocketAddr> {
@@ -216,7 +293,11 @@ impl DemuxClientTransport {
         let packets = client.get_packets_to_send();
         for packet in packets {
             let (addr, payload) = self.netcode_client.generate_payload_packet(&packet)?;
-            self.socket.send_to(payload, addr)?;
+            if let Some(lag) = &mut self.lag {
+                lag.send(&self.socket, addr, payload)?;
+            } else {
+                self.socket.send_to(payload, addr)?;
+            }
         }
         Ok(())
     }
@@ -245,6 +326,7 @@ impl DemuxClientTransport {
             client.set_connecting();
         }
 
+        self.deliver_due(client)?;
         let server_addr = self.netcode_client.server_addr();
         loop {
             let packet = match self.socket.recv_from(&mut self.buffer) {
@@ -263,13 +345,25 @@ impl DemuxClientTransport {
                 Err(e) => return Err(NetcodeTransportError::IO(e)),
             };
 
+            if let Some(lag) = &mut self.lag {
+                if lag
+                    .inbound
+                    .enqueue(Instant::now(), packet, lag.half_rtt, lag.jitter, lag.loss)
+                {
+                    continue;
+                }
+            }
             if let Some(payload) = self.netcode_client.process_packet(packet) {
                 client.process_packet(payload);
             }
         }
 
         if let Some((packet, addr)) = self.netcode_client.update(duration) {
-            self.socket.send_to(packet, addr)?;
+            if let Some(lag) = &mut self.lag {
+                lag.send(&self.socket, addr, packet)?;
+            } else {
+                self.socket.send_to(packet, addr)?;
+            }
         }
 
         Ok(())

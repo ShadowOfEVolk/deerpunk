@@ -388,20 +388,14 @@ impl CmdSystem {
         self.register(CommandRegistration::new("voice_playfile").execute(|ctx| {
             match ctx.args.as_slice() {
                 ["stop"] => {
-                    if let Some(voice) = ctx
-                        .cmd
-                        .client_engine_mut()
-                        .and_then(|c| c.voice.as_mut())
+                    if let Some(voice) = ctx.cmd.client_engine_mut().and_then(|c| c.voice.as_mut())
                     {
                         voice.stop_file();
                         log::info!("[voice_playfile] stopped");
                     }
                 }
                 [path] => {
-                    let Some(voice) = ctx
-                        .cmd
-                        .client_engine_mut()
-                        .and_then(|c| c.voice.as_mut())
+                    let Some(voice) = ctx.cmd.client_engine_mut().and_then(|c| c.voice.as_mut())
                     else {
                         log::warn!("[voice_playfile] no client audio");
                         return;

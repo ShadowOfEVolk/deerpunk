@@ -4,6 +4,7 @@ use crate::compass;
 use deerpunk_engine_common::components::TransformComponent;
 use deerpunk_engine_common::physics::CharacterController;
 use deerpunk_engine_common::world::World;
+use deerpunk_engine_server::client_net::ConnectionWarning;
 use glam::{EulerRot, Quat, Vec3};
 use std::time::Instant;
 
@@ -227,12 +228,59 @@ fn begin_overlay(name: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
     deerpunk_engine_renderer::host_ui::begin_overlay(name, x, y, w, h)
 }
 
+/// Top-right connection alert, independent of the debug cvars (`net_show`,
+/// `cl_showfps`, …). Call inside the host UI frame.
+///
+/// `avoid` — fastpanel screen rect; the alert drops below it when both
+/// anchor top-right.
+pub fn connection_alert(warning: Option<ConnectionWarning>, avoid: Option<[f32; 4]>) {
+    let Some(warning) = warning else {
+        return;
+    };
+    use deerpunk_engine_renderer::host_ui;
+    let (title, color, stats) = match warning {
+        ConnectionWarning::Poor {
+            rtt_ms,
+            loss_percent,
+        } => (
+            "Poor connection",
+            [1.0, 0.804, 0.314],
+            Some(format!("{rtt_ms:.0} ms  {loss_percent:.0}% loss")),
+        ),
+        ConnectionWarning::Lost => ("Connection to server lost", [1.0, 0.325, 0.278], None),
+    };
+    let font = host_ui::console_font_height();
+    let scale = font / 13.0;
+    let [sw, sh] = host_ui::screen();
+    let margin = 8.0 * scale;
+    let w = (188.0 * scale + 16.0).min(sw - margin * 2.0);
+    let h = (font + 2.0) * if stats.is_some() { 2.0 } else { 1.0 } + 12.0;
+    let x = sw - w - margin;
+    let mut y = margin;
+    if let Some([ax, ay, aw, ah]) = avoid {
+        if x < ax + aw && x + w > ax && y < ay + ah {
+            y = (ay + ah + margin).min(sh - h - margin).max(margin);
+        }
+    }
+    if !begin_overlay("##netalert", x, y, w, h) {
+        return;
+    }
+    host_ui::alert_label(title, color);
+    if let Some(stats) = stats {
+        host_ui::alert_label(&stats, color);
+    }
+    end_window();
+}
+
 fn end_window() {
     deerpunk_engine_renderer::host_ui::end_window();
 }
 
 fn text(s: &str) {
     deerpunk_engine_renderer::host_ui::label(s);
+}
+fn text_colored(s: &str, rgba: [f32; 4]) {
+    deerpunk_engine_renderer::host_ui::label_colored(s, rgba);
 }
 
 fn separator() {

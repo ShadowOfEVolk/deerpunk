@@ -1002,6 +1002,7 @@ impl Host {
             // running into the next session.
             if let Some(voice) = client.voice.as_mut() {
                 voice.stop_file();
+                voice.reset_budget();
             }
             client.lightgrid.apply_config(&cvar);
             client.flush_client_scene(&mut self.mesh_registry);
@@ -1325,10 +1326,13 @@ impl Host {
             let frames = self
                 .client_engine
                 .as_mut()
-                .and_then(|c| c.voice.as_mut())
-                .map(|voice| {
+                .and_then(|c| {
+                    let voice = c.voice.as_mut()?;
+                    voice.update_budget(&mut c.network, || {
+                        self.cvar.get_f32_or("voice_bitrate", 0.) as i32
+                    });
                     voice.pump();
-                    voice.take_outbox()
+                    Some(voice.take_outbox())
                 })
                 .unwrap_or_default();
             for (sequence, pkt) in frames {
@@ -1499,6 +1503,17 @@ impl Host {
             systems_lines.as_deref(),
             lightgrid_hud.as_deref(),
             compass_frame,
+        );
+
+        // Network alert renders regardless of the debug HUD cvars.
+        let fp_rect = if deerpunk_engine_client::fastpanel::Fastpanel::visible(&self.cvar) {
+            client.fastpanel.last_rect()
+        } else {
+            None
+        };
+        deerpunk_engine_client::infobox::connection_alert(
+            client.network.connection_warning(),
+            fp_rect,
         );
 
         let r_showalloc = self.cvar.get_usize_or("r_showalloc", 0) as i32;

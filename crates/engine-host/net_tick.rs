@@ -5,6 +5,22 @@ use deerpunk_engine_common::network::ClientSessionPhase;
 use crate::Host;
 
 deerpunk_engine_common::cvar_def!(
+    "net_fakelag",
+    "0",
+    "Added UDP client round-trip latency in ms (0-5000), split equally between directions."
+);
+deerpunk_engine_common::cvar_def!(
+    "net_fakejitter",
+    "0",
+    "Random per-direction UDP delay variation in +/- ms (0-1000), floored at zero delay."
+);
+deerpunk_engine_common::cvar_def!(
+    "net_fakeloss",
+    "0",
+    "UDP client packet loss in percent per direction (0-100)."
+);
+
+deerpunk_engine_common::cvar_def!(
     "sv_tickrate",
     "60",
     "Server simulation ticks per second (fixed timestep).",
@@ -47,7 +63,16 @@ impl Host {
         let s2c = self
             .client_engine
             .as_mut()
-            .map(|c| c.network.poll(duration))
+            .map(|c| {
+                if c.network.is_connected() {
+                    c.network.set_lag_simulation(
+                        self.cvar.get_f32_or("net_fakelag", 0.0),
+                        self.cvar.get_f32_or("net_fakejitter", 0.0),
+                        self.cvar.get_f32_or("net_fakeloss", 0.0),
+                    );
+                }
+                c.network.poll(duration)
+            })
             .unwrap_or_default();
 
         if self
