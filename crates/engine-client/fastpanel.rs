@@ -210,7 +210,7 @@ impl Fastpanel {
         ui::end_window();
         if !self.logged_first_draw {
             self.logged_first_draw = true;
-            log::info!("[fastpanel] panel draw: {} items", self.items.len());
+            log::debug!("[fastpanel] panel draw: {} items", self.items.len());
         }
     }
 

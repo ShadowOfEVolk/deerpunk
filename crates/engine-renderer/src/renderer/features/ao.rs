@@ -539,6 +539,10 @@ impl AmbientOcclusion {
         }
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// `r_ao_radius` — maximum sample distance in world units.
     fn set_radius(&mut self, radius: f32) {
         let radius = if radius.is_finite() {

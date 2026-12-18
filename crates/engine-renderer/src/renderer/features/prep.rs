@@ -825,7 +825,7 @@ impl Renderer {
             self.frame_mesh_gpu_uploads += 1;
         }
         let kib = (total_v as u64 * batch_stride as u64 + total_i as u64 * 4) / 1024;
-        log::info!(
+        log::debug!(
             "[render] mesh slab: batch {batch_id} → {} sub-meshes, {} verts, {} indices, \
              {kib} KiB in one vertex+index allocation (buffer {})",
             layout.len(),

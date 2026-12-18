@@ -161,22 +161,40 @@ impl Gpu {
             }),
         )
         .expect("no device for wgpu");
-        // Startup diagnostic: shader resource budget and timestamp path.
+        // Compact one-time initialization report: actual device, backend/
+        // driver, enabled optional capabilities vs. what the adapter offers,
+        // and the render paths they select. Emitted here (device creation),
+        // never on surface resize.
+        let device_features = device.features();
+        let adapter_features = adapter.features();
+        let timestamp_ui = if !timestamps {
+            "off"
+        } else if timestamps_inside_encoders {
+            "in-encoder"
+        } else {
+            "pass-boundary"
+        };
+        let driver = if info.driver.is_empty() {
+            "?".to_string()
+        } else {
+            info.driver.clone()
+        };
         log::info!(
-            "[gpu] {} [{:?}]: texture page {} ({} cookie slots; adapter sampled textures/stage {}, binding array elements/stage {}), gpu timestamps {}",
+            "[gpu] {} [{:?} driver={} type={:?}]: required features ok; optional enabled/available: BC {}/{} ASTC {}/{} timestamps {}/{}; texture page {} ({} cookie slots), sampled/stage {}, binding-array/stage {}",
             info.name,
             info.backend,
+            driver,
+            info.device_type,
+            device_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+            device_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            adapter_features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+            timestamp_ui,
+            adapter_features.contains(TIMESTAMP_QUERY),
             texture_page_size(&device),
             COOKIE_SLOTS,
             adapter_limits.max_sampled_textures_per_shader_stage,
             adapter_limits.max_binding_array_elements_per_shader_stage,
-            if !timestamps {
-                "off"
-            } else if timestamps_inside_encoders {
-                "in-encoder"
-            } else {
-                "pass-boundary"
-            }
         );
         // Validation errors must never vanish silently: the default handler
         // only routes through the log crate, which may not be wired in every

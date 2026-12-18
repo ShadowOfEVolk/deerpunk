@@ -304,7 +304,8 @@ impl ClientEngine {
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
         instance_desc.flags = instance_flags.with_env();
         log::info!(
-            "[render] wgpu instance flags: hal_labels={} indirect_validation={}",
+            "[render] wgpu instance: {:?}, hal_labels={} indirect_validation={}",
+            instance_desc.flags,
             !instance_desc
                 .flags
                 .contains(wgpu::InstanceFlags::DISCARD_HAL_LABELS),
@@ -1074,10 +1075,9 @@ impl ClientEngine {
             output: self.audio_output.as_ref().unwrap().handle(),
         };
         let ok = backend.init(&ctx);
-        log::info!(
-            "[client] audio backend init: {}",
-            if ok { "ok" } else { "FAILED (disabled)" }
-        );
+        if !ok {
+            log::warn!("[client] audio backend init failed; audio disabled");
+        }
         self.audio = if ok { Some(backend) } else { None };
     }
 
@@ -2150,16 +2150,6 @@ impl ClientEngine {
             ui.frame()
         };
         if let Some(frame) = frame {
-            static LOG_ONCE: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !LOG_ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                log::info!(
-                    "[client] first UiFrame: draws={} new_meshes={} tex_uploads={}",
-                    frame.draws.len(),
-                    frame.meshes.len(),
-                    frame.textures.len()
-                );
-            }
             self.ui_has_frame = true;
             self.renderer.set_ui_frame(Some(frame));
         }

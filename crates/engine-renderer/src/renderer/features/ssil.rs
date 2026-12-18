@@ -673,6 +673,10 @@ impl Ssilvb {
         self.enabled = on;
     }
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// `r_ssil_intensity` — indirect strength multiplier.
     fn set_intensity(&mut self, intensity: f32) {
         self.intensity = if intensity.is_finite() {

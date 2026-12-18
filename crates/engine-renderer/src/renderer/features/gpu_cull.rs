@@ -1121,7 +1121,7 @@ impl GpuCull {
         if arena.commands >= commands {
             return;
         }
-        log::info!(
+        log::debug!(
             "[gpu-cull] arena {ring_index} grow: {} -> {commands} cmds (gen {})",
             arena.commands,
             self.arena_generation + 1,

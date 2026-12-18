@@ -528,7 +528,7 @@ impl CmdSystem {
             return;
         }
         for c in &cmds {
-            log::info!("[stuffcmds] {c}");
+            log::debug!("[stuffcmds] {c}");
             self.add_command(c.clone());
         }
         self.process_buffer();

@@ -172,7 +172,14 @@ fn main() {
     }
 
     log::info!(
-        "main() starting, cwd={}, engine_root={}, gamedir={}, log={}",
+        "deerpunk {} ({}-{}) | gamedir={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gamedir.display()
+    );
+    log::debug!(
+        "cwd={}, engine_root={}, gamedir={}, log={}",
         cwd.display(),
         engine_root.display(),
         gamedir.display(),
@@ -184,7 +191,7 @@ fn main() {
         let shaders = gamedir.join("shaders");
         if shaders.is_dir() {
             std::env::set_var("SHADER_DIR", &shaders);
-            log::info!("SHADER_DIR={}", shaders.display());
+            log::debug!("SHADER_DIR={}", shaders.display());
         } else {
             log::warn!("no shaders dir at {}", shaders.display());
         }
@@ -217,12 +224,12 @@ fn main() {
     }
     host.set_cli_inspector(cli.inspector_port, cli.inspector_host.clone());
 
-    log::info!("CLIENT_DLL={}", client_dll.display());
+    log::debug!("CLIENT_DLL={}", client_dll.display());
     // Loaded by the host once the client engine exists, i.e. after the startup
     // configs have fixed the `r_wgpu_*` instance flags.
     host.set_client_dll_path(client_dll.to_string_lossy().into_owned());
 
-    log::info!("SERVER_DLL={}", server_dll.display());
+    log::debug!("SERVER_DLL={}", server_dll.display());
     host.load_server_dll(&server_dll.to_string_lossy());
 
     // The startup configs run during the server gamelib handshake; the client

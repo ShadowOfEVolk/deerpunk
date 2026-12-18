@@ -851,6 +851,10 @@ pub struct Renderer {
     benchmark_last_present: Option<std::time::Instant>,
     /// Fraction of native size used for the composed output; 1.0 = native.
     render_scale: f32,
+    /// One-shot runtime-flag report still pending (emitted on the first
+    /// frame, after the client has synced cvars; the GPU device report is
+    /// separate, at device creation).
+    flags_reported: bool,
     /// Offscreen final color for scaled, benchmark and manual-step frames.
     output_target: Option<wgpu::TextureView>,
     output_blit: Option<OutputBlit>,
@@ -2317,6 +2321,7 @@ impl Renderer {
             manual_stepping: false,
             benchmark_last_present: None,
             render_scale: 1.0,
+            flags_reported: false,
             output_target: None,
             output_blit: None,
             camera_textures: HashMap::new(),
@@ -3479,6 +3484,7 @@ impl Renderer {
     ) -> wgpu::CommandEncoder {
         use crate::frame::scope::Phase;
 
+        self.report_runtime_flags_once();
         // `write_buffer` goes through wgpu's staging belt and is ordered before this
         // submit. The uniform ring keeps the previous frame's slot alive. Do not
         // `poll(wait_indefinitely)` here — that stalls the GPU for a full frame.
@@ -3647,6 +3653,36 @@ impl Renderer {
         self.last_profile = prof;
 
         encoder
+    }
+
+    /// One-shot INFO report of the runtime-renderer flags, emitted on the
+    /// first encoded frame of this renderer. The client syncs `r_*` cvars
+    /// every frame before encode, so the first frame already carries the
+    /// final configuration; the report never repeats (`encode_compose` runs
+    /// once per frame, resize included — the guard keeps it one line).
+    fn report_runtime_flags_once(&mut self) {
+        if self.flags_reported {
+            return;
+        }
+        self.flags_reported = true;
+        let aa = self.postfx.aa_strength > 0.0;
+        log::info!(
+            "[renderer] flags: gbuffer {}, aa {}, cull {}, ao {}, ssil {}, ddgi {}, shadows {} ({} cascades, {}px), volumetric {}, draw_transparent {}, fullbright {}, render scale {:.2}, vsync {}",
+            self.mesh_feature.gbuffer,
+            aa,
+            self.mesh_feature.occlusion,
+            self.ao.is_enabled(),
+            self.ssil.is_enabled(),
+            self.ddgi.is_enabled(),
+            self.shadows,
+            self.shadow_cascades,
+            self.shadow_size,
+            self.volumetric.is_enabled(),
+            self.mesh_feature.draw_transparent,
+            self.fullbright,
+            self.render_scale,
+            u8::from(self.vsync_enabled),
+        );
     }
 
     pub fn render_to_surface_with_game_frame(

@@ -497,7 +497,7 @@ fn discover_datapack_events(gamedir: &Path) -> SoundEventRegistry {
                 let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(fname);
                 match serde_json::from_str::<SoundEventDef>(&data) {
                     Ok(def) => {
-                        log::info!("[kira] event '{}' <- {}", stem, path.display());
+                        log::debug!("[kira] event '{}' <- {}", stem, path.display());
                         out.insert(stem, def);
                     }
                     Err(e) => log::warn!("[kira] bad sound_event {}: {e}", path.display()),
@@ -505,7 +505,7 @@ fn discover_datapack_events(gamedir: &Path) -> SoundEventRegistry {
             }
             Some("sound_banks") => match serde_json::from_str::<SoundEventBank>(&data) {
                 Ok(bank) => {
-                    log::info!(
+                    log::debug!(
                         "[kira] bank {} ({} events)",
                         path.display(),
                         bank.events.len()

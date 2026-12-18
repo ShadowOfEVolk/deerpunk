@@ -127,6 +127,9 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     deerpunk_engine_renderer::bind_log::set_enabled(cvar.get_usize_or("r_logbindgroups", 0) != 0);
     client.set_draw_ui(cvar.get_bool_or("r_drawui", true));
     client
+        .ui_controller
+        .set_log_widgets(cvar.get_bool_or("ui_log_widgets", false));
+    client
         .particles
         .set_capacity(cvar.get_usize_or("r_particles_max", 1 << 20));
 }

@@ -13,7 +13,7 @@ pub fn register_commands(cmd: &mut CmdSystem) {
         } else {
             ctx.cmd.pending_fastpanel.borrow_mut().clear();
         }
-        log::info!("[fastpanel] panel cleared");
+        log::debug!("[fastpanel] panel cleared");
     }));
 
     cmd.register(CommandRegistration::new("fp_add").execute(|ctx| {
@@ -24,7 +24,7 @@ pub fn register_commands(cmd: &mut CmdSystem) {
                 return;
             }
         };
-        log::info!("[fastpanel] added {}", item.describe());
+        log::debug!("[fastpanel] added {}", item.describe());
         if let Some(client) = ctx.cmd.client_engine_mut() {
             client.fastpanel.add(item);
         } else {
@@ -36,6 +36,6 @@ pub fn register_commands(cmd: &mut CmdSystem) {
         let cvar = ctx.cmd.cvar_sys();
         let on = !Fastpanel::visible(cvar);
         Fastpanel::set_visible(cvar, on);
-        log::info!("[fastpanel] panel {}", if on { "shown" } else { "hidden" });
+        log::debug!("[fastpanel] panel {}", if on { "shown" } else { "hidden" });
     }));
 }

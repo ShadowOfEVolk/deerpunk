@@ -667,12 +667,9 @@ impl Host {
                 self.server_phys_debug.clone(),
             );
             self.server_thread = Some(server_thread);
-            log::info!("[host] server simulation thread spawned");
         }
 
         stdin_cmd::start();
-
-        log::info!("Engine initialized");
     }
 
     /// Resolved client gamelib path; `Self::start_client` loads it.
@@ -865,7 +862,6 @@ impl Host {
             .clone()
             .or_else(|| self.cvar.get_string("sv_inspector_host"))
             .unwrap_or_else(|| "127.0.0.1".into());
-        log::info!("[inspector] start host={host} port={port}");
         self.inspector.start(&host, port);
     }
 
@@ -883,7 +879,11 @@ impl Host {
         // Server-world registration happens on the sim thread
         // (`ServerThreadCtx::setup`); this registers the client world.
         #[cfg(feature = "client")]
-        if let Some(client) = self.client_engine.as_ref() {
+        if let Some(client) = self.client_engine.as_mut() {
+            let cvar = self.cvar.clone();
+            client.world.set_log_registrations(move || {
+                cvar.get_bool_or(crate::cvar::ECS_LOG_REGISTRATION, false)
+            });
             register(&client.world);
         }
         #[cfg(not(feature = "client"))]
@@ -931,7 +931,9 @@ impl Host {
                 unsafe {
                     client.init(ctx_ptr, resolver);
                 }
-                self.client_engine.as_mut().unwrap().dll = Some(client);
+                let engine = self.client_engine.as_mut().unwrap();
+                engine.dll = Some(client);
+                engine.world.log_registration_summary("client");
                 log::info!("client DLL loaded: {}", path);
             }
             Err(e) => {
@@ -1156,8 +1158,12 @@ impl Host {
 
     #[cfg(feature = "client")]
     fn drain_ui_commands(&mut self) {
+        let log_cmds = self.cvar.get_bool_or("ui_log_commands", false);
         for line in deerpunk_ui::drain_commands() {
-            log::info!("[ui] cmd: {line}");
+            // Hover/select SFX (`s_play`) fire on every mouse-over; never worth logging.
+            if log_cmds && !line.trim_start().starts_with("s_play") {
+                log::info!("[ui] cmd: {line}");
+            }
             self.cmd.add_command(line);
         }
         self.cmd.tick();

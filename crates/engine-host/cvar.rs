@@ -15,6 +15,7 @@ deerpunk_engine_common::cvar_def!(
 
 const TIME_SCALE: &str = "sys_timescale";
 const PAUSED: &str = "sys_paused";
+pub(crate) const ECS_LOG_REGISTRATION: &str = "ecs_log_registration";
 
 deerpunk_engine_common::cvar_def!(
     TIME_SCALE,
@@ -23,6 +24,17 @@ deerpunk_engine_common::cvar_def!(
 );
 
 deerpunk_engine_common::cvar_def!(PAUSED, "0", "Local single-player simulation pause.");
+
+deerpunk_engine_common::cvar_def!(
+    ECS_LOG_REGISTRATION,
+    "0",
+    "Log ECS system/observer registrations and the per-world registration summary (1=on)."
+);
+deerpunk_engine_common::cvar_def!(
+    "ui_log_commands",
+    "0",
+    "Log console commands queued by UI scripts (0=off, 1=on). s_play hover/select SFX lines are always skipped."
+);
 
 fn is_valid_timescale(scale: f32) -> bool {
     scale.is_finite() && scale >= 0.0

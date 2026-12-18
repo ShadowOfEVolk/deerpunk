@@ -697,6 +697,12 @@ impl Renderer {
     }
 }
 
+impl VolumetricLighting {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+}
+
 impl RenderFeature for VolumetricLighting {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::VOLUME;
 

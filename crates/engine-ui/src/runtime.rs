@@ -720,7 +720,7 @@ fn load_default_fonts() -> bool {
             continue;
         };
         if unsafe { ffi::rmlui_load_font(c.as_ptr()) } != 0 {
-            log::info!(target: "ui", "font loaded: {rel}");
+            log::debug!(target: "ui", "font loaded: {rel}");
             ok = true;
         }
     }
@@ -822,6 +822,7 @@ unsafe extern "C" fn cb_log(level: c_int, msg: *const c_char) {
     match level {
         0 => log::error!(target: "rmlui", "{s}"),
         1 => log::warn!(target: "rmlui", "{s}"),
+        _ if s.starts_with("Loaded font face") => log::debug!(target: "rmlui", "{s}"),
         _ => log::info!(target: "rmlui", "{s}"),
     }
 }

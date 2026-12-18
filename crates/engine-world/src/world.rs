@@ -459,6 +459,10 @@ pub struct World {
     transform_invalidations_handle: *const TransformInvalidations,
     /// The transform-invalidation observers are registered once per world.
     transform_observers_registered: bool,
+    /// Optional host switch for individual registration messages.
+    log_registrations: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    registered_systems: AtomicU64,
+    registered_observers: AtomicU64,
 }
 
 unsafe impl Send for World {}
@@ -497,6 +501,9 @@ impl World {
             }),
             transform_invalidations_handle: std::ptr::null(),
             transform_observers_registered: false,
+            log_registrations: None,
+            registered_systems: AtomicU64::new(0),
+            registered_observers: AtomicU64::new(0),
         };
         world.entity_revs_handle = Arc::into_raw(Arc::clone(&world.entity_revs));
         world.register_entity_revision_observer();
@@ -1121,7 +1128,10 @@ impl World {
                 SystemSchedule::OnUpdate => sys::EcsOnUpdate,
             };
             let id: SystemId = sys::ecs_system_init(self.inner, &flecs_desc);
-            log::info!(target: "ecs", "registered system '{name}' query='{query}' id={id}");
+            self.registered_systems.fetch_add(1, Ordering::Relaxed);
+            if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+                log::info!(target: "ecs", "registered system '{name}' query='{query}' id={id}");
+            }
             id
         }
     }
@@ -1163,7 +1173,10 @@ impl World {
                 return Err(format!("observer init failed for query '{query}'"));
             }
         }
-        log::info!(target: "ecs", "observer '{query}'");
+        self.registered_observers.fetch_add(1, Ordering::Relaxed);
+        if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+            log::info!(target: "ecs", "observer '{query}'");
+        }
         Ok(())
     }
 
@@ -1193,13 +1206,30 @@ impl World {
             flecs_desc.phase = sys::EcsOnUpdate;
             flecs_desc.interval = interval_secs.max(0.0);
             let id: SystemId = sys::ecs_system_init(self.inner, &flecs_desc);
-            log::info!(
-                target: "ecs",
-                "registered progress system '{name_static}' query='{query_static}' id={id} interval={}s",
-                flecs_desc.interval
-            );
+            self.registered_systems.fetch_add(1, Ordering::Relaxed);
+            if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+                log::info!(
+                    target: "ecs",
+                    "registered progress system '{name_static}' query='{query_static}' id={id} interval={}s",
+                    flecs_desc.interval
+                );
+            }
             id
         }
+    }
+
+    /// Read the host's diagnostic switch only when a registration occurs.
+    pub fn set_log_registrations(&mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) {
+        self.log_registrations = Some(Box::new(enabled));
+    }
+
+    /// Aggregate per-world registration totals (systems + observers) since the
+    /// world was created. The entity-revision observer registers in [`Self::new`]
+    /// before any host cvar is read, so the system observer count always includes it.
+    pub fn log_registration_summary(&self, side: &str) {
+        let systems = self.registered_systems.load(Ordering::Relaxed);
+        let observers = self.registered_observers.load(Ordering::Relaxed);
+        log::info!(target: "ecs", "[{side}] {systems} systems, {observers} observers");
     }
 
     /// Move a progress system from `OnUpdate` onto a named Flecs phase.

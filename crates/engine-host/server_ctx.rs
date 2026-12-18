@@ -204,6 +204,10 @@ impl ServerThreadCtx {
     /// One-time setup on the sim thread (old `Host::server_initialize`):
     /// loaders, engine init, server-world component registration.
     pub fn setup(&mut self) {
+        let cvar = self.cvar.clone();
+        self.engine.world.set_log_registrations(move || {
+            cvar.get_bool_or(crate::cvar::ECS_LOG_REGISTRATION, false)
+        });
         deerpunk_engine_common::resource::register_default_loaders(&self.resources, &self.gamedir);
         if let Err(e) = self.engine.initialize(&self.gamedir) {
             log::error!("[host] server_engine.initialize: {e}");
@@ -234,7 +238,7 @@ impl ServerThreadCtx {
     /// Returns `true` when the gamelib loaded and `init` ran; callers must
     /// not treat a failed load as a loaded DLL (issue #8).
     pub fn load_server_dll(&mut self, path: &str) -> bool {
-        log::info!("[server-thread] loading gamelib: {path}");
+        log::debug!("[server-thread] loading gamelib: {path}");
         // A new DLL is a new identity: stale topics, the old gamelib's drain
         // callback (a fn pointer into code about to be replaced) and queued
         // events must never reach or fire into it.
@@ -247,6 +251,7 @@ impl ServerThreadCtx {
                     server.init(ctx_ptr, resolver);
                 }
                 self.engine.dll = Some(server);
+                self.engine.world.log_registration_summary("server");
                 log::info!("[server-thread] gamelib loaded: {path}");
             }
             Err(e) => {

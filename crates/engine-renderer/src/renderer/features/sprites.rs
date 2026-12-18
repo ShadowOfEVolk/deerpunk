@@ -216,7 +216,7 @@ impl Renderer {
         self.free_cells = (0..sprite_cells(new_size))
             .filter(|cell| !used.contains(cell))
             .collect();
-        log::info!(
+        log::debug!(
             "[sprite atlas] grown {old_size}x{old_size} -> {new_size}x{new_size} ({} sprites cached)",
             self.atlas.len()
         );
@@ -266,7 +266,7 @@ impl Renderer {
             self.sprite_bg = sprite_bg;
             self.sprite_texture = texture;
             self.sprite_atlas_size = SPRITE_ATLAS_MIN_SIZE;
-            log::info!(
+            log::debug!(
                 "[sprite atlas] shrunk {old_size}x{old_size} -> \
                  {SPRITE_ATLAS_MIN_SIZE}x{SPRITE_ATLAS_MIN_SIZE}"
             );

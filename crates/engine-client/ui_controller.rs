@@ -14,13 +14,21 @@ struct Widget {
 /// Manages loaded RmlUi documents. Id is a short name (`main_menu`) or relative path.
 pub struct UiController {
     widgets: HashMap<String, Widget>,
+    /// Host-synced `ui_log_widgets`; gates the `[ui]` widget lifecycle logs.
+    log_widgets: bool,
 }
 
 impl UiController {
     pub fn new() -> Self {
         Self {
             widgets: HashMap::new(),
+            log_widgets: false,
         }
+    }
+
+    /// Control the `[ui]` widget lifecycle logs (host syncs `ui_log_widgets`).
+    pub fn set_log_widgets(&mut self, on: bool) {
+        self.log_widgets = on;
     }
 
     /// Resolve id → asset path under `{gamedir}/ui`.
@@ -52,7 +60,9 @@ impl UiController {
         let doc = ui
             .load_document(&path)
             .ok_or_else(|| format!("failed to load ui document: {path}"))?;
-        log::info!("[ui] load id={key} path={path}");
+        if self.log_widgets {
+            log::info!("[ui] load id={key} path={path}");
+        }
         self.widgets.insert(
             key,
             Widget {
@@ -67,7 +77,9 @@ impl UiController {
     pub fn unload(&mut self, id: &str) -> Result<(), String> {
         let key = id.trim();
         if self.widgets.remove(key).is_some() {
-            log::info!("[ui] unload id={key}");
+            if self.log_widgets {
+                log::info!("[ui] unload id={key}");
+            }
             Ok(())
         } else {
             Err(format!("widget not loaded: {key}"))
@@ -79,7 +91,9 @@ impl UiController {
         if self.widgets.is_empty() {
             return;
         }
-        log::info!("[ui] clear {} widgets", self.widgets.len());
+        if self.log_widgets {
+            log::info!("[ui] clear {} widgets", self.widgets.len());
+        }
         self.widgets.clear();
     }
 
@@ -91,7 +105,9 @@ impl UiController {
             .ok_or_else(|| format!("widget not loaded: {key}"))?;
         w.doc.show();
         w.visible = true;
-        log::info!("[ui] show id={key}");
+        if self.log_widgets {
+            log::info!("[ui] show id={key}");
+        }
         Ok(())
     }
 
@@ -103,7 +119,9 @@ impl UiController {
             .ok_or_else(|| format!("widget not loaded: {key}"))?;
         w.doc.hide();
         w.visible = false;
-        log::info!("[ui] hide id={key}");
+        if self.log_widgets {
+            log::info!("[ui] hide id={key}");
+        }
         Ok(())
     }
 

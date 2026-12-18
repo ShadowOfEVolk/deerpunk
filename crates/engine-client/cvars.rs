@@ -24,6 +24,11 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "ui_log_widgets",
+    "0",
+    "Log UI widget load/unload/clear/show/hide (0=off, 1=on)."
+);
+deerpunk_engine_common::cvar_def!(
     "cl_showfps",
     "0",
     "Show FPS in the client infobox (0=off, 1=on).",

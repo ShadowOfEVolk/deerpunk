@@ -2167,9 +2167,6 @@ impl PhysicsBackend for RapierPhysicsBackend {
 
         self.attached = true;
         super::ecs_sync::register_sync_systems(self, world);
-        log::info!(
-            "[physics] PhysCollider/CharacterController observers, OnRemove RigidBody cleanup, PhysicsRigidBodyPrepare/PhysicsSyncIn/Writeback systems; prepare→step→writeback"
-        );
     }
 
     fn set_capsule_skin(&mut self, skin: f32) {
