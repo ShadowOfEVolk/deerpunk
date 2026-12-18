@@ -26,7 +26,7 @@ authoritative server simulation and a client. Game code talks to the engine only
 
 ## Features
 
-### Game libraries and simulation
+### ⚙️ Game libraries and simulation
 
 - **Runtime**
   - Load separate Rust client and server game libraries through the versioned [MethodDB C ABI][methoddb].
@@ -45,7 +45,7 @@ authoritative server simulation and a client. Game code talks to the engine only
   - Simulate rigid bodies, colliders and sensors in fixed substeps and write the results back to ECS components.
   - Use raycasts, capsule casts and character controllers for movement and interaction.
 
-### Multiplayer
+### 🌐 Multiplayer
 
 - **Transport**
   - Connect remote clients over UDP or use in-process loopback for a listen server. Both paths use the same packet format.
@@ -66,7 +66,7 @@ authoritative server simulation and a client. Game code talks to the engine only
   - Capture microphone input and encode it with Opus. The server forwards compressed packets to listeners selected by the game, without decoding audio.
   - Reorder incoming packets and conceal losses before handing decoded PCM to the game for playback. Use the same transport for team radio or proximity chat.
 
-### Rendering
+### 🎨 Rendering
 
 - **[Persistent GPU scene][gpu-scene]**
   - Keep mesh and instance data resident on the GPU. Reuse scene slots across frames and upload only changed ranges.
@@ -88,7 +88,7 @@ authoritative server simulation and a client. Game code talks to the engine only
   - Declare vertex layouts and material properties in shader annotations. Bind shader variants to console variables to switch features without rebuilding entities.
   - Recompile shaders on demand with `reload_shaders`. A magenta fallback makes failed shaders visible in the scene.
 
-### Assets, animation and effects
+### ✨ Assets, animation and effects
 
 - **[Resource loading][resources]**
   - Load and cache assets by URI. Register custom loaders for game formats or expose generated content under virtual paths.
@@ -106,7 +106,7 @@ authoritative server simulation and a client. Game code talks to the engine only
 Game formats can live outside the engine. [deerpunk-gold](https://github.com/ShadowOfEVolk/deerpunk-gold)
 adds GoldSrc BSP, WAD, MDL and SPR loaders to game libraries.
 
-### UI and audio
+### 🎛️ UI and audio
 
 - **[RmlUi and Lua][ui]**
   - Build menus and HUDs from styled documents with data binding and Lua scripts.
@@ -117,7 +117,7 @@ adds GoldSrc BSP, WAD, MDL and SPR loaders to game libraries.
 - **[Audio providers][audio]**
   - Use Kira with the engine's SDL output by default, or register a game-provided backend such as FMOD through `v1:audio:set_provider`.
 
-### Inspection and automation
+### 🔍 Inspection and automation
 
 - **[Live inspector][inspector]**
   - Inspect client and server entities, component fields, signals and timing data over WebSocket JSON-RPC. Request only changes since a known revision.
