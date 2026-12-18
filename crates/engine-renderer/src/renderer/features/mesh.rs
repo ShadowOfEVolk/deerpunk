@@ -501,7 +501,10 @@ pub(crate) fn nearest_light_order(
 ) {
     out.clear();
     out.extend(point_lights.iter().enumerate().filter_map(|(i, light)| {
-        light.flags.contains(LightFlags::SURFACES).then_some(i as u32)
+        light
+            .flags
+            .contains(LightFlags::SURFACES)
+            .then_some(i as u32)
     }));
     if out.len() <= MAX_POINT_LIGHTS {
         return;
@@ -1126,8 +1129,11 @@ impl Renderer {
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
         // Visible decals force the geometry prepass on the primary camera:
         // the decal pass reads the G-buffer normals beside the depth.
-        let capture = matches!(ctx.snapshot.target, crate::snapshot::RenderTarget::Texture { .. })
-            && ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::SKY != 0;
+        let capture =
+            matches!(
+                ctx.snapshot.target,
+                crate::snapshot::RenderTarget::Texture { .. }
+            ) && ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::SKY != 0;
         if prepass_flavour(
             ctx.primary || capture,
             self.mesh_feature.gbuffer || !ctx.snapshot.decals.is_empty(),
@@ -1201,9 +1207,10 @@ impl Renderer {
                 _pad_cam: 0.0,
                 fog_start: self.scene_fog[0],
                 fog_falloff: self.scene_fog[1],
-                _pad_fog: [0.0; 2],
+                light_steps: self.light_steps,
+                light_rgb: self.light_rgb,
                 fog_color: self.scene_fog_color,
-                _pad_end: 0.0,
+                ambient_min: self.ambient_min,
             }),
         );
         ctx.prof.mesh_stats.uniforms_ms = lap_ms(ctx.lap);

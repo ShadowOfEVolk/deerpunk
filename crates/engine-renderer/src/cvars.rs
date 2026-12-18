@@ -3,6 +3,18 @@
 use deerpunk_engine_common::cvar_def::RENDERINFO;
 
 deerpunk_engine_common::cvar_def!(
+    "r_light_bits",
+    "0",
+    "Quantized lighting steps for meshes (0=off, 1..12; N = 2^N-1 intervals per unit of linear intensity).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_light_quantize_rgb",
+    "0",
+    "Light quantization mode (0=brightness via Rec709 luma, 1=independent RGB channels).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_showfps",
     "0",
     "Alias of cl_showfps (legacy).",
@@ -30,6 +42,12 @@ deerpunk_engine_common::cvar_def!(
     "r_fullbright",
     "0",
     "Skip mesh lighting (1=albedo only).",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
+    "r_ambient_min",
+    "0.015",
+    "Minimum ambient/baked radiance floor for lit diffuse (linear 0..0.05; 0 = original).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

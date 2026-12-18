@@ -320,13 +320,21 @@ pub(crate) struct MeshViewUniform {
     /// setter clamps to ≥ 1). Color is linear RGB.
     fog_start: f32,
     fog_falloff: f32,
-    _pad_fog: [f32; 2],
+    /// Quantized-lighting steps for meshes (`r_light_bits`: 0 = off, else
+    /// `2^bits - 1` intervals per unit of linear intensity, computed CPU-side).
+    light_steps: f32,
+    /// Quantization mode (`r_light_quantize_rgb`: 0 = brightness, 1 = independent RGB).
+    light_rgb: f32,
     fog_color: [f32; 3],
-    _pad_end: f32,
+    /// Minimum ambient/baked radiance floor (`r_ambient_min`, linear). The lit
+    /// path clamps its ambient/baked diffuse term to at least this before AO
+    /// (trailing pad slot after `fog_color`).
+    ambient_min: f32,
 }
 
 const _: () = {
     assert!(std::mem::offset_of!(MeshViewUniform, fog_color) == 96);
+    assert!(std::mem::offset_of!(MeshViewUniform, ambient_min) == 108);
     assert!(std::mem::size_of::<MeshViewUniform>() == 112);
 };
 
@@ -974,6 +982,12 @@ pub struct Renderer {
     scene_fog: [f32; 2],
     /// Fog color, linear RGB (gamelib `set_scene_fog_color`).
     scene_fog_color: [f32; 3],
+    /// Quantized lighting (`r_light_bits`): 0 = off, else `2^bits - 1` steps.
+    light_steps: f32,
+    /// Quantization mode (`r_light_quantize_rgb`): 0 = brightness, 1 = RGB.
+    light_rgb: f32,
+    /// Minimum ambient/baked radiance floor (`r_ambient_min`, linear 0..0.05).
+    ambient_min: f32,
 
     /// Last frame CPU encode breakdown (`r_speeds`).
     last_profile: RenderFrameProfile,
@@ -1247,6 +1261,9 @@ impl Renderer {
         let scene_ambient: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
         let scene_fog: [f32; 2] = [0.0, 0.0];
         let scene_fog_color: [f32; 3] = [0.0, 0.0, 0.0];
+        let light_steps: f32 = 0.0;
+        let light_rgb: f32 = 0.0;
+        let ambient_min: f32 = 0.0;
         // One pool for every material texture. Its fixed default slots: white
         // sRGB (albedo, emissive), flat normal and white ORM in linear data
         // (a material without an emissive map keeps glowing with its
@@ -2355,6 +2372,9 @@ impl Renderer {
             scene_ambient,
             scene_fog,
             scene_fog_color,
+            light_steps,
+            light_rgb,
+            ambient_min,
             last_profile: RenderFrameProfile::default(),
             gpu_timer,
             gpu_timer_frame: None,
@@ -2699,6 +2719,23 @@ impl Renderer {
     /// Fog color, linear RGB (components are not clamped: gamelib decides).
     pub fn set_scene_fog_color(&mut self, color: [f32; 3]) {
         self.scene_fog_color = color;
+    }
+
+    /// Quantized lighting for meshes (`r_light_bits` / `r_light_quantize_rgb`).
+    /// `bits = 0` disables quantization; `1..12` yields `2^bits - 1` steps.
+    pub fn set_light_quantize(&mut self, bits: u32, independent_rgb: bool) {
+        self.light_steps = if bits == 0 {
+            0.0
+        } else {
+            ((1u32 << bits) - 1) as f32
+        };
+        self.light_rgb = if independent_rgb { 1.0 } else { 0.0 };
+    }
+
+    /// Minimum ambient/baked radiance floor (`r_ambient_min`): linear value in
+    /// 0..0.05; 0 disables the floor (original behavior).
+    pub fn set_ambient_min(&mut self, ambient_min: f32) {
+        self.ambient_min = ambient_min.clamp(0.0, 0.05);
     }
 
     /// Current scene sun (xyz direction, w = intensity).

@@ -28,9 +28,52 @@ struct MeshViewUniform {
     /// band start, e-folding falloff (`< 1` = off) and linear RGB color.
     fog_start: f32,
     fog_falloff: f32,
+    /// Quantized lighting (`r_light_bits`): 0 = off, else `2^bits - 1`
+    /// intervals per unit of linear intensity (computed CPU-side).
+    light_steps: f32,
+    /// Quantization mode (`r_light_quantize_rgb`): 0 = brightness (Rec709
+    /// luma), 1 = independent RGB channels.
+    light_rgb: f32,
     fog_color: vec3<f32>,
-    _pad_end: f32,
+    /// Minimum ambient/baked radiance floor (`r_ambient_min`, linear RGB):
+    /// the lit path clamps its ambient/diffuse-baked term to at least this
+    /// before AO. `0` = original behavior (no floor).
+    ambient_min: f32,
 };
+
+/// Quantize a linear light color to `mesh_view.light_steps` discrete levels
+/// per unit intensity. `light_steps == 0` (r_light_bits 0) returns the color
+/// unchanged. Mode `light_rgb != 0` quantizes each channel independently;
+/// otherwise only the Rec709 linear luma is quantized and the RGB ratios are
+/// preserved by scaling with `quantized_luma / luma` (zero luma passes
+/// through unchanged). No HDR clamping.
+fn quantize_light(light: vec3<f32>) -> vec3<f32> {
+    let steps = mesh_view.light_steps;
+    if steps <= 0.0 {
+        return light;
+    }
+    let q = vec3<f32>(round(light * steps)) / steps;
+    if mesh_view.light_rgb != 0.0 {
+        return q;
+    }
+    let luma = dot(light, vec3<f32>(0.2126, 0.7152, 0.0722));
+    if luma <= 0.0 {
+        return light;
+    }
+    return q * (round(luma * steps) / steps / luma);
+}
+
+/// Floor the ambient/baked diffuse term of a lit surface so it never drops
+/// below `r_ambient_min` (linear RGB). Applied to the ambient/indirect
+/// contribution *before* AO scales it; `0` returns `baked` unchanged. The
+/// floor is per-channel: a channel below the minimum is raised to it.
+fn ambient_floor(baked: vec3<f32>) -> vec3<f32> {
+    let floor = mesh_view.ambient_min;
+    if floor <= 0.0 {
+        return baked;
+    }
+    return max(baked, vec3<f32>(floor));
+}
 
 // Same field names shaders already read (`mu.view_proj`, `mu.model`, `mu.camera_pos`).
 struct MeshUniform {

@@ -33,6 +33,13 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
     client.set_transform_fullwalk(cvar.get_bool_or("cl_xf_fullwalk", false));
     let r = client.renderer_mut();
     r.set_fullbright(cvar.get_bool_or("r_fullbright", false));
+    r.set_light_quantize(
+        cvar.get_f32_or("r_light_bits", 0.0)
+            .round()
+            .clamp(0.0, 12.0) as u32,
+        cvar.get_f32_or("r_light_quantize_rgb", 0.0) >= 0.5,
+    );
+    r.set_ambient_min(cvar.get_f32_or("r_ambient_min", 0.015));
     r.set_vsync(cvar.get_bool_or("r_vsync", true));
     r.set_benchmark(cvar.get_bool_or("r_benchmark", false));
     let e = cvar.get_f32_or("r_exposure", 1.0);
