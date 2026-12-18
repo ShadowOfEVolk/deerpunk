@@ -1224,7 +1224,9 @@ impl Renderer {
         // the hardware decodes sRGB per view.
         let texture_set_textures_entry = wgpu::BindGroupLayoutEntry {
             binding: 1,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            // `VERTEX | FRAGMENT`: vertex stages `textureLoad` page textures
+            // (indexed per material row); samplers stay fragment-only.
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Float { filterable: true },
                 view_dimension: wgpu::TextureViewDimension::D2,
