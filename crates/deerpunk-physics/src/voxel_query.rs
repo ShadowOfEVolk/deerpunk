@@ -150,11 +150,7 @@ pub fn cast_ray_volume(
                 origin[2] + d[2] * dist,
             ];
             return Some(RayCastHit {
-                fraction: if max_dist > 0.0 {
-                    dist / max_dist
-                } else {
-                    1.0
-                },
+                fraction: if max_dist > 0.0 { dist / max_dist } else { 1.0 },
                 normal,
                 point,
                 entity,
@@ -389,7 +385,10 @@ mod tests {
             let i = x + y * VOXEL_VOLUME_SIZE + z * VOXEL_VOLUME_SIZE * VOXEL_VOLUME_SIZE;
             bits[i >> 3] |= 1 << (i & 7);
         }
-        VoxelVolume { origin, solid: bits }
+        VoxelVolume {
+            origin,
+            solid: bits,
+        }
     }
 
     /// Rays entering through each of the six volume faces: the normal is the
@@ -443,7 +442,11 @@ mod tests {
         let origin = [13.5, 24.5, 20.0];
         let hit = cast_ray_volume(&vol, origin, [0.0, 0.0, 7.0], 40.0, 1).expect("hit");
         // Enters the volume at z=30 (t=10), first solid face at z=35 (t=15).
-        assert!((hit.fraction - 15.0 / 40.0).abs() < 1e-4, "got {}", hit.fraction);
+        assert!(
+            (hit.fraction - 15.0 / 40.0).abs() < 1e-4,
+            "got {}",
+            hit.fraction
+        );
         assert_eq!(hit.normal, [0.0, 0.0, -1.0]);
         assert!((hit.point[2] - 35.0).abs() < 1e-4);
         assert_eq!(hit.point[0], 13.5);
@@ -456,7 +459,10 @@ mod tests {
         let vol = volume([0, 0, 0], &[[14, 0, 0], [10, 0, 0]]);
         let hit = cast_ray_volume(&vol, [-2.0, 0.5, 0.5], [1.0, 0.0, 0.0], 40.0, 1).expect("hit");
         let dist = hit.fraction * 40.0;
-        assert!((dist - 12.0).abs() < 1e-4, "near cell face at x=10, got {dist}");
+        assert!(
+            (dist - 12.0).abs() < 1e-4,
+            "near cell face at x=10, got {dist}"
+        );
     }
 
     /// Origin already inside a solid cell: hit at distance 0.

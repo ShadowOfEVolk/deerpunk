@@ -285,7 +285,9 @@ fn resolve_server_dll(
     let ext = std::env::consts::DLL_EXTENSION;
     let candidates = [
         gamedir.join(format!("dlls/server/showcase_amd64.{ext}")),
-        engine_root.join(format!("examples/showcase/gamedir/dlls/server/showcase_amd64.{ext}")),
+        engine_root.join(format!(
+            "examples/showcase/gamedir/dlls/server/showcase_amd64.{ext}"
+        )),
     ];
     for c in &candidates {
         if c.is_file() {
@@ -312,7 +314,9 @@ fn resolve_client_dll(
     let ext = std::env::consts::DLL_EXTENSION;
     let candidates = [
         gamedir.join(format!("dlls/client/client_amd64.{ext}")),
-        engine_root.join(format!("examples/showcase/gamedir/dlls/client/client_amd64.{ext}")),
+        engine_root.join(format!(
+            "examples/showcase/gamedir/dlls/client/client_amd64.{ext}"
+        )),
     ];
     for c in &candidates {
         if c.is_file() {
@@ -436,11 +440,8 @@ mod tests {
 
     /// Unique scratch gamedir for the launch-resolution tests.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "deerpunk-launch-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("deerpunk-launch-{}-{}", name, std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -473,7 +474,10 @@ mod tests {
             Path::new("/somewhere/else"),
             Path::new("/somewhere/else"),
         );
-        assert_eq!(resolved, PathBuf::from("/abs/game/dlls/client/client_amd64.dylib"));
+        assert_eq!(
+            resolved,
+            PathBuf::from("/abs/game/dlls/client/client_amd64.dylib")
+        );
     }
 
     #[test]
@@ -487,14 +491,22 @@ mod tests {
             Path::new("/nonexistent"),
             &engine_root,
         );
-        assert!(resolved.is_file(), "client candidate missing: {}", resolved.display());
+        assert!(
+            resolved.is_file(),
+            "client candidate missing: {}",
+            resolved.display()
+        );
         let resolved = resolve_server_dll(
             None,
             Path::new("/nonexistent"),
             Path::new("/nonexistent"),
             &engine_root,
         );
-        assert!(resolved.is_file(), "server candidate missing: {}", resolved.display());
+        assert!(
+            resolved.is_file(),
+            "server candidate missing: {}",
+            resolved.display()
+        );
     }
 
     #[test]

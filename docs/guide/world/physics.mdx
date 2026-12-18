@@ -14,7 +14,7 @@ the voxel queries add, and what a game library calls to use it.
 `ServerEngine::frame` runs `world.simulate(delta_time)` first, then
 `physics.advance(&world, delta_time)` — the ECS systems of the tick see last step's poses,
 and the new poses land before the next tick's replication. The accumulator decouples the
-solver from the tick rate: the server ticks at `sv_tickrate` (20 by default) while Rapier
+solver from the tick rate: the server ticks at `sv_tickrate` (60 by default) while Rapier
 always steps in `1/60 s` slices, so a 50 ms tick integrates as three clean substeps instead
 of one 50 ms chunk. Leftover time beyond five slices is dropped; a hitch costs simulation
 time, never a death spiral.

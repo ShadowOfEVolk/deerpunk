@@ -232,12 +232,12 @@ pub fn apply_component(
                 .get("dormant")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let id = world.component_init::<NetworkEntity>();
-            world.set(
-                entity,
-                id,
-                NetworkEntity::from_prefab_paths(&hot, &cold, dormant),
+            let mut ne = NetworkEntity::from_prefab_paths(&hot, &cold, dormant);
+            ne.set_interp_opt_out(
+                value.get("interpolate").and_then(|v| v.as_bool()) == Some(false),
             );
+            let id = world.component_init::<NetworkEntity>();
+            world.set(entity, id, ne);
             Ok(())
         }
         other => Err(format!("unknown component in prefab/scene: {other}")),

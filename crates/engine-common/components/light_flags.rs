@@ -12,9 +12,8 @@ impl LightFlags {
     pub const SURFACES: Self = Self(1);
     pub const VOLUMETRICS: Self = Self(2);
     pub const SCREEN_SPACE_SHADOWS: Self = Self(4);
-    pub const ALL: Self = Self(
-        Self::SURFACES.0 | Self::VOLUMETRICS.0 | Self::SCREEN_SPACE_SHADOWS.0,
-    );
+    pub const ALL: Self =
+        Self(Self::SURFACES.0 | Self::VOLUMETRICS.0 | Self::SCREEN_SPACE_SHADOWS.0);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

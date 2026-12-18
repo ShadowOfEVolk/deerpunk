@@ -636,27 +636,27 @@ impl SceneSync {
                                             model,
                                             bounds: world_bounds,
                                             mesh: m.mesh,
-                                        material: dm.handle,
-                                        material_row,
-                                        shader_id,
-                                        layer_mask: draw_layers,
-                                        uniform_aux,
-                                        draw_fx,
-                                        hidden,
-                                    },
-                                );
-                                inserts += 1;
-                                if draw_fx != 0 {
-                                    let _ = scene.update_draw_fx(slot, draw_fx);
+                                            material: dm.handle,
+                                            material_row,
+                                            shader_id,
+                                            layer_mask: draw_layers,
+                                            uniform_aux,
+                                            draw_fx,
+                                            hidden,
+                                        },
+                                    );
+                                    inserts += 1;
+                                    if draw_fx != 0 {
+                                        let _ = scene.update_draw_fx(slot, draw_fx);
+                                    }
+                                    if hidden && scene.set_hidden(slot, true) {
+                                        updates += 1;
+                                    }
+                                } else {
+                                    self.slots.remove(&ent);
                                 }
-                                if hidden && scene.set_hidden(slot, true) {
-                                    updates += 1;
-                                }
-                            } else {
-                                self.slots.remove(&ent);
+                                continue;
                             }
-                            continue;
-                        }
                             prev.stamp = stamp;
                             if prev.model != model || prev.bounds != world_bounds {
                                 if scene.update_transform(prev.slot, model, world_bounds) {
@@ -671,9 +671,7 @@ impl SceneSync {
                                 updates += 1;
                                 prev.uniform_aux = uniform_aux;
                             }
-                            if prev.draw_fx != draw_fx
-                                && scene.update_draw_fx(prev.slot, draw_fx)
-                            {
+                            if prev.draw_fx != draw_fx && scene.update_draw_fx(prev.slot, draw_fx) {
                                 updates += 1;
                                 prev.draw_fx = draw_fx;
                             }
@@ -814,9 +812,7 @@ impl SceneSync {
                             aux_col.and_then(|c| c.get(i)).copied(),
                             dm,
                         ),
-                        draw_fx: fx_col
-                            .and_then(|c| c.get(i))
-                            .map_or(0, |f| f.packed),
+                        draw_fx: fx_col.and_then(|c| c.get(i)).map_or(0, |f| f.packed),
                         grid_eligible: aux_col.is_some(),
                         hidden: world.has(ent, self.mesh_draw_hidden_id),
                     };

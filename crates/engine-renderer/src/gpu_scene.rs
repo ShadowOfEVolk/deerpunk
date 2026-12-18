@@ -695,11 +695,7 @@ impl GpuScene {
 
     /// Set (or clear with `None`) the per-slot mixed-stream rejection marker.
     pub fn set_multimesh_rejected_revision(&mut self, slot: SceneSlot, revision: Option<u64>) {
-        if let Some(state) = self
-            .entry_mut(slot)
-            .multimesh
-            .as_mut()
-        {
+        if let Some(state) = self.entry_mut(slot).multimesh.as_mut() {
             state.rejected_revision = revision;
         }
     }

@@ -15,8 +15,7 @@ fn resolve(r: Resolver, name: &str) -> Option<*const ()> {
 pub struct TexturesApi {
     ctx: *mut u8,
     /// Rewrite an uploaded texture's pixels by URI → 0 ok, -1 error.
-    update_fn:
-        Option<extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize) -> i32>,
+    update_fn: Option<extern "C" fn(*mut u8, *const u8, usize, u32, u32, *const u8, usize) -> i32>,
     /// [`Self::update_texture`] with the colour space declared for the
     /// materialization case → 0 ok, -1 error.
     update_fmt_fn:

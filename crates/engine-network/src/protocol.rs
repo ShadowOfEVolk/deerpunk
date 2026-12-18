@@ -42,6 +42,9 @@ pub enum SVC {
     /// Body: `[u64 LE id][u32 LE chunk_index][u32 LE chunk_total]
     /// [u32 LE total_len][bytes ≤ MAX_CHUNK_BYTES]`.
     BlobChunk = 16,
+    /// Server performance telemetry (`super::server_perf::ServerPerfRpc`).
+    /// Body: `[f32 LE tps][f32 LE target][f32 LE tick_ms]`.
+    ServerPerf = 17,
 }
 
 impl SVC {
@@ -64,6 +67,7 @@ impl SVC {
             14 => Some(Self::ParticlesEmit),
             15 => Some(Self::Voice),
             16 => Some(Self::BlobChunk),
+            17 => Some(Self::ServerPerf),
             _ => None,
         }
     }

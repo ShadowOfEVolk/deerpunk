@@ -160,7 +160,9 @@ fn hooks_borrow_variable_payload_and_keep_derived_size_validation() {
 
     let mut host = MessageHost::default();
     let api = host.api();
-    hook_user_message!(&api, Borrowed<'_>, |msg| BORROWED.set(msg.0.as_ptr().addr())).unwrap();
+    hook_user_message!(&api, Borrowed<'_>, |msg| BORROWED
+        .set(msg.0.as_ptr().addr()))
+    .unwrap();
     hook_user_message!(&api, Mixed, |msg| MIXED.set(msg.range)).unwrap();
     hook_user_message!(&api, Counter, |msg| {
         if let Counter::Value(value) = msg {

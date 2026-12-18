@@ -8,6 +8,9 @@ pub const NET_FIELDS_MAX: usize = 16;
 /// Skip per-frame hot replication after initial `stream.in` (map geometry, static func_wall, …).
 pub const NET_FLAG_DORMANT: u8 = 1;
 
+/// Prefab JSON `"interpolate": false` — client applies pose fields directly (no snapshot capture).
+pub const NET_FLAG_NO_INTERP: u8 = 2;
+
 /// Server-authored replication marker. Client spawns via prefab + hot/cold paths.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +63,20 @@ impl NetworkEntity {
     #[inline]
     pub fn is_dormant(&self) -> bool {
         self.flags & NET_FLAG_DORMANT != 0
+    }
+
+    #[inline]
+    pub fn is_interp_opt_out(&self) -> bool {
+        self.flags & NET_FLAG_NO_INTERP != 0
+    }
+
+    #[inline]
+    pub fn set_interp_opt_out(&mut self, off: bool) {
+        if off {
+            self.flags |= NET_FLAG_NO_INTERP;
+        } else {
+            self.flags &= !NET_FLAG_NO_INTERP;
+        }
     }
 
     pub fn set_prefab(&mut self, name: &str) {

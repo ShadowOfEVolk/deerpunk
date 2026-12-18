@@ -466,7 +466,9 @@ mod tests {
     #[test]
     fn set_parent_attach_detach_crosses_the_boundary() {
         SET_PARENT_CALLS.lock().unwrap().clear();
-        let mut world = FakeWorld { entities: Vec::new() };
+        let mut world = FakeWorld {
+            entities: Vec::new(),
+        };
         let api = api(&mut world);
         api.set_parent(7, Some(9));
         api.set_parent(7, None);

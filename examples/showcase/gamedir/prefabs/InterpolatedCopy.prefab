@@ -1,0 +1,11 @@
+{
+  // Blue test ball: native snapshot interpolation on the client.
+  // Same radius as the pawn (maze::RADIUS) so one shared unit sphere fits all.
+  "components": {
+    "TransformComponent": { "scale": [0.35, 0.35, 0.35] },
+    "NetworkEntity": {
+      "hot": ["TransformComponent.position"],
+      "interpolate": true
+    }
+  }
+}

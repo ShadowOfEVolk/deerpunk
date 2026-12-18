@@ -231,30 +231,37 @@ fn begin_overlay(name: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
 /// Top-right connection alert, independent of the debug cvars (`net_show`,
 /// `cl_showfps`, …). Call inside the host UI frame.
 ///
+/// `perf` — low server tickrate stats; shown alongside the
+/// connection warning, suppressed while the server is lost.
 /// `avoid` — fastpanel screen rect; the alert drops below it when both
 /// anchor top-right.
-pub fn connection_alert(warning: Option<ConnectionWarning>, avoid: Option<[f32; 4]>) {
-    let Some(warning) = warning else {
-        return;
-    };
+pub fn connection_alert(
+    warning: Option<ConnectionWarning>,
+    perf: Option<&str>,
+    avoid: Option<[f32; 4]>,
+) {
     use deerpunk_engine_renderer::host_ui;
-    let (title, color, stats) = match warning {
-        ConnectionWarning::Poor {
-            rtt_ms,
-            loss_percent,
-        } => (
-            "Poor connection",
-            [1.0, 0.804, 0.314],
-            Some(format!("{rtt_ms:.0} ms  {loss_percent:.0}% loss")),
-        ),
-        ConnectionWarning::Lost => ("Connection to server lost", [1.0, 0.325, 0.278], None),
+    const AMBER: [f32; 3] = [1.0, 0.804, 0.314];
+    let lost = matches!(warning, Some(ConnectionWarning::Lost));
+    let rows = if lost {
+        1
+    } else {
+        2 * (usize::from(warning.is_some()) + usize::from(perf.is_some()))
     };
+    if rows == 0 {
+        return;
+    }
     let font = host_ui::console_font_height();
     let scale = font / 13.0;
     let [sw, sh] = host_ui::screen();
     let margin = 8.0 * scale;
-    let w = (188.0 * scale + 16.0).min(sw - margin * 2.0);
-    let h = (font + 2.0) * if stats.is_some() { 2.0 } else { 1.0 } + 12.0;
+    let stats_width = if lost {
+        0.0
+    } else {
+        perf.map_or(0, str::len) as f32 * font * 0.62
+    };
+    let w = ((188.0 * scale).max(stats_width) + 16.0).min(sw - margin * 2.0);
+    let h = (font + 2.0) * rows as f32 + 12.0;
     let x = sw - w - margin;
     let mut y = margin;
     if let Some([ax, ay, aw, ah]) = avoid {
@@ -265,9 +272,21 @@ pub fn connection_alert(warning: Option<ConnectionWarning>, avoid: Option<[f32; 
     if !begin_overlay("##netalert", x, y, w, h) {
         return;
     }
-    host_ui::alert_label(title, color);
-    if let Some(stats) = stats {
-        host_ui::alert_label(&stats, color);
+    if lost {
+        host_ui::alert_label("Connection to server lost", [1.0, 0.325, 0.278]);
+    } else {
+        if let Some(ConnectionWarning::Poor {
+            rtt_ms,
+            loss_percent,
+        }) = warning
+        {
+            host_ui::alert_label("Poor connection", AMBER);
+            host_ui::alert_label(&format!("{rtt_ms:.0} ms  {loss_percent:.0}% loss"), AMBER);
+        }
+        if let Some(stats) = perf {
+            host_ui::alert_label("Low server tickrate", AMBER);
+            host_ui::alert_label(stats, AMBER);
+        }
     }
     end_window();
 }

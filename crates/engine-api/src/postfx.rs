@@ -160,8 +160,7 @@ impl PostFxApi {
     /// while enabled. Off by default.
     pub fn history(&self, on: bool) -> Result<(), String> {
         let code = (crate::optional_fn(&self.history_fn, "v1:renderer:postfx_history"))(
-            self.ctx,
-            on as i32,
+            self.ctx, on as i32,
         );
         if code == 0 {
             Ok(())
@@ -193,8 +192,7 @@ impl PostFxApi {
     /// semantics; the value is clamped to `[0, 1]` (non-finite → 0).
     pub fn history_decay(&self, decay: f32) -> Result<(), String> {
         let code = (crate::optional_fn(&self.history_decay_fn, "v1:renderer:postfx_history_decay"))(
-            self.ctx,
-            decay,
+            self.ctx, decay,
         );
         if code == 0 {
             Ok(())

@@ -13,7 +13,8 @@ pub struct RendererApiResolved {
     set_sky_palette_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
     set_procedural_sky_fn: Option<unsafe extern "C" fn(*mut u8, i32) -> i32>,
     set_gamelib_sky_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
-    load_shader_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> u32>,
+    load_shader_fn:
+        Option<unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> u32>,
     shader_vertex_size_fn: Option<unsafe extern "C" fn(*mut u8, u32) -> u32>,
     reload_shaders_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
     capture_request_fn: Option<unsafe extern "C" fn(*mut u8) -> i32>,
@@ -74,13 +75,10 @@ impl RendererApiResolved {
     /// Upload a raw RGBA texture (atlas built in memory). Returns MeshTexture slot (0 = failed).
     pub fn upload_texture_raw(&self, pixels: &[u8], w: u32, h: u32) -> u32 {
         unsafe {
-            (optional_fn(&self.upload_texture_raw_fn, "v1:renderer:upload_texture_raw"))(
-                self.ctx,
-                pixels.as_ptr(),
-                pixels.len(),
-                w,
-                h,
-            )
+            (optional_fn(
+                &self.upload_texture_raw_fn,
+                "v1:renderer:upload_texture_raw",
+            ))(self.ctx, pixels.as_ptr(), pixels.len(), w, h)
         }
     }
 
@@ -90,10 +88,10 @@ impl RendererApiResolved {
     /// Fullscreen procedural sky (`gamedir/shaders/sky.wgsl`). Not a camera material.
     pub fn set_procedural_sky(&self, enable: bool) -> i32 {
         unsafe {
-            (optional_fn(&self.set_procedural_sky_fn, "v1:renderer:set_procedural_sky"))(
-                self.ctx,
-                if enable { 1 } else { 0 },
-            )
+            (optional_fn(
+                &self.set_procedural_sky_fn,
+                "v1:renderer:set_procedural_sky",
+            ))(self.ctx, if enable { 1 } else { 0 })
         }
     }
 
@@ -115,7 +113,10 @@ impl RendererApiResolved {
         let am_bytes: &[u8] =
             unsafe { std::slice::from_raw_parts(ambient.as_ptr() as *const u8, 16) };
         unsafe {
-            (optional_fn(&self.set_scene_lighting_fn, "v1:renderer:set_scene_lighting"))(
+            (optional_fn(
+                &self.set_scene_lighting_fn,
+                "v1:renderer:set_scene_lighting",
+            ))(
                 self.ctx,
                 sd_bytes.as_ptr(),
                 sd_bytes.len(),
@@ -146,11 +147,10 @@ impl RendererApiResolved {
             bytes[i * 4..i * 4 + 4].copy_from_slice(&c.to_le_bytes());
         }
         unsafe {
-            (optional_fn(&self.set_scene_fog_color_fn, "v1:renderer:set_scene_fog_color"))(
-                self.ctx,
-                bytes.as_ptr(),
-                bytes.len(),
-            )
+            (optional_fn(
+                &self.set_scene_fog_color_fn,
+                "v1:renderer:set_scene_fog_color",
+            ))(self.ctx, bytes.as_ptr(), bytes.len())
         }
     }
 
@@ -177,10 +177,10 @@ impl RendererApiResolved {
     /// `#@vertex` stride of a shader loaded by [`load_shader`]. `0` if the id is unknown.
     pub fn shader_vertex_size(&self, shader_id: u32) -> u32 {
         unsafe {
-            (optional_fn(&self.shader_vertex_size_fn, "v1:renderer:shader_vertex_size"))(
-                self.ctx,
-                shader_id,
-            )
+            (optional_fn(
+                &self.shader_vertex_size_fn,
+                "v1:renderer:shader_vertex_size",
+            ))(self.ctx, shader_id)
         }
     }
 

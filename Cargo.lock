@@ -3044,8 +3044,10 @@ dependencies = [
 name = "showcase-server"
 version = "0.1.0"
 dependencies = [
+ "deerpunk-engine-common",
  "deerpunk-engine-ffi",
  "deerpunk-sdk-common",
+ "glam 0.33.3",
  "log",
 ]
 

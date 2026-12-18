@@ -58,13 +58,21 @@ impl CvarApi {
     /// An existing cvar with no text returns `Some(String::new())`.
     pub fn get_string(&self, name: &str) -> Option<String> {
         let read = |out, capacity| {
-            usize::try_from((self.get_string_fn)(self.ctx, name.as_ptr(), name.len(), out, capacity))
-                .ok()
+            usize::try_from((self.get_string_fn)(
+                self.ctx,
+                name.as_ptr(),
+                name.len(),
+                out,
+                capacity,
+            ))
+            .ok()
         };
         let mut small = [0_u8; 256];
         let mut required = read(small.as_mut_ptr(), small.len())?;
         if required <= small.len() {
-            return std::str::from_utf8(&small[..required]).ok().map(str::to_owned);
+            return std::str::from_utf8(&small[..required])
+                .ok()
+                .map(str::to_owned);
         }
         let mut out = Vec::new();
         loop {

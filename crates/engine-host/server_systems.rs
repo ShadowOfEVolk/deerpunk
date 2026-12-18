@@ -410,12 +410,24 @@ pub fn snapshot(out: &mut Vec<PanelRow>) -> Snapshot {
 
 /// Shape a snapshot into infobox section lines: header, column header, top
 /// rows (already sorted), the `OUTSIDE` row last, then a totals line.
-fn infobox_lines_from(snap: &Snapshot, rows: &[PanelRow], budget_ms: f64) -> Vec<String> {
+fn infobox_lines_from(
+    snap: &Snapshot,
+    rows: &[PanelRow],
+    rate: f64,
+    tps: Option<f64>,
+) -> Vec<String> {
     let mut lines = Vec::with_capacity(rows.len() + 4);
-    lines.push(format!(
-        "sv systems ({}t wall {:.2}/{:.2}ms)",
-        snap.ticks, snap.wall_ms, budget_ms
-    ));
+    let mut header = format!("sv systems ({}t", snap.ticks);
+    use std::fmt::Write;
+    if let Some(tps) = tps {
+        write!(header, " {tps:.0} TPS").unwrap();
+    }
+    if rate == 0.0 {
+        header.push_str(" unlimited)");
+    } else {
+        write!(header, " budget {:.3}ms)", 1000.0 / rate).unwrap();
+    }
+    lines.push(header);
     lines.push(format!(
         "{:<16.16} {:>7} {:>6} {:>7} {:>6}",
         "system", "self", "last", "max", "%tick"
@@ -436,22 +448,22 @@ fn infobox_lines_from(snap: &Snapshot, rows: &[PanelRow], budget_ms: f64) -> Vec
         "OUTSIDE", snap.outside_ms, snap.outside_last_ms, snap.outside_max_ms, outside_pct
     ));
     lines.push(format!(
-        "ecs {:.2}ms · outside {:.2}ms · wall {:.2}/{:.2}ms",
-        snap.ecs_ms, snap.outside_ms, snap.wall_ms, budget_ms
+        "ecs {:.2}ms · outside {:.2}ms · wall {:.3}ms",
+        snap.ecs_ms, snap.outside_ms, snap.wall_ms
     ));
     lines
 }
 
 /// Infobox section lines for the host overlay (`sv_showsystems` on).
 /// `None` until the first tick completed.
-pub fn infobox_lines(budget_ms: f64) -> Option<Vec<String>> {
+pub fn infobox_lines(rate: f64, tps: Option<f64>) -> Option<Vec<String>> {
     let mut rows: Vec<PanelRow> = Vec::new();
     let snap = snapshot(&mut rows);
     if snap.ticks == 0 {
         return None;
     }
     rows.truncate(TOP_ROWS);
-    Some(infobox_lines_from(&snap, &rows, budget_ms))
+    Some(infobox_lines_from(&snap, &rows, rate, tps))
 }
 
 #[cfg(test)]

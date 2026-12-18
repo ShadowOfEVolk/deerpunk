@@ -121,7 +121,8 @@ fn assert_close(pos: [f32; 3], gpu: [f32; 4], cpu: LightGridSample) {
 #[test]
 fn gpu_light_grid_matches_cpu_sampler() {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    if pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).is_err()
+    if pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        .is_err()
     {
         eprintln!("[lightgrid parity] no GPU adapter; skipping");
         return;
@@ -135,7 +136,10 @@ fn gpu_light_grid_matches_cpu_sampler() {
     cvar.set("r_lightgrid_chunk_size", "2");
     cvar.set("r_lightgrid_probe_spacing", "1");
     let mut cpu_grid = LightGrid::new();
-    assert!(cpu_grid.apply_config(&cvar), "config change resets the grid");
+    assert!(
+        cpu_grid.apply_config(&cvar),
+        "config change resets the grid"
+    );
     assert!(cpu_grid.set_slot(1, rgb(1.0, 1.0, 1.0)));
 
     let red = vec![rgb(1.0, 0.0, 0.0); 8];

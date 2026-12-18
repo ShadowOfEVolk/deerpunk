@@ -145,22 +145,109 @@ Distance-gated replication is on by default: `sv_aoi_radius` (64 world units, `0
 disables it). Every tick the server builds one interest set per player slot:
 
 - The anchor is the pawn's `TransformComponent.position`. A slot without a pawn or an
-  entity without a position cannot be gated and stays relevant.
+  entity without a position bypasses the distance check, but not PVS.
 - An entity entering the radius is streamed in **per slot** with a fresh `StreamIn`.
   Leaving the radius sends that slot a `StreamOut`; the client destroys its shadow.
 - Hot deltas go only to the slots currently holding the entity, batched as one
   `StreamUpdate` per slot per tick.
 
-Dormant entities are the exception: they are broadcast once at bind to everyone and stay
-in every slot's set — they never stream out and never emit deltas. A fresh join starts
-with everything bound (`mark_slot_full`) and out-of-radius ticks trim it with
-`StreamOut`, so a join snapshot is never computed per radius.
+Dormant entities bypass both filters. They stream in once and can still receive hot
+updates. The initial snapshot respects PVS; distance trimming starts on the next AOI pass.
 
-<Aside title="Join snapshot is whole-world">
-Because a join starts "holding everything", the first seconds after connect pay for the
-entire map regardless of `sv_aoi_radius`. Large maps trim over the following ticks, not
-instantly.
+Distance gating can be combined with a second, game-defined filter: a zone-based
+potentially-visible set (PVS). The server keeps one `network::visibility::Visibility`
+state; a game drives it through the `api.visibility` namespace on the SDK. The two
+filters are ANDed: an entity is relevant to a slot only when it is inside the slot's
+AOI radius **and** passes the slot's PVS bit.
+
+### Zone-based PVS with `api.visibility`
+
+The model has three pieces:
+
+1. **Zones** — up to 65,536 named-by-index regions of the map (`0` is the first zone).
+   The game assigns entities to zones.
+2. **Rows** — one visibility row per zone (or per player): a byte array where bit *i*
+   means "zone *i* is visible from here". Rows are `ceil(count / 8)` bytes wide, bits
+   packed **LSB first** (bit 0 = the low bit of byte 0). Padding bits past the zone
+   count are ignored.
+3. **Player selection** — each slot either points at a preloaded row (`set_player_zone`)
+   or carries its own dynamic row (`set_player_pvs`).
+
+#### Lifecycle and scope
+
+Everything lives on the server simulation thread and is keyed by player slot. A visibility
+session belongs to one map: the host resets the state before every map load
+(`start_map`) and before the world is cleared, so a game should re-define zones and rows
+in its map-load path, not once per process. When the game never configures anything the
+state stays empty and replication behaves exactly as before — distance gating only.
+
+```rust
+use deerpunk_engine_sdk::{EngineApi, visibility::VisibilityError};
+
+fn load_visibility(api: &EngineApi, door: u64) -> Result<(), VisibilityError> {
+    let vis = &api.visibility;
+    vis.configure(4)?;
+    vis.set_zone_pvs(0, &[0b0101])?; // village sees zones 0 and 2
+    vis.set_zone_pvs(1, &[0b1110])?; // mines see zones 1, 2 and 3
+    vis.set_zones(door, &[0, 2])     // either visible zone is enough
+}
+```
+
+#### Assigning and selecting
+
+`set_zones` is the entity side: which zone(s) an object belongs to. `set_player_zone`
+and `set_player_pvs` are the player side: which row a slot uses.
+
+```rust
+// On connect, then only when the player crosses a boundary:
+api.visibility.set_player_zone(slot, 1)?;
+
+// Alternatively, override the selection when a portal opens:
+api.visibility.set_player_pvs(slot, &[0b1111])?;
+
+// Return to distance-only filtering, or remove one object's membership:
+api.visibility.clear_player_pvs(slot)?;
+api.visibility.clear_zones(door)?;
+```
+
+Rules that fall out of the design:
+
+- **Empty means unrestricted.** An entity with no zones, and a player with no configured
+  row, bypass PVS entirely — only AOI gates them. An *all-zero* mask is the opposite:
+  it hides every zoned object from that slot.
+- **Missing rows are errors, not defaults.** `set_player_zone(slot, z)` fails when zone
+  `z` was never given a row with `set_zone_pvs` — a silent whole-map view is worse than a
+  loud error. Call `clear_player_pvs(slot)` explicitly to disable filtering.
+- **Preload rows, don't rebuild them.** `set_zone_pvs` stores the row once per available
+  zone; `set_player_zone` then just points the slot at it — no copying on selection.
+- **Changes are tracked, not polled.** The visibility state flags itself only when
+  membership, a row, or a player's selection actually changes; that is what triggers a
+  full relevance sweep for otherwise stationary entities.
+- **Pawn and dormant carve-outs.** The slot's own pawn is always relevant regardless of
+  its zone (the engine tracks it from `player.entity`), and dormant entities keep their
+  existing contract: streamed once to everyone, never gated by AOI or PVS.
+
+#### Join and initial snapshot
+
+Set the player's zone in `server_player_connected` or `server_join_init`, before
+the initial snapshot is built. Waiting for the first game frame is too late.
+The snapshot applies PVS immediately; the distance check starts on the first AOI pass. Once
+the player moves between zones, `set_player_zone` / `set_player_pvs` streams the newly
+visible objects in and streams the rest out, exactly like crossing an AOI radius.
+
+<Aside title="Join snapshot cost">
+Without PVS the join starts "holding everything" and the first seconds after connect pay
+for the entire map regardless of `sv_aoi_radius`. With a configured zone row the join
+baseline is filtered by the same row, so a player who joins inside a small zone receives
+only that zone's slice of the map.
 </Aside>
+
+#### Errors
+
+The SDK returns `Result<(), VisibilityError>`. Configure the map before assigning
+zones (`NotConfigured`) and load a row before selecting it (`NoZoneRow`).
+Invalid indices, lengths, entities or slots return `InvalidArgument`. Clients and
+older hosts without the `v1:visibility` methods return `Unsupported`.
 
 ## The encoding
 
@@ -183,10 +270,10 @@ the same bytes.
 | 10 | `StreamIn` | spawn baseline |
 | 11 | `StreamOut` | `net_id: u16` |
 | 12 | `StreamUpdate` | batched hot deltas |
-| 13 | `UserCmdAck` | last applied cmd sequence + server tick |
+| 13 | `UserCmdAck` | last applied cmd sequence + server tick; timed commands also carry the matching pawn position, then optionally a `u16`-length-prefixed game payload of at most 512 bytes |
 
-Client to server there are only three: `CLC::Nop` (0), `CLC::UserCmd` (2, a fixed 64-byte
-blob — see [prediction and interpolation](prediction-and-interpolation.mdx)) and
+Client-to-server messages include `CLC::Nop` (0), `CLC::UserCmd` (2, one or more
+64-byte commands — see [prediction and interpolation](prediction-and-interpolation.mdx)) and
 `CLC::ClientCommand` (3, a length-prefixed console line).
 
 A field list is a count byte followed by `(PropertyId, value)` pairs — `PropertyId` as
@@ -245,7 +332,7 @@ During play the two loops stay independent:
 
 - **Server tick** — drain CLC packets, gamelib frame, ECS simulate, physics, replication
   pass (destroy sweep, spawn gate, hot deltas),
-  deliver broadcast and per-slot packets, send `UserCmdAck`s for newly seen sequences.
+  deliver broadcast and per-slot packets, send `UserCmdAck`s for newly processed sequences.
 - **Client frame** — poll the transport and apply S2C packets, run the gamelib frame
   (input sampling, prediction), then `tick_world`: sample interpolation and run the
   single ECS simulate.
@@ -256,6 +343,8 @@ During play the two loops stay independent:
 |---|---|
 | [engine-network/src/protocol.rs](../../../crates/engine-network/src/protocol.rs) | The `SVC` / `CLC` command ids |
 | [engine-server/network/prefab_rep.rs](../../../crates/engine-server/network/prefab_rep.rs) | `ServerPrefabReplication`: net id binding, AOI gating, dirty-tag hot deltas (three Flecs systems) |
+| [engine-server/network/visibility.rs](../../../crates/engine-server/network/visibility.rs) | `Visibility`: zone memberships, PVS rows, per-slot pawn anchors |
+| [engine-api/src/visibility.rs](../../../crates/engine-api/src/visibility.rs) | SDK `api.visibility` namespace over the `v1:visibility:*` binds |
 | [engine-common/network/stream_rep.rs](../../../crates/engine-common/network/stream_rep.rs) | `StreamInRpc`, `StreamOutRpc`, `StreamUpdateBatchRpc` wire format |
 | [engine-client/network/prefab_rep.rs](../../../crates/engine-client/network/prefab_rep.rs) | Client apply: prefab cache spawn, field apply, interp capture |
 | [engine-common/network/field_apply.rs](../../../crates/engine-common/network/field_apply.rs) | Field read/write against `PropertyRegistry` and layout metadata |

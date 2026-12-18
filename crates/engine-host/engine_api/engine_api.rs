@@ -210,7 +210,13 @@ mod tests {
         let mut wrong_ret = declared.clone();
         wrong_ret.insert(name, AbiSignature::c(sig.args, AbiTy::F32));
         let mut wrong_conv = declared.clone();
-        wrong_conv.insert(name, AbiSignature { convention: "system", ..sig });
+        wrong_conv.insert(
+            name,
+            AbiSignature {
+                convention: "system",
+                ..sig
+            },
+        );
         for (label, d, g) in [
             ("dropped arg", dropped_args, generated.clone()),
             ("wrong ret", wrong_ret, generated.clone()),

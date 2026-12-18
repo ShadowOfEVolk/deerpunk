@@ -11,4 +11,6 @@ path = "src/lib.rs"
 [dependencies]
 deerpunk-engine-ffi = { path = "../../../crates/engine-ffi" }
 deerpunk-sdk-common = { path = "../../../crates/sdk-common" }
+deerpunk-engine-common = { path = "../../../crates/engine-common" }
 log = "0.4"
+glam = "0.33"

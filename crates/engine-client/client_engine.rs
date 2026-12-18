@@ -10,12 +10,11 @@ use deerpunk_engine_common::input::{
     KEY_RIGHT, KEY_RSHIFT,
 };
 use deerpunk_engine_common::material::{MaterialHandle, ShaderPreprocessor};
-use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
+use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::resource::mesh::Mesh;
-use deerpunk_engine_common::resource::{ResourceManager, ShaderSource, path_to_file_uri};
+use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
 use deerpunk_engine_common::world::{ComponentId, QueryId, World};
-use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
 use deerpunk_engine_renderer::renderer::{Renderer, ShaderSources};
@@ -23,6 +22,7 @@ use deerpunk_engine_renderer::shader_registry::ShaderRegistry;
 use deerpunk_engine_renderer::snapshot::{
     BonePaletteUpload, RenderScene, RenderSnapshot, RenderTarget,
 };
+use deerpunk_engine_renderer::ScreenSprite;
 use deerpunk_engine_renderer::{COLOR_TEX_FORMAT, DATA_TEX_FORMAT};
 
 use crate::camera_compose::pack_surface_camera;
@@ -237,6 +237,8 @@ pub struct ClientEngine {
     pub rep: ClientPrefabReplication,
     /// Until `SVC::InitDone` (listen channel or UDP).
     pub join_phase: ClientSessionPhase,
+    /// Latest overload report for the active server, cleared on recovery.
+    pub low_tickrate: Option<String>,
     pub lan_browser: LanBrowser,
     pub demo_writer: Option<demo::DemoWriter>,
     pub demo_player: Option<demo::DemoPlayer>,
@@ -382,6 +384,7 @@ impl ClientEngine {
             fastpanel: crate::fastpanel::Fastpanel::default(),
             rep: ClientPrefabReplication::new(),
             join_phase: ClientSessionPhase::Idle,
+            low_tickrate: None,
             lan_browser: LanBrowser::default(),
             demo_writer: None,
             demo_player: None,
@@ -928,6 +931,7 @@ impl ClientEngine {
         self.audio_started.clear();
         self.server_sound_loops.clear();
         self.usercmd_channel.reset();
+        self.low_tickrate = None;
         self.local_sim.clear();
         self.lightgrid.clear();
         self.audio_query = None;

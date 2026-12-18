@@ -70,10 +70,14 @@ pub fn expand(options: Options, item: Item) -> Result<TokenStream> {
         return Err(Error::new_spanned(name, "`fallible` requires `custom`"));
     }
     if custom && size.is_none() {
-        return Err(Error::new_spanned(name, "`custom` requires an explicit `size`"));
+        return Err(Error::new_spanned(
+            name,
+            "`custom` requires an explicit `size`",
+        ));
     }
 
-    let wire_name = wire_name.unwrap_or_else(|| LitStr::new(&name.unraw().to_string(), name.span()));
+    let wire_name =
+        wire_name.unwrap_or_else(|| LitStr::new(&name.unraw().to_string(), name.span()));
     let cfg = attrs.iter().filter(|attr| attr.path().is_ident("cfg"));
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let (expected_size, fixed) = match derived {
@@ -117,23 +121,25 @@ pub fn expand(options: Options, item: Item) -> Result<TokenStream> {
     } else {
         quote!(self.encode())
     };
-    let encoded_sends = custom.then(|| quote! {
-        /// Send already-encoded payload bytes to a zero-based client slot.
-        #vis fn send_encoded_to(
-            api: &::deerpunk_engine_sdk::EngineApi,
-            slot: ::core::primitive::u32,
-            bytes: &[::core::primitive::u8],
-        ) -> ::core::result::Result<(), ::std::string::String> {
-            #check_slot
-            api.net.um_send_slot(slot, Self::__USER_MESSAGE_NAME, bytes)
-        }
+    let encoded_sends = custom.then(|| {
+        quote! {
+            /// Send already-encoded payload bytes to a zero-based client slot.
+            #vis fn send_encoded_to(
+                api: &::deerpunk_engine_sdk::EngineApi,
+                slot: ::core::primitive::u32,
+                bytes: &[::core::primitive::u8],
+            ) -> ::core::result::Result<(), ::std::string::String> {
+                #check_slot
+                api.net.um_send_slot(slot, Self::__USER_MESSAGE_NAME, bytes)
+            }
 
-        /// Send already-encoded payload bytes to all clients.
-        #vis fn broadcast_encoded(
-            api: &::deerpunk_engine_sdk::EngineApi,
-            bytes: &[::core::primitive::u8],
-        ) -> ::core::result::Result<(), ::std::string::String> {
-            api.net.um_broadcast(Self::__USER_MESSAGE_NAME, bytes)
+            /// Send already-encoded payload bytes to all clients.
+            #vis fn broadcast_encoded(
+                api: &::deerpunk_engine_sdk::EngineApi,
+                bytes: &[::core::primitive::u8],
+            ) -> ::core::result::Result<(), ::std::string::String> {
+                api.net.um_broadcast(Self::__USER_MESSAGE_NAME, bytes)
+            }
         }
     });
 

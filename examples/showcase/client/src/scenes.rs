@@ -13,6 +13,14 @@ pub struct CameraPose {
     pub pitch: f32,
 }
 
+/// How a test is brought into the scene: a staged glTF load, or the
+/// prediction board (no glTF — `Board` is built once the client is in game).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TestKind {
+    Gltf,
+    Prediction,
+}
+
 /// One renderer test scene.
 #[derive(Clone, Copy, Debug)]
 pub struct TestScene {
@@ -32,7 +40,17 @@ pub struct TestScene {
     /// scenes with archives may set this — a missing archive fails the load.
     pub animations_dir: Option<&'static str>,
     pub camera: CameraPose,
+    /// What loading this test means (see [`TestKind`]).
+    pub kind: TestKind,
 }
+
+/// Start pose: fixed top-down view over the maze board (`prediction` keeps
+/// the camera parked here; fly input is off for that test).
+pub const PREDICTION_CAMERA: CameraPose = CameraPose {
+    position: [0.0, 0.0, 13.0],
+    yaw: 0.0,
+    pitch: -std::f32::consts::FRAC_PI_2,
+};
 
 /// Start pose: eye level on the café street, looking along it.
 pub const BISTRO_CAMERA: CameraPose = CameraPose {
@@ -98,6 +116,7 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 1.0,
         animations_dir: None,
         camera: OCCLUSION_CAMERA,
+        kind: TestKind::Gltf,
     },
     TestScene {
         name: "materials",
@@ -107,6 +126,7 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 1.0,
         animations_dir: None,
         camera: MATERIALS_CAMERA,
+        kind: TestKind::Gltf,
     },
     TestScene {
         name: "bistro",
@@ -116,6 +136,7 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 1.0,
         animations_dir: None,
         camera: BISTRO_CAMERA,
+        kind: TestKind::Gltf,
     },
     TestScene {
         name: "interior",
@@ -125,6 +146,7 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 1.0,
         animations_dir: None,
         camera: INTERIOR_CAMERA,
+        kind: TestKind::Gltf,
     },
     TestScene {
         name: "cornell",
@@ -134,6 +156,7 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 1.0,
         animations_dir: None,
         camera: CORNELL_CAMERA,
+        kind: TestKind::Gltf,
     },
     TestScene {
         name: "fox",
@@ -143,6 +166,17 @@ pub const TESTS: &[TestScene] = &[
         root_scale: 0.01,
         animations_dir: Some("scenes/fox"),
         camera: FOX_CAMERA,
+        kind: TestKind::Gltf,
+    },
+    TestScene {
+        name: "prediction",
+        dir: "",
+        file: "",
+        note: "Prediction test — maze board, 3 clients, input smoothing vs server",
+        root_scale: 1.0,
+        animations_dir: None,
+        camera: PREDICTION_CAMERA,
+        kind: TestKind::Prediction,
     },
 ];
 
@@ -180,6 +214,13 @@ mod tests {
     }
 
     #[test]
+    fn finds_prediction() {
+        let t = find("prediction").expect("prediction entry");
+        assert_eq!(t.kind, TestKind::Prediction);
+        assert_eq!(t.camera, PREDICTION_CAMERA);
+    }
+
+    #[test]
     fn finds_interior() {
         let t = find("interior").expect("interior entry");
         assert_eq!(t.dir, "scenes/interior");
@@ -196,7 +237,12 @@ mod tests {
     fn names_are_unique_and_non_empty() {
         for (i, a) in TESTS.iter().enumerate() {
             assert!(!a.name.is_empty());
-            assert!(!a.dir.is_empty() && !a.file.is_empty());
+            // Only glTF tests carry scene files.
+            if a.kind == TestKind::Gltf {
+                assert!(!a.dir.is_empty() && !a.file.is_empty());
+            } else {
+                assert!(a.dir.is_empty() && a.file.is_empty());
+            }
             for b in &TESTS[i + 1..] {
                 assert_ne!(a.name, b.name, "duplicate test name");
             }

@@ -502,3 +502,51 @@ impl ClientPrefabReplication {
         self.apply_net_fields(client, meshes, gamedir, resources, entity, fields, false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deerpunk_engine_common::scene::EntityDef;
+    use deerpunk_engine_common::world::World;
+
+    #[test]
+    fn interp_opt_out_replica_skips_component_mut() {
+        let mut world = World::new();
+        let ne_id = world.component_init::<NetworkEntity>();
+        let ent = world.spawn();
+        world.set(ent, ne_id, NetworkEntity::default());
+        assert!(
+            crate::network::interp::component_mut(&world, ent).is_some(),
+            "default = interpolated (capture allowed)"
+        );
+        let ptr = world.get_raw(ent, ne_id) as *mut NetworkEntity;
+        assert!(!ptr.is_null());
+        unsafe { (*ptr).set_interp_opt_out(true) };
+        assert!(
+            crate::network::interp::component_mut(&world, ent).is_none(),
+            "interpolate:false replica = direct apply"
+        );
+        let bare = world.spawn();
+        assert!(crate::network::interp::component_mut(&world, bare).is_none());
+    }
+
+    /// Server-authored prefab body survives the wire (EntityDef serde) and the
+    /// `interpolate` key parses into the opt-out.
+    #[test]
+    fn prefab_def_json_preserves_interpolate_opt_out() {
+        let off: EntityDef =
+            serde_json::from_str(r#"{"components":{"NetworkEntity":{"hot":["TRANSFORM_POSITION"],"interpolate":false}}}"#).unwrap();
+        assert!(off.interp_opt_out());
+        let on: EntityDef =
+            serde_json::from_str(r#"{"components":{"NetworkEntity":{"interpolate":true}}}"#)
+                .unwrap();
+        assert!(!on.interp_opt_out());
+        let default: EntityDef = serde_json::from_str(
+            r#"{"components":{"NetworkEntity":{"hot":["TRANSFORM_POSITION"]}}}"#,
+        )
+        .unwrap();
+        assert!(!default.interp_opt_out(), "missing key = interpolated");
+        let none: EntityDef = serde_json::from_str(r#"{"components":{}}"#).unwrap();
+        assert!(!none.interp_opt_out());
+    }
+}

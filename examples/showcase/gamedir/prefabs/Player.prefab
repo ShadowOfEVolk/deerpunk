@@ -1,0 +1,12 @@
+{
+  // Green predicted pawn: server-simulated via maze::advance, client-predicted
+  // natively (set_player_entity). Visual attaches the local unit sphere mesh
+  // and colors it client-side (no native color field on Mesh3D).
+  "components": {
+    "TransformComponent": { "scale": [0.35, 0.35, 0.35] },
+    "NetworkEntity": {
+      "hot": ["TransformComponent.position", "TransformComponent.rotation"],
+      "interpolate": false
+    }
+  }
+}

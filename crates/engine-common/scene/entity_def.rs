@@ -18,3 +18,16 @@ pub struct EntityDef {
     #[serde(default)]
     pub components: HashMap<String, Value>,
 }
+
+impl EntityDef {
+    /// `NetworkEntity` section `"interpolate": false` — the replica's pose
+    /// fields apply directly instead of being captured for snapshot
+    /// interpolation. Defaults to interpolated.
+    pub fn interp_opt_out(&self) -> bool {
+        self.components
+            .get("NetworkEntity")
+            .and_then(|v| v.get("interpolate"))
+            .and_then(|v| v.as_bool())
+            == Some(false)
+    }
+}

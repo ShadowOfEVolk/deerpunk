@@ -6,13 +6,15 @@
 //! the process-wide singletons (net id counter, prefab id registry, AOI slot
 //! sets, staged input/output) and drives the work through two Flecs systems
 //! run in order: spawn gate → hot deltas, plus Flecs observers (`OnSet`
-//! dirty marks, `OnRemove` unbinds + destroy stream-outs).
+//! dirty marks, `OnRemove` unbinds + destroy stream-outs). Relevance is
+//! AOI AND PVS ([`Visibility`]); the slot's own pawn bypasses the PVS.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::slice;
 
+use crate::network::visibility::Visibility;
 use deerpunk_engine_common::components::{
     BaselineEntry, NetworkBaseline, NetworkDirty, NetworkEntity,
 };
@@ -20,7 +22,7 @@ use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_s
 use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::{
     encode_update_batch_packet, PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate,
-    StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc,
+    StreamInRpc, StreamOutRpc,
 };
 use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::scene::PrefabManager;
@@ -84,6 +86,8 @@ struct BindOutcome {
 
 #[derive(Default)]
 pub struct ServerPrefabReplication {
+    /// Zone/PVS visibility filter (unconfigured = no restriction).
+    pub visibility: Visibility,
     next_net_id: u16,
     /// net_ids currently bound to a live server [`NetworkEntity`] → the prefab
     /// id resolved at bind time (re-entry `stream.in` skips the name lookup).
@@ -92,8 +96,10 @@ pub struct ServerPrefabReplication {
     /// observer unbind without reading the (possibly already freed) component.
     entity_net: HashMap<EntityId, u16>,
     /// Net ids whose entity / component went away since the last
-    /// [`Self::run_systems`]; drained as broadcast `StreamOut`s at the next run.
-    pending_stream_out: Vec<u16>,
+    /// [`Self::run_systems`], with the slots that held them; drained as
+    /// per-holder `StreamOut`s at the next run (invisible recipients —
+    /// slots not holding the entity — never see a destroy for it).
+    pending_stream_out: Vec<(u16, Vec<u32>)>,
     /// Delivery sets: which net_ids each play-phase slot currently holds
     /// (non-dormant entities via the AOI gate, dormant ones via the join
     /// snapshot / bind broadcast).
@@ -286,8 +292,12 @@ impl ServerPrefabReplication {
         // A radius change re-classifies every entity at once: treat it like
         // an anchor move so the gate re-runs the full sweep.
         let radius_changed = self.staged_radius != radius;
+        // A PVS membership change (zone assignment, mask or player-zone edit)
+        // re-classifies stationary entities: force the full sweep.
+        let pvs_changed = self.visibility.take_changed();
         for slot in slots {
             let moved = radius_changed
+                || pvs_changed
                 || match self.slot_anchor_cache.get(&slot.slot) {
                     Some(prev) => prev != &slot.anchor,
                     None => true,
@@ -309,11 +319,13 @@ impl ServerPrefabReplication {
         self.staged_stream_ins.clear();
         // Stream-outs for entities destroyed since the last pass (staged by
         // the OnRemove observer, including during map teardown — `clear()`
-        // drops them again before the next snapshot).
-        for net_id in std::mem::take(&mut self.pending_stream_out) {
-            self.output
-                .broadcast
-                .push(StreamOutRpc { net_id }.to_packet());
+        // drops them again before the next snapshot). Delivered per holder
+        // only: a slot whose PVS hid the entity never held it.
+        for (net_id, holders) in std::mem::take(&mut self.pending_stream_out) {
+            let packet = StreamOutRpc { net_id }.to_packet();
+            for slot in holders {
+                self.output.push_slot(slot, packet.clone());
+            }
         }
         let (gate, delta) = (self.sys_gate, self.sys_delta);
         world.run_system(gate, 0.0);
@@ -385,7 +397,9 @@ impl ServerPrefabReplication {
                 return Some(id);
             }
         }
-        log::error!("[prefab_rep] net id space exhausted (65535 live bindings) — entity not streamed");
+        log::error!(
+            "[prefab_rep] net id space exhausted (65535 live bindings) — entity not streamed"
+        );
         None
     }
 
@@ -455,10 +469,7 @@ impl ServerPrefabReplication {
         // sees StreamOut(old) before StreamIn(new).
         if let Some(&old_net_id) = self.entity_net.get(&entity) {
             if old_net_id != net_id && self.bindings.remove(&old_net_id).is_some() {
-                for set in self.per_slot_spawned.values_mut() {
-                    set.remove(&old_net_id);
-                }
-                self.pending_stream_out.push(old_net_id);
+                self.retire_binding(old_net_id);
             }
         }
         net.net_id = net_id;
@@ -470,6 +481,56 @@ impl ServerPrefabReplication {
             newly_bound,
             dormant: net.is_dormant(),
         })
+    }
+
+    /// Drop a live binding and stage a holder-aware `StreamOut` for the next
+    /// [`Self::run_systems`].
+    fn retire_binding(&mut self, net_id: u16) {
+        let mut holders = Vec::new();
+        for (&slot, set) in &mut self.per_slot_spawned {
+            if set.remove(&net_id) {
+                holders.push(slot);
+            }
+        }
+        if !holders.is_empty() {
+            self.pending_stream_out.push((net_id, holders));
+        }
+    }
+
+    /// Join init for one slot: `stream.in` for every [`NetworkEntity`] the
+    /// slot's PVS allows (no AOI radius at join). Seeds the slot's AOI set
+    /// with exactly the delivered net ids, so hot deltas and destroys reach
+    /// only what the slot actually holds.
+    pub fn snapshot_for_slot(&mut self, world: &World, slot: u32) -> Vec<Vec<u8>> {
+        self.ensure_systems(world);
+        let ne_id = world.component_init::<NetworkEntity>();
+        let mut out = Vec::new();
+        let mut delivered = HashSet::new();
+        world.for_each_with_component(ne_id, |entity| {
+            let Some(bind) = self.bind_entity(world, entity, ne_id) else {
+                return;
+            };
+            // Dormant entities broadcast to everyone (existing contract);
+            // the slot's own pawn bypasses PVS; otherwise the slot's PVS
+            // decides.
+            if !bind.dormant
+                && !(self.visibility.is_pawn(slot, entity) || self.visibility.visible(slot, entity))
+            {
+                return;
+            }
+            if let Some(packet) = self.build_stream_in(world, entity, &bind) {
+                delivered.insert(bind.net_id);
+                out.push(packet);
+            }
+        });
+        // A reconnect can reuse a slot before the previous world's removals
+        // have drained. Its new snapshot supersedes those removals.
+        for (_, holders) in &mut self.pending_stream_out {
+            holders.retain(|&holder| holder != slot);
+        }
+        self.slot_anchor_cache.remove(&slot);
+        self.per_slot_spawned.insert(slot, delivered);
+        out
     }
 
     /// Build (and record) one `stream.in` packet for a bound entity: the hot
@@ -693,16 +754,15 @@ extern "C-unwind" fn on_net_entity_removed(
     let rep = unsafe { &mut *c.rep };
     for i in 0..count as usize {
         let entity = unsafe { *entities.add(i) };
+        // Stale membership must not bleed into a reused entity id.
+        rep.visibility.remove_entity(entity);
         let Some(net_id) = rep.entity_net.remove(&entity) else {
             continue;
         };
         if rep.bindings.remove(&net_id).is_none() {
             continue;
         }
-        for set in rep.per_slot_spawned.values_mut() {
-            set.remove(&net_id);
-        }
-        rep.pending_stream_out.push(net_id);
+        rep.retire_binding(net_id);
     }
 }
 
@@ -763,7 +823,9 @@ extern "C-unwind" fn rep_spawn_gate_system(
             // Copy the slot out: the loop body mutates `rep` state, so no
             // borrow into `staged_slots` may survive an iteration.
             let slot = rep.staged_slots[slot_index];
-            let relevant = aoi_relevant(slot.anchor, pos, rep.staged_radius);
+            let relevant = rep.visibility.is_pawn(slot.slot, entity)
+                || (aoi_relevant(slot.anchor, pos, rep.staged_radius)
+                    && rep.visibility.visible(slot.slot, entity));
             let spawned = rep
                 .per_slot_spawned
                 .get(&slot.slot)
@@ -887,7 +949,7 @@ mod dirty_delta_tests {
     use super::*;
     use deerpunk_engine_common::components::{NetworkDirty, TransformComponent};
     use deerpunk_engine_common::network::protocol::SVC;
-    use deerpunk_engine_common::network::{StreamInRpc, StreamOutRpc};
+    use deerpunk_engine_common::network::{StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc};
     use deerpunk_engine_common::property::{register_engine_layout_properties, PropertyRegistry};
     use glam::Vec3;
 
@@ -1373,11 +1435,7 @@ mod dirty_delta_tests {
             );
         }
         let packets = rep.tick(&world);
-        assert_eq!(
-            packets.len(),
-            2,
-            "400 updates split into 255 + 145 packets"
-        );
+        assert_eq!(packets.len(), 2, "400 updates split into 255 + 145 packets");
         let mut seen: HashMap<u16, FieldValue> = HashMap::new();
         for pkt in &packets {
             assert_eq!(pkt[0], SVC::StreamUpdate as u8);
@@ -1391,9 +1449,8 @@ mod dirty_delta_tests {
             }
         }
         assert_eq!(seen.len(), 400, "every changed entity delivered once");
-        let mut expected: Vec<[f32; 3]> = (0..400u32)
-            .map(|i| [i as f32 + 1000.0, 1.0, 0.0])
-            .collect();
+        let mut expected: Vec<[f32; 3]> =
+            (0..400u32).map(|i| [i as f32 + 1000.0, 1.0, 0.0]).collect();
         expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let mut got: Vec<[f32; 3]> = seen
             .values()
@@ -1579,17 +1636,18 @@ mod dirty_delta_tests {
         // skipped, the live binding survives untouched.
         let e_conflict = spawn_ne(&world, 1);
         let packets = rep.tick(&world);
-        assert!(
-            packets.is_empty(),
-            "conflicting claimant gets no stream.in"
-        );
+        assert!(packets.is_empty(), "conflicting claimant gets no stream.in");
         assert_eq!(
             rep.bindings.get(&1),
             Some(&PrefabNetId(9)),
             "foreign binding not overwritten"
         );
         assert!(rep.entity_net.get(&e_conflict).is_none());
-        assert_eq!(rep.net_id_of(&world, e_conflict), Some(1), "component untouched");
+        assert_eq!(
+            rep.net_id_of(&world, e_conflict),
+            Some(1),
+            "component untouched"
+        );
 
         // Exhaustion: every id live → no id, no overwrite, entity unstreamed.
         for id in 3..=u16::MAX {
@@ -1607,5 +1665,355 @@ mod dirty_delta_tests {
             "live binding intact at exhaustion"
         );
         assert_eq!(wrap_net, rep.net_id_of(&world, e_wrap).unwrap());
+    }
+}
+/// PVS integration: join filtering, AOI AND PVS, stationary flips on zone /
+/// mask changes, pawn exemption, hot-delta and destroy delivery sets.
+#[cfg(test)]
+mod pvs_tests {
+    use super::*;
+    use deerpunk_engine_common::components::TransformComponent;
+    use deerpunk_engine_common::network::protocol::SVC;
+    use deerpunk_engine_common::network::StreamInRpc;
+    use deerpunk_engine_common::property::{register_engine_layout_properties, PropertyRegistry};
+    use glam::Vec3;
+
+    /// Spawn a bound entity at `x` in `zones`. `world` is declared before
+    /// `rep` so it drops first (the OnRemove observer ctx points at `rep`).
+    struct Fixture {
+        world: World,
+        rep: ServerPrefabReplication,
+        pos: PropertyId,
+        t_id: ComponentId,
+        ne_id: ComponentId,
+    }
+
+    impl Fixture {
+        fn new(zones: u32) -> Self {
+            let mut rep = ServerPrefabReplication::new();
+            rep.prefab_ids
+                .register(PrefabNetId(1), "test_ent")
+                .expect("register test prefab");
+            rep.visibility
+                .configure(zones)
+                .expect("configure visibility");
+            let world = World::new();
+            register_engine_layout_properties(&world);
+            let pos = PropertyRegistry::global()
+                .lock()
+                .unwrap()
+                .resolve_path("TransformComponent.position")
+                .expect("position property registered");
+            let t_id = world.component_init::<TransformComponent>();
+            let ne_id = world.component_init::<NetworkEntity>();
+            Self {
+                world,
+                rep,
+                pos,
+                t_id,
+                ne_id,
+            }
+        }
+
+        fn spawn(&mut self, x: f32, zones: &[u32]) -> EntityId {
+            let e = self.world.spawn();
+            self.world.set(
+                e,
+                self.t_id,
+                TransformComponent {
+                    position: Vec3::new(x, 0.0, 0.0),
+                    ..Default::default()
+                },
+            );
+            let mut ne = NetworkEntity::from_paths(&[self.pos], &[]);
+            ne.set_prefab("test_ent");
+            self.world.set(e, self.ne_id, ne);
+            if !zones.is_empty() {
+                self.rep
+                    .visibility
+                    .set_zones(e, zones)
+                    .expect("set entity zones");
+            }
+            e
+        }
+
+        /// Two fixed anchors; `radius <= 0` disables AOI (PVS-only filtering).
+        fn tick(&mut self, radius: f32) -> ReplicationOutput {
+            let slots = [
+                AoiSlot {
+                    slot: 1,
+                    anchor: Some([0.0, 0.0, 0.0]),
+                },
+                AoiSlot {
+                    slot: 2,
+                    anchor: Some([500.0, 0.0, 0.0]),
+                },
+            ];
+            self.rep.tick_aoi(&self.world, &slots, radius)
+        }
+
+        fn count_kind(out: &ReplicationOutput, slot: u32, kind: u8) -> usize {
+            out.per_slot
+                .iter()
+                .find(|(s, _)| *s == slot)
+                .map(|(_, pkts)| pkts.iter().filter(|p| p[0] == kind).count())
+                .unwrap_or(0)
+        }
+    }
+
+    /// Join snapshot per slot: PVS-hidden entities are not delivered and
+    /// never leak hot deltas later; visible ones stream in and delta.
+    #[test]
+    fn pvs_filters_join_and_hot_delta() {
+        let mut fx = Fixture::new(2);
+        let hidden = fx.spawn(0.0, &[0]);
+        let shown = fx.spawn(1.0, &[1]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b00])
+            .expect("slot 1 sees no zones");
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b11])
+            .expect("slot 2 sees both zones");
+
+        let pkts1 = fx.rep.snapshot_for_slot(&fx.world, 1);
+        assert!(pkts1.is_empty(), "fully-hidden slot gets no join stream");
+        let pkts2 = fx.rep.snapshot_for_slot(&fx.world, 2);
+        let delivered: HashSet<u16> = pkts2
+            .iter()
+            .filter_map(|p| StreamInRpc::decode(&p[1..]))
+            .map(|d| d.net_id)
+            .collect();
+        assert!(delivered.contains(&fx.rep.net_id_of(&fx.world, shown).unwrap()));
+        assert!(
+            delivered.contains(&fx.rep.net_id_of(&fx.world, hidden).unwrap()),
+            "slot 2 sees both zones"
+        );
+
+        // Hot write on the hidden entity: no leakage to slot 1 (it never
+        // held it); slot 2 (holding it) gets the delta.
+        fx.world.set(
+            hidden,
+            fx.t_id,
+            TransformComponent {
+                position: Vec3::new(5.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        );
+        let out = fx.tick(0.0);
+        assert_eq!(
+            Fixture::count_kind(&out, 1, SVC::StreamUpdate as u8),
+            0,
+            "no hot delta to a slot that never received the entity"
+        );
+        assert_eq!(
+            Fixture::count_kind(&out, 2, SVC::StreamUpdate as u8),
+            1,
+            "holding slot gets the delta"
+        );
+    }
+
+    /// Entity zone change flips stationary entities per slot, in both
+    /// directions, without any entity write.
+    #[test]
+    fn entity_zone_change_flips_stationary_delivery() {
+        let mut fx = Fixture::new(2);
+        let e = fx.spawn(10.0, &[0]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b01])
+            .expect("slot 1 sees zone 0");
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b01])
+            .expect("slot 2 sees zone 0");
+
+        let out = fx.tick(0.0);
+        assert_eq!(
+            Fixture::count_kind(&out, 1, SVC::StreamIn as u8),
+            1,
+            "both slots stream the zoned entity in"
+        );
+        assert_eq!(Fixture::count_kind(&out, 2, SVC::StreamIn as u8), 1);
+
+        // Idle: stationary world is free.
+        let out = fx.tick(0.0);
+        assert!(out.broadcast.is_empty() && out.per_slot.is_empty());
+
+        // Move the entity to zone 1 (invisible to both): stream.out both.
+        fx.rep.visibility.set_zones(e, &[1]).expect("rezone entity");
+        let out = fx.tick(0.0);
+        assert_eq!(
+            Fixture::count_kind(&out, 1, SVC::StreamOut as u8),
+            1,
+            "zone-out emits stream.out to slot 1"
+        );
+        assert_eq!(Fixture::count_kind(&out, 2, SVC::StreamOut as u8), 1);
+
+        // Back to zone 0: re-stream in (reentry).
+        fx.rep
+            .visibility
+            .set_zones(e, &[0])
+            .expect("rezone entity back");
+        let out = fx.tick(0.0);
+        assert_eq!(Fixture::count_kind(&out, 1, SVC::StreamIn as u8), 1);
+        assert_eq!(Fixture::count_kind(&out, 2, SVC::StreamIn as u8), 1);
+    }
+
+    /// Player mask edits revisit stationary entities only for the edited
+    /// slot; unrelated slots' delivery sets are untouched.
+    #[test]
+    fn player_mask_change_revisits_only_that_slot() {
+        let mut fx = Fixture::new(1);
+        fx.spawn(10.0, &[0]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b1])
+            .expect("slot 1 sees zone 0");
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b0])
+            .expect("slot 2 hides zone 0");
+
+        let in1 = fx.rep.snapshot_for_slot(&fx.world, 1).len();
+        let in2 = fx.rep.snapshot_for_slot(&fx.world, 2).len();
+        assert_eq!(in1, 1, "slot 1 join delivers the entity");
+        assert_eq!(in2, 0, "slot 2 join filters it out");
+
+        // Slot 2 opens its mask: stationary entity streams in for it only.
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b1])
+            .expect("slot 2 opens zone 0");
+        let out = fx.tick(0.0);
+        assert_eq!(
+            Fixture::count_kind(&out, 2, SVC::StreamIn as u8),
+            1,
+            "stationary entity streams in on mask open"
+        );
+        assert!(
+            out.per_slot.iter().all(|(s, _)| *s == 2),
+            "slot 1 untouched"
+        );
+
+        // Slot 2 closes it again: stream.out only to slot 2.
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b0])
+            .expect("slot 2 re-hides zone 0");
+        let out = fx.tick(0.0);
+        assert_eq!(Fixture::count_kind(&out, 2, SVC::StreamOut as u8), 1);
+        assert!(out.per_slot.iter().all(|(s, _)| *s == 2));
+    }
+
+    /// Delivery is AOI AND PVS: in radius but hidden → nothing; visible but
+    /// out of radius → nothing.
+    #[test]
+    fn delivery_requires_aoi_and_pvs() {
+        let mut fx = Fixture::new(1);
+        // In slot 1's radius, hidden by PVS.
+        let hidden_near = fx.spawn(1.0, &[0]);
+        // Out of both slots' radii, PVS-visible to slot 1.
+        let shown_far = fx.spawn(200.0, &[]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b0])
+            .expect("slot 1 hides zone 0");
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b1])
+            .expect("slot 2 sees zone 0");
+
+        let out = fx.tick(64.0);
+        let hidden_net = fx.rep.net_id_of(&fx.world, hidden_near).unwrap();
+        let shown_net = fx.rep.net_id_of(&fx.world, shown_far).unwrap();
+        for slot in 1..=2 {
+            let got: HashSet<u16> = out
+                .per_slot
+                .iter()
+                .filter(|(s, _)| *s == slot)
+                .flat_map(|(_, p)| p.iter())
+                .filter_map(|p| StreamInRpc::decode(&p[1..]))
+                .map(|d| d.net_id)
+                .collect();
+            assert!(!got.contains(&hidden_net), "PVS hides the near entity");
+            assert!(!got.contains(&shown_net), "AOI hides the far entity");
+        }
+    }
+
+    /// The slot's own pawn is always replicated regardless of its zones.
+    #[test]
+    fn own_pawn_bypasses_pvs() {
+        let mut fx = Fixture::new(1);
+        let pawn = fx.spawn(0.0, &[0]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b0])
+            .expect("slot 1 hides zone 0");
+        fx.rep.visibility.set_pawn(1, Some(pawn));
+
+        let pkts = fx.rep.snapshot_for_slot(&fx.world, 1);
+        let delivered: HashSet<u16> = pkts
+            .iter()
+            .filter_map(|p| StreamInRpc::decode(&p[1..]))
+            .map(|d| d.net_id)
+            .collect();
+        assert!(
+            delivered.contains(&fx.rep.net_id_of(&fx.world, pawn).unwrap()),
+            "own pawn streams despite a hiding mask"
+        );
+    }
+
+    /// Destroy stream-outs reach exactly the slots holding the entity; a
+    /// slot whose PVS hid it sees nothing (no broadcast leak).
+    #[test]
+    fn destroy_reaches_only_holders() {
+        let mut fx = Fixture::new(1);
+        let e = fx.spawn(10.0, &[0]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b1])
+            .expect("slot 1 sees zone 0");
+        fx.rep
+            .visibility
+            .set_player_pvs(2, &[0b0])
+            .expect("slot 2 hides zone 0");
+        fx.rep.snapshot_for_slot(&fx.world, 1);
+        fx.rep.snapshot_for_slot(&fx.world, 2);
+        assert!(fx.rep.net_id_of(&fx.world, e).is_some());
+        fx.world.destroy(e);
+        let out = fx.tick(0.0);
+        assert!(out.broadcast.is_empty(), "no broadcast destroy");
+        assert_eq!(
+            Fixture::count_kind(&out, 1, SVC::StreamOut as u8),
+            1,
+            "holder gets the stream.out"
+        );
+        assert!(
+            out.per_slot.iter().all(|(s, _)| *s == 1),
+            "non-holder slot gets nothing"
+        );
+        assert!(fx.rep.net_id_of(&fx.world, e).is_none());
+    }
+
+    /// All-zero player mask hides zoned objects but not unzoned ones; the
+    /// unconfigured Visibility restricts nothing (legacy behavior).
+    #[test]
+    fn zero_mask_hides_zoned_only() {
+        let mut fx = Fixture::new(1);
+        let zoned = fx.spawn(0.0, &[0]);
+        let unzoned = fx.spawn(1.0, &[]);
+        fx.rep
+            .visibility
+            .set_player_pvs(1, &[0b0])
+            .expect("slot 1 empty mask");
+
+        let vis = &fx.rep.visibility;
+        assert!(!vis.visible(1, zoned), "all-zero mask hides zoned objects");
+        assert!(vis.visible(1, unzoned), "unzoned entities bypass PVS");
+
+        let unconfigured = ServerPrefabReplication::new();
+        assert!(unconfigured.visibility.visible(1, zoned));
     }
 }

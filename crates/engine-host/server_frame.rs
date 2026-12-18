@@ -3,12 +3,15 @@
 //! The sim thread ([`crate::server_thread`]) runs `while running { frame.tick() }`;
 //! everything the old inline loop body did lives below, in a fixed stage
 //! order — the Quake 3 `SV_Frame` shape: drain main-thread commands → wait for
-//! the next slot → run one fixed tick.
+//! the next slot (unless uncapped) → run simulation.
 //!
 //! Pacing is an absolute deadline, not a poll or a spin: [`Ticker`] sleeps on
 //! the OS timer until `start + n * period`, and a late wake skips the whole
 //! slots it missed — the server never catches up. The grid starts at the
 //! ticker's first wait, so loading a gamelib does not deliver a burst.
+//!
+//! With `sv_tickrate 0` the active simulation runs without a deadline.
+//! Each iteration advances by the measured interval, not a fixed amount.
 //!
 //! Each wall slot is split in two halves: a real-time half (net + inspector,
 //! once per slot, always) and the simulation — a fixed-dt accumulator runs
@@ -28,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deerpunk_engine_common::deadline::Ticker;
+use deerpunk_engine_common::network::ServerPerfRpc;
 use deerpunk_engine_renderer::gamelib_profile;
 
 use crate::server_ctx::ServerThreadCtx;
@@ -110,7 +114,9 @@ pub(crate) struct ServerFrame {
     /// Absolute-grid tick clock; the period is refreshed from `sv_tickrate`
     /// before every wait.
     ticker: Ticker,
-    /// Wall time of the last [`Self::run_frame`], read by the pacing check.
+    /// Previous uncapped tick start. Never carry loading or pause time forward.
+    uncapped_start: Option<Instant>,
+    /// Wall time of the last [`Self::step`], read by the pacing check.
     last_tick_wall: Duration,
     /// Fraction of a simulation tick carried into the next wall slot.
     sim_acc: f64,
@@ -119,6 +125,9 @@ pub(crate) struct ServerFrame {
     /// Start of the open perf window; `None` until the first tick (so load
     /// time before the first tick does not skew `tps`).
     perf_window_start: Option<Instant>,
+    /// Require two slow windows; one long map load isn't sustained overload.
+    slow_windows: u8,
+    last_target: f64,
 }
 
 impl ServerFrame {
@@ -133,13 +142,14 @@ impl ServerFrame {
             running,
             dll_loaded: false,
             ticks: 0,
-            // Placeholder: `tick` sets the real period before the first wait,
-            // which is also where the grid starts.
-            ticker: Ticker::new(Duration::from_millis(50)),
+            ticker: Ticker::new(Duration::from_secs_f64(1.0 / 60.0)),
+            uncapped_start: None,
             last_tick_wall: Duration::ZERO,
             sim_acc: 0.0,
             perf: PerfWindow::default(),
             perf_window_start: None,
+            slow_windows: 0,
+            last_target: 0.0,
         }
     }
 
@@ -152,7 +162,7 @@ impl ServerFrame {
         self.ctx.shutdown();
     }
 
-    /// One frame iteration: commands → wait for the next slot → one fixed tick.
+    /// One frame iteration: commands, pacing, networking and simulation.
     pub(crate) fn tick(&mut self) {
         let _frame = gamelib_profile::zone_scope("server.frame");
         self.drain_main_commands();
@@ -170,55 +180,65 @@ impl ServerFrame {
             }
             return;
         }
-        let slot_dt = self.tick_period();
-        self.ticker.set_period(slot_dt);
-        let skipped = {
-            let _z = gamelib_profile::zone_scope("server.wait");
-            self.ticker.wait()
-        };
-        // Real-time half: net + inspector run once per wall slot no matter
-        // what the simulation does, so networking and management stay
-        // responsive while paused or scaled.
-        self.ctx.tick_realtime(slot_dt.as_secs_f32());
-        // Simulation: each step consumes exactly `1/sv_tickrate` of game
-        // time, so the step rate is `scale * sv_tickrate`. Dedicated/remote
-        // servers (more than one slot, or no local seat reserved) always
-        // simulate at full rate — the scale is a local single-player feature.
+        let rate = crate::net_tick::server_tickrate(&self.ctx.cvar);
         let scale = if crate::cvar::RESERVE_LOCAL_PLAYER && self.ctx.engine.max_players() == 1 {
             f64::from(crate::cvar::simulation_scale(&self.ctx.cvar))
         } else {
             1.0
         };
+        if rate == 0.0 && scale > 0.0 && self.ctx.engine.enabled {
+            let now = Instant::now();
+            let Some(previous) = self.uncapped_start.replace(now) else {
+                self.sim_acc = 0.0;
+                return;
+            };
+            let elapsed = now.duration_since(previous).as_secs_f32();
+            if elapsed > 0.0 {
+                self.ctx.tick_realtime(elapsed);
+                self.step(elapsed * scale as f32);
+                self.accumulate_perf(0.0, 0);
+            }
+            return;
+        }
+
+        // Keep servicing networking while paused or between maps without
+        // burning a core. Restart the deadline grid on leaving unlimited.
+        let paced_rate = if rate == 0.0 { 60.0 } else { rate };
+        let slot_dt = Duration::from_secs_f64(1.0 / paced_rate);
+        if self.uncapped_start.take().is_some() {
+            self.ticker = Ticker::new(slot_dt);
+        } else {
+            self.ticker.set_period(slot_dt);
+        }
+        let skipped = {
+            let _z = gamelib_profile::zone_scope("server.wait");
+            self.ticker.wait()
+        };
+        self.ctx.tick_realtime(slot_dt.as_secs_f32());
+        if rate == 0.0 {
+            self.accumulate_perf(0.0, skipped);
+            return;
+        }
         let (fraction, requested) = accrue_steps(self.sim_acc, scale);
         self.sim_acc = fraction;
         // Drop excess work rather than starving pause, shutdown and networking.
         let start = Instant::now();
         let mut steps = 0;
         while steps < requested {
-            self.run_frame(slot_dt);
-            self.ticks += 1;
+            self.step(slot_dt.as_secs_f32());
             steps += 1;
             if steps < requested && start.elapsed() >= slot_dt {
                 break;
             }
         }
         self.tick_health(slot_dt, skipped);
-        self.accumulate_perf(steps, scale / slot_dt.as_secs_f64(), skipped);
+        self.accumulate_perf(scale / slot_dt.as_secs_f64(), skipped);
     }
 
-    /// Fold the slot's simulation steps into the perf window and publish it
-    /// when the window closes (once per [`PERF_WINDOW`] of wall time), like
-    /// the `mem` feed. `steps` may be zero (paused / sub-step scale): no tick
-    /// is recorded, so `tps` honestly reports the achieved step rate.
-    fn accumulate_perf(&mut self, steps: u32, step_rate: f64, skipped: u32) {
+    /// Close the wall-clock window even if the simulation is paused.
+    fn accumulate_perf(&mut self, step_rate: f64, skipped: u32) {
         let now = Instant::now();
         let start = *self.perf_window_start.get_or_insert(now);
-        if steps > 0 {
-            let tick_ms = self.last_tick_wall.as_secs_f64() * 1000.0;
-            for _ in 0..steps {
-                self.perf.record(tick_ms);
-            }
-        }
         self.perf.add_skipped(skipped);
         let elapsed = now.duration_since(start);
         if elapsed < PERF_WINDOW {
@@ -229,16 +249,33 @@ impl ServerFrame {
             .close(elapsed.as_secs_f64(), self.ticks, step_rate);
         self.perf_window_start = Some(now);
         self.ctx.publish_perf(report);
-    }
 
-    /// The current fixed tick interval from `sv_tickrate` (same clamp as ever).
-    fn tick_period(&self) -> Duration {
-        let tickrate = self
-            .ctx
-            .cvar
-            .get_f32_or("sv_tickrate", 20.0)
-            .clamp(1.0, 240.0);
-        Duration::from_secs_f64(1.0 / tickrate as f64)
+        // Only send sustained warnings and one reliable clear on recovery.
+        // A scale change or pause invalidates the previous rate comparison.
+        let was_low = self.slow_windows == 2;
+        let target = report.tickrate;
+        let threshold = if was_low { 0.95 } else { 0.85 };
+        // At fractional simulation speeds a healthy window may contain
+        // one fewer step simply because a whole step hasn't accrued yet.
+        if self.ctx.enabled_flag.load(Ordering::Relaxed)
+            && target == self.last_target
+            && report.tps < target * threshold
+            && (target - report.tps >= 1.0 || report.skipped_ticks > 0)
+        {
+            self.slow_windows = (self.slow_windows + 1).min(2);
+        } else {
+            self.slow_windows = 0;
+        }
+        self.last_target = target;
+        let low = self.slow_windows == 2;
+        if low || was_low {
+            let stats = ServerPerfRpc {
+                target: if low { target as f32 } else { 0.0 },
+                tps: report.tps as f32,
+                tick_ms: report.tick_ms_avg as f32,
+            };
+            self.ctx.deliver_s2c_broadcast(&[stats.to_packet()]);
+        }
     }
 
     /// Stage 1 — input: commands queued by the main thread (DLL load, map
@@ -271,6 +308,7 @@ impl ServerFrame {
                 );
                 if self.dll_loaded {
                     self.ctx.apply_gamelib_start_map(start);
+                    self.uncapped_start = None;
                 } else {
                     self.ctx.pending_start_map = Some(start);
                 }
@@ -330,19 +368,19 @@ impl ServerFrame {
         }
     }
 
-    /// One fixed simulation step, in the order the old inline body ran it:
+    /// One simulation step, in the order the old inline body ran it:
     /// the `sv_showsystems` tick window opens, sim → signal drain phase →
     /// replication run inside it, the window closes. Wall time is stored
     /// for the scheduler's pacing checks. Net and inspector already ran in
     /// the caller's real-time half; they do not repeat per step.
-    fn run_frame(&mut self, dt: Duration) {
+    fn step(&mut self, dt: f32) {
         let tick_t0 = Instant::now();
         // `sv_showsystems` read once per tick: while off the systems
         // collector costs one atomic store.
         let systems_cvar = self.ctx.cvar.get_bool_or("sv_showsystems", false);
         crate::server_systems::tick_begin(systems_cvar);
         let mut sim_ran = false;
-        if self.ctx.tick_sim_step(dt.as_secs_f32()) {
+        if self.ctx.tick_sim_step(dt) {
             sim_ran = true;
             // Signal drain phase between completed ctx borrows: the
             // copied drain fn runs with no live borrow into the facade,
@@ -358,6 +396,8 @@ impl ServerFrame {
         }
         crate::server_systems::tick_complete(sim_ran);
         self.last_tick_wall = tick_t0.elapsed();
+        self.perf.record(self.last_tick_wall.as_secs_f64() * 1000.0);
+        self.ticks += 1;
         deerpunk_engine_common::mem::mark_frame(deerpunk_engine_common::mem::Domain::Server);
     }
 

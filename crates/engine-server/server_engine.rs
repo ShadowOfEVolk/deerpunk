@@ -234,12 +234,17 @@ impl ServerEngine {
         // → InitDone). Staging only play slots also keeps the replication
         // systems from binding entities or draining dirty marks on behalf of
         // a slot that cannot receive the result yet.
-        let slots: Vec<AoiSlot> = self
+        let mut slots = Vec::new();
+        for p in self
             .players
             .list()
             .iter()
             .filter(|p| self.slots_play.is_ready(p.slot))
-            .map(|p| AoiSlot {
+        {
+            // Register the pawn for the PVS exemption (own pawn always
+            // relevant) before the replication systems run.
+            self.rep.visibility.set_pawn(p.slot, p.entity);
+            slots.push(AoiSlot {
                 slot: p.slot,
                 anchor: p.entity.and_then(|entity| {
                     match read_field(&self.world, entity, PropertyId::TRANSFORM_POSITION) {
@@ -247,8 +252,8 @@ impl ServerEngine {
                         _ => None,
                     }
                 }),
-            })
-            .collect();
+            });
+        }
         if slots.is_empty() {
             // No slot in play: run nothing at all. Binding / baseline / dirty
             // bookkeeping stays untouched so the next join snapshot (which
@@ -273,6 +278,7 @@ impl ServerEngine {
         self.voice_incoming.retain(|(owner, _, _)| *owner != slot);
         self.blob_reset_slot(slot);
         self.slots_play.remove(slot);
+        self.rep.visibility.remove_player(slot);
         self.players.disconnect_slot(slot);
     }
 

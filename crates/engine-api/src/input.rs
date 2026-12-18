@@ -29,7 +29,8 @@ pub const KEY_F4: u16 = 61;
 pub const KEY_LCTRL: u16 = 224;
 pub const KEY_LSHIFT: u16 = 225;
 
-type PrimaryBindFn = extern "C" fn(*mut u8, *const std::ffi::c_void, usize, i32, *mut u8, usize) -> usize;
+type PrimaryBindFn =
+    extern "C" fn(*mut u8, *const std::ffi::c_void, usize, i32, *mut u8, usize) -> usize;
 
 pub struct InputApi {
     ctx: *mut u8,

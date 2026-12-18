@@ -4,9 +4,9 @@ pub use deerpunk_engine_network::{
     self, decode_clc_voice_body, decode_client_command_payload, decode_map_name, decode_set_view,
     decode_svc_voice_body, encode_clc_voice_packet, encode_client_command_clc, encode_map_name,
     encode_set_view, encode_svc_voice_packet, ClientSessionPhase, ComponentType, EntityState,
-    FrameNumber, HostCommand, NetLoopback, SlotPlayGate, SoundPlayRpc, SoundStopRpc, UserCmd,
-    UserCmdAckRpc, UserMessageRpc, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP,
-    BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK,
+    FrameNumber, HostCommand, NetLoopback, ServerPerfRpc, SlotPlayGate, SoundPlayRpc, SoundStopRpc,
+    UserCmd, UserCmdAckRpc, UserMessageRpc, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE,
+    AXIS_UP, BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK,
     BUTTON_FORWARD, BUTTON_JUMP, BUTTON_MOVELEFT, BUTTON_MOVERIGHT, BUTTON_SPEED, BUTTON_USE,
     MAX_CLIENT_COMMAND_LEN, MAX_VOICE_OPUS_BYTES, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY,
     UM_DEST_BROADCAST, USERCMD_RING_MASK, USERCMD_RING_SIZE, USERCMD_SIZE, USERCMD_VERSION,
@@ -41,6 +41,7 @@ pub use deerpunk_engine_network::lan;
 pub use deerpunk_engine_network::loopback;
 pub use deerpunk_engine_network::protocol;
 pub use deerpunk_engine_network::replication;
+pub use deerpunk_engine_network::server_perf;
 pub use deerpunk_engine_network::session;
 pub use deerpunk_engine_network::sound_event;
 pub use deerpunk_engine_network::user_message;

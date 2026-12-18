@@ -99,6 +99,10 @@ pub(crate) fn set_cvar(cvar: &CvarSystem, name: &str, value: &str) -> bool {
         log::warn!("[cvar] sys_timescale: expected a finite non-negative number, got {value:?}");
         return false;
     }
+    if name == crate::net_tick::SV_TICKRATE && crate::net_tick::parse_tickrate(value).is_none() {
+        log::warn!("[cvar] sv_tickrate: expected 0 (unlimited) or a finite rate >= 1 whose tick interval is representable, got {value:?}");
+        return false;
+    }
     if name == MAX_PLAYERS && parse_max_players(value).is_none() {
         log::warn!("[cvar] maxplayers: expected an integer from 1 to 16, got {value:?}");
         return false;

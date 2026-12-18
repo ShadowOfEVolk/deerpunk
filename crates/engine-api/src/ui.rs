@@ -191,24 +191,44 @@ impl UiApi {
 
     /// Load document into the widget list (hidden). Id: `main_menu` or `widgets/main_menu.rml`.
     pub fn load(&self, id: &str) -> Result<(), String> {
-        Self::call(crate::optional_fn(&self.load_fn, "v1:ui:load"), self.ctx, id)
+        Self::call(
+            crate::optional_fn(&self.load_fn, "v1:ui:load"),
+            self.ctx,
+            id,
+        )
     }
 
     pub fn unload(&self, id: &str) -> Result<(), String> {
-        Self::call(crate::optional_fn(&self.unload_fn, "v1:ui:unload"), self.ctx, id)
+        Self::call(
+            crate::optional_fn(&self.unload_fn, "v1:ui:unload"),
+            self.ctx,
+            id,
+        )
     }
 
     pub fn show(&self, id: &str) -> Result<(), String> {
-        Self::call(crate::optional_fn(&self.show_fn, "v1:ui:show"), self.ctx, id)
+        Self::call(
+            crate::optional_fn(&self.show_fn, "v1:ui:show"),
+            self.ctx,
+            id,
+        )
     }
 
     pub fn hide(&self, id: &str) -> Result<(), String> {
-        Self::call(crate::optional_fn(&self.hide_fn, "v1:ui:hide"), self.ctx, id)
+        Self::call(
+            crate::optional_fn(&self.hide_fn, "v1:ui:hide"),
+            self.ctx,
+            id,
+        )
     }
 
     /// Execute Lua in the RmlUi interpreter (content-owned HUD / menus).
     pub fn lua_eval(&self, code: &str) -> Result<(), String> {
-        Self::call(crate::optional_fn(&self.lua_eval_fn, "v1:ui:lua_eval"), self.ctx, code)
+        Self::call(
+            crate::optional_fn(&self.lua_eval_fn, "v1:ui:lua_eval"),
+            self.ctx,
+            code,
+        )
     }
 
     /// Set a field on the widget document's `data-model` (`data-bind` / `data-class-*` names).
@@ -227,14 +247,20 @@ impl UiApi {
                 v,
             ),
             DataModelValue::Number(v) => Self::doc_field_call_f32(
-                crate::optional_fn(&self.data_model_set_number_fn, "v1:ui:data_model_set_number"),
+                crate::optional_fn(
+                    &self.data_model_set_number_fn,
+                    "v1:ui:data_model_set_number",
+                ),
                 self.ctx,
                 document,
                 field,
                 v as f32,
             ),
             DataModelValue::String(v) => Self::doc_field_call_str(
-                crate::optional_fn(&self.data_model_set_string_fn, "v1:ui:data_model_set_string"),
+                crate::optional_fn(
+                    &self.data_model_set_string_fn,
+                    "v1:ui:data_model_set_string",
+                ),
                 self.ctx,
                 document,
                 field,

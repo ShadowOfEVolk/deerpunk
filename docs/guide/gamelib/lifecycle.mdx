@@ -26,7 +26,8 @@ exec `{gamename}.rc` (which execs `configs/video.cfg`, `configs/config.cfg` and
 during init are visible to the startup scripts.
 
 After that, the two sides run on their own clocks. The sim thread ticks at
-`sv_tickrate` (default 20, clamped 1–240) and calls the server hooks once per tick; inside
+`sv_tickrate` (default 60; `0` runs unlimited, consuming measured elapsed `dt` instead of
+waiting on a timer, positive values are a fixed timestep) and calls the server hooks once per tick; inside
 a tick the order is the net step, `server_frame`, `engine.frame` (ECS and physics), the
 signal drain phase (see [the signal bus](../signals/signals.mdx)), then replication — so
 mutations made in `server_frame`
@@ -59,7 +60,8 @@ The loaders abort the game when a required export is missing.
 | `client_frame` | `extern "C" fn(dt: f32)` | main thread | Every frame after the world sync, before the client ECS ticks. |
 | `client_shutdown` | `extern "C" fn()` | main thread | During host shutdown, after the server thread stopped and configs were written. |
 
-`dt` is the fixed tick `1/sv_tickrate` on the server and the measured wall-clock frame time on
+`dt` is `1/sv_tickrate` on a fixed-rate server (measured elapsed time when `sv_tickrate 0`)
+and the measured wall-clock frame time on
 the client (a fixed `1/60` while a script or inspector step drives the loop).
 
 ## Optional exports

@@ -272,7 +272,8 @@ impl Renderer {
             let offsets: Vec<u32> = groups.iter().map(|&(_, off, _)| off).collect();
             let bins: Vec<SceneBin> = groups.iter().map(|&(_, _, bin)| bin).collect();
             if !validate_mixed_groups(m, &offsets, &strides, &bins, quantum) {
-                self.scene.set_multimesh_rejected_revision(slot, Some(revision));
+                self.scene
+                    .set_multimesh_rejected_revision(slot, Some(revision));
                 return false;
             }
             // Upload before patching the scene: the quantum region must

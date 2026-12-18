@@ -29,6 +29,7 @@ pub mod signal;
 pub mod textures;
 pub mod ui;
 pub mod version;
+pub mod visibility;
 pub mod voice;
 pub mod world;
 
@@ -96,6 +97,10 @@ pub struct EngineApi {
     /// Voice capture/relay primitives (context-dependent: client-only or
     /// server-only methods report [`voice::VoiceError::Unsupported`]).
     pub voice: voice::VoiceApi,
+    /// Server-only PVS zone/mask configuration; resolves nothing on clients
+    /// and older hosts (all methods report
+    /// [`visibility::VisibilityError::Unsupported`] there).
+    pub visibility: visibility::VisibilityApi,
 
     pub frame: extern "C" fn(*mut u8, f32) -> i32,
     pub shutdown: extern "C" fn(*mut u8),
@@ -151,6 +156,7 @@ impl EngineApi {
             profile: profile::ProfileApi::new(ctx, resolver),
             postfx: postfx::PostFxApi::new(ctx, resolver),
             voice: voice::VoiceApi::new(ctx, resolver),
+            visibility: visibility::VisibilityApi::new(ctx, resolver),
 
             frame: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:frame")) },
             shutdown: unsafe { fn_from_erased(resolve_fn(resolver, "v1:engine:shutdown")) },

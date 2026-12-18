@@ -1012,7 +1012,10 @@ pub unsafe extern "C" fn rust_load_texture(
     let rel = CStr::from_ptr(source).to_string_lossy();
     // `preview://<id>` — an already-allocated GPU-linked texture id
     // (`alloc_texture_id` + renderer `link_camera_texture`); never a file.
-    if let Some(id) = rel.strip_prefix("preview://").and_then(|s| s.parse::<u32>().ok()) {
+    if let Some(id) = rel
+        .strip_prefix("preview://")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
         return id as usize;
     }
     let path = assets::resolve_texture_path(&rel).unwrap_or_else(|| {

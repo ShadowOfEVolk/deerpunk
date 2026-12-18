@@ -578,11 +578,9 @@ fn apply_network_entity(
         .get("dormant")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    world.set(
-        entity,
-        comp,
-        NetworkEntity::from_prefab_paths(&hot, &cold, dormant),
-    );
+    let mut ne = NetworkEntity::from_prefab_paths(&hot, &cold, dormant);
+    ne.set_interp_opt_out(value.get("interpolate").and_then(|v| v.as_bool()) == Some(false));
+    world.set(entity, comp, ne);
     Ok(())
 }
 

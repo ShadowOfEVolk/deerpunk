@@ -31,10 +31,10 @@ pub mod compass;
 pub mod console;
 pub mod fastpanel;
 pub mod lightgrid;
-pub mod lut;
 pub mod lightgrid_show;
 pub mod local_sim;
 pub mod local_view;
+pub mod lut;
 pub mod usercmd_channel;
 pub mod voice;
 

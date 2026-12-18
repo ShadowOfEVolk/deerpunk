@@ -62,10 +62,14 @@ impl AudioApi {
                 crate::fn_from_erased(resolve(r, "v1:audio:play_3d").expect("v1:audio:play_3d"))
             },
             start_attached_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:audio:start_attached").expect("v1:audio:start_attached"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:audio:start_attached").expect("v1:audio:start_attached"),
+                )
             },
             stop_sound_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:audio:stop_sound").expect("v1:audio:stop_sound"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:audio:stop_sound").expect("v1:audio:stop_sound"),
+                )
             },
             set_world_mesh_fn: resolve(r, "v1:audio:set_world_mesh")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
@@ -151,7 +155,8 @@ impl AudioApi {
     /// when the provider took over (a null pointer restores the engine
     /// default and always succeeds).
     pub fn set_provider(&self, provider: *const AudioProvider) -> bool {
-        (crate::optional_fn(&self.set_provider_fn, "v1:audio:set_provider"))(self.ctx, provider) == 0
+        (crate::optional_fn(&self.set_provider_fn, "v1:audio:set_provider"))(self.ctx, provider)
+            == 0
     }
 
     /// @deprecated — use [`Self::stop_sound`].

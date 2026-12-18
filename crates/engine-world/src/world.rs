@@ -1129,7 +1129,11 @@ impl World {
             };
             let id: SystemId = sys::ecs_system_init(self.inner, &flecs_desc);
             self.registered_systems.fetch_add(1, Ordering::Relaxed);
-            if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+            if self
+                .log_registrations
+                .as_ref()
+                .is_some_and(|enabled| enabled())
+            {
                 log::info!(target: "ecs", "registered system '{name}' query='{query}' id={id}");
             }
             id
@@ -1174,7 +1178,11 @@ impl World {
             }
         }
         self.registered_observers.fetch_add(1, Ordering::Relaxed);
-        if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+        if self
+            .log_registrations
+            .as_ref()
+            .is_some_and(|enabled| enabled())
+        {
             log::info!(target: "ecs", "observer '{query}'");
         }
         Ok(())
@@ -1207,7 +1215,11 @@ impl World {
             flecs_desc.interval = interval_secs.max(0.0);
             let id: SystemId = sys::ecs_system_init(self.inner, &flecs_desc);
             self.registered_systems.fetch_add(1, Ordering::Relaxed);
-            if self.log_registrations.as_ref().is_some_and(|enabled| enabled()) {
+            if self
+                .log_registrations
+                .as_ref()
+                .is_some_and(|enabled| enabled())
+            {
                 log::info!(
                     target: "ecs",
                     "registered progress system '{name_static}' query='{query_static}' id={id} interval={}s",
@@ -1531,7 +1543,10 @@ impl World {
         };
         let q = unsafe { sys::ecs_query_init(self.inner, &desc) };
         if q.is_null() {
-            panic!("ecs_query_init failed for component IDs: {:?}", component_ids);
+            panic!(
+                "ecs_query_init failed for component IDs: {:?}",
+                component_ids
+            );
         }
         // fini even if `f` panics: the host keeps running.
         struct QueryFini(*mut sys::ecs_query_t);
@@ -2055,11 +2070,17 @@ mod stage_tests {
     fn filtered_query_excludes_each_role_independently() {
         let mut world = World::new();
         #[derive(Clone, Copy)]
-        struct Script { _id: u32 }
+        struct Script {
+            _id: u32,
+        }
         #[derive(Clone, Copy)]
-        struct Attached { _id: u16 }
+        struct Attached {
+            _id: u16,
+        }
         #[derive(Clone, Copy)]
-        struct Emitter { _id: u8 }
+        struct Emitter {
+            _id: u8,
+        }
         let script = world.component_init::<Script>();
         let attached = world.component_init::<Attached>();
         let emitter = world.component_init::<Emitter>();
@@ -2074,7 +2095,9 @@ mod stage_tests {
         let query = world.query_prepare_filtered(&[script], &[attached, emitter]);
         let mut ids = Vec::new();
         for batch in world.query_batches(query).unwrap() {
-            ids.extend_from_slice(unsafe { std::slice::from_raw_parts(batch.entities, batch.count) });
+            ids.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(batch.entities, batch.count)
+            });
         }
         world.query_release(query);
         assert_eq!(ids, [plain]);
@@ -2087,11 +2110,17 @@ mod stage_tests {
     fn scoped_transient_queries_do_not_grow_table_or_revive_released_ids() {
         let mut world = World::new();
         #[derive(Clone, Copy)]
-        struct Script { _id: u32 }
+        struct Script {
+            _id: u32,
+        }
         #[derive(Clone, Copy)]
-        struct Attached { _id: u16 }
+        struct Attached {
+            _id: u16,
+        }
         #[derive(Clone, Copy)]
-        struct Emitter { _id: u8 }
+        struct Emitter {
+            _id: u8,
+        }
         let script = world.component_init::<Script>();
         let attached = world.component_init::<Attached>();
         let emitter = world.component_init::<Emitter>();

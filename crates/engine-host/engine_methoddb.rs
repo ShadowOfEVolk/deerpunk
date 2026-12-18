@@ -15,7 +15,7 @@ use std::ffi::c_void;
 
 use deerpunk_engine_common::network::protocol::{CLC, SVC};
 use deerpunk_engine_common::network::sound_event::{SoundPlayRpc, SoundStopRpc};
-use deerpunk_engine_common::network::{UserCmd, USERCMD_SIZE};
+use deerpunk_engine_common::network::{UserCmd, UserCmdAckRpc, USERCMD_SIZE};
 
 use crate::engine_api::physics::CapsuleCastHitOut;
 use crate::gamelib_abi::ScheduleSystemFn;
@@ -172,6 +172,36 @@ impl crate::Host {
         let Some(cmd) = UserCmd::decode(data) else {
             return -1;
         };
+        // Timed cmds are always accumulated first (never dropped by the
+        // cadence gate); legacy zero-duration cmds keep their old path.
+        // Refuse mixing with the connection's wire mode (server rejects
+        // mixed batches); unset mode accepts either.
+        match self
+            .client_engine
+            .as_ref()
+            .map(|c| c.usercmd_channel.mode())
+        {
+            Some(Some(mode)) if mode != cmd.is_timed() => return -1,
+            _ => {}
+        }
+        if cmd.is_timed() {
+            if !self.client_in_play() {
+                return 0;
+            }
+            // Sequenced into the ring before the throttle; ring full → -1.
+            if self
+                .client_engine
+                .as_mut()
+                .unwrap()
+                .usercmd_channel
+                .queue_timed(cmd)
+                .is_none()
+            {
+                return -1;
+            }
+            // Stored regardless of the cadence gate; 1 = throttled.
+            return if self.flush_usercmd_packet() { 0 } else { 1 };
+        }
         let rate = self.cvar.get_f32_or("cl_cmdrate", 30.0);
         if rate > 0.0 {
             let min_dt = 1.0 / rate;
@@ -212,6 +242,42 @@ impl crate::Host {
             self.loopback.send_client_packet(packet);
         }
         0
+    }
+
+    /// Send pending timed cmds (oldest contiguous unacked, bounded by
+    /// `UserCmd::MAX_BATCH`) on the `cl_cmdrate` cadence. Also called from the
+    /// host frame so pending work flushes even with no further
+    /// `send_usercmd` calls. Returns `true` when a packet went out.
+    #[cfg(feature = "client")]
+    pub(crate) fn flush_usercmd_packet(&mut self) -> bool {
+        let Some(client) = self.client_engine.as_ref() else {
+            return false;
+        };
+        let now = client.time();
+        // Strictly-newer guard: no duplicate flush within one frame, even at
+        // `cl_cmdrate 0`.
+        if now <= client.last_usercmd_send_secs {
+            return false;
+        }
+        // Idle skip before touching cvars.
+        if client.usercmd_channel.pending_sequences().next().is_none() {
+            return false;
+        }
+        let rate = self.cvar.get_f32_or("cl_cmdrate", 30.0);
+        if rate > 0.0 && now - client.last_usercmd_send_secs < 1.0 / rate {
+            return false;
+        }
+        let mut packet = [0u8; 1 + USERCMD_SIZE * UserCmd::MAX_BATCH];
+        let len = {
+            let client = self.client_engine.as_mut().unwrap();
+            client.usercmd_channel.flush_packet(now, &mut packet)
+        };
+        if len == 0 {
+            return false;
+        }
+        self.client_engine.as_mut().unwrap().last_usercmd_send_secs = now;
+        self.send_clc_packet(packet[..len].to_vec());
+        true
     }
 
     #[methoddb::bind(name = "send_client_command")]
@@ -308,6 +374,16 @@ impl crate::Host {
         #[cfg(feature = "client")]
         if let Some(client) = self.client_engine.as_ref() {
             use deerpunk_engine_common::components::TransformComponent;
+            // Paired ack position from the last timed cmd wins: it is the
+            // authoritative feet the server actually simulated.
+            if let Some(p) = client.usercmd_channel.ack_position {
+                unsafe {
+                    *out.add(0) = p[0];
+                    *out.add(1) = p[1];
+                    *out.add(2) = p[2];
+                }
+                return 0;
+            }
             if client.local_sim.server_valid {
                 unsafe {
                     *out.add(0) = client.local_sim.server_feet.x;
@@ -1610,7 +1686,9 @@ impl crate::Host {
         size: usize,
     ) {
         let Some(ce) = self.client_engine.as_mut() else {
-            log::error!("[client_world] set entity {entity:#x} comp {comp:#x}: client engine not initialized");
+            log::error!(
+                "[client_world] set entity {entity:#x} comp {comp:#x}: client engine not initialized"
+            );
             return;
         };
         deerpunk_engine_common::ecs_validate::assert_component_id(comp, "client_world::set");
@@ -1722,7 +1800,9 @@ impl crate::Host {
     #[methoddb::bind(name = "remove")]
     pub fn api_client_world_remove(&mut self, entity: u64, comp: u64) {
         let Some(ce) = self.client_engine.as_mut() else {
-            log::error!("[client_world] remove entity {entity:#x} comp {comp:#x}: client engine not initialized");
+            log::error!(
+                "[client_world] remove entity {entity:#x} comp {comp:#x}: client engine not initialized"
+            );
             return;
         };
         deerpunk_engine_common::ecs_validate::assert_component_id(comp, "client_world::remove");
@@ -2616,7 +2696,6 @@ impl crate::Host {
     pub fn api_world_spawn_prefab(&mut self, _name: &str) -> u64 {
         0
     }
-
 }
 
 #[methoddb::namespace(name = "v1:world", on_host, scope = ["server"])]
@@ -2897,6 +2976,63 @@ impl crate::Host {
 
     #[methoddb::bind(name = "get_usercmd")]
     pub fn api_players_get_usercmd(&self, _slot: u32, _out: *mut u8, _out_len: usize) -> i32 {
+        -1
+    }
+
+    /// Main host never owns the server engine → no queued cmd.
+    #[methoddb::bind(name = "pop_usercmd")]
+    pub fn api_players_pop_usercmd(&mut self, _slot: u32, _out: *mut u8, _out_len: usize) -> i32 {
+        -1
+    }
+
+    /// Main host never owns the server engine → nothing to stage; the real
+    /// setter lives in `server_ctx.rs` (`ctx = "server"`). Arguments are still
+    /// validated so callers get a meaningful error, not a silent swallow.
+    #[methoddb::bind(name = "set_usercmd_ack_payload")]
+    pub fn api_players_set_usercmd_ack_payload(
+        &mut self,
+        _slot: u32,
+        _sequence: u32,
+        data: *const u8,
+        len: usize,
+    ) -> i32 {
+        if len > UserCmdAckRpc::MAX_GAME_PAYLOAD {
+            return -2;
+        }
+        if len > 0 && data.is_null() {
+            return -1;
+        }
+        -1
+    }
+
+    /// Copy the opaque payload the client accepted with `sequence` into `out`.
+    /// Returns the byte count, or negative when stale (`sequence` is not the
+    /// last accepted ack), the buffer is too small, or no client is active.
+    /// Never truncates; the slice is capped at `MAX_GAME_PAYLOAD`, which the
+    /// stored payload cannot exceed.
+    #[methoddb::bind(name = "usercmd_ack_payload")]
+    pub fn api_players_usercmd_ack_payload(
+        &self,
+        sequence: u32,
+        out: *mut u8,
+        out_len: usize,
+    ) -> i32 {
+        if out_len > 0 && out.is_null() {
+            return -1;
+        }
+        #[cfg(feature = "client")]
+        if let Some(client) = self.client_engine.as_ref() {
+            let cap = out_len.min(UserCmdAckRpc::MAX_GAME_PAYLOAD);
+            let buf = if cap == 0 {
+                &mut [][..]
+            } else {
+                unsafe { std::slice::from_raw_parts_mut(out, cap) }
+            };
+            return match client.usercmd_channel.ack_payload(sequence, buf) {
+                Some(n) => n as i32,
+                None => -3,
+            };
+        }
         -1
     }
 }

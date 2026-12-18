@@ -283,8 +283,7 @@ impl RenderExtractor {
                                 flags: l.flags,
                                 shadow_strength: l.shadow_strength,
                             },
-                            shadow: shadows
-                                .map(|s| self.intern_shadow(entities[i], &s[i].depth)),
+                            shadow: shadows.map(|s| self.intern_shadow(entities[i], &s[i].depth)),
                         });
                         continue;
                     }
@@ -376,8 +375,7 @@ impl RenderExtractor {
                                 flags: l.flags,
                                 shadow_strength: l.shadow_strength,
                             },
-                            shadow: shadows
-                                .map(|s| self.intern_shadow(entities[i], &s[i].depth)),
+                            shadow: shadows.map(|s| self.intern_shadow(entities[i], &s[i].depth)),
                         });
                         continue;
                     }

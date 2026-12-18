@@ -16,6 +16,7 @@ Quick index of Rust modules → namespaces:
 | `mesh` | `v1:mesh` |
 | `bone_buffer` | `v1:bone_buffer` |
 | `net` | `v1:net` |
+| [`visibility`](../../docs/guide/networking/replication.mdx) | `v1:visibility` (server only) |
 | `audio` | `v1:audio` |
 | `renderer` | `v1:renderer` |
 | `materials` | `v1:materials` |

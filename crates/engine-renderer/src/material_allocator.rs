@@ -533,7 +533,12 @@ mod tests {
     fn data_map_slots_page_pack_and_release() {
         let mut rows = MaterialRows::new(PAGE_SIZE);
         let mut entry = material([4, 0, 0, 0]);
-        entry.data_maps = [30 << u16::BITS, 31 << u16::BITS, 32 << u16::BITS | FILTER_LINEAR_BIT, 0];
+        entry.data_maps = [
+            30 << u16::BITS,
+            31 << u16::BITS,
+            32 << u16::BITS | FILTER_LINEAR_BIT,
+            0,
+        ];
         let id = rows.insert(entry);
         let page_id = page_of(&rows, id);
         let stored = rows.entries[id as usize];

@@ -715,7 +715,10 @@ mod spatial_tests {
             for t in [10.0f32, -10.0] {
                 let origin = [fwd[0] * t, fwd[1] * t, fwd[2] * t];
                 let (_, pan) = KiraBackend::spatial_gain_pan([0.0; 3], fwd, up, origin);
-                assert!((pan - 0.5).abs() < 1e-6, "pan {pan} not centered for fwd {fwd:?}");
+                assert!(
+                    (pan - 0.5).abs() < 1e-6,
+                    "pan {pan} not centered for fwd {fwd:?}"
+                );
             }
         }
     }
@@ -727,8 +730,7 @@ mod spatial_tests {
             ([1.0, 0.0, 0.0], [0.0, -10.0, 0.0]), // right when facing +X
             ([0.0, 1.0, 0.0], [10.0, 0.0, 0.0]),  // right when facing +Y
         ] {
-            let (_, pan) =
-                KiraBackend::spatial_gain_pan([0.0; 3], fwd, [0.0, 0.0, 1.0], origin);
+            let (_, pan) = KiraBackend::spatial_gain_pan([0.0; 3], fwd, [0.0, 0.0, 1.0], origin);
             assert!(pan > 0.55, "pan {pan} not right for fwd {fwd:?}");
         }
     }

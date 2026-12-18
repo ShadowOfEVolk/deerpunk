@@ -183,7 +183,14 @@ pub fn gamelib_abi_fingerprint() -> u64 {
         &mut hash,
         "MeshGroup",
         common::components::MeshGroup,
-        [first_index, index_count, material, bounds_min, bounds_max, vertex_offset]
+        [
+            first_index,
+            index_count,
+            material,
+            bounds_min,
+            bounds_max,
+            vertex_offset
+        ]
     );
     abi_type!(&mut hash, "MultiMesh3D", common::components::MultiMesh3D);
 

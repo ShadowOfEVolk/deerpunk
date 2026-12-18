@@ -54,6 +54,10 @@ type ClearSimorgFn = extern "C" fn(*mut u8) -> i32;
 type UsercmdSentTimeFn = extern "C" fn(*mut u8, u32) -> f32;
 type ServerFeetFn = extern "C" fn(*mut u8, *mut f32) -> i32;
 type PredictionCorrectionFn = extern "C" fn(*mut u8, f32, f32, f32, f32, f32, f32) -> i32;
+/// (slot, sequence, data, len) → 0 success, negative error
+type SetUsercmdAckPayloadFn = extern "C" fn(*mut u8, u32, u32, *const u8, usize) -> i32;
+/// (sequence, out, len) → byte count, negative error
+type UsercmdAckPayloadFn = extern "C" fn(*mut u8, u32, *mut u8, usize) -> i32;
 pub struct NetApi {
     ctx: *mut u8,
     blob_send_fn: Option<BlobSendFn>,
@@ -68,6 +72,8 @@ pub struct NetApi {
     send_client_command_fn: SendClientCommandFn,
     pop_client_command_fn: PopClientCommandFn,
     get_usercmd_fn: GetUsercmdFn,
+    /// Same ABI as `get_usercmd_fn` (0 = cmd, 1 = empty, -1 = error); None on old hosts.
+    pop_usercmd_fn: Option<GetUsercmdFn>,
     move_snapshot_fn: MoveSnapshotFn,
     local_entity_fn: LocalEntityFn,
     um_register_fn: UmRegisterFn,
@@ -83,6 +89,10 @@ pub struct NetApi {
     usercmd_sent_time_fn: UsercmdSentTimeFn,
     server_feet_fn: ServerFeetFn,
     prediction_correction_fn: PredictionCorrectionFn,
+    /// None on old hosts.
+    set_usercmd_ack_payload_fn: Option<SetUsercmdAckPayloadFn>,
+    /// None on old hosts.
+    usercmd_ack_payload_fn: Option<UsercmdAckPayloadFn>,
 }
 
 unsafe impl Send for NetApi {}
@@ -111,7 +121,13 @@ impl NetApi {
             return None;
         }
         data.reserve_exact(len as usize);
-        let n = take(self.ctx, &mut slot, &mut id, data.as_mut_ptr(), len as usize);
+        let n = take(
+            self.ctx,
+            &mut slot,
+            &mut id,
+            data.as_mut_ptr(),
+            len as usize,
+        );
         if n <= 0 || n > len {
             return None;
         }
@@ -123,45 +139,67 @@ impl NetApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
-            blob_send_fn: resolve(r, "v1:net:blob_send").map(|p| unsafe { crate::fn_from_erased(p) }),
-            blob_take_fn: resolve(r, "v1:net:blob_take").map(|p| unsafe { crate::fn_from_erased(p) }),
+            blob_send_fn: resolve(r, "v1:net:blob_send")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            blob_take_fn: resolve(r, "v1:net:blob_take")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
             client_cmd_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:net:client_cmd").expect("v1:net:client_cmd"))
             },
             set_enabled_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:server:set_enabled").expect("v1:server:set_enabled"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:server:set_enabled").expect("v1:server:set_enabled"),
+                )
             },
             is_enabled_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:server:is_enabled").expect("v1:server:is_enabled"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:server:is_enabled").expect("v1:server:is_enabled"),
+                )
             },
             server_activated_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:server:activated").expect("v1:server:activated"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:server:activated").expect("v1:server:activated"),
+                )
             },
             in_game_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:net:in_game").expect("v1:net:in_game"))
             },
             set_player_entity_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:set_entity").expect("v1:players:set_entity"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:set_entity").expect("v1:players:set_entity"),
+                )
             },
             send_usercmd_fn: resolve(r, "v1:net:send_usercmd")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             send_client_command_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:send_client_command").expect("v1:net:send_client_command"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:net:send_client_command").expect("v1:net:send_client_command"),
+                )
             },
             pop_client_command_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:pop_client_command").expect("v1:net:pop_client_command"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:net:pop_client_command").expect("v1:net:pop_client_command"),
+                )
             },
             get_usercmd_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:get_usercmd").expect("v1:players:get_usercmd"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:get_usercmd").expect("v1:players:get_usercmd"),
+                )
             },
+            pop_usercmd_fn: resolve(r, "v1:players:pop_usercmd")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
             move_snapshot_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:move:snapshot").expect("v1:move:snapshot"))
             },
             local_entity_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:local_entity").expect("v1:players:local_entity"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:local_entity").expect("v1:players:local_entity"),
+                )
             },
             um_register_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:msg_register").expect("v1:net:msg_register"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:net:msg_register").expect("v1:net:msg_register"),
+                )
             },
             um_send_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:net:msg_send").expect("v1:net:msg_send"))
@@ -170,35 +208,61 @@ impl NetApi {
                 crate::fn_from_erased(resolve(r, "v1:net:msg_hook").expect("v1:net:msg_hook"))
             },
             player_net_id_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:net:player_net_id").expect("v1:net:player_net_id"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:net:player_net_id").expect("v1:net:player_net_id"),
+                )
             },
             client_set_view_net_id_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:client:set_view_net_id").expect("v1:client:set_view_net_id"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:client:set_view_net_id").expect("v1:client:set_view_net_id"),
+                )
             },
             usercmd_ack_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_ack").expect("v1:players:usercmd_ack"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:usercmd_ack").expect("v1:players:usercmd_ack"),
+                )
             },
             usercmd_outgoing_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_outgoing").expect("v1:players:usercmd_outgoing"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:usercmd_outgoing").expect("v1:players:usercmd_outgoing"),
+                )
             },
             usercmd_lookup_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_lookup").expect("v1:players:usercmd_lookup"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:usercmd_lookup").expect("v1:players:usercmd_lookup"),
+                )
             },
             set_simorg_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:set_simorg").expect("v1:players:set_simorg"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:set_simorg").expect("v1:players:set_simorg"),
+                )
             },
             clear_simorg_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:clear_simorg").expect("v1:players:clear_simorg"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:clear_simorg").expect("v1:players:clear_simorg"),
+                )
             },
             usercmd_sent_time_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:usercmd_sent_time").expect("v1:players:usercmd_sent_time"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:usercmd_sent_time")
+                        .expect("v1:players:usercmd_sent_time"),
+                )
             },
             server_feet_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:server_feet").expect("v1:players:server_feet"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:server_feet").expect("v1:players:server_feet"),
+                )
             },
             prediction_correction_fn: unsafe {
-                crate::fn_from_erased(resolve(r, "v1:players:prediction_correction").expect("v1:players:prediction_correction"))
+                crate::fn_from_erased(
+                    resolve(r, "v1:players:prediction_correction")
+                        .expect("v1:players:prediction_correction"),
+                )
             },
+            set_usercmd_ack_payload_fn: resolve(r, "v1:players:set_usercmd_ack_payload")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
+            usercmd_ack_payload_fn: resolve(r, "v1:players:usercmd_ack_payload")
+                .map(|p| unsafe { crate::fn_from_erased(p) }),
         }
     }
 
@@ -238,7 +302,12 @@ impl NetApi {
 
     /// Send a 64-byte UserCmd payload to the server (CLC::UserCmd).
     ///
-    /// `Throttled` when `cl_cmdrate` drops the send (not an error).
+    /// `Sent` = written to the outgoing CLC::UserCmd batch. `Throttled` = `cl_cmdrate`
+    /// held the send this frame (not an error): the timed command is retained in the
+    /// pending ring and flushed on a later frame (timed commands always sequence before
+    /// the throttle check; legacy zero-duration commands keep their unmodified
+    /// send-or-drop semantics). `Err` only when the pending ring is full — earlier
+    /// pending commands are still flushed on that call.
     pub fn send_usercmd(&self, payload: &[u8; 64]) -> Result<UsercmdSend, String> {
         let rc = (crate::optional_fn(&self.send_usercmd_fn, "v1:net:send_usercmd"))(
             self.ctx,
@@ -276,6 +345,8 @@ impl NetApi {
         Some((slot as u32, line))
     }
 
+    /// Sequence number of the latest server-acked UserCmd. Pair with
+    /// [`NetApi::server_feet`] for the matching authoritative position.
     pub fn usercmd_ack(&self) -> u32 {
         (self.usercmd_ack_fn)(self.ctx)
     }
@@ -310,6 +381,8 @@ impl NetApi {
         }
     }
 
+    /// Authoritative feet position paired with [`NetApi::usercmd_ack`]: `Some` only
+    /// while an ack position is available for the current ack sequence.
     pub fn server_feet(&self) -> Option<[f32; 3]> {
         let mut out = [0.0f32; 3];
         let rc = (self.server_feet_fn)(self.ctx, out.as_mut_ptr());
@@ -339,6 +412,68 @@ impl NetApi {
             Ok(())
         } else {
             Err(format!("players.get_usercmd slot={slot} failed"))
+        }
+    }
+
+    /// Client: consume one pending timed UserCmd for the local slot (FIFO, oldest
+    /// first). Unlike [`NetApi::get_usercmd`] this pops: the command is removed from
+    /// the pending ring and will not be replayed/resent by the engine. Timed commands
+    /// only — legacy zero-duration commands are never held here.
+    pub fn pop_usercmd(&self, slot: u32) -> Result<Option<UserCmd>, String> {
+        if self.pop_usercmd_fn.is_none() {
+            return Err("players.pop_usercmd not supported by this host".into());
+        }
+        let mut buf = [0u8; USERCMD_SIZE];
+        let rc = (crate::optional_fn(&self.pop_usercmd_fn, "v1:players:pop_usercmd"))(
+            self.ctx,
+            slot,
+            buf.as_mut_ptr(),
+            buf.len(),
+        );
+        match rc {
+            0 => UserCmd::decode(&buf)
+                .map(Some)
+                .ok_or_else(|| format!("players.pop_usercmd slot={slot} invalid payload")),
+            1 => Ok(None),
+            _ => Err(format!("players.pop_usercmd slot={slot} failed")),
+        }
+    }
+
+    /// Attach an opaque payload to the timed UserCmd ACK for `slot`/`sequence`
+    /// (≤ 512 bytes per the contract's `MAX_GAME_PAYLOAD`). An empty slice
+    /// clears any pending payload for that sequence.
+    pub fn set_usercmd_ack_payload(
+        &self,
+        slot: u32,
+        sequence: u32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let set = self
+            .set_usercmd_ack_payload_fn
+            .ok_or("players.set_usercmd_ack_payload not supported by this host")?;
+        let rc = set(self.ctx, slot, sequence, data.as_ptr(), data.len());
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "players.set_usercmd_ack_payload slot={slot} sequence={sequence} failed (rc={rc})"
+            ))
+        }
+    }
+
+    /// Read the payload attached to the timed UserCmd ACK for `sequence` into
+    /// `out`; returns the number of bytes written.
+    pub fn usercmd_ack_payload(&self, sequence: u32, out: &mut [u8]) -> Result<usize, String> {
+        let take = self
+            .usercmd_ack_payload_fn
+            .ok_or("players.usercmd_ack_payload not supported by this host")?;
+        let rc = take(self.ctx, sequence, out.as_mut_ptr(), out.len());
+        if rc < 0 || rc as usize > out.len() {
+            Err(format!(
+                "players.usercmd_ack_payload sequence={sequence} failed (rc={rc})"
+            ))
+        } else {
+            Ok(rc as usize)
         }
     }
 

@@ -10,7 +10,12 @@
 //! is loaded only once the client is in game, and `client_scene_flushed`
 //! drops the handles to entities the engine already destroyed.
 
+#[path = "../../maze.rs"]
+mod maze;
+
+mod board;
 mod flycam;
+mod prediction;
 mod scenes;
 
 use std::cell::RefCell;
@@ -38,8 +43,7 @@ const MENU_DOC: &str = "main_menu";
 /// Full-screen loading document shown while a staged scene load runs (the
 /// menu is hidden then; see [`begin_load`] / [`end_load`]).
 const LOADING_DOC: &str = "loading_screen";
-/// Listen-server world name. The showcase server treats any name as an empty
-/// map (no terrain, nothing spawned server-side).
+/// Listen-server world name; the showcase server does not key anything on it.
 const SHOWCASE_MAP: &str = "showcase";
 /// USB HID scancode for Q — the SDK has no `KEY_Q` constant.
 const KEY_Q: u32 = 20;
@@ -374,6 +378,14 @@ struct ClientState {
     load_countdown: u8,
     /// The staged load in flight (opened once the client is in game).
     load: Option<ActiveLoad>,
+    /// The prediction test's board (`test prediction` only; `None` otherwise).
+    board: Option<board::Board>,
+    /// Client-side prediction for the board's three inputs.
+    pred: prediction::Prediction,
+    /// Pawn entity the camera is parented to (prediction test; `None` =
+    /// free camera). The engine's view root requires the camera to be in the
+    /// pawn's subtree, and the native simorg stamp runs on the view pawn.
+    cam_attached: Option<EntityId>,
     /// `client_scene_flushed` ran since the last frame: every entity is gone.
     flushed: bool,
     current: Option<GltfScene>,
@@ -398,6 +410,9 @@ impl Default for ClientState {
             pending: false,
             load_countdown: 0,
             load: None,
+            board: None,
+            pred: prediction::Prediction::default(),
+            cam_attached: None,
             flushed: false,
             current: None,
         }
@@ -572,12 +587,18 @@ fn ensure_join_started(api: &EngineApi, st: &mut ClientState) -> bool {
         return false;
     }
     st.join_started = true;
-    log::info!("[showcase-cl] listen map '{SHOWCASE_MAP}' starting (empty server world)");
+    log::info!("[showcase-cl] listen map '{SHOWCASE_MAP}' starting");
     true
 }
 
 /// Destroy the loaded scene and release what the loader keeps for it.
 fn unload_current(api: &EngineApi, st: &mut ClientState) {
+    if let Some(board) = st.board.take() {
+        board.destroy(api);
+        detach_camera(api, st);
+        // Pending timed cmds are flushed by the engine's outbound drain; no
+        // synthetic cmds needed here.
+    }
     if let Some(scene) = st.current.take() {
         unload_scene(api, &scene);
     }
@@ -620,6 +641,23 @@ fn open_pending_load(api: &EngineApi, st: &mut ClientState) {
     let Some(entry) = st.selected else {
         return;
     };
+    // The prediction test has no glTF: its board is built in one go here and
+    // lives until `unload_current` / a scene flush.
+    if entry.kind == scenes::TestKind::Prediction {
+        match board::Board::new(api) {
+            Ok(board) => {
+                st.board = Some(board);
+                st.pred = prediction::Prediction::default();
+                log::info!("[showcase-cl] test '{}' board ready", entry.name);
+                end_load(api, st, true, "");
+            }
+            Err(e) => {
+                log::error!("[showcase-cl] test '{}' board failed: {e}", entry.name);
+                end_load(api, st, false, &e);
+            }
+        }
+        return;
+    }
     // Bistro ships `Textures/*.ktx2` next to its PNGs (`prepare_bistro.py`):
     // ASTC blocks go straight into the texture arrays, no PNG decode.
     // Emissive factors are authored for a tonemapped look: unscaled, the lamp
@@ -1099,20 +1137,77 @@ fn ensure_view_entities(api: &EngineApi, st: &mut ClientState) {
     st.cam_entity = cam;
 }
 
-/// Write the fly camera pose into the client-world camera entity.
+/// Write the fly camera pose into the client-world camera entity. While the
+/// camera is parented to the prediction pawn, the fly pose is the *desired
+/// world* pose: convert it to local against the pawn's pose so the fixed
+/// overhead view survives parenting. The pawn's position comes from
+/// `pred.predicted_position()` — the host stamps the simorg transform only
+/// after this callback, so the pawn component's own position is one frame
+/// stale here.
 fn write_camera(api: &EngineApi, st: &mut ClientState) {
     if st.cam_entity == 0 || st.transform_id == 0 {
         return;
     }
-    api.client_world.set(
-        st.cam_entity,
-        st.transform_id,
-        TransformComponent {
-            position: Vec3::from(st.cam.position),
-            rotation: cam_rotation(st.cam.yaw, st.cam.pitch),
-            scale: Vec3::ONE,
-        },
-    );
+    let world = TransformComponent {
+        position: Vec3::from(st.cam.position),
+        rotation: cam_rotation(st.cam.yaw, st.cam.pitch),
+        scale: Vec3::ONE,
+    };
+    let Some(pawn) = st.cam_attached else {
+        api.client_world.set(st.cam_entity, st.transform_id, world);
+        return;
+    };
+    // `world_pose` composes parent → local as
+    // `parent_pos + parent_rot * (parent_scale * local_pos)`, so invert that.
+    // No rotation/scale yet means the server hasn't replicated the pawn pose;
+    // keep the last local rather than snapping to a wrong offset.
+    let Some(pawn_t) = api
+        .client_world
+        .get::<TransformComponent>(pawn, st.transform_id)
+    else {
+        return;
+    };
+    let local = TransformComponent {
+        position: pawn_t.rotation.inverse()
+            * ((world.position - Vec3::from(st.pred.predicted_position())) / pawn_t.scale),
+        rotation: pawn_t.rotation.inverse() * world.rotation,
+        scale: world.scale / pawn_t.scale,
+    };
+    api.client_world.set(st.cam_entity, st.transform_id, local);
+}
+
+/// Parent the camera to the prediction pawn once (and mark the pawn as the
+/// view root): the pawn subtree is required for the camera to be picked up,
+/// and the view net id makes the host stamp the predicted simorg pose on it.
+/// Waits for the pawn's replicated net id — without it the stamp never runs.
+fn attach_camera(api: &EngineApi, st: &mut ClientState) {
+    if st.cam_attached.is_some() || st.cam_entity == 0 || st.pred.pawn() == 0 {
+        return;
+    }
+    let Some(net_id) = st.pred.pawn_net_id(api) else {
+        return;
+    };
+    let pawn = st.pred.pawn();
+    if let Err(e) = api.net.client_set_view_net_id(net_id) {
+        log::error!("[showcase-cl] cannot bind predicted pawn: {e}");
+        return;
+    }
+    api.client_world.set_parent(st.cam_entity, Some(pawn));
+    st.cam_attached = Some(pawn);
+    log::info!("[showcase-cl] camera parented to pawn {pawn} (view net id {net_id})");
+}
+
+/// Detach the camera from the pawn and drop the view/simorg prediction state
+/// (leaving the test, or a flush is about to destroy the entities).
+fn detach_camera(api: &EngineApi, st: &mut ClientState) {
+    if st.cam_attached.take().is_none() {
+        return;
+    }
+    if st.cam_entity != 0 {
+        api.client_world.set_parent(st.cam_entity, None);
+    }
+    let _ = api.net.client_set_view_net_id(0);
+    api.net.clear_simorg();
 }
 
 #[no_mangle]
@@ -1155,6 +1250,14 @@ pub extern "C" fn client_frame(delta_time: f32) {
         // is up again.
         if st.flushed {
             st.flushed = false;
+            // The pawn the camera was attached to is gone: drop the view
+            // root and the predicted simorg so a re-entered test can't
+            // resurrect a stale prediction pose.
+            let _ = api.net.client_set_view_net_id(0);
+            api.net.clear_simorg();
+            // Board (if any) was kept alive by `client_scene_flushed` — no
+            // engine calls are allowed in that callback. Destroy it here with
+            // engine calls: dead ids are skipped, materials and pins release.
             unload_current(api, st);
             // A pending load (one was in flight, or one was selected) keeps
             // the loading screen up and just restarts through begin_load;
@@ -1184,8 +1287,14 @@ pub extern "C" fn client_frame(delta_time: f32) {
             set_menu(api, st, !st.menu_visible);
         }
 
-        // Fly input only while playing with the menu hidden.
-        if api.net.in_game() && !st.menu_visible && !console_open(api) {
+        // Fly input only while playing with the menu hidden; the prediction
+        // test parks the camera, so no fly there either.
+        if api.net.in_game()
+            && !st.pending
+            && !st.menu_visible
+            && !console_open(api)
+            && st.board.is_none()
+        {
             let mdx = api.input.mouse_dx();
             let mdy = api.input.mouse_dy();
             st.cam.look(mdx, mdy);
@@ -1217,7 +1326,7 @@ pub extern "C" fn client_frame(delta_time: f32) {
 /// sync, open and advance the staged load, push the current hour's
 /// sun/sky.
 #[no_mangle]
-pub extern "C" fn client_pre_render(_delta_time: f32) {
+pub extern "C" fn client_pre_render(delta_time: f32) {
     with_state(|st| {
         let Some(api) = st.api else {
             return;
@@ -1225,6 +1334,17 @@ pub extern "C" fn client_pre_render(_delta_time: f32) {
         ensure_view_entities(api, st);
         open_pending_load(api, st);
         drive_load(api, st);
+        // Prediction test: advance the simulation with the frame's dt, then
+        // hand the board the predicted replicated entity ids (the engine
+        // renders them natively; the board only attaches local render
+        // resources to them).
+        if let Some(board) = st.board.as_mut() {
+            let input_enabled = api.net.in_game() && !st.menu_visible && !console_open(api);
+            st.pred
+                .frame(api, delta_time, input_enabled, st.transform_id);
+            board.update(api, st.pred.entities());
+            attach_camera(api, st);
+        }
         write_camera(api, st);
         // Time-of-day sun/sky: the renderer keeps no state for these between
         // frames, so the current hour's look is pushed every frame — read
@@ -1242,8 +1362,15 @@ pub extern "C" fn client_pre_render(_delta_time: f32) {
 pub extern "C" fn client_scene_flushed() {
     with_state(|st| {
         st.cam_entity = 0;
+        st.cam_attached = None;
         st.join_started = false;
         st.flushed = true;
+        // The board is kept until the next `client_frame`: dropping it here
+        // would leak its materials and leave the sphere meshes pinned, and
+        // this callback allows no engine calls to release them. The flushed
+        // branch runs `unload_current` → `board.destroy` next frame (dead ids
+        // are skipped there).
+        st.pred = prediction::Prediction::default();
         // An active staged load dies with the scene: the engine already
         // destroyed every client entity, so a plain drop is the full cleanup
         // (its `Drop` releases the loader's texture entries; no engine calls

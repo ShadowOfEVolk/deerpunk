@@ -1,6 +1,6 @@
-//! Dedicated listen/dedicated server simulation thread (fixed tick rate).
+//! Simulation thread for listen and dedicated servers.
 //!
-//! The per-frame stages (commands → wait → fixed tick) live in
+//! The per-frame stages (commands → pacing → simulation) live in
 //! [`crate::server_frame`]; this module only spawns the thread and routes
 //! messages.
 //!

@@ -95,8 +95,10 @@ impl LightGridApi {
             },
             valid: false,
         };
-        (self.need(&self.sample_fn, "v1:lightgrid:sample"))(self.ctx, pos[0], pos[1], pos[2], filter, &mut out)
-            .then_some(out)
+        (self.need(&self.sample_fn, "v1:lightgrid:sample"))(
+            self.ctx, pos[0], pos[1], pos[2], filter, &mut out,
+        )
+        .then_some(out)
     }
 
     /// Register a slot's RGB multiplier (the Light Styles analog). Slot 0 is
@@ -109,17 +111,31 @@ impl LightGridApi {
     /// The whole batch is rejected if any entry is reserved (slot 0),
     /// unregistered, or has an invalid RGB; duplicates are last-write wins.
     pub fn set_slots(&self, updates: &[LightGridSlotUpdate]) -> bool {
-        (self.need(&self.set_slots_fn, "v1:lightgrid:set_slots"))(self.ctx, updates.as_ptr(), updates.len())
+        (self.need(&self.set_slots_fn, "v1:lightgrid:set_slots"))(
+            self.ctx,
+            updates.as_ptr(),
+            updates.len(),
+        )
     }
 
     /// Create/replace a chunk from `layers` (one probe brick per slot).
     pub fn upload_chunk(&self, coord: LightGridChunkCoord, layers: &[LightGridLayer]) -> bool {
-        (self.need(&self.upload_chunk_fn, "v1:lightgrid:upload_chunk"))(self.ctx, coord, layers.as_ptr(), layers.len())
+        (self.need(&self.upload_chunk_fn, "v1:lightgrid:upload_chunk"))(
+            self.ctx,
+            coord,
+            layers.as_ptr(),
+            layers.len(),
+        )
     }
 
     /// Update existing layers of an existing chunk.
     pub fn update_chunk(&self, coord: LightGridChunkCoord, layers: &[LightGridLayer]) -> bool {
-        (self.need(&self.update_chunk_fn, "v1:lightgrid:update_chunk"))(self.ctx, coord, layers.as_ptr(), layers.len())
+        (self.need(&self.update_chunk_fn, "v1:lightgrid:update_chunk"))(
+            self.ctx,
+            coord,
+            layers.as_ptr(),
+            layers.len(),
+        )
     }
 
     /// Drop a chunk. Returns whether it existed.

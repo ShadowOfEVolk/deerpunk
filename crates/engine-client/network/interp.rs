@@ -295,13 +295,17 @@ fn bracket_gap(older: &InterpSnap, newer: &InterpSnap) -> Option<f32> {
 
 /// Mutable access to the entity's [`NetworkInterp`] component, attaching an
 /// empty one on first capture. `None` when the entity is not a networked
-/// replica (static scene entities never interpolate) or is already gone.
+/// replica (static scene entities never interpolate), its prefab authored
+/// `"interpolate": false` (direct apply), or is already gone.
 pub fn component_mut(world: &World, entity: EntityId) -> Option<&mut NetworkInterp> {
     if !world.is_alive(entity) {
         return None;
     }
     let ne_id = world.component_init::<NetworkEntity>();
-    if !world.has(entity, ne_id) {
+    // One `get_raw`: null covers "no NetworkEntity"; the flag is the prefab's
+    // `interpolate: false` opt-out (stamped from the server-sent def at spawn).
+    let ne_ptr = world.get_raw(entity, ne_id) as *const NetworkEntity;
+    if ne_ptr.is_null() || unsafe { (*ne_ptr).is_interp_opt_out() } {
         return None;
     }
     let id = world.component_init::<NetworkInterp>();

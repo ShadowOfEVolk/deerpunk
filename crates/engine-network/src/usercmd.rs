@@ -13,7 +13,8 @@
 //! u32  sequence  // client cmd number (offset 36, GoldSrc-style ack)
 //! f32  claimed_x,y,z  // offset 40 when `USERCMD_FLAG_CLAIMED_FEET`
 //! f32  eye_height     // offset 52 when `USERCMD_FLAG_EYE_HEIGHT` (reserved pad)
-//! u8   pad[8]         // offset 52..60 reserved; 60..64 trailing
+//! u32  duration_us    // offset 56 when timed; 0 = legacy zero-duration cmd
+//! u8   pad[4]         // offset 60..64 trailing
 //! ```
 
 pub const USERCMD_VERSION: u16 = 1;
@@ -21,6 +22,11 @@ pub const USERCMD_SIZE: usize = 64;
 /// Ring size for outbound cmd history (`sequence & (N-1)`).
 pub const USERCMD_RING_SIZE: usize = 64;
 pub const USERCMD_RING_MASK: usize = USERCMD_RING_SIZE - 1;
+
+/// Max commands in one `CLC::UserCmd` batch payload.
+pub const USERCMD_MAX_BATCH: usize = 16;
+/// Inclusive upper bound for a timed cmd (`duration_us`; 0 means legacy).
+pub const USERCMD_MAX_DURATION_US: u32 = 100_000;
 
 pub const AXIS_FORWARD: usize = 0;
 pub const AXIS_SIDE: usize = 1;
@@ -66,6 +72,15 @@ pub struct UserCmd {
     /// Client-predicted eye height above the feet; read via [`UserCmd::eye_height`].
     /// `0.0` when [`USERCMD_FLAG_EYE_HEIGHT`] is absent.
     pub eye_height: f32,
+    /// Simulated duration in microseconds. `0` = legacy zero-duration cmd.
+    pub duration_us: u32,
+}
+
+impl UserCmd {
+    /// Max commands in one `CLC::UserCmd` batch payload.
+    pub const MAX_BATCH: usize = USERCMD_MAX_BATCH;
+    /// Inclusive upper bound for a timed cmd (`duration_us`; 0 means legacy).
+    pub const MAX_DURATION_US: u32 = USERCMD_MAX_DURATION_US;
 }
 
 impl Default for UserCmd {
@@ -81,6 +96,7 @@ impl Default for UserCmd {
             claimed_feet: [0.0; 3],
             grounded: false,
             eye_height: 0.0,
+            duration_us: 0,
         }
     }
 }
@@ -120,6 +136,17 @@ impl UserCmd {
         self.eye_height = eye_height;
     }
 
+    /// Simulated duration in seconds: timed cmds map `duration_us`, legacy
+    /// zero-duration cmds report `0.0`.
+    pub fn duration_secs(&self) -> f32 {
+        self.duration_us as f32 / 1_000_000.0
+    }
+
+    /// True when this cmd carries a positive simulated duration.
+    pub fn is_timed(&self) -> bool {
+        self.duration_us != 0
+    }
+
     pub fn set_grounded(&mut self, grounded: bool) {
         if grounded {
             self.flags |= USERCMD_FLAG_GROUNDED;
@@ -149,9 +176,13 @@ impl UserCmd {
         if self.flags & USERCMD_FLAG_EYE_HEIGHT != 0 {
             out[52..56].copy_from_slice(&self.eye_height.to_le_bytes());
         }
+        out[56..60].copy_from_slice(&self.duration_us.to_le_bytes());
         out
     }
 
+    /// Strict decode of one 64-byte blob. The wire is untrusted: version must
+    /// match, yaw/pitch/axes/claimed feet/eye height must be finite, and the
+    /// three movement axes must be within `[-1, 1]`.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < USERCMD_SIZE {
             return None;
@@ -163,11 +194,17 @@ impl UserCmd {
         let flags = u16::from_le_bytes(bytes[2..4].try_into().ok()?);
         let yaw = f32::from_le_bytes(bytes[4..8].try_into().ok()?);
         let pitch = f32::from_le_bytes(bytes[8..12].try_into().ok()?);
+        if !yaw.is_finite() || !pitch.is_finite() {
+            return None;
+        }
         let buttons = u64::from_le_bytes(bytes[12..20].try_into().ok()?);
         let mut axes = [0.0f32; AXIS_COUNT];
         for (i, axis) in axes.iter_mut().enumerate() {
             let o = 20 + i * 4;
             *axis = f32::from_le_bytes(bytes[o..o + 4].try_into().ok()?);
+            if !axis.is_finite() || *axis < -1.0 || *axis > 1.0 {
+                return None;
+            }
         }
         let sequence = u32::from_le_bytes(bytes[36..40].try_into().ok()?);
         let mut claimed_feet = [0.0f32; 3];
@@ -175,13 +212,24 @@ impl UserCmd {
             for (i, axis) in claimed_feet.iter_mut().enumerate() {
                 let o = 40 + i * 4;
                 *axis = f32::from_le_bytes(bytes[o..o + 4].try_into().ok()?);
+                if !axis.is_finite() {
+                    return None;
+                }
             }
         }
         let eye_height = if flags & USERCMD_FLAG_EYE_HEIGHT != 0 {
-            f32::from_le_bytes(bytes[52..56].try_into().ok()?)
+            let h = f32::from_le_bytes(bytes[52..56].try_into().ok()?);
+            if !h.is_finite() {
+                return None;
+            }
+            h
         } else {
             0.0
         };
+        let duration_us = u32::from_le_bytes(bytes[56..60].try_into().ok()?);
+        if duration_us > USERCMD_MAX_DURATION_US {
+            return None;
+        }
         Some(Self {
             grounded: flags & USERCMD_FLAG_GROUNDED != 0,
             version,
@@ -193,10 +241,50 @@ impl UserCmd {
             sequence,
             claimed_feet,
             eye_height,
+            duration_us,
         })
     }
 
-    /// CLC packet: `CLC::UserCmd` byte + 64-byte payload.
+    /// Encode consecutive blobs for one `CLC::UserCmd` payload (in send order).
+    pub fn encode_batch(cmds: &[UserCmd]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(cmds.len() * USERCMD_SIZE);
+        for cmd in cmds {
+            out.extend_from_slice(&cmd.encode());
+        }
+        out
+    }
+
+    /// Decode a `CLC::UserCmd` payload of consecutive 64-byte blobs as a batch.
+    ///
+    /// Legacy payloads (one zero-duration blob) keep working; any multi-cmd
+    /// batch must be all timed with contiguous strictly increasing positive
+    /// sequences. The whole packet is validated up front: any malformed blob
+    /// rejects the entire payload (`None`). The iterator borrows the payload —
+    /// no heap allocation.
+    pub fn decode_batch(payload: &[u8]) -> Option<UserCmdBatch<'_>> {
+        if payload.is_empty() || !payload.len().is_multiple_of(USERCMD_SIZE) {
+            return None;
+        }
+        let count = payload.len() / USERCMD_SIZE;
+        if count > USERCMD_MAX_BATCH {
+            return None;
+        }
+        let timed = count > 1 || duration_us_at(&payload[..USERCMD_SIZE]) != 0;
+        if timed {
+            // Validate everything before handing out an iterator.
+            let mut expected = u32::from_le_bytes(payload[36..40].try_into().ok()?).max(1);
+            for chunk in payload.chunks(USERCMD_SIZE) {
+                let cmd = UserCmd::decode(chunk)?;
+                if !cmd.is_timed() || cmd.sequence != expected {
+                    return None;
+                }
+                expected = expected.wrapping_add(1);
+            }
+        }
+        Some(UserCmdBatch { payload, next: 0 })
+    }
+
+    /// CLC packet: `CLC::UserCmd` byte + batch payload (legacy single blob).
     pub fn encode_clc_packet(&self) -> [u8; 1 + USERCMD_SIZE] {
         let mut pkt = [0u8; 1 + USERCMD_SIZE];
         pkt[0] = super::protocol::CLC::UserCmd as u8;
@@ -212,6 +300,33 @@ impl UserCmd {
             return None;
         }
         Self::decode(&packet[1..])
+    }
+}
+
+/// Zero-copy read of `duration_us` (offset 56) from one 64-byte blob.
+fn duration_us_at(blob: &[u8]) -> u32 {
+    u32::from_le_bytes(blob[56..60].try_into().unwrap_or([0; 4]))
+}
+
+/// Validated iterator over a `CLC::UserCmd` batch payload (no heap).
+///
+/// `UserCmd::decode_batch` checked every blob and the sequence run before
+/// this exists, so per-item decode failures are impossible in practice.
+pub struct UserCmdBatch<'a> {
+    payload: &'a [u8],
+    next: usize,
+}
+
+impl Iterator for UserCmdBatch<'_> {
+    type Item = UserCmd;
+
+    fn next(&mut self) -> Option<UserCmd> {
+        let start = self.next * USERCMD_SIZE;
+        if start >= self.payload.len() {
+            return None;
+        }
+        self.next += 1;
+        UserCmd::decode(&self.payload[start..start + USERCMD_SIZE])
     }
 }
 
@@ -258,17 +373,141 @@ mod tests {
     }
 
     #[test]
-    fn nonfinite_eye_height_is_rejected() {
+    fn duration_roundtrips_and_bounds() {
+        let cmd = UserCmd {
+            duration_us: USERCMD_MAX_DURATION_US,
+            ..UserCmd::default()
+        };
+        assert_eq!(cmd.duration_secs(), 0.1);
+        assert!(cmd.is_timed());
+        let back = UserCmd::decode(&cmd.encode()).unwrap();
+        assert_eq!(back, cmd);
+
+        let mut bytes = UserCmd::default().encode();
+        bytes[56..60].copy_from_slice(&(USERCMD_MAX_DURATION_US + 1).to_le_bytes());
+        assert_eq!(UserCmd::decode(&bytes), None);
+    }
+
+    #[test]
+    fn batch_roundtrip_and_order() {
+        let payload: Vec<u8> = (1u32..=4)
+            .map(|i| {
+                UserCmd {
+                    sequence: i,
+                    duration_us: 8_000,
+                    yaw: i as f32,
+                    ..UserCmd::default()
+                }
+                .encode()
+            })
+            .fold(Vec::new(), |mut acc, blob| {
+                acc.extend_from_slice(&blob);
+                acc
+            });
+        let cmds: Vec<UserCmd> = UserCmd::decode_batch(&payload).unwrap().collect();
+        assert_eq!(cmds.len(), 4);
+        assert!(cmds.iter().all(|c| c.is_timed()));
+        assert_eq!(cmds[3].sequence, 4);
+        assert_eq!(cmds[3].yaw, 4.0);
+    }
+
+    #[test]
+    fn legacy_single_payload_decodes_as_batch() {
+        let pkt = UserCmd::default().encode_clc_packet();
+        let cmds: Vec<UserCmd> = UserCmd::decode_batch(&pkt[1..]).unwrap().collect();
+        assert_eq!(cmds.len(), 1);
+        assert!(!cmds[0].is_timed());
+    }
+
+    #[test]
+    fn malformed_batch_rejects_entire_packet() {
+        // Bad length.
+        assert!(UserCmd::decode_batch(&[0u8; USERCMD_SIZE - 1]).is_none());
+        // Over MAX_BATCH.
+        let blob = UserCmd::default().encode();
+        let big = blob.repeat(USERCMD_MAX_BATCH + 1);
+        assert!(UserCmd::decode_batch(&big).is_none());
+        // Timed batch with non-contiguous sequences.
+        let c1 = UserCmd {
+            sequence: 5,
+            duration_us: 8_000,
+            ..UserCmd::default()
+        };
+        let payload: Vec<u8> = [c1.encode(), c1.encode()].concat();
+        assert!(UserCmd::decode_batch(&payload).is_none());
+        // Timed batch starting at sequence 0 is invalid.
+        let c0 = UserCmd {
+            duration_us: 8_000,
+            ..UserCmd::default()
+        };
+        assert!(UserCmd::decode_batch(&c0.encode()).is_none());
+        // Non-finite axis rejected.
+        let mut bytes = c0.encode();
+        bytes[20..24].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert_eq!(UserCmd::decode(&bytes), None);
+        // Out-of-range movement axis rejected.
+        let mut bytes = c0.encode();
+        bytes[20..24].copy_from_slice(&2.0f32.to_le_bytes());
+        assert_eq!(UserCmd::decode(&bytes), None);
+    }
+
+    #[test]
+    fn mixed_legacy_and_timed_batch_is_rejected() {
+        let timed = UserCmd {
+            sequence: 1,
+            duration_us: 4_000,
+            ..UserCmd::default()
+        };
+        let payload: Vec<u8> = [UserCmd::default().encode(), timed.encode()].concat();
+        assert!(UserCmd::decode_batch(&payload).is_none());
+    }
+
+    #[test]
+    fn multi_legacy_batch_is_rejected() {
+        // Legacy packets are single-blob only; batched cmds must be timed.
+        let blob = UserCmd::default().encode();
+        assert!(UserCmd::decode_batch(&blob.repeat(3)).is_none());
+    }
+
+    #[test]
+    fn batch_encode_decode_roundtrip() {
+        let cmds: Vec<UserCmd> = (7u32..=9)
+            .map(|i| {
+                let mut c = UserCmd {
+                    sequence: i,
+                    duration_us: 16_000,
+                    ..UserCmd::default()
+                };
+                c.set_claimed_feet([1.0, 2.0, 3.0 + i as f32]);
+                c
+            })
+            .collect();
+        let back: Vec<UserCmd> = UserCmd::decode_batch(&UserCmd::encode_batch(&cmds))
+            .unwrap()
+            .collect();
+        assert_eq!(back, cmds);
+    }
+
+    #[test]
+    fn nonfinite_values_are_rejected() {
         // A malformed wire value must never reach a view transform.
         let mut cmd = UserCmd::default();
         cmd.set_eye_height(f32::NAN);
-        let back = UserCmd::decode(&cmd.encode()).unwrap();
-        assert_eq!(back.eye_height(), None);
+        assert!(UserCmd::decode(&cmd.encode()).is_none());
 
         // Also when a hostile sender sets the flag with a bad payload directly.
         let mut bytes = UserCmd::default().encode();
         bytes[2..4].copy_from_slice(&USERCMD_FLAG_EYE_HEIGHT.to_le_bytes());
         bytes[52..56].copy_from_slice(&f32::INFINITY.to_le_bytes());
-        assert_eq!(UserCmd::decode(&bytes).unwrap().eye_height(), None);
+        assert!(UserCmd::decode(&bytes).is_none());
+
+        // Non-finite yaw/pitch/claimed feet are rejected too.
+        let mut bytes = UserCmd::default().encode();
+        bytes[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(UserCmd::decode(&bytes).is_none());
+        let mut bytes = UserCmd::default().encode();
+        bytes[2..4].copy_from_slice(&USERCMD_FLAG_CLAIMED_FEET.to_le_bytes());
+        bytes[40..44].copy_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(UserCmd::decode(&bytes).is_none());
     }
 }

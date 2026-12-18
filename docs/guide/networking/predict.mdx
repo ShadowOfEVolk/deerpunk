@@ -1,0 +1,437 @@
+---
+description: "Practical guide to native timed UserCmd prediction: the pawn prefab, server player binding, client view binding, per-frame input, throttling, authoritative pop + ack with a custom payload, and exact replay."
+---
+
+import { Aside, Steps } from '@astrojs/starlight/components';
+
+# Predict
+
+This page is the recipe for native, engine-owned prediction of the local pawn
+with timed `UserCmd`s. Everything here is real API from the showcase's client
+and server cdylibs ([examples/showcase](https://github.com/shadowofevolk/deerpunk/tree/main/examples/showcase)).
+For how the same machinery looks conceptually — including snapshot
+interpolation of remote entities — read
+[Prediction and interpolation](prediction-and-interpolation.mdx) first; that
+page stays the overview and owns interpolation, so this page does not repeat it.
+
+## The replicated pawn prefab
+
+Prediction starts with a normal `NetworkEntity` prefab, only with
+`"interpolate": false`, because the *client* owns the pawn's transform while
+predicting:
+
+```json
+{
+  "components": {
+    "TransformComponent": { "scale": [0.35, 0.35, 0.35] },
+    "NetworkEntity": {
+      "hot": ["TransformComponent.position", "TransformComponent.rotation"],
+      "interpolate": false
+    }
+  }
+}
+```
+
+The `"hot"` fields are what replication updates every snapshot. Remote
+entities that should interpolate instead (the showcase's blue
+`InterpolatedCopy` ball) use the same prefab shape with `"interpolate": true`;
+the red `Copy` ball is identical but keeps the default direct apply.
+
+## Server: spawn the pawn and bind it to the slot
+
+In `server_player_connected`, spawn the pawn and hand it to the engine with
+`set_player_entity(slot, entity)`:
+
+```rust
+// examples/showcase/server/src/lib.rs, condensed
+#[no_mangle]
+pub extern "C" fn server_player_connected(slot: u32) {
+    let Some(api) = try_engine() else { return };
+    if !api.net.server_enabled() {
+        return;
+    }
+    // Register components before spawning so despawn queries never miss one.
+    let entities = [
+        spawn_at(api, "Player", maze::START),           // green predicted pawn
+        spawn_at(api, "InterpolatedCopy", maze::START), // blue snapshot-interp ball
+        spawn_at(api, "Copy", maze::START),             // red direct-apply ball
+    ];
+    if entities.contains(&0) {
+        // Transactional: a partial spawn rolls back and leaves the slot unbound.
+        for entity in entities {
+            if entity != 0 {
+                api.world.destroy(entity);
+            }
+        }
+        return;
+    }
+    api.net.set_player_entity(slot, entities[0]);
+}
+```
+
+From that moment the engine knows which entity each slot's commands drive.
+While a timed command stream is pending for the slot, the engine suppresses
+the legacy latest-value transform path for that pawn and instead captures its
+real position every tick as the ack's paired position — that is the
+`server_feet()` the client reconciles against. On disconnect, unbind with
+`api.net.set_player_entity(slot, 0)`.
+
+Client-only state (a colored mesh, an aim indicator) goes on a *child* entity
+you spawn locally under the pawn — the server never sees it and prediction
+never has to account for it.
+
+## Client: mark the pawn as the view root
+
+The engine stamps the predicted pose onto the entity registered as the *view
+root*. Register the pawn's replicated net id and parent the camera under the
+pawn:
+
+```rust
+// examples/showcase/client/src/prediction.rs, condensed
+fn pawn_net_id(&self, api: &EngineApi) -> Option<u16> {
+    let ne = api.client_world.get::<NetworkEntity>(self.ents[0], self.net_comp)?;
+    (ne.net_id != 0).then_some(ne.net_id) // net_id arrives only via replication
+}
+
+fn attach_camera(&mut self, api: &EngineApi) {
+    if self.cam_attached.is_some() || self.cam_entity == 0 || self.pawn() == 0 {
+        return;
+    }
+    let Some(net_id) = self.pawn_net_id(api) else {
+        return; // wait for replication to fill NetworkEntity.net_id
+    };
+    if let Err(e) = api.net.client_set_view_net_id(net_id) {
+        log::error!("cannot bind predicted pawn: {e}");
+        return;
+    }
+    api.client_world.set_parent(self.cam_entity, Some(self.pawn()));
+    self.cam_attached = Some(self.pawn());
+}
+```
+
+`self.net_comp` is `api.client_world.register_component("NetworkEntity",
+size_of::<NetworkEntity>(), align_of::<NetworkEntity>())`. Without the view
+net id the stamping never runs and the camera watches a frozen pawn. On
+disconnect or scene flush, undo both:
+
+```rust
+api.client_world.set_parent(cam, None);
+let _ = api.net.client_set_view_net_id(0);
+api.net.clear_simorg();
+```
+
+## The engine/gamelib boundary
+
+The engine owns transport and history; the gamelib owns the movement step:
+
+| Owner | Responsibility |
+|---|---|
+| Engine (client) | sequencing, `cl_cmdrate` throttle, batching into packets, the outbound ring, ack + payload tracking, display smoothing and `simorg` stamping |
+| Engine (server) | the per-slot pending queue, `UserCmdAck` with the authoritative position and any game payload, the sim-time budget per client |
+| Gamelib (both sides) | the movement step itself — the same function runs on both sides so replay matches the server bit for bit |
+
+The showcase keeps the step in one shared file
+([examples/showcase/maze.rs](https://github.com/shadowofevolk/deerpunk/tree/main/examples/showcase/maze.rs))
+and the client and server DLLs compile it in; both apply the *same* `advance_cmd`.
+
+## Input timing: one timed cmd per frame
+
+Sample held controls, quantize the frame's dt to microseconds, send, and
+predict **the exact same duration** you put in the cmd — never an independently
+rounded frame time, or client and server drift apart:
+
+```rust
+use deerpunk_engine_common::network::{UserCmd, AXIS_FORWARD, AXIS_SIDE};
+
+fn sample_cmd(api: &EngineApi, input_enabled: bool, dt: f32) -> Option<UserCmd> {
+    if !dt.is_finite() || dt <= 0.0 {
+        return None; // never send a zero-duration cmd in timed mode
+    }
+    let mut axes = [0.0f32; 4];
+    let mut buttons = 0u64;
+    if !input_enabled || api.net.move_snapshot(&mut axes, &mut buttons).is_err() {
+        // zero axes: still send, so the server consumes the same sim time
+    }
+    let mut cmd = UserCmd::default();
+    cmd.axes[AXIS_FORWARD] = axes[AXIS_FORWARD];
+    cmd.axes[AXIS_SIDE] = axes[AXIS_SIDE];
+    cmd.duration_us = ((dt * 1.0e6).round() as u32).clamp(1, UserCmd::MAX_DURATION_US);
+    Some(cmd)
+}
+```
+
+The engine assigns `sequence` when it accepts the cmd — the gamelib never
+picks it.
+
+### Throttled is success, refusal is not
+
+`send_usercmd` returns three outcomes, and they must be treated differently:
+
+```rust
+match api.net.send_usercmd(&cmd.encode()) {
+    Ok(_) => {
+        // Sent or Throttled: BOTH are in the pending ring and WILL reach the
+        // server. Predict now, exactly once.
+        pos = advance_cmd(pos, &cmd);
+    }
+    Err(e) => {
+        // Ring full: this cmd was refused and never stored. DO NOT predict it.
+        log::warn!("send_usercmd refused: {e}");
+    }
+}
+```
+
+- `cl_cmdrate` throttles *packets*, not simulation steps. A timed cmd is
+  sequenced before the throttle check, so `Throttled` just means "will ride a
+  later packet". Predict it; never re-send it next frame.
+- `Err` means the pending ring (64 entries) is full — the client is producing
+  input faster than the connection drains it. Skipping prediction keeps the
+  predicted pose consistent with what the server will ever see.
+
+### Batching
+
+You do nothing for batching. The engine packs up to 16 consecutive commands per
+packet starting at the oldest unacknowledged sequence, and repeats missing
+commands after packet loss. Higher `cl_cmdrate` than your frame rate or lossy
+links are both handled inside the engine.
+
+## Server: pop until empty, ack is automatic
+
+In `server_frame` (sim thread), drain each pawn's queue — commands arrive
+in order, each carrying its own axes and duration:
+
+```rust
+// server: authoritative movement per player slot
+let mut pos = transform.position.to_array();
+let mut last_seq = None;
+loop {
+    match api.net.pop_usercmd(slot) {
+        Ok(Some(cmd)) => {
+            pos = advance_cmd(pos, &cmd);
+            last_seq = Some(cmd.sequence);
+        }
+        Ok(None) => break,             // queue empty — done for this tick
+        Err(e) => { log::warn!("pop_usercmd: {e}"); break; }
+    }
+}
+set_position(pawn, pos);
+```
+
+- Apply each command **once**, in order, with `cmd.duration_secs()`.
+- An empty queue is normal (client between packets) — leave the pawn where it
+  is. Never re-apply the last cmd "to catch up".
+- The engine limits how much simulation time a client may consume per tick;
+  when the budget stops the drain, the rest stays queued.
+- You do not send the ack. The engine emits `UserCmdAck` with the last consumed
+  sequence and the pawn position *at that sequence* after your server frame.
+
+## Non-position state: the ack payload
+
+Real movement is more than a position: velocity, grounded flag, eye height.
+The ack carries them for you: after the drain loop, attach a bounded blob of
+opaque bytes to the ack with `api.net.set_usercmd_ack_payload(slot, sequence,
+data)`, and the client reads it back with `api.net.usercmd_ack_payload`. Keep
+one movement-state struct, shared by both DLLs, and make the step take it:
+
+```rust
+#[derive(Clone, Copy, Default)]
+pub struct MoveState {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub grounded: bool,
+}
+
+/// One movement step — identical on client and server.
+pub fn step(mut s: MoveState, cmd: &UserCmd, dt: f32) -> MoveState {
+    s.vel[0] = cmd.axes[AXIS_SIDE] * SPEED;
+    s.vel[1] = cmd.axes[AXIS_FORWARD] * SPEED;
+    if s.grounded && cmd.buttons & BUTTON_JUMP != 0 {
+        s.vel[2] = JUMP_VELOCITY;
+        s.grounded = false;
+    } else if !s.grounded {
+        s.vel[2] -= GRAVITY * dt;
+    }
+    s.pos = add(s.pos, scale(s.vel, dt));
+    s.grounded = s.pos[2] <= FLOOR; // toy collision — yours queries the world
+    s
+}
+
+/// Stable wire layout: 3 × f32 LE velocity + 1 byte grounded (13 bytes).
+/// Whatever layout you pick, freeze it — both DLLs compile it in.
+pub const MOVE_PAYLOAD_LEN: usize = 13;
+
+fn encode_move_payload(s: &MoveState) -> [u8; MOVE_PAYLOAD_LEN] {
+    let mut out = [0u8; MOVE_PAYLOAD_LEN];
+    out[0..4].copy_from_slice(&s.vel[0].to_le_bytes());
+    out[4..8].copy_from_slice(&s.vel[1].to_le_bytes());
+    out[8..12].copy_from_slice(&s.vel[2].to_le_bytes());
+    out[12] = s.grounded as u8;
+    out
+}
+```
+
+Server side, once per frame, **after** the drain loop — from the state after
+the *last* cmd consumed this tick (the ack names exactly that sequence, so the
+last cmd wins per tick):
+
+```rust
+if let Some(seq) = last_seq {
+    let payload = encode_move_payload(&state);
+    if let Err(e) = api.net.set_usercmd_ack_payload(slot, seq, &payload) {
+        log::warn!("set_usercmd_ack_payload: {e}");
+    }
+}
+```
+
+The rules, all enforced by the engine:
+
+- **Bounded**: at most `UserCmdAckRpc::MAX_GAME_PAYLOAD` = 512 bytes. Longer
+  data is rejected with `Err` — split it or shrink it, it is never truncated.
+- **Sequence-bound**: the payload rides the ack for exactly the `sequence` you
+  named. When the next cmd is popped for the slot, anything left over is
+  discarded, so stale bytes can never reach the client. Setting it for a
+  sequence that is not the one being acked means it is never sent at all.
+- **Position required**: nonempty payloads only leave on acks that carry the
+  paired pawn position. A `UserCmdAckRpc` without a position cannot encode
+  game bytes (`encode_packet_with_payload` returns `None`).
+- **Empty is identity**: an empty slice clears any pending payload, and an ack
+  without a payload is byte-for-byte the packet this feature shipped with —
+  `UserCmdAckRpc::encode_packet_with_payload(&[])` equals `encode_packet()`,
+  so plain ack traffic and `decode_packet` consumers are untouched.
+
+On the wire a payload costs one trailing little-endian `u16` length plus the
+bytes, after the ack's sequence, server tick and optional position.
+
+## Client: reconcile on a new ack, replay the exact range
+
+The ack is **paired**: `usercmd_ack()`, `server_feet()` and
+`usercmd_ack_payload()` describe the same moment — the server state *at the
+acked sequence*. Never combine them with a separately arriving transform
+snapshot. With the payload carrying velocity and grounded, you no longer need
+a per-cmd snapshot history: restore the full state at the ack, then replay
+forward through the engine's own ring.
+
+Replay range is exact and half-open: **`ack + 1 .. usercmd_outgoing()`**,
+oldest first, through `usercmd_lookup` — do not keep a second history:
+
+```rust
+fn reconcile(&mut self, api: &EngineApi) {
+    let ack = api.net.usercmd_ack();
+    if ack == self.last_ack {
+        return; // nothing new
+    }
+    self.last_ack = ack;
+    let Some(auth) = api.net.server_feet() else { return };
+    self.state.pos = auth; // position from the paired authoritative feet
+
+    // Velocity + grounded from the ack payload, length-validated.
+    let mut buf = [0u8; UserCmdAckRpc::MAX_GAME_PAYLOAD];
+    match api.net.usercmd_ack_payload(ack, &mut buf) {
+        Ok(n) if n == MOVE_PAYLOAD_LEN => {
+            self.state.vel = [
+                f32::from_le_bytes(buf[0..4].try_into().unwrap()),
+                f32::from_le_bytes(buf[4..8].try_into().unwrap()),
+                f32::from_le_bytes(buf[8..12].try_into().unwrap()),
+            ];
+            self.state.grounded = buf[12] != 0;
+        }
+        Ok(0) => {} // no payload this tick — keep the last velocity
+        Ok(n) => log::warn!("ack payload length {n}, expected {MOVE_PAYLOAD_LEN}"),
+        Err(e) => log::warn!("usercmd_ack_payload: {e}"), // stale seq or short buffer
+    }
+    self.replay(api);
+}
+
+fn replay(&mut self, api: &EngineApi) {
+    let mut seq = self.last_ack.wrapping_add(1);
+    for _ in 0..USERCMD_RING_SIZE {   // bounded by the ring, never spins
+        if seq == api.net.usercmd_outgoing() {
+            return;
+        }
+        match api.net.usercmd_lookup(seq) {
+            Some(cmd) => self.state = step(self.state, &cmd, cmd.duration_secs()),
+            None => log::warn!("lookup {seq} missing during replay"),
+        }
+        seq = seq.wrapping_add(1);
+    }
+}
+```
+
+`usercmd_ack_payload` never truncates: it errors when the stored payload
+belongs to another (stale) sequence or `out` is smaller than the payload, and
+returns `Ok(0)` when the ack carried none. Always check the returned count
+against your known layout length before reading fields.
+
+Order within a frame matters: reconcile *before* advancing and sending, so the
+current frame's input applies exactly once on top of the reconciled pose. Then
+publish the result:
+
+```rust
+api.net.set_simorg(self.state.pos);
+```
+
+`set_simorg` is the only way the predicted pose reaches the render. Do not
+write `TransformComponent` on the pawn yourself — while prediction is bound,
+replication does not own that transform and neither should your gamelib code.
+
+<Aside title="Fire and audio never replay">
+Prediction replays *movement state only*. Shots, sounds, particle spawns and
+damage happen when the input is first sampled, not per replay pass. Gate them
+on "this is new input" (your send path), not on the advance loop.
+</Aside>
+
+<Aside title="Flags still ride in the cmd itself">
+`cmd.set_grounded(..)` and `cmd.set_eye_height(..)` put what the client
+*believed* into the cmd, so the server's gameplay or anti-cheat can read it
+(`cmd.grounded` / `cmd.eye_height()` on the other side). Use the ack payload
+for state the *server* decides and the client must adopt.
+</Aside>
+
+## Common bugs
+
+| Symptom | Cause |
+|---|---|
+| Pawn vibrates between two poses | Predicting a `Throttled` send twice, or replaying a closed range (`..=` `outgoing`) so the current frame's cmd applies twice |
+| Pawn rubber-bands every ack | Combining the ack with a separately arriving transform snapshot instead of the paired `server_feet()` |
+| Velocity desyncs after corrections | Ignoring `usercmd_ack_payload` — position snaps back but the replay starts from a client-only guess of velocity/grounded |
+| Payload read always errors | Reading with a stale sequence, or an `out` buffer shorter than the payload — the engine never truncates, it rejects |
+| Payload never arrives | Setting it for a sequence other than the last one consumed this tick, or more than 512 bytes (`Err` returned) |
+| Pawn drifts from the server copy over minutes | Client predicts with its own frame dt instead of the quantized `duration_us` it sent |
+| Camera watches a frozen pawn | `client_set_view_net_id` never called, or called before the pawn's `net_id` was assigned — wait for a non-zero id |
+| Prediction "doesn't work" at all | `set_player_entity` never called server-side, or bound to entity 0 |
+| Desync grows after packet loss | Skipping prediction on `Throttled`, or a replay loop that stops at a missing lookup instead of logging and continuing |
+| Shots fire again during correction | Side effects inside the replay loop — replay movement state only |
+| Stale prediction pose after reconnect | `clear_simorg()` / `client_set_view_net_id(0)` not called on scene flush |
+
+## Verification
+
+Run the showcase listen server and use the `test prediction` console command
+(green pawn = predicted, blue = interpolated, red = direct apply):
+
+```sh
+# in the game console
+test prediction          # spawn the three balls and drive the maze
+cl_nosmooth 1            # snap display to predicted feet (no easing)
+net_showpackets 1        # watch CLC::UserCmd batches and ack traffic
+cl_predict 0             # toggle prediction off: pawn snaps to server pose
+cl_cmdrate 5             # throttle hard: batching + Throttled path under load
+```
+
+What healthy output looks like:
+
+- `usercmd_ack` advances monotonically and `server_feet()` returns `Some` for
+  the same sequence.
+- At `cl_cmdrate 5` the pawn still moves at full frame-rate smoothness —
+  commands are batched, not dropped.
+- With `cl_predict 0` the red ball and the pawn coincide; turn it back on and
+  the pawn leads by roughly one round-trip.
+- Under artificial loss the red ball teleports on packet arrival, the blue one
+  freezes on its last snapshot (no extrapolation), the pawn keeps moving and
+  self-corrects at the next ack.
+
+## Related pages
+
+- [Prediction and interpolation](prediction-and-interpolation.mdx) — the
+  overview: cmd schema, history methods, interpolation and timing cvars.
+- [Replication](replication.mdx) — the packet families the cmd and ack ride in.
+- [Console reference](../tooling/console-reference.mdx) — the full cvar list.

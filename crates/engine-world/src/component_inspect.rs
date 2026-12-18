@@ -113,7 +113,9 @@ impl ComponentInspectRegistry {
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.get(name).is_some()
+        // Entity listings need membership only, not a copy of the JSON schema.
+        let base = name.rsplit('.').next().unwrap_or(name);
+        self.by_name.lock().is_ok_and(|map| map.contains_key(base))
     }
 
     pub fn dump(
@@ -138,7 +140,7 @@ impl ComponentInspectRegistry {
                 value_from_cbor(&buf).ok()?
             }
         };
-        Some((meta.schema.clone(), data))
+        Some((meta.schema, data))
     }
 }
 

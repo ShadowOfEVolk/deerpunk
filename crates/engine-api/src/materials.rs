@@ -54,7 +54,11 @@ impl MaterialsApi {
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             create_fn: resolve(r, "v1:materials:create")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
-            reload_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:materials:reload").expect("v1:materials:reload")) },
+            reload_fn: unsafe {
+                crate::fn_from_erased(
+                    resolve(r, "v1:materials:reload").expect("v1:materials:reload"),
+                )
+            },
             set_texture_fn: resolve(r, "v1:materials:set_texture")
                 .map(|p| unsafe { crate::fn_from_erased(p) }),
             release_fn: resolve(r, "v1:materials:release")

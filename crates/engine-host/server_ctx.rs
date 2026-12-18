@@ -285,6 +285,13 @@ impl ServerThreadCtx {
             self.disconnect_udp_players();
             self.engine.lan_advertiser = None;
         }
+        // Activation reconnects the local client with sequence 1. Retire its
+        // old play gate and ACK cursor before the new world can stream.
+        if let Some(slot) = self.engine.players.local_slot() {
+            self.on_player_left(slot);
+            drop(self.loopback.receive_client_packets());
+            drop(self.loopback.receive_server_packets());
+        }
         self.engine
             .configure_player_slots(max_players, crate::cvar::RESERVE_LOCAL_PLAYER);
         self.map_started = true;
@@ -294,6 +301,9 @@ impl ServerThreadCtx {
         // facts are world state too — stale facts must not survive the map.
         self.signal_bus.reset_map();
         self.inspect_share.clear_game_facts();
+        // New map, fresh visibility tables: the gamelib re-declares zones in
+        // `server_start_map` before any pawn joins.
+        self.engine.rep.visibility.reset();
         let dll = self
             .engine
             .dll
@@ -357,7 +367,7 @@ impl ServerThreadCtx {
 
     /// Real-time half of one server frame slot: loopback drain → net →
     /// inspector publish. The frame loop runs this once per wall-clock slot
-    /// (period from `sv_tickrate`) regardless of the simulation scale, so
+    /// regardless of the simulation scale, so
     /// networking and inspector/management stay responsive while the
     /// simulation runs slower, faster, or not at all (paused).
     pub fn tick_realtime(&mut self, dt: f32) {
@@ -377,9 +387,8 @@ impl ServerThreadCtx {
     }
 
     /// Simulation half of one fixed server step: enabled gate → gamelib DLL →
-    /// schedule → sim. `dt` is always the fixed `1/sv_tickrate`; the frame
-    /// loop decides how many steps the wall slot gets from the simulation
-    /// scale. Returns `true` when the signal drain phase plus replication
+    /// schedule → sim. `dt` is a fixed tick or the scaled elapsed time
+    /// when uncapped. Returns `true` when the signal drain phase plus replication
     /// ([`Self::signal_phase_begin`] / [`Self::signal_phase_end`] /
     /// [`Self::tick_replicate`]) should follow.
     ///
@@ -402,6 +411,9 @@ impl ServerThreadCtx {
         }
         self.engine.sim_time_secs += dt as f64;
         self.sync_physics_units();
+        // Bank per-tick sim-time credit before the gamelib consumes timed
+        // usercmds (bounded burst, see `USERCMD_MAX_BURST_SECS`).
+        self.engine.players.replenish_cmd_budget(dt);
         {
             let _z = deerpunk_engine_renderer::gamelib_profile::zone_scope("server.gamelib");
             if let Some(dll) = self.engine.dll.as_ref() {
@@ -678,11 +690,22 @@ impl ServerThreadCtx {
                     return;
                 }
                 let payload = &packet[1..];
-                let Some(ucmd) = UserCmd::decode(payload) else {
+                // The batch validates the whole packet; per-cmd routing keeps
+                // the legacy latest-value path for zero-duration cmds and the
+                // per-slot dedup queue for timed ones. A timed cmd never
+                // downgrades to the legacy slot, and a legacy cmd never
+                // enters the queue.
+                let Some(cmds) = UserCmd::decode_batch(payload) else {
                     log::warn!("[sv] bad UserCmd len={} from slot={slot}", payload.len());
                     return;
                 };
-                engine.players.set_usercmd(slot, ucmd);
+                for ucmd in cmds {
+                    if !ucmd.is_timed() {
+                        engine.players.set_usercmd(slot, ucmd);
+                    } else {
+                        engine.players.push_timed_usercmd(slot, ucmd);
+                    }
+                }
             }
             CLC::ClientCommand => {
                 let engine = &mut self.engine;
@@ -979,20 +1002,50 @@ impl ServerThreadCtx {
         let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
         {
             let engine = &mut self.engine;
+            let (players, world) = (&mut engine.players, &engine.world);
             for slot in slots {
-                let Some(p) = engine.players.get(slot) else {
+                let Some(p) = players.get_mut(slot) else {
                     continue;
                 };
-                let seq = p.usercmd.sequence;
-                if seq <= p.cmd_ack_sent {
-                    continue;
-                }
-                if let Some(p) = engine.players.get_mut(slot) {
+                // Consumed timed commands ack with the post-sim pawn feet
+                // (always the real transform, even when unchanged). Until a
+                // real pawn transform can be attached, the pending ack is
+                // retained and nothing is sent: a consumed command is never
+                // acked without position. While a timed stream is pending,
+                // the legacy latest-value path is suppressed for this slot.
+                let rpc = if let Some(seq) = p.cmd_pending_ack {
+                    let position = p.entity.and_then(|entity| {
+                        match read_field(world, entity, PropertyId::TRANSFORM_POSITION) {
+                            Some(FieldValue::Vec3(pos)) => Some(pos),
+                            _ => None,
+                        }
+                    });
+                    let Some(position) = position else {
+                        continue;
+                    };
+                    p.cmd_pending_ack = None;
                     p.cmd_ack_sent = seq;
-                }
-                let rpc = UserCmdAckRpc {
-                    ack_sequence: seq,
-                    server_tick: tick,
+                    let rpc = UserCmdAckRpc {
+                        ack_sequence: seq,
+                        server_tick: tick,
+                        position: Some(position),
+                    };
+                    let packet = rpc
+                        .encode_packet_with_payload(p.take_ack_payload(seq).unwrap_or_default())
+                        .expect("timed ACK has a position and a size-checked payload");
+                    pending.push((slot, packet));
+                    continue;
+                } else {
+                    let seq = p.usercmd.sequence;
+                    if seq <= p.cmd_ack_sent {
+                        continue;
+                    }
+                    p.cmd_ack_sent = seq;
+                    UserCmdAckRpc {
+                        ack_sequence: seq,
+                        server_tick: tick,
+                        position: None,
+                    }
                 };
                 pending.push((slot, rpc.encode_packet()));
             }
@@ -1038,9 +1091,7 @@ impl ServerThreadCtx {
         let defs = engine
             .rep
             .prefab_definition_packets(&self.gamedir, &engine.world);
-        let snap = engine.rep.snapshot(&engine.world);
         let def_count = defs.len();
-        let snap_count = snap.len();
         self.deliver_s2c_to_slot(slot, &defs);
         if let Some(ref dll) = self.engine.dll {
             unsafe {
@@ -1055,10 +1106,13 @@ impl ServerThreadCtx {
                 dll.join_init(slot, 1);
             }
         }
+        // Join callbacks may assign a pawn or select its starting PVS.
+        let engine = &mut self.engine;
+        let pawn = engine.players.get(slot).and_then(|p| p.entity);
+        engine.rep.visibility.set_pawn(slot, pawn);
+        let snap = engine.rep.snapshot_for_slot(&engine.world, slot);
+        let snap_count = snap.len();
         self.deliver_s2c_to_slot(slot, &snap);
-        // Join snapshot = full state; the slot's AOI set starts at everything
-        // bound, then out-of-radius ticks trim it via `stream.out`.
-        self.engine.rep.mark_slot_full(slot);
         self.deliver_s2c_to_slot(slot, &[vec![SVC::InitDone as u8]]);
         self.engine.slots_play.mark_ready(slot);
         log::info!(
@@ -1319,6 +1373,7 @@ impl ServerThreadCtx {
 
 impl ServerThreadCtx {
     pub fn clear_server_world(&mut self) {
+        self.engine.rep.visibility.reset();
         // Connections survive map changes, but their AOI anchors belong to the old world.
         for slot in self.engine.players.slots() {
             if let Some(player) = self.engine.players.get_mut(slot) {
@@ -2120,6 +2175,66 @@ impl ServerThreadCtx {
         0
     }
 
+    /// Pop the oldest queued timed usercmd for this slot into `out`
+    /// (64-byte encoded [`UserCmd`]). `0` consumed, `1` empty / out of
+    /// sim-time budget, `-1` error. Consumed commands are acked after sim
+    /// with the pawn transform; queued-but-unconsumed commands are never
+    /// acked.
+    #[methoddb::bind(name = "pop_usercmd")]
+    pub fn api_players_pop_usercmd(&mut self, slot: u32, out: *mut u8, out_len: usize) -> i32 {
+        if out.is_null() || out_len < USERCMD_SIZE {
+            return -1;
+        }
+        if self.engine.players.get(slot).is_none() {
+            return -1;
+        }
+        let Some(cmd) = self.engine.players.pop_timed_usercmd(slot) else {
+            return 1;
+        };
+        self.engine
+            .players
+            .note_consumed_usercmd(slot, cmd.sequence);
+        let bytes = cmd.encode();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, USERCMD_SIZE);
+        }
+        0
+    }
+
+    /// Stage opaque game bytes onto the ack of `sequence` — it must be the
+    /// latest consumed-but-not-yet-acked timed cmd of `slot`. The payload
+    /// rides with that ack exactly once and is dropped by the next
+    /// consumption. `0` staged, negative on error (unknown slot, wrong
+    /// sequence, `len > UserCmdAckRpc::MAX_GAME_PAYLOAD`, or null `data`).
+    #[methoddb::bind(name = "set_usercmd_ack_payload")]
+    pub fn api_players_set_usercmd_ack_payload(
+        &mut self,
+        slot: u32,
+        sequence: u32,
+        data: *const u8,
+        len: usize,
+    ) -> i32 {
+        if len > UserCmdAckRpc::MAX_GAME_PAYLOAD {
+            return -2;
+        }
+        if len > 0 && data.is_null() {
+            return -1;
+        }
+        let data = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        match self
+            .engine
+            .players
+            .set_usercmd_ack_payload(slot, sequence, data)
+        {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }
+
     #[methoddb::bind(name = "get_usercmd")]
     pub fn api_players_get_usercmd(&self, slot: u32, out: *mut u8, out_len: usize) -> i32 {
         if out.is_null() || out_len < USERCMD_SIZE {
@@ -2257,6 +2372,126 @@ impl ServerThreadCtx {
         unsafe { std::ptr::copy_nonoverlapping(blob.as_ptr(), out_buf, len) };
         engine.blob_ready.pop();
         len as i32
+    }
+}
+
+/// Bounded slice validation for the `v1:visibility:*` binds: null only with
+/// zero length, at most `max` elements (8 KiB mask rows, 64 Ki zone ids).
+///
+/// # Safety
+/// `ptr` must be valid for `len` reads of `T` when non-null.
+unsafe fn visibility_slice<'a, T>(ptr: *const T, len: usize, max: usize) -> Option<&'a [T]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if len > max || ptr.is_null() || !ptr.is_aligned() {
+        return None;
+    }
+    // SAFETY: the caller lends the buffer for this call; both element types
+    // have bounded lengths well below isize::MAX.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+const PVS_MAX_MASK_BYTES: usize = 8192;
+const PVS_MAX_ZONE_IDS: usize = 65536;
+
+/// Map a [`deerpunk_engine_server::network::visibility::VisibilityError`] to
+/// the wire code agreed with the SDK: `-1` invalid argument, `-2`
+/// not-configured / missing zone row.
+fn visibility_status(
+    result: Result<(), deerpunk_engine_server::network::visibility::VisibilityError>,
+) -> i32 {
+    use deerpunk_engine_server::network::visibility::VisibilityError;
+    match result {
+        Ok(()) => 0,
+        Err(VisibilityError::InvalidArgument) => -1,
+        Err(VisibilityError::NotConfigured | VisibilityError::MissingRow) => -2,
+    }
+}
+
+/// `v1:visibility:*` — server-only PVS zoning: the gamelib declares the zone
+/// count during `server_start_map`, tags entities with zones, uploads per-zone
+/// PVS rows (zone bitmaps, LSB first) and pins players to zones. While
+/// unconfigured, replication keeps its plain AOI behavior.
+#[methoddb::namespace(name = "v1:visibility", on_host, ctx = "server", scope = ["server"])]
+impl ServerThreadCtx {
+    /// Declare `count` zones (1..=65536); rows are `ceil(count/8)` bytes.
+    #[methoddb::bind(name = "configure")]
+    pub fn api_visibility_configure(&mut self, count: u32) -> i32 {
+        visibility_status(self.engine.rep.visibility.configure(count))
+    }
+
+    /// Tag a live networked entity with zone memberships (empty clears).
+    #[methoddb::bind(name = "set_zones")]
+    pub fn api_visibility_set_zones(&mut self, entity: u64, zones: *const u8, len: usize) -> i32 {
+        // SAFETY: MethodDB passes an opaque pointer to `len` native u32 IDs,
+        // borrowed from the SDK slice for this call. Check alignment before use.
+        let Some(zones) = (unsafe { visibility_slice(zones.cast::<u32>(), len, PVS_MAX_ZONE_IDS) })
+        else {
+            return -1;
+        };
+        // Net IDs are assigned later, during the first snapshot or spawn gate.
+        let world = &self.engine.world;
+        if !world.is_alive(entity)
+            || !world.has(
+                entity,
+                world.component_init::<deerpunk_engine_common::components::NetworkEntity>(),
+            )
+        {
+            return -1;
+        }
+        visibility_status(self.engine.rep.visibility.set_zones(entity, zones))
+    }
+
+    /// Upload the PVS row for one zone: `ceil(count/8)` bytes, bit `i` =
+    /// target zone `i` is visible from `zone`.
+    #[methoddb::bind(name = "set_zone_pvs")]
+    pub fn api_visibility_set_zone_pvs(&mut self, zone: u32, mask: *const u8, len: usize) -> i32 {
+        // SAFETY: the SDK lends its mask bytes for this call.
+        let Some(mask) = (unsafe { visibility_slice(mask, len, PVS_MAX_MASK_BYTES) }) else {
+            return -1;
+        };
+        visibility_status(self.engine.rep.visibility.set_zone_pvs(zone, mask))
+    }
+
+    /// Pin a connected player slot to one zone (its PVS row applies; a
+    /// missing row for `zone` is an error — use `clear_player_pvs` to lift
+    /// the restriction).
+    #[methoddb::bind(name = "set_player_zone")]
+    pub fn api_visibility_set_player_zone(&mut self, slot: u32, zone: u32) -> i32 {
+        if self.engine.players.get(slot).is_none() {
+            return -1;
+        }
+        visibility_status(self.engine.rep.visibility.set_player_zone(slot, zone))
+    }
+
+    /// Upload the PVS row directly for one connected player slot, bypassing
+    /// the zone table (same layout as `set_zone_pvs`).
+    #[methoddb::bind(name = "set_player_pvs")]
+    pub fn api_visibility_set_player_pvs(&mut self, slot: u32, mask: *const u8, len: usize) -> i32 {
+        if self.engine.players.get(slot).is_none() {
+            return -1;
+        }
+        // SAFETY: the SDK lends its mask bytes for this call.
+        let Some(mask) = (unsafe { visibility_slice(mask, len, PVS_MAX_MASK_BYTES) }) else {
+            return -1;
+        };
+        visibility_status(self.engine.rep.visibility.set_player_pvs(slot, mask))
+    }
+
+    /// Drop all zone memberships of a live networked entity.
+    #[methoddb::bind(name = "clear_zones")]
+    pub fn api_visibility_clear_zones(&mut self, entity: u64) -> i32 {
+        self.api_visibility_set_zones(entity, std::ptr::null(), 0)
+    }
+
+    /// Lift the PVS restriction from a connected player slot.
+    #[methoddb::bind(name = "clear_player_pvs")]
+    pub fn api_visibility_clear_player_pvs(&mut self, slot: u32) -> i32 {
+        if self.engine.players.get(slot).is_none() {
+            return -1;
+        }
+        visibility_status(self.engine.rep.visibility.clear_player_pvs(slot))
     }
 }
 

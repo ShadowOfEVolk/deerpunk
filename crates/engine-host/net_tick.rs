@@ -1,5 +1,6 @@
 //! Poll [`ServerNet`] / [`ClientNet`] and LAN.
 
+use deerpunk_engine_common::cvar::CvarSystem;
 use deerpunk_engine_common::network::ClientSessionPhase;
 
 use crate::Host;
@@ -20,12 +21,31 @@ deerpunk_engine_common::cvar_def!(
     "UDP client packet loss in percent per direction (0-100)."
 );
 
+pub(crate) const SV_TICKRATE: &str = "sv_tickrate";
+
 deerpunk_engine_common::cvar_def!(
-    "sv_tickrate",
+    SV_TICKRATE,
     "60",
-    "Server simulation ticks per second (fixed timestep).",
+    "Server ticks per second: >= 1 for fixed steps, 0 for unlimited ticks with measured elapsed time.",
     deerpunk_engine_common::cvar_def::ARCHIVE
 );
+
+pub(crate) fn parse_tickrate(value: &str) -> Option<f64> {
+    let rate = value.parse::<f64>().ok()?;
+    if rate == 0.0 {
+        // A tiny nonzero value underflowing to zero must not uncap the server.
+        let mantissa = value.split(['e', 'E']).next()?;
+        return (!mantissa.bytes().any(|b| matches!(b, b'1'..=b'9'))).then_some(0.0);
+    }
+    // A fixed deadline must be at least one nanosecond apart.
+    (1.0..=1e9).contains(&rate).then_some(rate)
+}
+
+pub(crate) fn server_tickrate(cvar: &CvarSystem) -> f64 {
+    cvar.with_string(SV_TICKRATE, parse_tickrate)
+        .flatten()
+        .unwrap_or(60.0)
+}
 
 deerpunk_engine_common::cvar_def!(
     "sv_thread_profile",

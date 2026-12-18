@@ -265,8 +265,16 @@ mod tests {
         if failed.can_save_configs() {
             write_all(&cvar, &fsys);
         }
-        assert_eq!(fs::read(&video).unwrap(), video_before, "video.cfg rewritten");
-        assert_eq!(fs::read(&config).unwrap(), config_before, "config.cfg rewritten");
+        assert_eq!(
+            fs::read(&video).unwrap(),
+            video_before,
+            "video.cfg rewritten"
+        );
+        assert_eq!(
+            fs::read(&config).unwrap(),
+            config_before,
+            "config.cfg rewritten"
+        );
 
         // Completed startup: cvar changes persist; binds survive the save.
         cvar.set_or_create("cfg_gate_video", "1");

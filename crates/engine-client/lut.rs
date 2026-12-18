@@ -25,9 +25,7 @@ pub fn parse_lut(data: &[u8]) -> Result<LutData, String> {
     let (width, height) = img.dimensions();
     let (width, height) = (width as usize, height as usize);
     if height == 0 || width != height * height {
-        return Err(format!(
-            "lut strip {width}x{height}: width must be height²"
-        ));
+        return Err(format!("lut strip {width}x{height}: width must be height²"));
     }
     let rgba = img.into_raw();
     strip_to_cube(height, &rgba)
@@ -66,15 +64,13 @@ fn parse_cube(data: &[u8]) -> Result<LutData, String> {
         {
             continue;
         }
-        let mut parts = line.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+        let mut parts = line
+            .split_whitespace()
+            .filter_map(|s| s.parse::<f32>().ok());
         let (Some(r), Some(g), Some(b)) = (parts.next(), parts.next(), parts.next()) else {
             continue;
         };
-        table.push([
-            r.clamp(0.0, 1.0),
-            g.clamp(0.0, 1.0),
-            b.clamp(0.0, 1.0),
-        ]);
+        table.push([r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]);
     }
     if size < 2 || table.len() != size.pow(3) {
         return Err(format!(
@@ -146,7 +142,11 @@ fn sample_trilinear(table: &[[f32; 3]], size: usize, r: f32, g: f32, b: f32) -> 
     let at = |ri: usize, gi: usize, bi: usize| table[bi * size * size + gi * size + ri];
     let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
     let mix = |c0: [f32; 3], c1: [f32; 3], t: f32| {
-        [lerp(c0[0], c1[0], t), lerp(c0[1], c1[1], t), lerp(c0[2], c1[2], t)]
+        [
+            lerp(c0[0], c1[0], t),
+            lerp(c0[1], c1[1], t),
+            lerp(c0[2], c1[2], t),
+        ]
     };
     let r0 = r.floor() as usize;
     let g0 = g.floor() as usize;
@@ -170,8 +170,8 @@ mod tests {
     fn strip_preserves_green_rows_and_blue_slices() {
         // A 4×2 strip: the left half is blue slice 0, the right half slice 1.
         let strip = [
-            0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 255, 255,
-            0, 255, 0, 255, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255,
+            0, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 255, 0, 255, 255, 0, 255, 0, 255, 255,
+            255, 0, 255, 0, 255, 255, 255, 255, 255, 255, 255,
         ];
         let lut = downsample_and_pack((2, &strip_to_cube(2, &strip).unwrap())).unwrap();
         let green = 15 * TARGET_SIZE * 4;

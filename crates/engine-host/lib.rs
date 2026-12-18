@@ -162,7 +162,11 @@ deerpunk_engine_common::cvar_def!(
 );
 deerpunk_engine_common::cvar_def!(
     "r_wgpu_indirect_validation",
-    if cfg!(target_os = "windows") { "1" } else { "0" },
+    if cfg!(target_os = "windows") {
+        "1"
+    } else {
+        "0"
+    },
     "wgpu indirect-draw validation pass (default 1 on Windows, 0 elsewhere). Startup only — the wgpu instance is created once; WGPU_VALIDATION_INDIRECT_CALL overrides it.",
     deerpunk_engine_common::cvar_def::RENDERINFO
 );
@@ -1471,8 +1475,12 @@ impl Host {
         // records only while the cvar is on; lines are None until the first
         // tick completed.
         let systems_lines = if self.cvar.get_bool_or("sv_showsystems", false) {
-            let tickrate = self.cvar.get_f32_or("sv_tickrate", 60.0).clamp(1.0, 240.0);
-            crate::server_systems::infobox_lines(1000.0 / tickrate as f64)
+            let tickrate = crate::net_tick::server_tickrate(&self.cvar);
+            let tps = self
+                .server_inspector_share
+                .perf_snapshot()
+                .and_then(|(_, report)| report["tps"].as_f64());
+            crate::server_systems::infobox_lines(tickrate, tps)
         } else {
             None
         };
@@ -1518,6 +1526,7 @@ impl Host {
         };
         deerpunk_engine_client::infobox::connection_alert(
             client.network.connection_warning(),
+            client.low_tickrate.as_deref(),
             fp_rect,
         );
 
@@ -2070,17 +2079,41 @@ impl Host {
             }
             SVC::UserMessage => self.dispatch_user_message_packet(packet),
             SVC::UserCmdAck => {
-                let Some(rpc) = UserCmdAckRpc::decode_packet(packet) else {
+                let Some((rpc, payload)) = UserCmdAckRpc::decode_packet_with_payload(packet) else {
                     log::warn!("[cl] bad UserCmdAck");
                     return;
                 };
                 let Some(client) = self.client_engine.as_mut() else {
                     return;
                 };
-                client.usercmd_channel.set_ack(rpc.ack_sequence);
+                client.usercmd_channel.set_ack_with_payload(
+                    rpc.ack_sequence,
+                    rpc.position,
+                    payload,
+                );
+            }
+            SVC::ServerPerf => {
+                let Some(stats) =
+                    deerpunk_engine_common::network::ServerPerfRpc::decode(&packet[1..])
+                else {
+                    log::warn!("[cl] bad SVC::ServerPerf");
+                    return;
+                };
+                if let Some(client) = self.client_engine.as_mut() {
+                    if client.join_phase == ClientSessionPhase::Play {
+                        client.low_tickrate = (stats.target > 0.0).then(|| {
+                            format!(
+                                "{:.0}/{:.0} TPS  {:.2} ms/tick",
+                                stats.tps, stats.target, stats.tick_ms
+                            )
+                        });
+                    }
+                }
             }
             SVC::InitDone => {
-                self.client_engine.as_mut().unwrap().join_phase = ClientSessionPhase::Play;
+                let client = self.client_engine.as_mut().unwrap();
+                client.low_tickrate = None;
+                client.join_phase = ClientSessionPhase::Play;
                 deerpunk_ui::set_client_in_game(true);
                 log::info!("[net] init done → play");
             }
@@ -2522,6 +2555,10 @@ impl Host {
                 }
             }
         }
+        // Pending timed usercmds retry even with no further send_usercmd
+        // calls (last input lost); rate-gated, no-op when nothing pending.
+        #[cfg(feature = "client")]
+        self.flush_usercmd_packet();
         if self.cvar.get_usize_or("cl_predict", 1) != 0 {
             let smooth = self.cvar.get_f32_or("cl_smoothtime", 0.12);
             let nosmooth = self.cvar.get_usize_or("cl_nosmooth", 0) != 0;

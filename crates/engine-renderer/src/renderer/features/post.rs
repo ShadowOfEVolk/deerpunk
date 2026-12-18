@@ -473,8 +473,7 @@ impl RenderFeature for Post {
             // before), and the tonemap skips when one took the slot. The
             // AO debug view (`r_ao 2`) yields to `r_gbuffer_debug`.
             ForwardPass::GbufferDebug => {
-                (r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some())
-                    || r.post.raw_ao(ctx)
+                (r.post.gbuffer_debug != 0 && ctx.res.gbuffer.is_some()) || r.post.raw_ao(ctx)
             }
             ForwardPass::ShadowDebug => {
                 r.post.shadow_debug != 0

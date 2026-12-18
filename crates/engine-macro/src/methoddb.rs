@@ -1150,9 +1150,7 @@ fn api_table_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
         let Some(attr) = api_path(field) else {
             continue;
         };
-        field
-            .attrs
-            .retain(|a| !a.path().is_ident("api"));
+        field.attrs.retain(|a| !a.path().is_ident("api"));
         let name: LitStr = attr.parse_args()?;
         // `Option<extern "C" fn ...>` fields are allowed (methods that may be
         // absent on some hosts): the derive strips the Option, so the inner
@@ -1161,8 +1159,7 @@ fn api_table_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
             Type::Path(syn::TypePath { qself: None, path })
                 if path.segments.len() == 1 && path.segments[0].ident == "Option" =>
             {
-                let syn::PathArguments::AngleBracketed(args) = &path.segments[0].arguments
-                else {
+                let syn::PathArguments::AngleBracketed(args) = &path.segments[0].arguments else {
                     return Err(syn::Error::new_spanned(
                         &field.ty,
                         "api_table Option field needs an explicit fn type",
@@ -1188,10 +1185,15 @@ fn api_table_impl(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStre
             return Err(syn::Error::new_spanned(ty, "api_table fn must be safe"));
         }
         if bare.variadic.is_some() || bare.lifetimes.is_some() {
-            return Err(syn::Error::new_spanned(ty, "api_table fn cannot be variadic or generic"));
+            return Err(syn::Error::new_spanned(
+                ty,
+                "api_table fn cannot be variadic or generic",
+            ));
         }
         match &bare.abi {
-            Some(syn::Abi { name: Some(lit), .. }) if lit.value() == "C" => {}
+            Some(syn::Abi {
+                name: Some(lit), ..
+            }) if lit.value() == "C" => {}
             _ => {
                 return Err(syn::Error::new_spanned(
                     ty,

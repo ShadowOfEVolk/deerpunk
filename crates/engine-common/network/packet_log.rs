@@ -1,6 +1,7 @@
 //! Human-readable SVC/CLC lines for [`net_showpackets`] (Xash-style).
 
 use super::protocol::{CLC, SVC};
+use super::server_perf::ServerPerfRpc;
 use super::stream_rep::StreamInRpc;
 use super::user_message::UserMessageRpc;
 
@@ -69,6 +70,7 @@ pub fn svc_label(cmd: u8) -> &'static str {
         Some(SVC::ParticlesEmit) => "SVC::ParticlesEmit",
         Some(SVC::Voice) => "SVC::Voice",
         Some(SVC::BlobChunk) => "SVC::BlobChunk",
+        Some(SVC::ServerPerf) => "SVC::ServerPerf",
         None => "SVC::?",
     }
 }
@@ -116,6 +118,16 @@ pub fn describe_svc_payload(packet: &[u8]) -> String {
         Some(SVC::InitDone) => String::new(),
         // Never describe voice bytes: log lines must not contain speech data.
         Some(SVC::Voice) => format!("payload={}", payload.len()),
+        Some(SVC::ServerPerf) => {
+            if let Some(r) = ServerPerfRpc::decode(payload) {
+                format!(
+                    "tps={:.1} target={:.1} tick_ms={:.2}",
+                    r.tps, r.target, r.tick_ms
+                )
+            } else {
+                "decode_err".into()
+            }
+        }
         Some(SVC::NetDelta) | Some(SVC::StreamUpdate) | Some(SVC::NetDestroy) => {
             format!("payload={}", payload.len())
         }

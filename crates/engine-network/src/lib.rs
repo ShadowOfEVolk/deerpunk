@@ -11,6 +11,7 @@ pub mod loopback;
 pub mod move_ack;
 pub mod protocol;
 pub mod replication;
+pub mod server_perf;
 pub mod session;
 pub mod sound_event;
 pub mod user_message;
@@ -31,6 +32,7 @@ pub use lan::{
 pub use loopback::{HostCommand, NetLoopback};
 pub use move_ack::UserCmdAckRpc;
 pub use replication::{NetworkComponent, NetworkField};
+pub use server_perf::ServerPerfRpc;
 pub use session::{ClientSessionPhase, SlotPlayGate};
 pub use sound_event::{
     SoundPlayRpc, SoundStopRpc, SND_FLAG_2D, SND_FLAG_LOOP, SND_FLAG_NET_ENTITY,
@@ -40,10 +42,11 @@ pub use user_message::{
     UM_DEST_BROADCAST,
 };
 pub use usercmd::{
-    UserCmd, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP, BUTTON_ATTACK,
-    BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK, BUTTON_FORWARD,
-    BUTTON_JUMP, BUTTON_MOVELEFT, BUTTON_MOVERIGHT, BUTTON_SPEED, BUTTON_USE, USERCMD_RING_MASK,
-    USERCMD_RING_SIZE, USERCMD_SIZE, USERCMD_VERSION,
+    UserCmd, UserCmdBatch, AXIS_COUNT, AXIS_FORWARD, AXIS_RESERVED, AXIS_SIDE, AXIS_UP,
+    BUTTON_ATTACK, BUTTON_ATTACK2, BUTTON_ATTACK3, BUTTON_BACK, BUTTON_DROP, BUTTON_DUCK,
+    BUTTON_FORWARD, BUTTON_JUMP, BUTTON_MOVELEFT, BUTTON_MOVERIGHT, BUTTON_SPEED, BUTTON_USE,
+    USERCMD_MAX_BATCH, USERCMD_MAX_DURATION_US, USERCMD_RING_MASK, USERCMD_RING_SIZE, USERCMD_SIZE,
+    USERCMD_VERSION,
 };
 pub use voice::{
     decode_clc_voice_body, decode_svc_voice_body, encode_clc_voice_packet, encode_svc_voice_packet,

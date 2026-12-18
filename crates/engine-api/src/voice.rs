@@ -148,7 +148,10 @@ impl VoiceApi {
     /// first block is metered, `None` when capture is closed.
     pub fn level(&self) -> Option<VoiceLevel> {
         let f = self.level_fn?;
-        let mut level = VoiceLevel { rms: 0.0, peak: 0.0 };
+        let mut level = VoiceLevel {
+            rms: 0.0,
+            peak: 0.0,
+        };
         let rc = f(self.ctx, &mut level.rms, &mut level.peak);
         if rc == 0 {
             Some(level)
@@ -203,9 +206,7 @@ impl VoiceApi {
         let mut sender = 0.0f32;
         let n = f(self.ctx, &mut sender, buf.as_mut_ptr(), buf.len());
         if n < 0 {
-            return Err(VoiceError::Failed(format!(
-                "v1:voice:receive failed: {n}"
-            )));
+            return Err(VoiceError::Failed(format!("v1:voice:receive failed: {n}")));
         }
         if n == 0 {
             return Ok(None);
