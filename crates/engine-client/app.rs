@@ -55,6 +55,13 @@ pub struct App {
     pending_focus_lost: bool,
     /// Current focus state (SDL keeps `FocusGained`/`FocusLost` in pairs).
     window_focused: bool,
+    /// Engine-level relative-capture request. SDL2's cocoa backend turns
+    /// relative mode off when the window loses key status and back on when it
+    /// regains it, moving the cursor to the nearest point in the window — so
+    /// the engine re-warps it to the center on focus regain and resize.
+    mouse_captured: bool,
+    /// Warp the hidden cursor back to the window center on the next poll.
+    recenter_mouse: bool,
 }
 
 /// `App::haptic_caps` bit: the pad has low/high-frequency body motors.
@@ -205,6 +212,8 @@ impl App {
             pending_resize: None,
             pending_focus_lost: false,
             window_focused: true,
+            mouse_captured: false,
+            recenter_mouse: false,
         };
         app.try_open_first();
         app
@@ -362,6 +371,22 @@ impl App {
         mouse.set_relative_mouse_mode(on);
         self.window.set_mouse_grab(on);
         mouse.show_cursor(!on);
+        self.mouse_captured = on;
+        self.recenter_mouse = on;
+    }
+
+    /// Warp the (hidden) cursor to the window center. Only called while
+    /// relative capture is active: SDL's cocoa warp generates no synthetic
+    /// motion event and does not re-associate the pointer in relative mode,
+    /// so aiming deltas stay raw.
+    fn recenter_mouse(&mut self) {
+        self.recenter_mouse = false;
+        if self.window_focused && !self.is_hidden() {
+            let (w, h) = self.window.size();
+            self._sdl
+                .mouse()
+                .warp_mouse_in_window(&self.window, (w / 2) as i32, (h / 2) as i32);
+        }
     }
 
     pub fn poll_events(&mut self, input: &mut Input) -> bool {
@@ -374,6 +399,9 @@ impl App {
                     | sdl2::event::WindowEvent::SizeChanged(_, _) => {
                         let (w, h) = self.window.drawable_size();
                         self.pending_resize = Some((w.max(1), h.max(1)));
+                        if self.mouse_captured {
+                            self.recenter_mouse = true;
+                        }
                     }
                     sdl2::event::WindowEvent::FocusLost => {
                         self.pending_focus_lost = true;
@@ -381,6 +409,9 @@ impl App {
                     }
                     sdl2::event::WindowEvent::FocusGained => {
                         self.window_focused = true;
+                        if self.mouse_captured {
+                            self.recenter_mouse = true;
+                        }
                     }
                     _ => {}
                 },
@@ -475,6 +506,9 @@ impl App {
                 }
                 _ => {}
             }
+        }
+        if self.recenter_mouse {
+            self.recenter_mouse();
         }
         // Controller state is polled from the (single) SDL_GameController each
         // frame rather than tracked per event: hotplug stays event-driven, state
