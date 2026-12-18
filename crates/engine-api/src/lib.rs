@@ -101,7 +101,7 @@ pub struct EngineApi {
     pub shutdown: extern "C" fn(*mut u8),
 }
 
-fn resolve_fn_opt(r: Resolver, name: &str) -> Option<*const ()> {
+pub(crate) fn resolve_fn_opt(r: Resolver, name: &str) -> Option<*const ()> {
     let bytes = name.as_bytes();
     let ptr = r(bytes.as_ptr(), bytes.len());
     if ptr.is_null() {

@@ -212,6 +212,10 @@ Record layout: `crates/engine-common/scene_submit.rs` (`SceneSubmit`, `SceneSubm
 |--------|---------|
 | `set_enabled` / `is_enabled` / `activated` | Server module toggles |
 | `sim_time_secs` | Monotonic sim seconds while server enabled (read-only; host advances each tick) |
+| `fact_requested` | Does the inspector want this named fact now? `1` yes / `0` no |
+| `publish_fact` | Publish a fact as UTF-8 JSON (`0` OK / non-zero error); empty payload removes the fact |
+
+**Facts:** the gamelib polls `fact_requested(name)` each tick and publishes only requested facts via `publish_fact(name, json)`. The SDK wrapper (`crates/engine-api/src/server.rs`) resolves both optionally, so a client-side load without the server-ctx binds still constructs `ServerApi` (`fact_requested` → `false`, `publish_fact` → `Err`).
 
 ---
 

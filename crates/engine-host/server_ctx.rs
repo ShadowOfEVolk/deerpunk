@@ -285,8 +285,10 @@ impl ServerThreadCtx {
         self.map_started = true;
         // Same DLL identity, new map: drop queued events from the old world
         // so none of them reach the new one. Topic registrations and the
-        // drain callback are DLL-owned and survive.
+        // drain callback are DLL-owned and survive. Game-published inspector
+        // facts are world state too — stale facts must not survive the map.
         self.signal_bus.reset_map();
+        self.inspect_share.clear_game_facts();
         let dll = self
             .engine
             .dll
@@ -1770,6 +1772,60 @@ impl ServerThreadCtx {
     #[methoddb::bind(name = "sim_time_secs")]
     pub fn api_server_sim_time_secs(&self) -> f32 {
         self.engine.sim_time_secs as f32
+    }
+
+    /// 1 when the inspector polled `facts.list` / `facts.get` within the
+    /// facts interest window (see `ServerInspectShare`), 0 otherwise; the
+    /// game uses this to skip building fact payloads nobody reads. `name` is
+    /// the fact the caller intends to publish; an invalid name answers 0.
+    #[methoddb::bind(name = "fact_requested")]
+    pub fn api_server_fact_requested(&self, name: &str) -> i32 {
+        if crate::inspector::validate_fact_name(name).is_err() {
+            return 0;
+        }
+        i32::from(
+            self.inspect_share
+                .facts_requested(crate::inspector::now_ms()),
+        )
+    }
+
+    /// Publish one game fact for the inspector `facts` collection: `name` →
+    /// a flat `{group: {key: scalar}}` JSON object; each group becomes one
+    /// component of the fact's entity (`facts.list` indices follow the
+    /// `renderer` and `server` entities, stable while the fact set is
+    /// unchanged). Empty `json` removes the fact (0 even when unknown). 0 =
+    /// success, nonzero = [`crate::inspector::fact_status`] code. Payloads
+    /// arriving outside the interest window are dropped unread — gate
+    /// publishes on `fact_requested`. All facts are cleared on map reset.
+    #[methoddb::bind(name = "publish_fact")]
+    pub fn api_server_publish_fact(&mut self, name: &str, json: &str) -> i32 {
+        use crate::inspector::fact_status;
+        if let Err(code) = crate::inspector::validate_fact_name(name) {
+            return code;
+        }
+        if json.is_empty() {
+            // Removal stays live even when unwatched: a stale fact must not
+            // resurface on the next poll. (Cheap, rare — no gating.)
+            self.inspect_share.remove_game_fact(name);
+            return 0;
+        }
+        if !self
+            .inspect_share
+            .facts_requested(crate::inspector::now_ms())
+        {
+            // The poll window can expire while the game prepares a requested snapshot.
+            return 0;
+        }
+        let groups = match crate::inspector::validate_game_fact(json) {
+            Ok(groups) => groups,
+            Err(code) => return code,
+        };
+        if self.inspect_share.game_facts_len() >= crate::inspector::MAX_GAME_FACTS {
+            return fact_status::CAPACITY;
+        }
+        self.inspect_share
+            .publish_game_fact(name.to_owned(), groups);
+        0
     }
 }
 

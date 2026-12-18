@@ -27,7 +27,8 @@ mod signals;
 mod ws;
 
 pub(crate) use collection_delta::{CollectionDelta, ListReply};
-pub(crate) use server_share::ServerInspectShare;
+pub(crate) use facts::{fact_status, validate_fact_name, validate_game_fact, MAX_GAME_FACTS};
+pub(crate) use server_share::{now_ms, ServerInspectShare};
 pub(crate) use signals::signals_value;
 
 pub(crate) use ws::{WsConnection, WsIncoming};

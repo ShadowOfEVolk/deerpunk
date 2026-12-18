@@ -7,9 +7,9 @@
 //! Direction-reversed sibling of the old `ClientInspectShare` (whose client
 //! side is now read synchronously).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -18,9 +18,35 @@ use serde_json::Value;
 /// ticks): `memlist` is a human diagnostic, so per-second is plenty.
 const MEM_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long a `facts.list` / `facts.get` poll keeps the game-facing
+/// `fact_requested` answer true (wall clock). Generous enough to bridge the
+/// inspector poll interval, short enough that a closed facts panel quickly
+/// stops asking the game for fact-building work.
+const FACTS_INTEREST_WINDOW: Duration = Duration::from_secs(2);
+
+/// Common wall-clock reference for the millisecond stamps shared between the
+/// main thread (interest note) and the sim thread (`fact_requested` check);
+/// an `Instant` itself is not atomically storable.
+static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+/// Milliseconds since process start, plus one so 0 stays the "never
+/// polled" sentinel in the shared stamp; the clock for the facts interest
+/// window.
+pub(crate) fn now_ms() -> u64 {
+    PROCESS_START.elapsed().as_millis() as u64 + 1
+}
+
 struct Snapshot {
     gen: u64,
     value: Arc<Value>,
+}
+
+/// Game-published `facts` entries: name → validated `{group: {key: scalar}}`
+/// object, plus the latest published snapshot for the main-thread reader.
+#[derive(Default)]
+struct GameFacts {
+    map: BTreeMap<String, Value>,
+    snap: Option<Snapshot>,
 }
 
 /// Cross-thread slot carrying server-world inspector data for the main poll.
@@ -62,6 +88,12 @@ pub struct ServerInspectShare {
     /// Completed detail payloads keyed by request seq (bounded by single
     /// in-flight request).
     details: Mutex<HashMap<u64, Value>>,
+    /// Millisecond stamp (see [`now_ms`]) of the last main-thread facts poll
+    /// (`facts.list` or `facts.get`); 0 = never polled.
+    facts_interest_ms: AtomicU64,
+    /// Game-published facts (see [`GameFacts`]); the sim thread is the only
+    /// writer, the main thread only reads snapshots.
+    game_facts: Mutex<GameFacts>,
 }
 
 impl ServerInspectShare {
@@ -197,6 +229,80 @@ impl ServerInspectShare {
     /// Completed detail payload for a request seq (consumed once).
     pub fn poll_detail(&self, seq: u64) -> Option<Value> {
         self.details.lock().expect("details").remove(&seq)
+    }
+
+    // ── game facts ──
+
+    /// Record a facts poll (`facts.list` or `facts.get`) on the main thread;
+    /// opens the `fact_requested` interest window for the game.
+    pub fn note_facts_requested(&self) {
+        self.facts_interest_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// True when a facts poll happened within [`FACTS_INTEREST_WINDOW`] of
+    /// `now_ms`; this is the `v1:server:fact_requested` answer. Lock-free.
+    pub(crate) fn facts_requested(&self, now_ms: u64) -> bool {
+        let last = self.facts_interest_ms.load(Ordering::Relaxed);
+        last != 0 && now_ms.saturating_sub(last) <= FACTS_INTEREST_WINDOW.as_millis() as u64
+    }
+
+    /// Insert or replace one game fact (`name` → validated groups object)
+    /// and republish the snapshot. Caller validated the shape (see
+    /// `facts::validate_game_fact`); interest gating happens in the bind.
+    pub(crate) fn publish_game_fact(&self, name: String, groups: Value) {
+        let mut slot = self.game_facts.lock().expect("game facts");
+        slot.map.insert(name, groups);
+        self.republish_game_facts(&mut slot);
+    }
+
+    /// Remove one game fact (a publish with empty JSON); no-op when unknown.
+    pub(crate) fn remove_game_fact(&self, name: &str) {
+        let mut slot = self.game_facts.lock().expect("game facts");
+        if slot.map.remove(name).is_some() {
+            self.republish_game_facts(&mut slot);
+        }
+    }
+
+    /// Drop every game fact — a map reset must not leak stale facts into the
+    /// next world.
+    pub(crate) fn clear_game_facts(&self) {
+        let mut slot = self.game_facts.lock().expect("game facts");
+        slot.map.clear();
+        slot.snap = None;
+    }
+
+    /// Number of currently published game facts (capacity gate for the
+    /// `publish_fact` bind).
+    pub(crate) fn game_facts_len(&self) -> usize {
+        self.game_facts.lock().expect("game facts").map.len()
+    }
+
+    /// Latest `{name: groups}` snapshot, `None` until the first publish (or
+    /// after a clear).
+    pub fn game_facts_snapshot(&self) -> Option<(u64, Arc<Value>)> {
+        self.game_facts
+            .lock()
+            .expect("game facts")
+            .snap
+            .as_ref()
+            .map(|s| (s.gen, Arc::clone(&s.value)))
+    }
+
+    /// Rebuild the shared snapshot from the fact map (`BTreeMap`, so the
+    /// entity index order stays sorted and stable while the set is
+    /// unchanged) and bump the generation.
+    fn republish_game_facts(&self, slot: &mut GameFacts) {
+        let gen = self.gen.fetch_add(1, Ordering::Relaxed) + 1;
+        let value = Value::Object(
+            slot.map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        slot.snap = Some(Snapshot {
+            gen,
+            value: Arc::new(value),
+        });
     }
 
     // ── sim-thread publisher side ──
@@ -358,6 +464,51 @@ mod tests {
         let (gen, value) = share.perf_snapshot().expect("published");
         assert!(gen > wait_gen, "publish must bump the generation");
         assert_eq!(value.get("tps").and_then(|v| v.as_f64()), Some(20.0));
+    }
+
+    #[test]
+    fn facts_interest_window_tracks_polls() {
+        let share = ServerInspectShare::new();
+        assert!(!share.facts_requested(1_000), "never polled");
+        share.note_facts_requested();
+        let now = now_ms();
+        assert!(share.facts_requested(now), "inside the window");
+        assert!(
+            !share.facts_requested(now + FACTS_INTEREST_WINDOW.as_millis() as u64 + 1),
+            "window elapsed"
+        );
+    }
+
+    #[test]
+    fn game_facts_lifecycle_publish_remove_clear() {
+        let share = ServerInspectShare::new();
+        assert!(share.game_facts_snapshot().is_none(), "nothing published");
+        share.publish_game_fact("bob".into(), json!({ "health": { "hp": 80, "max": 100 } }));
+        share.publish_game_fact("world".into(), json!({ "time": { "secs": 12.5 } }));
+        let (_, value) = share.game_facts_snapshot().expect("published");
+        let names: Vec<&str> = value
+            .as_object()
+            .expect("object of facts")
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(names, ["bob", "world"], "sorted by name");
+
+        share.publish_game_fact("bob".into(), json!({ "health": { "hp": 55 } }));
+        let (_, value) = share.game_facts_snapshot().expect("republished");
+        assert_eq!(value["bob"]["health"]["hp"], json!(55), "replace wins");
+
+        share.remove_game_fact("world");
+        let (_, value) = share.game_facts_snapshot().expect("after remove");
+        assert!(value.get("world").is_none(), "removed");
+        share.remove_game_fact("world");
+        assert!(
+            share.game_facts_snapshot().is_some(),
+            "unknown remove is a no-op"
+        );
+
+        share.clear_game_facts();
+        assert!(share.game_facts_snapshot().is_none(), "cleared");
     }
 
     #[test]

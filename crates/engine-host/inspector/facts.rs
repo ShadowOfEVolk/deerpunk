@@ -20,6 +20,66 @@ use super::InspectorRpcCtx;
 pub(crate) const RENDERER: u64 = 0;
 /// Index of the server-performance entity in `facts.list` / `facts.get`.
 pub(crate) const SERVER: u64 = 1;
+/// First `facts.list` index of a game-published fact entity (renderer and
+/// server come first; game entities are sorted by name, so indices stay
+/// stable while the published fact set is unchanged).
+pub(crate) const GAME_BASE_INDEX: u64 = 2;
+
+/// `v1:server:publish_fact` status codes (0 = success).
+pub(crate) mod fact_status {
+    /// Empty or oversized name, or a reserved engine entity name.
+    pub const INVALID_NAME: i32 = 1;
+    /// Payload is not valid JSON.
+    pub const INVALID_JSON: i32 = 2;
+    /// Payload is not a flat `{group: {key: scalar}}` object.
+    pub const INVALID_GROUPS: i32 = 3;
+    /// Fact count or payload size over the caps.
+    pub const CAPACITY: i32 = 5;
+}
+
+/// Input caps: a game DLL's payloads are untrusted at this boundary.
+const MAX_FACT_NAME_BYTES: usize = 128;
+const MAX_FACT_JSON_BYTES: usize = 16 * 1024;
+/// Maximum simultaneously published game facts.
+pub(crate) const MAX_GAME_FACTS: usize = 256;
+
+/// Valid fact entity name: non-empty, under the byte cap, not one of the
+/// engine-reserved entity names.
+pub(crate) fn validate_fact_name(name: &str) -> Result<(), i32> {
+    if name.is_empty() || name.len() > MAX_FACT_NAME_BYTES || name == "renderer" || name == "server"
+    {
+        return Err(fact_status::INVALID_NAME);
+    }
+    Ok(())
+}
+
+/// Validate a `publish_fact` payload: a JSON object of groups, each group an
+/// object of scalar (string / number / bool) values. Returns the parsed
+/// groups, or the nonzero [`fact_status`] code.
+pub(crate) fn validate_game_fact(json: &str) -> Result<Value, i32> {
+    if json.len() > MAX_FACT_JSON_BYTES {
+        return Err(fact_status::CAPACITY);
+    }
+    let value: Value = serde_json::from_str(json).map_err(|_| fact_status::INVALID_JSON)?;
+    let Some(groups) = value.as_object() else {
+        return Err(fact_status::INVALID_GROUPS);
+    };
+    for (group, keys) in groups {
+        let Some(keys) = keys.as_object() else {
+            return Err(fact_status::INVALID_GROUPS);
+        };
+        if group.is_empty() {
+            return Err(fact_status::INVALID_GROUPS);
+        }
+        for (key, value) in keys {
+            let scalar = value.is_string() || value.is_number() || value.is_boolean();
+            if !scalar || key.is_empty() {
+                return Err(fact_status::INVALID_GROUPS);
+            }
+        }
+    }
+    Ok(value)
+}
 
 /// Monotonic revision for the collection; bumped on every list build (the
 /// snapshot has no cheap change detector, and one refresh per poll is fine).
@@ -108,6 +168,9 @@ pub(crate) struct FactsSnapshot {
     /// Latest `perf` snapshot published by the sim thread (`None` until the
     /// first window closes; the `perf` component then holds null fields).
     pub perf: Option<Value>,
+    /// Game-published facts, sorted by name (`name` → groups object). Empty
+    /// until the game publishes through `v1:server:publish_fact`.
+    pub game: Vec<(String, Value)>,
 }
 
 /// `renderer` entity components, in list order; a group the renderer did not
@@ -220,19 +283,44 @@ pub(crate) fn perf_component(snap: &FactsSnapshot) -> proto::ComponentSnapshot {
     proto::component_data("perf", None, data)
 }
 
-/// `facts.list` entity index rows: `{index, name, rev}`.
-pub(crate) fn entity_rows(rev: u64) -> Vec<Value> {
-    vec![
+/// One component per group of a game fact (validated at publish, so every
+/// group is an object of scalars).
+pub(crate) fn game_fact_components(groups: &Value) -> Vec<proto::ComponentSnapshot> {
+    groups
+        .as_object()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|(group, keys)| proto::component_data(group, None, keys.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `facts.list` entity index rows: `{index, name, rev}`; game facts follow
+/// the engine entities at [`GAME_BASE_INDEX`].
+pub(crate) fn entity_rows(rev: u64, game: &[(String, Value)]) -> Vec<Value> {
+    let mut rows = vec![
         json!({ "index": RENDERER, "name": "renderer", "rev": rev }),
         json!({ "index": SERVER, "name": "server", "rev": rev }),
-    ]
+    ];
+    for (i, (name, _)) in game.iter().enumerate() {
+        rows.push(json!({
+            "index": GAME_BASE_INDEX + i as u64,
+            "name": name,
+            "rev": rev,
+        }));
+    }
+    rows
 }
 
 /// `facts.list` reply: a full snapshot in the delta envelope Studio's entity
 /// path parses (`revision` + `full` + the row array).
 pub(crate) fn facts_collection(ctx: &InspectorRpcCtx<'_>) -> Value {
+    // The game gates its fact publishing on this poll (interest window).
+    ctx.server.note_facts_requested();
     let rev = next_revision();
-    let entities = entity_rows(rev);
+    let entities = entity_rows(rev, &gather(ctx).game);
     json!({
         "time": ctx.time_secs,
         "count": entities.len(),
@@ -244,8 +332,19 @@ pub(crate) fn facts_collection(ctx: &InspectorRpcCtx<'_>) -> Value {
 
 /// `facts.get` reply for one entity index, or `None` for an unknown index.
 pub(crate) fn facts_get(ctx: &InspectorRpcCtx<'_>, index: u64) -> Option<Value> {
+    // Counted as a facts poll, same as `facts.list` (interest window).
+    ctx.server.note_facts_requested();
     let snap = gather(ctx);
     let rev = REVISION.load(Ordering::Relaxed);
+    if index >= GAME_BASE_INDEX {
+        let (_, groups) = snap.game.get((index - GAME_BASE_INDEX) as usize)?;
+        return Some(json!({
+            "index": index,
+            "name": snap.game[(index - GAME_BASE_INDEX) as usize].0,
+            "rev": rev,
+            "components": game_fact_components(groups),
+        }));
+    }
     match index {
         RENDERER => Some(json!({
             "index": RENDERER,
@@ -284,6 +383,18 @@ pub(crate) fn gather(ctx: &InspectorRpcCtx<'_>) -> FactsSnapshot {
         .server
         .perf_snapshot()
         .map(|(_, value)| (*value).clone());
+
+    // Game facts: latest published snapshot, sorted by name (the sim thread
+    // keeps a `BTreeMap`, so object iteration order is the index order).
+    snap.game = ctx
+        .server
+        .game_facts_snapshot()
+        .and_then(|(_, value)| {
+            value
+                .as_object()
+                .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        })
+        .unwrap_or_default();
 
     #[cfg(feature = "client")]
     if let Some(client) = ctx.client_engine {
@@ -520,6 +631,7 @@ mod tests {
 
     fn stub_snapshot() -> FactsSnapshot {
         FactsSnapshot {
+            game: Vec::new(),
             frame: Some(FrameSummary {
                 fps_avg: 144.0,
                 frame_ms_avg: 6.9,
@@ -626,7 +738,7 @@ mod tests {
 
     #[test]
     fn entity_rows_are_index_named_and_revisioned() {
-        let rows = entity_rows(7);
+        let rows = entity_rows(7, &[]);
         assert_eq!(
             rows,
             vec![
@@ -634,6 +746,69 @@ mod tests {
                 json!({ "index": 1, "name": "server", "rev": 7 }),
             ]
         );
+        let game = vec![
+            ("bob".to_string(), json!({ "health": { "hp": 80 } })),
+            ("world".to_string(), json!({ "time": { "secs": 1.5 } })),
+        ];
+        let rows = entity_rows(7, &game);
+        assert_eq!(rows[2], json!({ "index": 2, "name": "bob", "rev": 7 }));
+        assert_eq!(rows[3], json!({ "index": 3, "name": "world", "rev": 7 }));
+    }
+
+    #[test]
+    fn game_fact_components_one_per_group() {
+        let comps = serde_json::to_value(game_fact_components(&json!({
+            "health": { "hp": 80, "max": 100 },
+            "label": { "name": "Bob" },
+        })))
+        .unwrap();
+        assert_eq!(comps.as_array().unwrap().len(), 2);
+        assert_eq!(comps[0]["slug"], json!("health"));
+        assert_eq!(comps[0]["data"]["hp"], json!(80));
+        assert_eq!(comps[1]["slug"], json!("label"));
+        assert_eq!(comps[1]["data"]["name"], json!("Bob"));
+    }
+
+    #[test]
+    fn game_fact_validation_accepts_flat_scalars_only() {
+        assert!(validate_game_fact(r#"{"health":{"hp":80,"alive":true,"tag":"p1"}}"#).is_ok());
+        assert_eq!(
+            validate_game_fact("not json"),
+            Err(fact_status::INVALID_JSON)
+        );
+        assert_eq!(
+            validate_game_fact("[1,2]"),
+            Err(fact_status::INVALID_GROUPS)
+        );
+        assert_eq!(
+            validate_game_fact(r#"{"health":[1]}"#),
+            Err(fact_status::INVALID_GROUPS),
+            "group must be an object"
+        );
+        assert_eq!(
+            validate_game_fact(r#"{"health":{"nested":{"a":1}}}"#),
+            Err(fact_status::INVALID_GROUPS),
+            "values must be scalars"
+        );
+        assert_eq!(
+            validate_game_fact(r#"{"health":{"when":null}}"#),
+            Err(fact_status::INVALID_GROUPS),
+            "null is not a scalar"
+        );
+        assert_eq!(
+            validate_game_fact(&format!(
+                r#"{{"health":{{"hp":{}}}}}"#,
+                "1".repeat(MAX_FACT_JSON_BYTES + 1)
+            )),
+            Err(fact_status::CAPACITY),
+            "oversized payload rejected before parsing"
+        );
+        assert_eq!(validate_fact_name(""), Err(fact_status::INVALID_NAME));
+        assert_eq!(
+            validate_fact_name("renderer"),
+            Err(fact_status::INVALID_NAME)
+        );
+        assert!(validate_fact_name("bob").is_ok());
     }
 
     #[test]
