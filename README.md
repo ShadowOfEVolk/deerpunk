@@ -92,6 +92,9 @@ assets, UI, tooling. Every page is also plain Markdown for LLM readers —
 - Content is a `gamedir`: configs, shaders, materials, datapacks —
   [The gamedir][gamedir] explains how every relative path resolves.
 
+For a working example, see [deerpunk-quake](https://github.com/ShadowOfEVolk/deerpunk-quake).
+It runs classic Quake as two game libraries using the original QuakeC simulation and `id1` data.
+
 ## Repository layout
 
 ```text
