@@ -320,10 +320,6 @@ impl ShaderRegistry {
         for name in names {
             let value = cvar.get_string(name).unwrap_or_default();
             if self.cvar_values.get(name).map(String::as_str) != Some(value.as_str()) {
-                log::info!(
-                    "[shader] cvar '{name}' := '{value}' — shader variant generation {}",
-                    self.variant_generation + 1
-                );
                 self.cvar_values.insert(name.to_string(), value);
                 changed = true;
             }

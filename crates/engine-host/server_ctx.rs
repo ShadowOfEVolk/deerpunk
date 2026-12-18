@@ -2347,7 +2347,6 @@ impl ServerThreadCtx {
                 user,
             });
         }
-        log::info!("[cmd] registered server command '{name}' (sim thread)");
         let _ = self
             .server_to_host
             .send(ServerToMain::RegisterProxyCommand(name.to_string()));

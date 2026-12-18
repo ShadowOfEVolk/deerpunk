@@ -1202,7 +1202,6 @@ impl Host {
                                 });
                             },
                         ));
-                    log::info!("[host] main-console proxy registered: '{name}'");
                 }
                 server_ctx::ServerToMain::ServerDllStarted => {
                     log::info!("[host] server gamelib started — exec configs + inspector");

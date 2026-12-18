@@ -31,7 +31,7 @@ impl Default for UserMessageRegistry {
 }
 
 impl UserMessageRegistry {
-    pub fn register(&mut self, name: &str, size: i16) -> Result<u16, String> {
+    pub fn register(&mut self, name: &str, _size: i16) -> Result<u16, String> {
         let name = name.trim();
         if name.is_empty() || name.len() > 255 {
             return Err("bad user message name".into());
@@ -46,7 +46,6 @@ impl UserMessageRegistry {
         self.next_id = self.next_id.saturating_add(1);
         self.by_name.insert(name.to_string(), UmEntry { id });
         self.by_id.insert(id, name.to_string());
-        log::info!("[um] register '{name}' id={id} size={size}");
         Ok(id)
     }
 
@@ -71,7 +70,6 @@ impl UserMessageRegistry {
             let _ = self.register(name, -1)?;
         }
         self.hooks.insert(name.to_string(), cb);
-        log::info!("[um] hook '{name}'");
         Ok(())
     }
 

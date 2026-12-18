@@ -46,6 +46,5 @@ pub(crate) fn register_loader_desc(host: &mut crate::Host, desc: &ResourceLoader
         desc.drop_fn,
     );
     host.resources.register_loader(Box::new(loader));
-    log::info!("[resources] registered loader '{id}'");
     0
 }

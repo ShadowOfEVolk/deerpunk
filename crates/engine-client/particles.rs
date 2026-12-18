@@ -143,10 +143,7 @@ impl ParticleFx {
                 for e in &errors {
                     log::error!("[particles] catalog: {e}");
                 }
-                for (name, def) in defs {
-                    log::info!("[particles] loaded effect '{}'", name);
-                    self.catalog.insert(name, def);
-                }
+                self.catalog.extend(defs);
             }
             Err(e) => {
                 if !dir.exists() {
@@ -541,7 +538,12 @@ fn drain_stream_emitters(
                     let owed = acc as u32;
                     acc -= owed as f32;
                     if owed > 0 {
-                        to_spawn.push((effect, ts[i].position.to_array(), pe.inherit_velocity, owed));
+                        to_spawn.push((
+                            effect,
+                            ts[i].position.to_array(),
+                            pe.inherit_velocity,
+                            owed,
+                        ));
                     }
                     acc_updates.push((ents[i], acc));
                 }

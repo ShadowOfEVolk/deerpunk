@@ -1143,10 +1143,6 @@ impl RapierPhysicsBackend {
         }
         self.register_body(entity, handle);
         self.apply_units_sleep_threshold(handle);
-        log::info!(
-            "[physics] arena body entity={entity:#x} handle={handle:?} colliders={}",
-            resolved.len()
-        );
         handle
     }
 

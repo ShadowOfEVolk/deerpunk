@@ -784,7 +784,6 @@ impl CmdSystem {
         }
         let dll = DllCmd { callback, user };
         let name_owned = name.to_string();
-        log::info!("[cmd] registered gamelib command '{name_owned}'");
         self.register(CommandRegistration::new(name_owned).execute(
             move |ctx: CommandExecutionContext<'_>| {
                 invoke_dll_cmd(&dll, &ctx.args);
