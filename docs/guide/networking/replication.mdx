@@ -16,8 +16,10 @@ families, interest management, the wire encoding, and how a game marks fields.
 ## How it works
 
 A listen or dedicated server runs its simulation on the sim thread
-(`sv_tickrate`, default 60 Hz). Each tick it drains client packets, runs the gamelib frame,
-steps the ECS and physics, then stages the AOI slots and runs the three replication
+(`sv_tickrate`, default 60 Hz). Each iteration drains client packets once. The gamelib,
+ECS, physics and signals run for each simulation step, including catch-up steps.
+One-shot messages from those steps are delivered in order, not merged into the final
+state. After the last step the server stages the AOI slots and runs the three replication
 systems (`rep.destroy` → `rep.spawn_gate` → `rep.hot_delta`): spawns, destroys and
 hot-field deltas leave as classified SVC packets. The client applies every incoming
 packet to its world immediately, and later in the frame runs its single ECS simulate.

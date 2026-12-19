@@ -161,6 +161,20 @@ mod tests {
         drift
     }
 
+    #[test]
+    fn window_focus_has_a_boolean_result_and_a_server_override() {
+        use deerpunk_engine_api::methoddb::AbiTy;
+        let name = "v1:input:window_focused";
+        assert_eq!(
+            generated_signatures()[name],
+            AbiSignature::c(&[AbiTy::Ctx], AbiTy::Bool)
+        );
+        assert_eq!(
+            MethodDB::new_facade().hashmap[name],
+            crate::engine_methoddb::__methoddb_server_tramp_v1_input_window_focused as *const (),
+        );
+    }
+
     /// Issue #16: the engine-api ABI list (derived from the wrapper field
     /// types by `methoddb::api_table`) must match every generated trampoline
     /// signature exactly — args, return type and calling convention — and

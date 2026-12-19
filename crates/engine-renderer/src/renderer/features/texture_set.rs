@@ -300,7 +300,7 @@ impl TextureSet {
 
     // A light can affect any material, so its index must agree on every page.
     pub(crate) fn cookie(&self, slot: u32) -> u32 {
-        if slot == 0 {
+        if slot & !FILTER_LINEAR_BIT == 0 {
             return 0;
         }
         self.cookies
@@ -354,6 +354,7 @@ mod tests {
         let filtered = a | FILTER_LINEAR_BIT;
         assert!(set.collect_cookies([0, a, filtered, b].into_iter()));
         assert_eq!(set.cookie(0), 0);
+        assert_eq!(set.cookie(FILTER_LINEAR_BIT), 0);
         assert_eq!(set.cookie(filtered), (64 << 16) | FILTER_LINEAR_BIT);
         assert_eq!(set.cookie(b), 65 << 16);
         assert!(!set.collect_cookies([filtered, b].into_iter()));
@@ -384,25 +385,45 @@ impl RenderFeature for TextureSet {
             return;
         }
         let buffer_changed = set.key.is_none_or(|old| old.1 != key.1);
-        let size = texture_page_size(&r.gpu.device);
-        set.cookie_base = size - COOKIE_SLOTS;
+        let device = &r.gpu.device;
+        let size = texture_page_size(device) as usize;
+        let partial = device
+            .features()
+            .contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY);
+        // wgpu tracks every supplied view on command-buffer finish, even if
+        // thousands of descriptors all point to the same white texture.
+        // Cookies must start at the same index on *all* material pages.
+        let cookie_count = set.cookies.iter().take_while(|&&slot| slot != 0).count();
+        let base = if cookie_count == 0 {
+            0
+        } else {
+            r.material_allocator
+                .page_slots()
+                .map(<[_]>::len)
+                .max()
+                .unwrap_or(0)
+        };
+        debug_assert!(base + cookie_count <= size);
+        let moved = set.cookie_base != base as u32;
+        set.cookie_base = base as u32;
         let white = r
             .texture_pool
             .texture_view(MeshTexture::WHITE.0)
             .expect("the pool owns the white default for its lifetime");
         let view = |slot| r.texture_pool.texture_view(slot).unwrap_or(white);
-        let cookie_views = set.cookies.map(view);
-        let mut slot_views = Vec::with_capacity(size as usize);
+        let cookie_views = set.cookies[..cookie_count].iter().copied().map(view);
+        let mut slot_views = Vec::new();
         let mut count = 0;
         for (id, slots) in r.material_allocator.page_slots().enumerate() {
             count += 1;
             slot_views.clear();
             slot_views.extend(slots.iter().copied().map(view));
-            debug_assert!(slot_views.len() <= set.cookie_base as usize);
+            debug_assert!(slot_views.len() <= size - COOKIE_SLOTS as usize);
             // Compare actual views, not just slot numbers: a resize replaces a view
             // in place. Do not retain thousands of padding handles on large adapters.
-            let live_views = slot_views.iter().copied().chain(cookie_views);
+            let live_views = slot_views.iter().copied().chain(cookie_views.clone());
             if !buffer_changed
+                && !moved
                 && set
                     .pages
                     .get(id)
@@ -411,8 +432,13 @@ impl RenderFeature for TextureSet {
                 continue;
             }
             let views = live_views.cloned().collect();
-            slot_views.resize(set.cookie_base as usize, white);
-            slot_views.extend(cookie_views);
+            if cookie_count != 0 {
+                slot_views.resize(base, white);
+                slot_views.extend(cookie_views.clone());
+            }
+            if !partial {
+                slot_views.resize(size, white);
+            }
             let entries = [
                 wgpu::BindGroupEntry {
                     binding: 0,

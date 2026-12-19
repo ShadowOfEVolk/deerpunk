@@ -103,6 +103,14 @@ pub(crate) fn set_cvar(cvar: &CvarSystem, name: &str, value: &str) -> bool {
         log::warn!("[cvar] sv_tickrate: expected 0 (unlimited) or a finite rate >= 1 whose tick interval is representable, got {value:?}");
         return false;
     }
+    if matches!(
+        name,
+        crate::net_tick::SV_MAX_CATCHUP_TICKS | crate::net_tick::SV_MAX_CATCHUP_MS
+    ) && value.parse::<u32>().is_err()
+    {
+        log::warn!("[cvar] {name}: expected a non-negative integer, got {value:?}");
+        return false;
+    }
     if name == MAX_PLAYERS && parse_max_players(value).is_none() {
         log::warn!("[cvar] maxplayers: expected an integer from 1 to 16, got {value:?}");
         return false;

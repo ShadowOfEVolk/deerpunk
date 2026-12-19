@@ -110,12 +110,16 @@ fn run_entry(
     phase: Phase,
     timer: Option<&mut GpuFrameTimer>,
 ) {
-    // Provider resource preparation, once the walk reaches the entry.
+    // A post walk must not record another skipped run of every camera pass
+    // (and vice versa). Providers without a pass belong to the camera walk.
+    if entry.decl.is_some_and(|decl| decl.phase != phase) {
+        return;
+    }
     if matches!(phase, Phase::Camera) {
         dispatch_prepare(entry.feature, r, ctx);
     }
     if let Some(decl) = entry.decl {
-        run_pass(entry.feature, decl, r, ctx, encoder, phase, timer);
+        run_pass(entry.feature, decl, r, ctx, encoder, timer);
     }
 }
 
@@ -126,26 +130,17 @@ fn run_pass(
     r: &mut crate::renderer::Renderer,
     ctx: &mut FrameCtx<'_>,
     encoder: &mut wgpu::CommandEncoder,
-    phase: Phase,
     timer: Option<&mut GpuFrameTimer>,
 ) {
     let name = decl.pass.name();
     let lap_start = *ctx.lap;
-    let mut skipped = false;
 
-    // Gate layer (the only one): phase, primary-only, camera mask, predicate.
-    let phase_ok = match phase {
-        Phase::Camera => decl.phase == Phase::Camera,
-        Phase::Post => decl.phase == Phase::Post,
-    };
-    if !phase_ok
-        || (decl.primary_only && !ctx.primary)
+    if (decl.primary_only && !ctx.primary)
         || (decl.mask != 0 && ctx.snapshot.pass_mask & decl.mask == 0)
         || !dispatch_enabled(id, decl.pass, r, ctx)
     {
-        skipped = true;
         let _ = lap_ms(ctx.lap);
-        push_graph_timing(ctx, name, lap_start, skipped);
+        push_graph_timing(ctx, name, lap_start, true);
         return;
     }
 
@@ -188,6 +183,8 @@ pub fn run_frame_graph(
     }
 }
 
+const CLUSTER_PREPARE: &str = "cluster_prepare";
+
 fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut FrameCtx<'_>) {
     use crate::renderer::feature::RenderFeature;
     use crate::renderer::features::prelude::*;
@@ -198,7 +195,25 @@ fn dispatch_prepare(id: FeatureId, r: &mut crate::renderer::Renderer, ctx: &mut 
         FeatureId::TextureSet => TextureSet::prepare(r, ctx),
         FeatureId::TerrainSplat => TerrainSplatFeature::prepare(r, ctx),
         FeatureId::GpuCull => GpuCull::prepare(r, ctx),
-        FeatureId::ClusteredLights => ClusteredLights::prepare(r, ctx),
+        FeatureId::ClusteredLights => {
+            if ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0 {
+                return;
+            }
+            #[cfg(any(feature = "tracy", profiler_recorder))]
+            let _zone = crate::profile_active()
+                .then(|| crate::gamelib_profile::zone_scope("render/cluster_prepare"));
+            let start = std::time::Instant::now();
+            ClusteredLights::prepare(r, ctx);
+            // The next pass (Hi-Z) must not inherit CPU light assignment.
+            *ctx.lap = std::time::Instant::now();
+            let ms = ctx.lap.duration_since(start).as_secs_f32() * 1000.0;
+            ctx.prof.cluster_ms += ms;
+            ctx.prof.graph_nodes.push(GraphNodeTiming {
+                name: CLUSTER_PREPARE.to_owned(),
+                ms,
+                skipped: false,
+            });
+        }
         FeatureId::Sky
         | FeatureId::Sprites
         | FeatureId::Transparent
@@ -315,9 +330,13 @@ pub fn format_graph_speeds_lines(
     // Registry order split by phase (no hand-maintained pass lists).
     let camera: Vec<&'static str> = REGISTRY
         .iter()
-        .filter_map(|e| e.decl)
-        .filter(|d| d.phase == Phase::Camera)
-        .map(|d| d.pass.name())
+        .filter_map(|e| match e.feature {
+            FeatureId::ClusteredLights => Some(CLUSTER_PREPARE),
+            _ => e
+                .decl
+                .filter(|d| d.phase == Phase::Camera)
+                .map(|d| d.pass.name()),
+        })
         .collect();
     let post: Vec<&'static str> = REGISTRY
         .iter()
@@ -422,6 +441,8 @@ mod speeds_tests {
         p.graph_nodes = vec![
             node("upload_prep", 0.1, false),
             node("sky", 0.0, true),
+            node("cluster_prepare", 0.2, false),
+            node("cluster_prepare", 0.3, false),
             node("mesh", 1.5, false),
             node("mesh", 1.5, false),
             node("bloom", 0.4, false),
@@ -429,19 +450,19 @@ mod speeds_tests {
             node("tonemap_ui", 0.3, false),
             node("post_fx", 0.2, false),
         ];
-        p.total_encode_ms = 4.0;
+        p.total_encode_ms = 4.7;
         let lines = format_graph_speeds_lines(&p);
-        // graph + frame headers, a cam total, 20 camera rows, a post total,
-        // 10 post rows.
-        assert_eq!(lines.len(), 34, "{lines:?}");
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("cluster_prepare") && l.ends_with("0.50x2")));
         assert!(
             lines.iter().any(|l| l.contains("ambient_occlusion")),
             "{lines:?}"
         );
-        assert!(lines[0].starts_with("graph 4.20 ms"), "{})", lines[0]);
+        assert!(lines[0].starts_with("graph 4.70 ms"), "{})", lines[0]);
         assert_eq!(lines[1], "frame");
         assert!(lines[2].starts_with("|-- cam"), "{}", lines[2]);
-        assert!(lines[2].contains("3.10"), "{}", lines[2]);
+        assert!(lines[2].contains("3.60"), "{}", lines[2]);
         let tree = lines.join("\n");
         assert!(tree.contains("`-- post"), "{tree}");
         assert!(tree.contains("|   `-- debug"), "{tree}");

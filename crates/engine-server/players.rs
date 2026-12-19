@@ -46,11 +46,11 @@ pub struct PlayerConnection {
     /// clamped to [`USERCMD_MAX_BURST_SECS`], replenished per server tick.
     cmd_budget: f32,
     /// Last consumed-but-not-yet-acked timed sequence (`None` = nothing
-    /// pending). The pawn feet are read post-sim at ack delivery time; the
-    /// entry is retained until a real pawn transform can be attached, so a
-    /// consumed command is never acked without position. Legacy latest-value
-    /// acks bypass this entirely.
+    /// pending). A missing pawn transform defers the ACK until available.
     pub cmd_pending_ack: Option<u32>,
+    /// A later catch-up step can move the pawn without consuming new input.
+    /// Keep the post-step pose paired with the game payload until delivery.
+    cmd_ack_sample: Option<UserCmdAckRpc>,
     /// Opaque game bytes staged for the ack of [`Self::cmd_pending_ack`].
     /// The payload binds to exactly one consumed sequence: the next
     /// consumption clears it even when no new payload arrives, and it is
@@ -158,7 +158,7 @@ impl PlayerConnections {
 
     /// Feed one decoded timed command into the contiguous dedup queue.
     /// Duplicates (`seq < next`) and gaps (`seq > next`) are dropped: the
-    /// client resends everything unacked oldest-first, so gaps refill.
+    /// client cycles through all unacked commands, so gaps refill.
     /// Legacy zero-duration commands must use [`Self::set_usercmd`], never
     /// this.
     pub fn push_timed_usercmd(&mut self, slot: u32, cmd: UserCmd) {
@@ -179,6 +179,35 @@ impl PlayerConnections {
         p.cmd_mode = CmdMode::Timed;
         p.cmd_next_seq = p.cmd_next_seq.wrapping_add(1);
         p.cmd_queue.push_back(cmd);
+    }
+
+    /// After a clock discontinuity keep the newest contiguous window of
+    /// timed input, always retaining the latest button/axis sample. No
+    /// synthetic ACK or credit: consuming a retained command normally will
+    /// produce the authoritative pose and payload and retire the old prefix.
+    pub fn trim_stale_usercmds(&mut self, keep_ms: u32) {
+        let window_us = u64::from(keep_ms) * 1000;
+        for player in &mut self.players {
+            let queue = &mut player.cmd_queue;
+            let mut remaining = window_us;
+            let mut keep = 0;
+            for cmd in queue.iter().rev() {
+                let Some(rest) = remaining.checked_sub(u64::from(cmd.duration_us)) else {
+                    break;
+                };
+                remaining = rest;
+                keep += 1;
+            }
+            let stale = queue.len().saturating_sub(keep.max(1));
+            if stale != 0 {
+                queue.drain(..stale);
+                log::warn!(
+                    "[players] slot={} resync: discarded {stale} stale commands, keeping {}",
+                    player.slot,
+                    queue.len()
+                );
+            }
+        }
     }
 
     /// Pop the oldest timed command if it fits in the slot's remaining
@@ -212,6 +241,26 @@ impl PlayerConnections {
             // arrives.
             p.clear_ack_payload();
             p.cmd_pending_ack = Some(sequence);
+            p.cmd_ack_sample = None;
+        }
+    }
+
+    pub fn capture_usercmd_acks(
+        &mut self,
+        server_tick: u32,
+        position: impl Fn(EntityId) -> Option<[f32; 3]>,
+    ) {
+        for p in &mut self.players {
+            let Some(ack_sequence) = p.cmd_pending_ack else {
+                continue;
+            };
+            if p.cmd_ack_sample.is_none() {
+                p.cmd_ack_sample = p.entity.and_then(&position).map(|pos| UserCmdAckRpc {
+                    ack_sequence,
+                    server_tick,
+                    position: Some(pos),
+                });
+            }
         }
     }
 
@@ -254,9 +303,17 @@ impl PlayerConnection {
             cmd_next_seq: 1,
             cmd_budget: USERCMD_MAX_BURST_SECS,
             cmd_pending_ack: None,
+            cmd_ack_sample: None,
             cmd_ack_payload_seq: None,
             cmd_ack_payload: Vec::new(),
         }
+    }
+
+    pub fn take_timed_ack(&mut self) -> Option<UserCmdAckRpc> {
+        let ack = self.cmd_ack_sample.take()?;
+        self.cmd_pending_ack = None;
+        self.cmd_ack_sent = ack.ack_sequence;
+        Some(ack)
     }
 
     fn clear_ack_payload(&mut self) {
@@ -306,6 +363,49 @@ mod tests {
         let cmd = pcs.pop_timed_usercmd(slot)?;
         pcs.note_consumed_usercmd(slot, cmd.sequence);
         Some(cmd.sequence)
+    }
+
+    #[test]
+    fn resync_preserves_latest_sample_without_granting_movement_time() {
+        let mut pcs = pc();
+        for seq in 1..=2 {
+            pcs.push_timed_usercmd(1, timed(seq, 100_000));
+            assert_eq!(consume(&mut pcs, 1), Some(seq));
+        }
+        pcs.push_timed_usercmd(1, timed(3, 5_000));
+        let latest = UserCmd {
+            yaw: 1.0,
+            buttons: 8,
+            axes: [0.25, -0.5, 0.0, 0.0],
+            ..timed(4, 50_000)
+        };
+        pcs.push_timed_usercmd(1, latest);
+        pcs.trim_stale_usercmds(0);
+        assert_eq!(consume(&mut pcs, 1), None);
+        assert_eq!(pcs.get(1).unwrap().cmd_pending_ack, Some(2));
+        pcs.replenish_cmd_budget(0.05);
+        assert_eq!(pcs.pop_timed_usercmd(1), Some(latest));
+        pcs.push_timed_usercmd(1, timed(3, 5_000));
+        pcs.push_timed_usercmd(1, timed(5, 5_000));
+        pcs.replenish_cmd_budget(0.01);
+        assert_eq!(consume(&mut pcs, 1), Some(5));
+    }
+
+    #[test]
+    fn resync_is_per_slot_and_counts_time_not_commands() {
+        let mut pcs = pc();
+        pcs.connect_local("local");
+        pcs.connect_remote(2, "legacy");
+        pcs.set_usercmd(2, timed(7, 0));
+        for (seq, duration) in [(1, 75_000), (2, 10_000), (3, 40_000)] {
+            pcs.push_timed_usercmd(0, timed(seq, duration));
+            pcs.push_timed_usercmd(1, timed(seq, 10_000));
+        }
+        pcs.trim_stale_usercmds(50);
+        assert_eq!(consume(&mut pcs, 0), Some(2));
+        assert_eq!(consume(&mut pcs, 0), Some(3));
+        assert_eq!(consume(&mut pcs, 1), Some(1));
+        assert_eq!(pcs.usercmd(2), Some(timed(7, 0)));
     }
 
     #[test]

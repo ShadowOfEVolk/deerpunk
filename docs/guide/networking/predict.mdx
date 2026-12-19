@@ -191,9 +191,15 @@ match api.net.send_usercmd(&cmd.encode()) {
 ### Batching
 
 You do nothing for batching. The engine packs up to 16 consecutive commands per
-packet starting at the oldest unacknowledged sequence, and repeats missing
-commands after packet loss. Higher `cl_cmdrate` than your frame rate or lossy
-links are both handled inside the engine.
+packet. When more are pending, it cycles through the unacknowledged windows
+so new input can reach a stalled server while missing commands are retransmitted.
+The server still accepts only consecutive sequences.
+
+If the server drops simulation time beyond `sv_maxcatchupms`, it trims each
+timed queue to the newest whole commands fitting that window, always keeping
+the newest sample. Older taps are not replayed. The next consumed command's
+normal authoritative ack retires the discarded prefix; prediction replays only
+the commands after that ack. No movement credit is granted for discarded time.
 
 ## Server: pop until empty, ack is automatic
 
@@ -223,7 +229,9 @@ set_position(pawn, pos);
 - The engine limits how much simulation time a client may consume per tick;
   when the budget stops the drain, the rest stays queued.
 - You do not send the ack. The engine emits `UserCmdAck` with the last consumed
-  sequence and the pawn position *at that sequence* after your server frame.
+  sequence and the pawn position *at that sequence*. Catch-up steps share one
+  cumulative ack. Its position, tick and game payload belong to the step that
+  consumed the last command, even if a later step moved the pawn again.
 
 ## Non-position state: the ack payload
 

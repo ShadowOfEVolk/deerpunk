@@ -42,10 +42,9 @@ fn spot_cone(
 }
 
 /// Projected cookie mask in `[0, 1]`; `1` (untextured) when `cookie == 0`.
-/// `tex` is the pool texture for the light's slot.
+/// Requires `texture_set.wgsl`. Pass the packed slot, not a binding-array
+/// element: the latter generates an invalid SPIR-V function argument on Vulkan.
 fn spot_cookie(
-    tex: texture_2d<f32>,
-    s: sampler,
     dir: vec3<f32>,
     to_light: vec3<f32>,
     dist: f32,
@@ -64,18 +63,15 @@ fn spot_cookie(
     let tan_o = sqrt(max(1.0 - cos_o * cos_o, 0.0)) / cos_o;
     let denom = max(dot(d, fwd), 1e-4) * tan_o;
     let uv = vec2<f32>(dot(d, right), dot(d, up2)) / denom * 0.5 + vec2<f32>(0.5);
-    return textureSampleLevel(tex, s, uv, 0.0).r;
+    return sample_albedo_lod_with(u_sampler_linear, cookie, uv, 0.0).r;
 }
 
 /// Full Lambert contribution of one spot with the GoldSrc-style
-/// `(1 - d/range)²` window (same falloff as the point lights). `tex` is the
-/// light's cookie texture (`u_textures[tex_index(l.cookie)]`).
+/// `(1 - d/range)²` window (same falloff as the point lights).
 fn spot_light_diffuse(
     l: SpotLight,
     world_pos: vec3<f32>,
     normal: vec3<f32>,
-    tex: texture_2d<f32>,
-    s: sampler,
 ) -> vec3<f32> {
     let to_light = l.position - world_pos;
     let dist = length(to_light);
@@ -84,7 +80,7 @@ fn spot_light_diffuse(
     }
     let atten = select(0.0, 1.0 - dist / l.range, l.range > 0.0);
     let cone = spot_cone(l.direction, to_light, dist, l.cos_inner, l.cos_outer);
-    let cookie = spot_cookie(tex, s, l.direction, to_light, dist, l.cos_outer, l.cookie);
+    let cookie = spot_cookie(l.direction, to_light, dist, l.cos_outer, l.cookie);
     let ndotl = max(dot(normal, to_light / dist), 0.0);
     return l.color * l.intensity * atten * atten * cone * cookie * ndotl;
 }

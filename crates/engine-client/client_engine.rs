@@ -140,6 +140,8 @@ pub struct RendererStartup {
     /// `false` sets `DISCARD_HAL_LABELS`: no Metal/Vulkan pass labels (saves
     /// the per-pass allocations, loses names in GPU debuggers).
     pub hal_labels: bool,
+    /// Enable the graphics backend's validation layers, independent of build profile.
+    pub validation: bool,
     /// `false` clears `VALIDATION_INDIRECT_CALL` (the CPU-built validation
     /// compute pass wgpu rebuilds for every indirect draw).
     pub indirect_validation: bool,
@@ -234,6 +236,7 @@ pub struct ClientEngine {
     pub console: Console,
     /// `fp_*` fastpanel overlay, built from configs.
     pub fastpanel: crate::fastpanel::Fastpanel,
+    pub fps_counter: crate::infobox::FpsCounter,
     pub rep: ClientPrefabReplication,
     /// Until `SVC::InitDone` (listen channel or UDP).
     pub join_phase: ClientSessionPhase,
@@ -289,28 +292,24 @@ impl ClientEngine {
     pub fn new(resources: &ResourceManager, startup: RendererStartup, audio_enabled: bool) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
-        // wgpu enables `VALIDATION_INDIRECT_CALL` by default, also in release:
-        // every pass with indirect draws then gets a CPU-built validation
-        // compute pass (staging buffer, bind groups, barriers) rebuilt each
-        // frame. Metal and Vulkan execute this engine's own cull's indirect
-        // args natively, so `r_wgpu_indirect_validation` defaults to off
-        // outside Windows; D3D12 emulates `first_instance` through that pass,
-        // so it defaults on there. `WGPU_VALIDATION_INDIRECT_CALL` and
-        // `WGPU_DISCARD_HAL_LABELS` (through `with_env`) still override both.
+        // Override wgpu's build-dependent validation defaults before applying WGPU_*.
         let mut instance_flags = wgpu::InstanceFlags::default();
+        instance_flags.set(wgpu::InstanceFlags::VALIDATION, startup.validation);
         instance_flags.set(
             wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL,
             startup.indirect_validation,
         );
         instance_flags.set(wgpu::InstanceFlags::DISCARD_HAL_LABELS, !startup.hal_labels);
         let mut instance_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = instance_desc.backends.with_env();
         instance_desc.flags = instance_flags.with_env();
         log::info!(
-            "[render] wgpu instance: {:?}, hal_labels={} indirect_validation={}",
+            "[render] wgpu instance: {:?}, hal_labels={} validation={} indirect_validation={}",
             instance_desc.flags,
             !instance_desc
                 .flags
                 .contains(wgpu::InstanceFlags::DISCARD_HAL_LABELS),
+            instance_desc.flags.contains(wgpu::InstanceFlags::VALIDATION),
             instance_desc
                 .flags
                 .contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
@@ -382,6 +381,7 @@ impl ClientEngine {
             dll: None,
             console: Console::new(),
             fastpanel: crate::fastpanel::Fastpanel::default(),
+            fps_counter: crate::infobox::FpsCounter::default(),
             rep: ClientPrefabReplication::new(),
             join_phase: ClientSessionPhase::Idle,
             low_tickrate: None,
@@ -993,6 +993,11 @@ impl ClientEngine {
     /// Stop the pad's motors (level shutdown / disconnect).
     pub fn stop_haptics(&mut self) {
         self.app.stop_rumble();
+    }
+
+    /// Focus as of the last OS event poll, also used by voice capture.
+    pub fn window_focused(&self) -> bool {
+        self.app.window_focused()
     }
 
     /// Poll OS events into [`Self::input`]. Returns `false` on quit.

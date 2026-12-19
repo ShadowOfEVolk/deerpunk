@@ -6,7 +6,82 @@ use deerpunk_engine_common::physics::CharacterController;
 use deerpunk_engine_common::world::World;
 use deerpunk_engine_server::client_net::ConnectionWarning;
 use glam::{EulerRot, Quat, Vec3};
-use std::time::Instant;
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+const SAMPLE: Duration = Duration::from_millis(250);
+const WINDOW: Duration = Duration::from_secs(10);
+
+struct FpsSample {
+    end: Instant,
+    elapsed: Duration,
+    frames: u32,
+}
+
+/// One counter per client. Rate samples, not individual frame reciprocals,
+/// keep the extrema comparable to the current reading.
+#[derive(Default)]
+pub struct FpsCounter {
+    start: Option<Instant>,
+    frames: u32,
+    samples: VecDeque<FpsSample>,
+    line: String,
+}
+
+impl FpsCounter {
+    /// `None` while hidden: do not count the gap when the overlay returns.
+    pub fn lines(&mut self, frame_start: Option<Instant>) -> &[String] {
+        use std::fmt::Write;
+
+        let Some(now) = frame_start else {
+            self.start = None;
+            self.frames = 0;
+            self.samples.clear();
+            self.line.clear();
+            return &[];
+        };
+        let Some(start) = self.start else {
+            self.start = Some(now);
+            return &[];
+        };
+        self.frames += 1;
+        let elapsed = now - start;
+        if elapsed >= SAMPLE {
+            self.samples.push_back(FpsSample {
+                end: now,
+                elapsed,
+                frames: self.frames,
+            });
+            self.start = Some(now);
+            self.frames = 0;
+            while self.samples.front().is_some_and(|s| now - s.end >= WINDOW) {
+                self.samples.pop_front();
+            }
+
+            let (mut frames, mut time) = (0, Duration::ZERO);
+            let (mut min, mut max, mut cur) = (f64::INFINITY, 0.0_f64, 0.0);
+            for sample in &self.samples {
+                frames += sample.frames;
+                time += sample.elapsed;
+                cur = f64::from(sample.frames) / sample.elapsed.as_secs_f64();
+                min = min.min(cur);
+                max = max.max(cur);
+            }
+            let avg = f64::from(frames) / time.as_secs_f64();
+            self.line.clear();
+            let _ = write!(
+                self.line,
+                "FPS cur {cur:3.0} | {}s max {max:3.0}  avg {avg:3.0}  min {min:3.0}",
+                WINDOW.as_secs()
+            );
+        }
+        if self.line.is_empty() {
+            &[]
+        } else {
+            std::slice::from_ref(&self.line)
+        }
+    }
+}
 
 /// Extra lines from host (`net_show`).
 #[derive(Clone, Debug, Default)]
@@ -27,7 +102,7 @@ pub struct NetHudInfo {
 /// `systems` — server ECS-systems section lines (`sv_showsystems`).
 /// `lightgrid` — client light grid stats (`r_lightgridspeeds`).
 pub fn tick(
-    show_fps: bool,
+    fps_lines: &[String],
     show_pos: i32,
     world: &World,
     local_entity: Option<u64>,
@@ -46,7 +121,7 @@ pub fn tick(
     let phys_lines = phys.unwrap_or(&[]);
     let systems_lines = systems.unwrap_or(&[]);
     let lightgrid_lines = lightgrid.unwrap_or(&[]);
-    if !show_fps
+    if fps_lines.is_empty()
         && show_pos <= 0
         && net_lines.is_empty()
         && render_lines.is_empty()
@@ -58,12 +133,7 @@ pub fn tick(
         return;
     }
 
-    let mut fps_lines: Vec<String> = Vec::new();
     let mut pos_lines: Vec<String> = Vec::new();
-
-    if show_fps {
-        fps_lines.push(format!("{:.0} fps", smoothed_fps()));
-    }
 
     if show_pos > 0 {
         let (pos, body_yaw) = local_pose(world, local_entity);
@@ -115,22 +185,10 @@ pub fn tick(
         }
     }
 
-    if fps_lines.is_empty()
-        && pos_lines.is_empty()
-        && net_lines.is_empty()
-        && render_lines.is_empty()
-        && phys_lines.is_empty()
-        && systems_lines.is_empty()
-        && lightgrid_lines.is_empty()
-        && compass_frame.is_none()
-    {
-        return;
-    }
-
     // Sections top to bottom; a separator follows a section when any later
     // section is non-empty.
     let sections: [&[String]; 7] = [
-        &fps_lines,
+        fps_lines,
         &pos_lines,
         net_lines,
         render_lines,
@@ -138,7 +196,7 @@ pub fn tick(
         systems_lines,
         lightgrid_lines,
     ];
-    let filled: Vec<bool> = sections.iter().map(|s| !s.is_empty()).collect();
+    let filled = sections.map(|s| !s.is_empty());
     let lines: usize = sections.iter().map(|s| s.len()).sum();
     let mut seps = 0;
     for i in 0..sections.len() {
@@ -197,31 +255,6 @@ fn local_move_state(world: &World, local_entity: Option<u64>) -> Option<([f32; 3
     world
         .get::<CharacterController>(ent, cc_id)
         .map(|cc| (cc.velocity, cc.grounded != 0))
-}
-
-fn smoothed_fps() -> f32 {
-    thread_local! {
-        static STATE: std::cell::RefCell<(Option<Instant>, f32)> =
-            const { std::cell::RefCell::new((None, 0.0)) };
-    }
-    STATE.with(|cell| {
-        let mut s = cell.borrow_mut();
-        let now = Instant::now();
-        let fps = if let Some(prev) = s.0 {
-            let dt = now.duration_since(prev).as_secs_f32().max(1e-6);
-            let instant = 1.0 / dt;
-            if s.1 <= 0.0 {
-                instant
-            } else {
-                s.1 * 0.9 + instant * 0.1
-            }
-        } else {
-            0.0
-        };
-        s.0 = Some(now);
-        s.1 = fps;
-        fps
-    })
 }
 
 fn begin_overlay(name: &str, x: f32, y: f32, w: f32, h: f32) -> bool {

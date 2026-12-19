@@ -21,6 +21,9 @@ pub struct UsercmdChannel {
     /// Authoritative feet paired with the last timed ack (`UserCmdAckRpc.position`).
     pub ack_position: Option<[f32; 3]>,
     commands: [StoredUserCmd; USERCMD_RING_MASK + 1],
+    /// Next contiguous send window during an ACK stall. Zero restarts at
+    /// the oldest unacknowledged command; no sequence is retired by a send.
+    next_window: u32,
     /// Opaque game payload of the last accepted ack, kept inline so empty
     /// payloads never allocate. `ack_payload_len == 0` means none stored.
     ack_payload: [u8; UserCmdAckRpc::MAX_GAME_PAYLOAD],
@@ -34,6 +37,7 @@ impl Default for UsercmdChannel {
             outgoing_sequence: 1,
             incoming_acknowledged: 0,
             ack_position: None,
+            next_window: 0,
             commands: [StoredUserCmd {
                 cmd: UserCmd::default(),
                 sent_time: 0.0,
@@ -92,24 +96,29 @@ impl UsercmdChannel {
         Some(self.note_sent(cmd, -1.0))
     }
 
-    /// Encode `CLC::UserCmd` + the oldest contiguous unacked cmds (bounded by
-    /// [`UserCmd::MAX_BATCH`]) into `out`. Each pending cmd is emitted exactly
-    /// once per flush; first sends and resends look identical. Legacy-mode
-    /// connections are never flushed here. Called on the caller's cadence
-    /// only. Returns the byte count written (0 = nothing).
+    /// Rotate through consecutive windows when the ring outgrows a packet.
+    /// Otherwise a stalled server sees only the first 16 commands, even if
+    /// the client has much newer input. Overlap the last window for loss
+    /// recovery and restart from the oldest gap on the next send.
     pub fn flush_packet(&mut self, now: f32, out: &mut [u8]) -> usize {
-        let first = self.incoming_acknowledged.wrapping_add(1);
         if self.mode() == Some(false) {
             return 0;
         }
-        let count = (self
-            .outgoing_sequence
-            .wrapping_sub(first)
-            .min(UserCmd::MAX_BATCH as u32) as usize)
+        let count = self
+            .unacked_count()
+            .min(UserCmd::MAX_BATCH)
             .min(out.len().saturating_sub(1) / USERCMD_SIZE);
         if count == 0 {
             return 0;
         }
+        let oldest = self.incoming_acknowledged.wrapping_add(1);
+        let last_start = self.outgoing_sequence.wrapping_sub(count as u32);
+        let first = self.next_window.max(oldest).min(last_start);
+        self.next_window = if first == last_start {
+            0
+        } else {
+            first.wrapping_add(count as u32)
+        };
         out[0] = CLC::UserCmd as u8;
         for i in 0..count {
             let slot = (first.wrapping_add(i as u32) as usize) & USERCMD_RING_MASK;
@@ -272,7 +281,9 @@ mod tests {
         let batch = flush(&mut ch, 1.0);
         assert_eq!(batch.len(), UserCmd::MAX_BATCH);
         assert_eq!(batch[0].sequence, 1);
-        // Without an ACK the oldest batch must survive packet loss.
+        // The tail is sent before the first ACK, without losing the head retry.
+        let tail = flush(&mut ch, 1.25);
+        assert_eq!(tail.last().unwrap().sequence, UserCmd::MAX_BATCH as u32 + 4);
         assert_eq!(flush(&mut ch, 1.5), batch);
         ch.set_ack(UserCmd::MAX_BATCH as u32, Some([0.0; 3]));
         let next = flush(&mut ch, 2.0);
@@ -354,8 +365,17 @@ mod tests {
         let batch = flush(&mut ch, 7.0);
         assert_eq!(batch.len(), UserCmd::MAX_BATCH);
         assert_eq!(ch.sent_time(1), Some(7.0));
-        // Still full-ish: nothing new could be queued while unacked.
+        // A blocked ACK must not strand the last window or overwrite it.
         assert!(ch.queue_timed(timed_cmd()).is_none());
+        for i in 1..USERCMD_RING_SIZE / UserCmd::MAX_BATCH {
+            let window = flush(&mut ch, 7.0 + i as f32);
+            assert_eq!(window[0].sequence as usize, i * UserCmd::MAX_BATCH + 1);
+        }
+        assert_eq!(flush(&mut ch, 12.0), batch);
+        ch.set_ack(USERCMD_RING_SIZE as u32, Some([0.0; 3]));
+        assert!(ch.pending_sequences().next().is_none());
+        let next = ch.queue_timed(timed_cmd()).unwrap();
+        assert_eq!(flush(&mut ch, 13.0), [next]);
     }
 
     #[test]

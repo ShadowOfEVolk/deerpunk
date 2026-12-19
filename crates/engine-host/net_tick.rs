@@ -22,6 +22,22 @@ deerpunk_engine_common::cvar_def!(
 );
 
 pub(crate) const SV_TICKRATE: &str = "sv_tickrate";
+pub(crate) const SV_MAX_CATCHUP_TICKS: &str = "sv_maxcatchupticks";
+pub(crate) const SV_MAX_CATCHUP_MS: &str = "sv_maxcatchupms";
+
+deerpunk_engine_common::cvar_def!(
+    SV_MAX_CATCHUP_TICKS,
+    "2",
+    "Maximum extra fixed simulation steps per wake (0 disables catch-up).",
+    deerpunk_engine_common::cvar_def::ARCHIVE
+);
+
+deerpunk_engine_common::cvar_def!(
+    SV_MAX_CATCHUP_MS,
+    "200",
+    "Maximum missed simulation time in ms. On overflow retain only recent timed input (0 keeps the latest sample).",
+    deerpunk_engine_common::cvar_def::ARCHIVE
+);
 
 deerpunk_engine_common::cvar_def!(
     SV_TICKRATE,

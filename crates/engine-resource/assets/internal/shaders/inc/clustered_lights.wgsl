@@ -8,8 +8,8 @@
 //   5 `cluster_lights`   the frame's lights, 64 B each (`GpuLight` /
 //                        `ClusterLightGpu` layout, `range` pre-maxed at 1.0;
 //                        points first, then spots)
-//   6 `cluster_indices`  global list of light indices
-//   7 `cluster_ranges`   per cluster `(offset, count)` into the index list
+//   6 `cluster_indices`  per-slice X/Y light masks or a global index list
+//   7 `cluster_ranges`   per cluster `(offset, count)` for the list path only
 //   8 `cluster_grid`     grid + slice parameters and the `enabled` flag
 //
 // The grid is 32×32-scene-pixel tiles over the viewport times 24 depth
@@ -69,7 +69,7 @@ struct ClusterGridUniform {
     /// units.
     slice_scale: f32,
     enabled: u32,
-    _pad: u32,
+    axis_masks: u32,
 };
 
 @group(2) @binding(5) var<storage, read> cluster_lights: array<ClusterLightGpu>;
@@ -99,6 +99,14 @@ fn cluster_of(frag_px: vec2<f32>, clip_w: f32) -> u32 {
     return (tile_x + tile_y * cluster_grid.tiles_x) * cluster_grid.slices + u32(s);
 }
 
+// Each light covers a rectangle per slice. Both axes must contain its bit.
+fn cluster_light_mask(c: u32) -> u32 {
+    let tile = c / cluster_grid.slices;
+    let width = cluster_grid.tiles_x;
+    let base = (c % cluster_grid.slices) * (width + cluster_grid.tiles_y);
+    return cluster_indices[base + tile % width] & cluster_indices[base + width + tile / width];
+}
+
 /// Cluster count of lights for the pixel's cluster (`cluster_of`); 0 while
 /// clustering is off or the cluster is empty.
 fn clustered_light_count(cluster: u32) -> u32 {
@@ -106,7 +114,11 @@ fn clustered_light_count(cluster: u32) -> u32 {
         return 0u;
     }
     let last = cluster_grid.tiles_x * cluster_grid.tiles_y * cluster_grid.slices - 1u;
-    return cluster_ranges[min(cluster, last)].y;
+    let c = min(cluster, last);
+    if (cluster_grid.axis_masks != 0u) {
+        return countOneBits(cluster_light_mask(c));
+    }
+    return cluster_ranges[c].y;
 }
 
 /// Light `i` (`i < clustered_light_count(cluster)`) of the pixel's cluster:
@@ -114,7 +126,16 @@ fn clustered_light_count(cluster: u32) -> u32 {
 fn clustered_light(cluster: u32, i: u32) -> ClusteredLight {
     let last = cluster_grid.tiles_x * cluster_grid.tiles_y * cluster_grid.slices - 1u;
     let c = min(cluster, last);
-    let light_idx = cluster_indices[cluster_ranges[c].x + i];
+    var light_idx: u32;
+    if (cluster_grid.axis_masks != 0u) {
+        var mask = cluster_light_mask(c);
+        for (var j = 0u; j < i; j++) {
+            mask &= mask - 1u;
+        }
+        light_idx = firstTrailingBit(mask);
+    } else {
+        light_idx = cluster_indices[cluster_ranges[c].x + i];
+    }
     let l = cluster_lights[light_idx];
     return ClusteredLight(
         l.position,

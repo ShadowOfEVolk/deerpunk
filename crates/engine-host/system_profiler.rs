@@ -9,6 +9,9 @@ use serde_json::{json, Value};
 #[cfg(feature = "client")]
 use deerpunk_engine_renderer::RenderFrameProfile;
 
+#[cfg(feature = "client")]
+pub(crate) const GPU_PASSES: [&str; 5] = ["prepass", "hiz", "ao", "mesh", "post"];
+
 struct PhaseWindow {
     sum_us: u64,
     last_us: u64,
@@ -312,21 +315,23 @@ pub fn end_frame() {
         state.frame_wall_last_us = frame_us;
 
         if crate::profile::capture_active() {
-            // The capture takes this frame's numbers (they are not kept
-            // anywhere else); graph node ms are the GPU pass table.
+            // Graph laps are CPU times. Sum cameras per frame, and reserve
+            // the GPU table for actual device timestamps (r_speeds 3).
             #[cfg(feature = "client")]
-            let gpu_passes = state
-                .last_render
-                .as_ref()
-                .map(|profile| {
-                    profile
-                        .graph_nodes
-                        .iter()
-                        .filter(|node| !node.skipped)
-                        .map(|node| (node.name.clone(), node.ms))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let gpu_passes = if let Some(profile) = &state.last_render {
+                for node in profile.graph_nodes.iter().filter(|node| !node.skipped) {
+                    let name = format!("render/{}", node.name).into_boxed_str();
+                    *state.frame_phases.entry(name).or_default() +=
+                        (node.ms * 1000.0).round() as u64;
+                }
+                GPU_PASSES
+                    .into_iter()
+                    .zip(profile.gpu_pass_ms)
+                    .filter_map(|(name, ms)| ms.map(|ms| (name.to_owned(), ms as f32)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             #[cfg(not(feature = "client"))]
             let gpu_passes = Vec::new();
             let phases = state.frame_phases.drain().collect();

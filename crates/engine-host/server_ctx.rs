@@ -388,9 +388,7 @@ impl ServerThreadCtx {
 
     /// Simulation half of one fixed server step: enabled gate → gamelib DLL →
     /// schedule → sim. `dt` is a fixed tick or the scaled elapsed time
-    /// when uncapped. Returns `true` when the signal drain phase plus replication
-    /// ([`Self::signal_phase_begin`] / [`Self::signal_phase_end`] /
-    /// [`Self::tick_replicate`]) should follow.
+    /// when uncapped. On success drain signals, then call [`Self::finish_sim_step`].
     ///
     /// The signal drain phase deliberately does NOT run inside this method:
     /// the caller invokes the copied drain `fn()` between completed `ctx`
@@ -568,8 +566,22 @@ impl ServerThreadCtx {
         self.signal_bus.phase_end();
     }
 
-    /// Replication half of one fixed server tick: AOI packets → delivery →
-    /// usercmd acks. Runs after the signal drain phase.
+    /// Capture each consumed sequence at its own simulation boundary, even
+    /// when several steps share a single outbound snapshot.
+    pub(crate) fn finish_sim_step(&mut self) {
+        let engine = &mut self.engine;
+        engine.sim_tick = engine.sim_tick.wrapping_add(1);
+        engine
+            .players
+            .capture_usercmd_acks(engine.sim_tick, |entity| {
+                match read_field(&engine.world, entity, PropertyId::TRANSFORM_POSITION) {
+                    Some(FieldValue::Vec3(pos)) => Some(pos),
+                    _ => None,
+                }
+            });
+    }
+
+    /// Once after the last step: AOI packets → delivery → cumulative ACKs.
     pub fn tick_replicate(&mut self) {
         let aoi_radius = self.aoi_radius();
         let out = self.engine.replication_packets_aoi(aoi_radius);
@@ -993,64 +1005,30 @@ impl ServerThreadCtx {
     }
 
     fn deliver_usercmd_acks(&mut self) {
-        let tick = {
-            let engine = &mut self.engine;
-            engine.sim_tick = engine.sim_tick.wrapping_add(1);
-            engine.sim_tick
-        };
-        let slots = self.engine.players.slots();
-        let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
-        {
-            let engine = &mut self.engine;
-            let (players, world) = (&mut engine.players, &engine.world);
-            for slot in slots {
-                let Some(p) = players.get_mut(slot) else {
+        let tick = self.engine.sim_tick;
+        for slot in self.engine.players.slots() {
+            let Some(p) = self.engine.players.get_mut(slot) else {
+                continue;
+            };
+            let packet = if let Some(seq) = p.cmd_pending_ack {
+                let Some(rpc) = p.take_timed_ack() else {
                     continue;
                 };
-                // Consumed timed commands ack with the post-sim pawn feet
-                // (always the real transform, even when unchanged). Until a
-                // real pawn transform can be attached, the pending ack is
-                // retained and nothing is sent: a consumed command is never
-                // acked without position. While a timed stream is pending,
-                // the legacy latest-value path is suppressed for this slot.
-                let rpc = if let Some(seq) = p.cmd_pending_ack {
-                    let position = p.entity.and_then(|entity| {
-                        match read_field(world, entity, PropertyId::TRANSFORM_POSITION) {
-                            Some(FieldValue::Vec3(pos)) => Some(pos),
-                            _ => None,
-                        }
-                    });
-                    let Some(position) = position else {
-                        continue;
-                    };
-                    p.cmd_pending_ack = None;
-                    p.cmd_ack_sent = seq;
-                    let rpc = UserCmdAckRpc {
-                        ack_sequence: seq,
-                        server_tick: tick,
-                        position: Some(position),
-                    };
-                    let packet = rpc
-                        .encode_packet_with_payload(p.take_ack_payload(seq).unwrap_or_default())
-                        .expect("timed ACK has a position and a size-checked payload");
-                    pending.push((slot, packet));
+                rpc.encode_packet_with_payload(p.take_ack_payload(seq).unwrap_or_default())
+                    .expect("timed ACK has a position and a size-checked payload")
+            } else {
+                let seq = p.usercmd.sequence;
+                if seq <= p.cmd_ack_sent {
                     continue;
-                } else {
-                    let seq = p.usercmd.sequence;
-                    if seq <= p.cmd_ack_sent {
-                        continue;
-                    }
-                    p.cmd_ack_sent = seq;
-                    UserCmdAckRpc {
-                        ack_sequence: seq,
-                        server_tick: tick,
-                        position: None,
-                    }
-                };
-                pending.push((slot, rpc.encode_packet()));
-            }
-        }
-        for (slot, packet) in pending {
+                }
+                p.cmd_ack_sent = seq;
+                UserCmdAckRpc {
+                    ack_sequence: seq,
+                    server_tick: tick,
+                    position: None,
+                }
+                .encode_packet()
+            };
             self.deliver_s2c_to_slot(slot, &[packet]);
         }
     }
@@ -3066,7 +3044,7 @@ impl ServerThreadCtx {
 }
 
 #[cfg(test)]
-mod cmd_dispatch_tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::Mutex;
 
@@ -3087,7 +3065,7 @@ mod cmd_dispatch_tests {
         captured.lock().unwrap().push(args);
     }
 
-    fn test_ctx() -> ServerThreadCtx {
+    pub(crate) fn test_ctx() -> ServerThreadCtx {
         let (tx, _rx) = crossbeam_channel::unbounded();
         ServerThreadCtx {
             engine: ServerEngine::new(),
@@ -3114,6 +3092,131 @@ mod cmd_dispatch_tests {
             map_started: false,
             last_overload_warn: None,
         }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn stalled_input_retires_stale_prefix_and_replays_only_newer_samples() {
+        use deerpunk_engine_client::usercmd_channel::UsercmdChannel;
+        use deerpunk_engine_common::components::TransformComponent;
+        use deerpunk_engine_common::network::{BUTTON_ATTACK, BUTTON_DUCK};
+
+        let mut ctx = test_ctx();
+        ctx.engine.set_enabled(true);
+        ctx.engine.players.connect_local("local");
+        ctx.engine.slots_play.mark_ready(0);
+        let pawn = ctx.engine.world.spawn();
+        let tid = ctx.engine.world.component_init::<TransformComponent>();
+        ctx.engine.players.set_entity(0, pawn);
+        let mut client = UsercmdChannel::default();
+        // Half a second of pending input. A released attack must not fire.
+        for i in 1..=25 {
+            client
+                .queue_timed(UserCmd {
+                    duration_us: 20_000,
+                    buttons: if i <= 15 { BUTTON_ATTACK } else { BUTTON_DUCK },
+                    yaw: i as f32,
+                    axes: [-1.0, 0.0, 0.0, 0.0],
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let mut buf = [0; 1 + UserCmd::MAX_BATCH * USERCMD_SIZE];
+        // Lose the first window. A tail with a gap must not reset the cursor.
+        client.flush_packet(0.0, &mut buf);
+        for i in 1..=3 {
+            let n = client.flush_packet(i as f32, &mut buf);
+            ctx.parse_client_message(0, &buf[..n]);
+        }
+        ctx.engine.players.trim_stale_usercmds(200);
+        for seq in 16..=25 {
+            ctx.engine.players.replenish_cmd_budget(0.02);
+            let mut bytes = [0; USERCMD_SIZE];
+            assert_eq!(
+                ctx.api_players_pop_usercmd(0, bytes.as_mut_ptr(), bytes.len()),
+                0
+            );
+            let cmd = UserCmd::decode(&bytes).unwrap();
+            assert_eq!(cmd.sequence, seq);
+            assert_eq!(cmd.buttons, BUTTON_DUCK);
+            assert_eq!((cmd.yaw, cmd.axes[0]), (seq as f32, -1.0));
+        }
+        ctx.engine.world.set(
+            pawn,
+            tid,
+            TransformComponent {
+                position: glam::Vec3::X,
+                ..Default::default()
+            },
+        );
+        ctx.engine
+            .players
+            .set_usercmd_ack_payload(0, 25, b"state")
+            .unwrap();
+        ctx.finish_sim_step();
+        ctx.tick_replicate();
+        let next = UserCmd {
+            duration_us: 20_000,
+            ..Default::default()
+        };
+        client.queue_timed(next).unwrap();
+        let packets = ctx.loopback.receive_server_packets();
+        let (ack, payload) = UserCmdAckRpc::decode_packet_with_payload(&packets[0]).unwrap();
+        client.set_ack_with_payload(ack.ack_sequence, ack.position, payload);
+        assert_eq!(client.ack_position, Some([1.0, 0.0, 0.0]));
+        let mut state = [0; 5];
+        assert_eq!(client.ack_payload(25, &mut state), Some(5));
+        assert_eq!(&state, b"state");
+        assert!(client.pending_sequences().eq([26]));
+        let n = client.flush_packet(4.0, &mut buf);
+        ctx.parse_client_message(0, &buf[..n]);
+        assert_eq!(
+            ctx.engine.players.pop_timed_usercmd(0).unwrap().sequence,
+            26
+        );
+    }
+
+    #[test]
+    fn catch_up_keeps_one_shots_and_pairs_ack_with_last_input_not_last_pose() {
+        use deerpunk_engine_common::components::TransformComponent;
+
+        let mut ctx = test_ctx();
+        ctx.engine.set_enabled(true);
+        ctx.engine.players.connect_local("local");
+        ctx.engine.slots_play.mark_ready(0);
+        let pawn = ctx.engine.world.spawn();
+        let tid = ctx.engine.world.component_init::<TransformComponent>();
+        ctx.engine.players.set_entity(0, pawn);
+        ctx.um.register("fire", 1).unwrap();
+        for step in 1..=3_u8 {
+            let pose = TransformComponent {
+                position: glam::Vec3::splat(f32::from(step)),
+                ..Default::default()
+            };
+            ctx.engine.world.set(pawn, tid, pose);
+            if step <= 2 {
+                let seq = u32::from(step);
+                ctx.engine.players.note_consumed_usercmd(0, seq);
+                ctx.engine
+                    .players
+                    .set_usercmd_ack_payload(0, seq, &[step])
+                    .unwrap();
+                ctx.um_send("fire", &[step], None).unwrap();
+            }
+            ctx.finish_sim_step();
+        }
+        ctx.tick_replicate();
+        let packets = ctx.loopback.receive_server_packets();
+        let [first, second, packet] = packets.as_slice() else {
+            panic!("expected two shots and one ACK: {packets:?}");
+        };
+        assert_eq!(first[0], SVC::UserMessage as u8);
+        assert_eq!(second[0], SVC::UserMessage as u8);
+        assert_eq!((first.last(), second.last()), (Some(&1), Some(&2)));
+        let (ack, payload) = UserCmdAckRpc::decode_packet_with_payload(packet).unwrap();
+        assert_eq!((ack.ack_sequence, ack.server_tick), (2, 2));
+        assert_eq!(ack.position, Some([2.0; 3]));
+        assert_eq!(payload, &[2]);
     }
 
     /// The structured proxy path must deliver `Big World` and `42` as two

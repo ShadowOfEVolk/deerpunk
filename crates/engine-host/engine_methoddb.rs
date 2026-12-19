@@ -244,7 +244,7 @@ impl crate::Host {
         0
     }
 
-    /// Send pending timed cmds (oldest contiguous unacked, bounded by
+    /// Send pending timed cmds (rotating contiguous windows, bounded by
     /// `UserCmd::MAX_BATCH`) on the `cl_cmdrate` cadence. Also called from the
     /// host frame so pending work flushes even with no further
     /// `send_usercmd` calls. Returns `true` when a packet went out.
@@ -1117,6 +1117,13 @@ impl crate::Host {
 #[cfg(feature = "client")]
 #[methoddb::namespace(name = "v1:input", on_host, scope = ["server", "client"])]
 impl crate::Host {
+    #[methoddb::bind(name = "window_focused")]
+    pub fn api_input_window_focused(&self) -> bool {
+        self.client_engine
+            .as_ref()
+            .is_some_and(|c| c.window_focused())
+    }
+
     #[methoddb::bind(name = "is_key_down")]
     pub fn api_input_is_key_down(&self, key: u32) -> bool {
         self.client_engine
@@ -1285,6 +1292,11 @@ impl crate::Host {
 #[cfg(not(feature = "client"))]
 #[methoddb::namespace(name = "v1:input", on_host, scope = ["server", "client"])]
 impl crate::Host {
+    #[methoddb::bind(name = "window_focused")]
+    pub fn api_input_window_focused(&self) -> bool {
+        false
+    }
+
     #[methoddb::bind(name = "is_key_down")]
     pub fn api_input_is_key_down(&self, _key: u32) -> bool {
         false
@@ -1362,6 +1374,11 @@ impl crate::Host {
 
 #[methoddb::namespace(name = "v1:input", on_host, ctx = "server", scope = ["server", "client"])]
 impl crate::server_ctx::ServerThreadCtx {
+    #[methoddb::bind(name = "window_focused")]
+    pub fn api_input_window_focused(&self) -> bool {
+        false
+    }
+
     #[methoddb::bind(name = "primary_bind")]
     pub fn api_input_primary_bind(
         &self,

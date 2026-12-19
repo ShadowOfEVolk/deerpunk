@@ -34,6 +34,7 @@ type PrimaryBindFn =
 
 pub struct InputApi {
     ctx: *mut u8,
+    window_focused_fn: extern "C" fn(*mut u8) -> bool,
     is_key_down_fn: extern "C" fn(*mut u8, u32) -> bool,
     mouse_dx_fn: extern "C" fn(*mut u8) -> f32,
     mouse_dy_fn: extern "C" fn(*mut u8) -> f32,
@@ -52,6 +53,10 @@ impl InputApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
         Self {
             ctx,
+            // SAFETY: The host and server facade both bind (ctx) -> bool.
+            window_focused_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:input:window_focused"))
+            },
             is_key_down_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:is_key_down")) },
             mouse_dx_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:mouse_dx")) },
             mouse_dy_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:mouse_dy")) },
@@ -68,6 +73,11 @@ impl InputApi {
             last_device_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:last_device")) },
             primary_bind_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:input:primary_bind")) },
         }
+    }
+
+    /// Whether the game window has input focus. Always false on the server.
+    pub fn window_focused(&self) -> bool {
+        (self.window_focused_fn)(self.ctx)
     }
 
     pub fn is_key_down(&self, key: u32) -> bool {

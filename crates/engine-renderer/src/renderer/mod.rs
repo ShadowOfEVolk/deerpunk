@@ -426,7 +426,7 @@ pub(crate) struct ClusterGridUniform {
     /// units (the WGSL `cluster_of` multiplies by it).
     slice_scale: f32,
     enabled: u32,
-    _pad: u32,
+    axis_masks: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<ClusterGridUniform>() == 32);

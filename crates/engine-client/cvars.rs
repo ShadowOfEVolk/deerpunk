@@ -31,7 +31,7 @@ deerpunk_engine_common::cvar_def!(
 deerpunk_engine_common::cvar_def!(
     "cl_showfps",
     "0",
-    "Show FPS in the client infobox (0=off, 1=on).",
+    "Show current FPS (250 ms samples) and rolling 10 s max, average and min (0=off, 1=on).",
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(

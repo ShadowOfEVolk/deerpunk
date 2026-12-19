@@ -256,12 +256,11 @@ pub struct RenderFrameProfile {
     pub particle_upload_bytes: u64,
     pub terrain_draws: u32,
     pub point_lights: u32,
-    /// Clustered forward: lights that fit the cluster storage this frame
-    /// (see `features/clustered_lights.rs`).
+    /// Primary camera lights uploaded for clustered forward shading.
     pub cluster_lights: u32,
-    /// Global cluster index-list entries this frame (`r_speeds` `lights n/idx`).
+    /// Primary camera light/cluster pairs, independent of storage encoding.
     pub cluster_indices: u32,
-    /// CPU milliseconds of the cluster assignment.
+    /// CPU milliseconds preparing and uploading clusters across all cameras.
     pub cluster_ms: f32,
     pub debug_verts: u32,
 

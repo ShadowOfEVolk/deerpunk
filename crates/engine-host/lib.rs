@@ -161,13 +161,15 @@ deerpunk_engine_common::cvar_def!(
     deerpunk_engine_common::cvar_def::RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_wgpu_validation",
+    "0",
+    "Enable graphics API validation layers. Startup only; WGPU_VALIDATION overrides it.",
+    deerpunk_engine_common::cvar_def::RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_wgpu_indirect_validation",
-    if cfg!(target_os = "windows") {
-        "1"
-    } else {
-        "0"
-    },
-    "wgpu indirect-draw validation pass (default 1 on Windows, 0 elsewhere). Startup only — the wgpu instance is created once; WGPU_VALIDATION_INDIRECT_CALL overrides it.",
+    "0",
+    "Validate indirect draws and dispatches. Enable on D3D12 for correct indirect first_instance. Startup only; WGPU_VALIDATION_INDIRECT_CALL overrides it.",
     deerpunk_engine_common::cvar_def::RENDERINFO
 );
 
@@ -691,9 +693,8 @@ impl Host {
         }
         let startup = deerpunk_engine_client::client_engine::RendererStartup {
             hal_labels: self.cvar.get_bool_or("r_wgpu_hal_labels", true),
-            indirect_validation: self
-                .cvar
-                .get_bool_or("r_wgpu_indirect_validation", cfg!(target_os = "windows")),
+            validation: self.cvar.get_bool_or("r_wgpu_validation", false),
+            indirect_validation: self.cvar.get_bool_or("r_wgpu_indirect_validation", false),
         };
         let mut client = ClientEngine::new(&self.resources, startup, self.audio_enabled);
         client.fastpanel = std::mem::take(self.cmd.pending_fastpanel.get_mut());
@@ -1502,8 +1503,11 @@ impl Host {
         } else {
             None
         };
+        let fps_lines = client
+            .fps_counter
+            .lines(self.last_client_frame_start.filter(|_| show_fps));
         deerpunk_engine_client::infobox::tick(
-            show_fps,
+            fps_lines,
             show_pos,
             &client.world,
             local_client_ent,
@@ -1815,16 +1819,17 @@ impl Host {
                 up.slots, up.meta_bytes, up.geo_bytes
             ));
             lines.push(format!(
-                "{}x{}  mesh {} idx~{}  spr {} hud {}  lights {}/{}  cluster {:.2} ms",
+                "{}x{}  mesh {} idx~{}  spr {} hud {}",
                 p.width,
                 p.height,
                 p.mesh_draws,
                 p.mesh_index_count,
                 p.sprite_instances,
                 p.hud_instances,
-                p.point_lights,
-                p.cluster_indices,
-                p.cluster_ms
+            ));
+            lines.push(format!(
+                "cluster CPU {:.2} ms  primary lights {} pairs {}",
+                p.cluster_ms, p.cluster_lights, p.cluster_indices
             ));
             let zero_cmds = p.scene_candidates.saturating_sub(p.scene_visible);
             lines.push(format!(
@@ -1870,11 +1875,10 @@ impl Host {
             // mesh, post); a pass the backend did not timestamp reads n/a.
             // Wrapped to ≤3 groups per row: the 5 groups don't fit the fixed
             // 420px (~60 column) infobox on one line.
-            const GPU_PASSES: [&str; 5] = ["prepass", "hiz", "ao", "mesh", "post"];
             let pass_ms: Vec<String> = p
                 .gpu_pass_ms
                 .iter()
-                .zip(GPU_PASSES)
+                .zip(system_profiler::GPU_PASSES)
                 .map(|(ms, name)| match ms {
                     Some(ms) => format!("{name} {ms:.2}"),
                     None => format!("{name} n/a"),

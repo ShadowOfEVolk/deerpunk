@@ -104,8 +104,7 @@ pub(crate) struct HostFrameSample {
     /// Phase µs for this frame only (name, µs). Owned names: phase names
     /// come from FFI-registered schedule systems as run-time strings.
     pub(crate) phases: Vec<(Box<str>, u64)>,
-    /// Render-graph node timings of this frame (name, ms); skipped nodes
-    /// already filtered out by the sender.
+    /// Device timestamp groups (name, ms), empty without GPU readback.
     pub(crate) gpu_passes: Vec<(String, f32)>,
 }
 

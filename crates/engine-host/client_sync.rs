@@ -2,6 +2,14 @@
 
 use crate::Host;
 
+#[cfg(feature = "client")]
+deerpunk_engine_common::cvar_def!(
+    "cl_predict",
+    "1",
+    "Display local predicted movement instead of the replicated pawn position.",
+    deerpunk_engine_common::cvar_def::ARCHIVE
+);
+
 impl Host {
     #[cfg(feature = "client")]
     pub(crate) fn sync_client_world(&mut self) {
@@ -11,10 +19,9 @@ impl Host {
 
         let pawn = self.local_client_entity();
         if let Some(client) = self.client_engine.as_mut() {
-            // Client-authoritative movement: the local pawn's transform is
-            // always client-owned (the replicated position is a trailing
-            // echo for other clients, never applied locally).
-            client.local_sim.set_local_pawn(pawn, true);
+            // Suppress replication only while the host stamps predicted feet.
+            let predict = self.cvar.get_usize_or("cl_predict", 1) != 0;
+            client.local_sim.set_local_pawn(pawn, predict);
             // Bridge `cl_interp` into the snapshot-interpolation clock.
             let delay = self.cvar.get_f32_or("cl_interp", 0.1).clamp(0.0, 0.25) as f64;
             // Snapshot arrivals use wall time, while cl_interp is in simulation seconds.

@@ -19,8 +19,13 @@
 //!
 //! ## Assignment
 //!
-//! [`assign`] is a pure function (no wgpu, unit-tested): for every light the
-//! view-space centre and radius give, per depth slice, the tile rect of the
+//! For up to 32 lights, store one light mask per X and Y coordinate in each
+//! slice. Their intersection is exactly the set of rectangles at a pixel,
+//! without expanding the grid or building a list per cluster. Larger light
+//! sets use contiguous lists so shader iteration stays linear.
+//!
+//! In both encodings a light's view-space centre and radius give, per
+//! depth slice, the tile rect of the
 //! sphere's cross-section within that slice's depth window (the slab box
 //! `[vx ± ρ, vy ± ρ] × [w0, w1]` projected through the clip matrix, `ρ` the
 //! widest cross-section radius in the window). Slices whose slab projects
@@ -48,7 +53,7 @@ pub const CLUSTER_TILE_PX: u32 = 32;
 /// Depth slices per tile column (exponential between near and far).
 pub const CLUSTER_SLICES: u32 = 24;
 
-/// Light storage capacity (`cluster_lights`, 32 B each).
+/// Light storage capacity (`cluster_lights`, 64 B each).
 pub const MAX_CLUSTER_LIGHTS: usize = 1024;
 
 /// Global light-index list capacity (`cluster_indices`): 2 MiB of `u32` per
@@ -181,7 +186,7 @@ pub struct ClusterAssignment {
     /// `false` when the frame has no lights: shaders read zero light counts
     /// without touching the (stale) storage buffers.
     pub enabled: bool,
-    /// Global light-index list, appended per cluster in cluster order.
+    /// Per-slice X then Y light masks, or a light-index list in cluster order.
     pub indices: Vec<u32>,
     /// `(offset, count)` into `indices` per cluster, cluster-index order.
     pub ranges: Vec<[u32; 2]>,
@@ -421,6 +426,69 @@ fn union_rect(tiles: &[Option<TileRect>; CLUSTER_SLICES as usize]) -> (u32, u32,
     acc.unwrap_or((0, 0, 0, 0))
 }
 
+/// Returns whether binding 6 contains axis masks rather than list indices.
+/// Keep the original light numbering (including culled lights): the shader
+/// walks set bits in ascending order, just like the list path.
+fn assign_for_upload(
+    lights: &[PointLightDraw],
+    view_proj: &[[f32; 4]; 4],
+    camera_pos: [f32; 3],
+    grid: ClusterGrid,
+    out: &mut ClusterAssignment,
+) -> bool {
+    let width = grid.tiles_x as usize;
+    let stride = width + grid.tiles_y as usize;
+    let words = stride * CLUSTER_SLICES as usize;
+    if lights.len() > u32::BITS as usize || words > MAX_CLUSTER_INDICES {
+        assign(
+            lights,
+            view_proj,
+            camera_pos,
+            grid.viewport,
+            grid.near,
+            grid.far,
+            out,
+        );
+        return false;
+    }
+
+    out.grid = grid;
+    out.enabled = !lights.is_empty();
+    out.uploaded_lights = lights.len() as u32;
+    out.truncated = false;
+    out.total_pairs = 0;
+    out.ranges.clear();
+    out.indices.clear();
+    if lights.is_empty() {
+        return false;
+    }
+
+    out.indices.resize(words, 0);
+    let axes = camera_axes(view_proj);
+    let depths = slice_depths(&grid);
+    for (i, light) in lights.iter().enumerate() {
+        let Some(bounds) = light_clusters(light, &grid, axes, view_proj, camera_pos, &depths)
+        else {
+            continue;
+        };
+        for (s, rect) in bounds.tiles.into_iter().enumerate() {
+            let Some(((x0, x1), (y0, y1))) = rect else {
+                continue;
+            };
+            let base = s * stride;
+            let (xs, ys) = out.indices[base..base + stride].split_at_mut(width);
+            for mask in &mut xs[x0 as usize..=x1 as usize] {
+                *mask |= 1 << i;
+            }
+            for mask in &mut ys[y0 as usize..=y1 as usize] {
+                *mask |= 1 << i;
+            }
+            out.total_pairs += ((x1 - x0 + 1) * (y1 - y0 + 1)) as usize;
+        }
+    }
+    true
+}
+
 /// Assign the frame's lights to the cluster grid of `camera_pos` /
 /// `view_proj` (mesh clip form, `clip = view_proj * (world - camera_pos)`)
 /// over `viewport` scene pixels and the `near`/`far` planes.
@@ -452,14 +520,18 @@ pub fn assign(
     out.truncated = false;
     out.uploaded_lights = lights.len().min(MAX_CLUSTER_LIGHTS) as u32;
     out.grid = ClusterGrid::new(viewport, near, far);
-    out.ranges.clear();
-    out.ranges.resize(out.grid.cluster_count() as usize, [0; 2]);
-    out.cursors.clear();
-    out.cursors.resize(out.grid.cluster_count() as usize, 0);
+    out.total_pairs = 0;
     out.enabled = !lights.is_empty();
     if !out.enabled {
+        out.ranges.clear();
         return;
     }
+    let count = out.grid.cluster_count() as usize;
+    out.ranges.truncate(count);
+    bytemuck::fill_zeroes(&mut out.ranges);
+    out.ranges.resize(count, [0; 2]);
+    out.cursors.clear();
+    out.cursors.resize(out.grid.cluster_count() as usize, 0);
 
     let axes = camera_axes(view_proj);
     let depths = slice_depths(&out.grid);
@@ -471,7 +543,6 @@ pub fn assign(
     out.col_masks.clear();
     out.light_pairs.clear();
     out.light_pairs.resize(out.uploaded_lights as usize, 0);
-    out.total_pairs = 0;
     for light in lights.iter().take(out.uploaded_lights as usize) {
         let Some(bounds) = light_clusters(light, &out.grid, axes, view_proj, camera_pos, &depths)
         else {
@@ -879,6 +950,49 @@ mod tests {
             if r[1] > 0 {
                 let slice = (c % CLUSTER_SLICES as usize) as u32;
                 assert!((slice >= s_lo && slice <= s_hi), "unexpected slice {slice}");
+            }
+        }
+    }
+
+    #[test]
+    fn axis_masks_match_list_order_across_cameras_and_light_count_changes() {
+        let mut lights = vec![light([0.0, -5.0, 0.0], 1.0); 33];
+        lights[0] = light([1.0, 5.0, -1.0], 3.0);
+        lights[7] = light([-4.0, 5.0, 2.0], 3.0);
+        lights[31] = light([0.0, 1.0, 0.0], 4.0);
+        let mut out = ClusterAssignment::default();
+        let mut lists = ClusterAssignment::default();
+        for (n, size, near, far) in [
+            (33, [321, 159], 0.1, 1024.0),
+            (32, [321, 159], 0.1, 1024.0),
+            (1, [127, 191], 0.02, 48.0),
+            (0, [127, 191], 0.02, 48.0),
+            (8, [321, 159], 0.1, 1024.0),
+            (33, [321, 159], 0.1, 1024.0),
+        ] {
+            let grid = ClusterGrid::new(size, near, far);
+            let cam = camera(near, far, size[0] as f32 / size[1] as f32);
+            let lights = &lights[..n];
+            let masked = assign_for_upload(lights, &cam, [0.0; 3], grid, &mut out);
+            assign(lights, &cam, [0.0; 3], size, near, far, &mut lists);
+            assert_eq!(out.enabled, n != 0);
+            assert_eq!(out.total_pairs, lists.indices.len());
+            if !masked {
+                assert!(n == 0 || n > 32);
+                assert_eq!(out.ranges, lists.ranges);
+                assert_eq!(out.indices, lists.indices);
+                continue;
+            }
+            for (c, &[offset, count]) in lists.ranges.iter().enumerate() {
+                let tile = c as u32 / CLUSTER_SLICES;
+                let base = (c as u32 % CLUSTER_SLICES) * (grid.tiles_x + grid.tiles_y);
+                let mut mask = out.indices[(base + tile % grid.tiles_x) as usize]
+                    & out.indices[(base + grid.tiles_x + tile / grid.tiles_x) as usize];
+                for &index in &lists.indices[offset as usize..(offset + count) as usize] {
+                    assert_eq!(mask.trailing_zeros(), index);
+                    mask &= mask - 1;
+                }
+                assert_eq!(mask, 0);
             }
         }
     }
@@ -1472,10 +1586,6 @@ impl RenderFeature for ClusteredLights {
     const DECLS: &'static [PassDecl] = crate::renderer::feature::decls::CLUSTERED_LIGHTS;
 
     fn prepare(r: &mut Renderer, ctx: &mut FrameCtx<'_>) {
-        // Only cameras that run the mesh passes consume the cluster data.
-        if ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::MESH == 0 {
-            return;
-        }
         let target = ctx.hdr_view.texture();
         let (scene_w, scene_h) = (target.width(), target.height());
         let ring = r.frame_ring();
@@ -1484,12 +1594,7 @@ impl RenderFeature for ClusteredLights {
         // would hand the world pass the overlay camera's clusters.
         let slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
         let (near, far) = near_far_from_mesh_clip(&ctx.snapshot.view_proj);
-        let started = std::time::Instant::now();
         let cluster = &mut r.clustered;
-        {
-            let device = &r.gpu.device;
-            cluster.ensure_buffers(device, (scene_w, scene_h));
-        }
         // One cluster light list: points (kind 0) then spots (kind 1). The
         // cluster index space addresses this order; a spot is bounded by its
         // range sphere and the cone is applied in the shader.
@@ -1579,23 +1684,29 @@ impl RenderFeature for ClusteredLights {
                 shadow_strength: -l.shadow_strength.min(1.0),
             });
         }
-        assign(
+        let axis_masks = assign_for_upload(
             &cluster.bounds_scratch,
             &ctx.snapshot.view_proj,
             ctx.snapshot.camera_pos,
-            [scene_w, scene_h],
-            near,
-            far,
+            ClusterGrid::new([scene_w, scene_h], near, far),
             &mut cluster.assign,
         );
-        ctx.prof.cluster_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if !cluster.assign.ranges.is_empty() {
+            cluster.ensure_buffers(&r.gpu.device, (scene_w, scene_h));
+        }
         let uploaded_lights = cluster.assign.uploaded_lights;
         let indices_len = cluster.assign.indices.len();
         let truncated = cluster.assign.truncated;
         let grid = cluster.assign.grid;
         let enabled = cluster.assign.enabled;
-        ctx.prof.cluster_lights = uploaded_lights;
-        ctx.prof.cluster_indices = indices_len as u32;
+        if ctx.primary {
+            ctx.prof.cluster_lights = uploaded_lights;
+            ctx.prof.cluster_indices = if axis_masks {
+                cluster.assign.total_pairs as u32
+            } else {
+                indices_len as u32
+            };
+        }
         if truncated {
             let report = overflow_report(&cluster.assign, &cluster.bounds_scratch);
             cluster.warn_overflow(indices_len, cluster.bounds_scratch.len(), &report);
@@ -1611,7 +1722,7 @@ impl RenderFeature for ClusteredLights {
             near: grid.near,
             slice_scale: grid.slice_scale(),
             enabled: enabled as u32,
-            _pad: 0,
+            axis_masks: axis_masks as u32,
         };
         r.gpu
             .queue
@@ -1630,11 +1741,13 @@ impl RenderFeature for ClusteredLights {
             0,
             bytemuck::cast_slice(&cluster.assign.indices),
         );
-        r.gpu.queue.write_buffer(
-            &cluster.ranges_bufs[slot],
-            0,
-            bytemuck::cast_slice(&cluster.assign.ranges),
-        );
+        if !axis_masks {
+            r.gpu.queue.write_buffer(
+                &cluster.ranges_bufs[slot],
+                0,
+                bytemuck::cast_slice(&cluster.assign.ranges),
+            );
+        }
     }
 
     fn enabled(_pass: ForwardPass, _r: &Renderer, _ctx: &FrameCtx<'_>) -> bool {

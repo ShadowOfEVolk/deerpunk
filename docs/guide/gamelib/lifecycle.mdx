@@ -27,11 +27,15 @@ during init are visible to the startup scripts.
 
 After that, the two sides run on their own clocks. The sim thread ticks at
 `sv_tickrate` (default 60; `0` runs unlimited, consuming measured elapsed `dt` instead of
-waiting on a timer, positive values are a fixed timestep) and calls the server hooks once per tick; inside
-a tick the order is the net step, `server_frame`, `engine.frame` (ECS and physics), the
-signal drain phase (see [the signal bus](../signals/signals.mdx)), then replication — so
-mutations made in `server_frame`
-reach the same ECS pass and replicate in the same tick. The main thread runs its loop at
+waiting on a timer, positive values are a fixed timestep). At a fixed rate, a late wake
+can run extra steps (`sv_maxcatchupticks`, default 2) to recover missed time
+(`sv_maxcatchupms`, default 200 ms). Beyond that window the server discards stale
+timed input, retaining the newest sample even if it alone exceeds the limit.
+The server polls the network once, then runs `server_frame`, ECS, physics and the
+[signal drain phase](../signals/signals.mdx) for each step. It replicates the final
+state once. A pause accrues no extra steps, and loading a map resets the clock.
+
+The main thread runs its loop at
 the display rate with wall-clock `dt` and calls the client hooks twice per frame. In the
 logic half, console commands and net are processed first, the world sync applies the
 replicated packets, `client_frame` runs, the client ECS ticks and `client_post_frame`

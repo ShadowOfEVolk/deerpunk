@@ -64,8 +64,8 @@ position through normal replication, without and with interpolation respectively
      an independently rounded frame time. The engine assigns the sequence.
   2. `cl_cmdrate` limits packets, **not simulation steps**. A throttled timed
      command is already in the history: do not submit it twice. Each packet
-     carries up to 16 consecutive commands starting at the oldest unacknowledged
-     sequence. This repeats missing input after packet loss. If history is full,
+     carries up to 16 consecutive commands. Larger backlogs cycle through
+     windows, returning to the oldest unacknowledged input for retries. If history is full,
      do not predict a command that was refused.
   3. During the server tick, drain `api.net.pop_usercmd(slot)` until it returns
      `Ok(None)`. Apply each command once, in order, with `cmd.duration_secs()`.

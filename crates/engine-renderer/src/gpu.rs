@@ -51,7 +51,7 @@ fn texture_page_size_from_limits(limits: &wgpu::Limits) -> u32 {
         .min(MAX_TEXTURE_PAGE_SIZE)
 }
 
-/// Number of texture bindings per renderer page, including the cookie tail.
+/// Texture capacity per renderer page, including space for spotlight cookies.
 pub fn texture_page_size(device: &wgpu::Device) -> u32 {
     texture_page_size_from_limits(&device.limits())
 }
@@ -154,6 +154,7 @@ impl Gpu {
             adapter.request_device(&wgpu::DeviceDescriptor {
                 required_features: REQUIRED_FEATURES
                     .union(COMPRESSION_FEATURES.intersection(features))
+                    .union(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY.intersection(features))
                     .union(TIMESTAMP_QUERY.intersection(features))
                     .union(TIMESTAMP_QUERY_INSIDE_ENCODERS.intersection(features)),
                 required_limits,
@@ -180,7 +181,7 @@ impl Gpu {
             info.driver.clone()
         };
         log::info!(
-            "[gpu] {} [{:?} driver={} type={:?}]: required features ok; optional enabled/available: BC {}/{} ASTC {}/{} timestamps {}/{}; texture page {} ({} cookie slots), sampled/stage {}, binding-array/stage {}",
+            "[gpu] {} [{:?} driver={} type={:?}]: required features ok; optional enabled/available: BC {}/{} ASTC {}/{} timestamps {}/{}; texture page {} ({} cookie slots, partial {}), sampled/stage {}, binding-array/stage {}",
             info.name,
             info.backend,
             driver,
@@ -193,6 +194,7 @@ impl Gpu {
             adapter_features.contains(TIMESTAMP_QUERY),
             texture_page_size(&device),
             COOKIE_SLOTS,
+            device_features.contains(wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY),
             adapter_limits.max_sampled_textures_per_shader_stage,
             adapter_limits.max_binding_array_elements_per_shader_stage,
         );
