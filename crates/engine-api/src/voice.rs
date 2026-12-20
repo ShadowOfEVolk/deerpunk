@@ -12,7 +12,8 @@
 
 use crate::Resolver;
 
-/// Capture level: RMS and peak of the last completed 20 ms block, 0..1.
+/// Maximum RMS and peak across 20 ms blocks completed in the latest
+/// capture update with new levels, both in 0..1.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VoiceLevel {

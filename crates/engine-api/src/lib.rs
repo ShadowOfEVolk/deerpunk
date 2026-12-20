@@ -1,6 +1,7 @@
 pub mod anim;
 pub mod app;
 pub mod audio;
+pub mod auth;
 pub mod bone_buffer;
 pub mod client;
 pub mod client_world;
@@ -85,6 +86,8 @@ pub struct EngineApi {
     pub resources: resources::ResourcesApi,
     pub scene: scene::SceneApi,
     pub audio: audio::AudioApi,
+    /// Context-specific connection authentication provider methods.
+    pub auth: auth::AuthApi,
     pub materials: materials::MaterialsApi,
     pub textures: textures::TexturesApi,
     pub lightgrid: lightgrid::LightGridApi,
@@ -146,6 +149,7 @@ impl EngineApi {
             resources: resources::ResourcesApi::new(ctx, resolver),
             scene: scene::SceneApi::new(ctx, resolver),
             audio: audio::AudioApi::new(ctx, resolver),
+            auth: auth::AuthApi::new(ctx, resolver),
             materials: materials::MaterialsApi::new(ctx, resolver),
             textures: textures::TexturesApi::new(ctx, resolver),
             lightgrid: lightgrid::LightGridApi::new(ctx, resolver),

@@ -40,29 +40,24 @@ const MAX_PLC_GAP: u32 = 4;
 
 // ── Capture / encode ─────────────────────────────────────────
 
-/// RMS and peak of one i16 block, both normalised to 0..1.
-fn meter_block(block: &[i16]) -> (f32, f32) {
-    let mut sum_sq = 0.0f64;
-    let mut peak = 0.0f32;
-    for &s in block {
-        let norm = s as f32 / 32768.0;
-        sum_sq += (norm * norm) as f64;
-        peak = peak.max(norm.abs());
-    }
-    let rms = (sum_sq / block.len() as f64).sqrt() as f32;
-    (rms.min(1.0), peak.min(1.0))
+/// A capture callback need not end at an Opus frame boundary. Carry only
+/// statistics across callbacks, never audio recorded while transmit is off.
+#[derive(Default)]
+struct MeterBlock {
+    count: usize,
+    energy: u64,
+    peak: u16,
 }
 
 /// Encode side: accumulates capture samples, emits exactly-one-frame Opus
-/// packets and meters RMS/peak of the last completed block (for UI and
-/// PTT thresholds). Sequence numbers are assigned by the caller.
+/// packets and meters input independently of the transmit queue.
+/// Sequence numbers are assigned by the caller.
 pub struct VoiceEncoder {
     enc: Encoder,
     quality: Option<VoiceQuality>,
     pending: Vec<i16>,
-    last_rms: f32,
-    last_peak: f32,
-    has_level: bool,
+    meter: MeterBlock,
+    level: Option<(f32, f32)>,
 }
 
 impl VoiceEncoder {
@@ -73,9 +68,8 @@ impl VoiceEncoder {
             enc,
             quality: None,
             pending: Vec::new(),
-            last_rms: 0.0,
-            last_peak: 0.0,
-            has_level: false,
+            meter: MeterBlock::default(),
+            level: None,
         };
         encoder.set_quality(VoiceQuality {
             kbps: VOIP_BITRATE_BPS / 1000,
@@ -84,29 +78,16 @@ impl VoiceEncoder {
         Ok(encoder)
     }
 
-    /// Appends capture samples (no encoding). RMS/peak update per completed
-    /// [`FRAME_SAMPLES`] block so the UI sees the level without waiting for
-    /// transmit to be enabled.
+    /// Meter and append capture samples, keeping only the latest backlog.
     pub fn push_samples(&mut self, samples: &[i16]) {
-        let mut rest = samples;
-        while !rest.is_empty() {
-            let need = FRAME_SAMPLES - (self.pending.len() % FRAME_SAMPLES).min(FRAME_SAMPLES);
-            let take = need.min(rest.len());
-            self.pending.extend_from_slice(&rest[..take]);
-            rest = &rest[take..];
-            if self.pending.len() >= FRAME_SAMPLES {
-                let (rms, peak) = meter_block(&self.pending[..FRAME_SAMPLES]);
-                self.last_rms = rms;
-                self.last_peak = peak;
-                self.has_level = true;
-                // Completed blocks stay queued; `encode_frame` consumes them.
-                // Cap the backlog so a stalled caller cannot grow memory.
-                if self.pending.len() > FRAME_SAMPLES * MAX_CAPTURE_FRAMES {
-                    let excess = self.pending.len() - FRAME_SAMPLES * MAX_CAPTURE_FRAMES;
-                    self.pending.drain(..excess);
-                }
-            }
+        self.meter_only(samples);
+        const CAP: usize = FRAME_SAMPLES * MAX_CAPTURE_FRAMES;
+        let tail = &samples[samples.len().saturating_sub(CAP)..];
+        let excess = (self.pending.len() + tail.len()).saturating_sub(CAP);
+        if excess != 0 {
+            self.pending.drain(..excess);
         }
+        self.pending.extend_from_slice(tail);
     }
 
     /// Peak of complete blocks awaiting transmission, excluding the partial tail.
@@ -138,26 +119,37 @@ impl VoiceEncoder {
         }
     }
 
-    /// Updates the level meter from samples without queueing them (used when
-    /// transmit is off — capture stays metered, nothing is buffered). Only
-    /// whole blocks count; the partial tail is ignored.
-    pub fn meter_only(&mut self, samples: &[i16]) {
-        let blocks = samples.len() / FRAME_SAMPLES;
-        for i in 0..blocks {
-            let (rms, peak) = meter_block(&samples[i * FRAME_SAMPLES..(i + 1) * FRAME_SAMPLES]);
-            self.last_rms = rms;
-            self.last_peak = peak;
-            self.has_level = true;
+    /// Meter without queueing. Keep the loudest block in this update so a
+    /// quiet block after a syllable cannot hide it on a slow render frame.
+    pub fn meter_only(&mut self, mut samples: &[i16]) {
+        let mut energy = 0;
+        let mut peak = 0;
+        let mut completed = false;
+        while !samples.is_empty() {
+            let n = samples.len().min(FRAME_SAMPLES - self.meter.count);
+            for &sample in &samples[..n] {
+                let magnitude = sample.unsigned_abs();
+                self.meter.peak = self.meter.peak.max(magnitude);
+                self.meter.energy += u64::from(magnitude) * u64::from(magnitude);
+            }
+            samples = &samples[n..];
+            self.meter.count += n;
+            if self.meter.count == FRAME_SAMPLES {
+                energy = self.meter.energy.max(energy);
+                peak = self.meter.peak.max(peak);
+                completed = true;
+                self.meter = MeterBlock::default();
+            }
+        }
+        if completed {
+            let rms = (energy as f32 / FRAME_SAMPLES as f32).sqrt();
+            self.level = Some((rms / 32768.0, f32::from(peak) / 32768.0));
         }
     }
 
-    /// RMS/peak of the last completed block, both in 0..1.
+    /// Maximum RMS and peak of the most recent completed blocks, both in 0..1.
     pub fn level(&self) -> Option<(f32, f32)> {
-        if self.has_level {
-            Some((self.last_rms, self.last_peak))
-        } else {
-            None
-        }
+        self.level
     }
 
     /// Drops queued samples without resetting the meter.
@@ -311,6 +303,26 @@ impl VoiceJitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_meter_keeps_split_syllables_without_transmitting_them() {
+        let mut enc = VoiceEncoder::new().unwrap();
+        enc.meter_only(&[128; FRAME_SAMPLES / 2]);
+        assert_eq!(enc.level(), None);
+        let mut tail = [0; FRAME_SAMPLES * 3 / 2];
+        tail[..FRAME_SAMPLES / 2].fill(-128);
+        enc.meter_only(&tail);
+        assert_eq!(enc.level(), Some((1.0 / 256.0, 1.0 / 256.0)));
+        enc.push_samples(&[0; FRAME_SAMPLES]);
+        assert_eq!(enc.level(), Some((0.0, 0.0)));
+        assert_eq!(enc.pending_peak(), 0.0);
+        enc.encode_frame().unwrap().unwrap();
+        assert!(enc.encode_frame().is_none());
+        let mut batch = [0; FRAME_SAMPLES * 2];
+        batch[FRAME_SAMPLES..].fill(i16::MIN);
+        enc.push_samples(&batch);
+        assert_eq!(enc.level(), Some((1.0, 1.0)));
+    }
 
     #[test]
     fn peak_follows_complete_frames_across_capture_callbacks() {

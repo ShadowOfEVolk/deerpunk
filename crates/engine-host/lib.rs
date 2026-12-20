@@ -8,6 +8,7 @@ pub mod gamelib_abi;
 pub mod gamelib_system;
 pub use gamelib_abi::{ScheduleSystemFn, WorldQueryCallback};
 
+mod auth_api;
 pub mod binds;
 mod client_physics;
 mod client_sync;
@@ -1005,6 +1006,7 @@ impl Host {
     fn flush_client_scene(&mut self) {
         let cvar = self.cvar.clone();
         if let Some(client) = self.client_engine.as_mut() {
+            client.network.auth.cancel();
             // Disconnect / map change must never leave a voice_playfile
             // running into the next session.
             if let Some(voice) = client.voice.as_mut() {
@@ -1096,10 +1098,7 @@ impl Host {
         }
         #[cfg(feature = "client")]
         {
-            let name = self.gameinfo.window_title().to_string();
-            if let Some(st) = &self.server_thread {
-                st.send(server_thread::ServerThreadCmd::ConnectLocal(name));
-            }
+            self.connect_to_server_inprocess();
         }
     }
 
@@ -1107,6 +1106,7 @@ impl Host {
         #[cfg(feature = "client")]
         if let Some(c) = self.client_engine.as_mut() {
             c.join_phase = ClientSessionPhase::Idle;
+            c.network.auth.cancel();
             if let Some(voice) = c.voice.as_mut() {
                 voice.stop_file();
             }
@@ -2063,7 +2063,8 @@ impl Host {
             SVC::SoundPlay if self.audio_enabled => self.apply_sound_play_packet(packet),
             SVC::SoundStop if self.audio_enabled => self.apply_sound_stop_packet(packet),
             SVC::SoundPlay | SVC::SoundStop => {}
-            SVC::SpawnPrefab
+            SVC::FieldTable
+            | SVC::SpawnPrefab
             | SVC::StreamIn
             | SVC::NetDelta
             | SVC::StreamUpdate
@@ -2116,6 +2117,12 @@ impl Host {
             }
             SVC::InitDone => {
                 let client = self.client_engine.as_mut().unwrap();
+                if !client.rep.has_field_table() {
+                    log::error!("[net] join rejected: missing or invalid replication dictionary");
+                    client.network.disconnect();
+                    self.disconnect_local_client();
+                    return;
+                }
                 client.low_tickrate = None;
                 client.join_phase = ClientSessionPhase::Play;
                 deerpunk_ui::set_client_in_game(true);
@@ -2177,6 +2184,27 @@ impl Host {
     #[cfg(feature = "client")]
     fn apply_local_s2c(&mut self, packet: &[u8]) {
         if packet.is_empty() {
+            return;
+        }
+        // Transport control never reaches game parsers, packet logs or recordings.
+        if let Some(body) = packet.strip_prefix(&[deerpunk_engine_server::server_net::AUTH_FRAME]) {
+            let client = self.client_engine.as_mut().unwrap();
+            if client.join_phase == ClientSessionPhase::Init {
+                let result = if body.is_empty() {
+                    Err("server rejected the connection".to_owned())
+                } else {
+                    client.network.handle_challenge(self.fs.gamedir(), body)
+                };
+                if let Err(e) = result {
+                    log::warn!("[net] authentication failed: {e}");
+                    client.network.disconnect();
+                    self.disconnect_local_client();
+                } else {
+                    // Loopback is pumped even while headless rendering is paused.
+                    // The local provider must reply without waiting for a game frame.
+                    self.send_auth_proof();
+                }
+            }
             return;
         }
         // Demo play feeds parse directly — never re-record.
@@ -2262,9 +2290,8 @@ impl Host {
 
     /// Wait only for the remainder of the frame interval. Sharing the previous
     /// start keeps separate step requests and transitions to live play capped.
-    /// Returns the paced start time; uncapped play keeps its loop clock.
     #[cfg(feature = "client")]
-    fn pace_client_frame(&mut self) -> Option<std::time::Instant> {
+    fn pace_client_frame(&mut self) -> std::time::Instant {
         let fps = self.cvar.get_usize_or(cvar::CLIENT_MAX_FPS, 0) as u64;
         if let Some(last_start) = self.last_client_frame_start.filter(|_| fps != 0) {
             let interval = Duration::from_nanos(1_000_000_000_u64.div_ceil(fps));
@@ -2272,7 +2299,7 @@ impl Host {
         }
         let start = std::time::Instant::now();
         self.last_client_frame_start = Some(start);
-        (fps != 0).then_some(start)
+        start
     }
 
     /// Dedicated runtime frame loop: no window, GPU or audio device. The sim
@@ -2371,9 +2398,26 @@ impl Host {
                 break;
             }
 
+            // Sample SDL input only after both the presentation queue and the FPS
+            // cap let us start. Inspector steps own their own clock and never present.
+            let client = self.client_engine.as_mut().unwrap();
+            let paced_start = if !self.headless
+                && !self.frames_paused
+                && client.renderer().low_latency_enabled()
+                && !client.should_skip_gpu()
+            {
+                let _g = system_profiler::scope("frame.low_latency_wait");
+                client.prepare_low_latency_frame();
+                Some(self.pace_client_frame())
+            } else {
+                None
+            };
+
             {
                 let _g = system_profiler::scope("frame.poll");
-                if !self.client_engine.as_mut().unwrap().poll_events() {
+                let client = self.client_engine.as_mut().unwrap();
+                if !client.poll_events() {
+                    client.discard_pending_present();
                     system_profiler::end_frame();
                     break;
                 }
@@ -2405,6 +2449,12 @@ impl Host {
                         self.rebind_cmd_refs();
                         self.drain_server_to_host();
                         self.poll_server_inspector();
+                        // The admission deadline runs on the server's wall clock.
+                        if self.client_net_active() && !self.client_in_play() {
+                            self.tick_net_client(
+                                iteration_start.duration_since(last_time).as_secs_f32(),
+                            );
+                        }
                         last_time = iteration_start;
                         std::thread::sleep(std::time::Duration::from_millis(2));
                         system_profiler::end_frame();
@@ -2438,7 +2488,7 @@ impl Host {
                 }
             }
 
-            let now = self.pace_client_frame().unwrap_or(iteration_start);
+            let now = paced_start.unwrap_or_else(|| self.pace_client_frame());
             // Headless console frames keep the same fixed dt as inspector steps.
             let dt = if console_stepping {
                 1.0 / 60.0
@@ -2509,11 +2559,8 @@ impl Host {
     #[cfg(feature = "client")]
     fn render_frame(&mut self, real_dt: f32, render_pipeline: usize) -> bool {
         let dt = real_dt * self.simulation_scale;
-        // Wait for the pipelined submit only after the game frame: while
-        // console/net/sim run, the submit thread performs queue.submit
-        // instead of the main thread blocking on it at the top of the
-        // loop. Everything below (render cvars, extract, encode) needs
-        // the previous frame submitted and presented first.
+        // Throughput mode overlaps submit with the game frame. Low-latency
+        // mode normally drained it before input; both paths need the profile.
         if render_pipeline >= 1 {
             {
                 let _g = system_profiler::scope("frame.render_wait");

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::OnceLock;
 
 pub struct EngineApiMethod {
     pub name: &'static str,
@@ -42,9 +42,13 @@ inventory::collect!(EngineApiSignature);
 
 pub struct MethodDB {
     pub hashmap: HashMap<&'static str, *const ()>,
+    facade: bool,
 }
 
-static METHODDB_PTR: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+// SAFETY: Every stored pointer is an erased function pointer. Reading or
+// moving the table never dereferences a pointer or accesses game state.
+unsafe impl Send for MethodDB {}
+unsafe impl Sync for MethodDB {}
 
 #[derive(Clone, Copy, Debug)]
 pub struct MethodEntry {
@@ -70,7 +74,10 @@ impl MethodDB {
         for method in inventory::iter::<EngineApiMethod> {
             hashmap.insert(method.name, method.callback);
         }
-        Self { hashmap }
+        Self {
+            hashmap,
+            facade: false,
+        }
     }
 
     /// Table for the simulation-thread facade ctx: host tramps for everything,
@@ -78,6 +85,11 @@ impl MethodDB {
     /// the facade instead of the main-thread Host.
     pub fn new_facade() -> Self {
         let mut db = Self::new();
+        db.facade = true;
+        // Unlike shared host methods, client auth uses the Host pointer
+        // directly, which is not a valid context on the simulation thread.
+        db.hashmap
+            .retain(|name, _| !name.starts_with("v1:auth:client_"));
         for method in inventory::iter::<EngineApiServerMethod> {
             db.hashmap.insert(method.name, method.callback);
         }
@@ -85,18 +97,35 @@ impl MethodDB {
     }
 
     pub fn into_resolver(self) -> extern "C" fn(*const u8, usize) -> *const () {
-        let boxed = Box::into_raw(Box::new(self));
-        METHODDB_PTR.store(boxed as *mut (), Ordering::Release);
+        static HOST: OnceLock<MethodDB> = OnceLock::new();
+        static FACADE: OnceLock<MethodDB> = OnceLock::new();
 
-        extern "C" fn resolve(name_ptr: *const u8, name_len: usize) -> *const () {
-            let db = unsafe { &*(METHODDB_PTR.load(Ordering::Acquire) as *const MethodDB) };
+        extern "C" fn host(name_ptr: *const u8, name_len: usize) -> *const () {
+            lookup(&HOST, name_ptr, name_len)
+        }
+
+        extern "C" fn facade(name_ptr: *const u8, name_len: usize) -> *const () {
+            lookup(&FACADE, name_ptr, name_len)
+        }
+
+        fn lookup(db: &OnceLock<MethodDB>, name_ptr: *const u8, name_len: usize) -> *const () {
+            let db = db
+                .get()
+                .expect("resolver table must be initialized before use");
+            // SAFETY: The resolver ABI requires a readable UTF-8 method name.
             let name = unsafe {
                 std::str::from_utf8_unchecked(std::slice::from_raw_parts(name_ptr, name_len))
             };
             db.hashmap.get(name).copied().unwrap_or(std::ptr::null())
         }
 
-        resolve
+        if self.facade {
+            FACADE.get_or_init(|| self);
+            facade
+        } else {
+            HOST.get_or_init(|| self);
+            host
+        }
     }
 }
 
@@ -148,12 +177,13 @@ mod tests {
                 drift.push(format!("{name}: return ABI mismatch"));
             }
         }
-        // Reverse direction, scoped to the namespaces engine-api declares
-        // wrappers for (`v1:world`, `v1:client_world`): every generated
-        // trampoline there needs a declared ABI. Other host namespaces have
-        // no engine-api wrapper and are out of scope for this contract.
+        // In reverse, check only namespaces (or individual methods) whose
+        // complete SDK ABI is declared via api_table.
         for name in generated.keys() {
-            let in_scope = name.starts_with("v1:world:") || name.starts_with("v1:client_world:");
+            let in_scope = name.starts_with("v1:world:")
+                || name.starts_with("v1:client_world:")
+                || name.starts_with("v1:auth:")
+                || *name == "v1:players:auth_id";
             if in_scope && !declared.contains_key(name) {
                 drift.push(format!("{name}: generated trampoline without declared ABI"));
             }
@@ -278,6 +308,35 @@ mod tests {
         for name in ["v1:world:set_parent", "v1:client_world:set_parent"] {
             let f: SetParentFn = unsafe { std::mem::transmute(facade.hashmap[name]) };
             assert_eq!(f as *const (), facade.hashmap[name]);
+        }
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn auth_resolvers_keep_client_and_server_contexts_separate() {
+        let client = MethodDB::new().into_resolver();
+        let server = MethodDB::new_facade().into_resolver();
+
+        for (name, on_client) in [
+            ("v1:auth:client_register", true),
+            ("v1:auth:client_poll", true),
+            ("v1:auth:client_submit", true),
+            ("v1:auth:server_register", false),
+            ("v1:auth:server_poll", false),
+            ("v1:auth:server_accept", false),
+            ("v1:auth:server_reject", false),
+            ("v1:players:auth_id", false),
+        ] {
+            assert_eq!(
+                !client(name.as_ptr(), name.len()).is_null(),
+                on_client,
+                "{name}"
+            );
+            assert_eq!(
+                server(name.as_ptr(), name.len()).is_null(),
+                on_client,
+                "{name}"
+            );
         }
     }
 

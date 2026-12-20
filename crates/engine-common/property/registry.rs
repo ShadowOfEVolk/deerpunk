@@ -57,7 +57,6 @@ impl PropertyDescriptor {
 pub struct PropertyRegistry {
     pub(crate) by_id: HashMap<u32, PropertyDescriptor>,
     by_path: HashMap<String, PropertyId>,
-    next_id: u32,
 }
 
 fn global_registry() -> &'static Mutex<PropertyRegistry> {
@@ -70,7 +69,6 @@ impl PropertyRegistry {
         let mut r = Self {
             by_id: HashMap::new(),
             by_path: HashMap::new(),
-            next_id: 32,
         };
         r.register_well_known();
         use crate::layout_meta::{character_controller_layout, transform_component_layout};
@@ -87,7 +85,7 @@ impl PropertyRegistry {
 
     pub fn resolve_path(&self, path: &str) -> Option<PropertyId> {
         let path = canonical_property_path(path);
-        self.by_path.get(&path).copied()
+        self.by_path.get(path).copied()
     }
 
     pub fn get(&self, id: PropertyId) -> Option<&PropertyDescriptor> {
@@ -133,8 +131,15 @@ impl PropertyRegistry {
         path: &str,
     ) {
         let path = canonical_property_path(path);
-        let id = self.id_for_path(&path);
-        let storage = match path.as_str() {
+        let id = Self::id_for_path(path);
+        if let Some(existing) = self.get(id) {
+            assert_eq!(
+                existing.path, path,
+                "property id collision at {:#010x}: rename one of the fields",
+                id.0
+            );
+        }
+        let storage = match path {
             "Mesh3D.uri" => PropertyStorage::Mesh3dUri,
             "DrawMaterial.uri" => PropertyStorage::DrawMaterialUri,
             _ => PropertyStorage::Memory {
@@ -149,18 +154,15 @@ impl PropertyRegistry {
 
         let desc = PropertyDescriptor {
             id,
-            path: path.clone(),
+            path: path.to_owned(),
             flags: field.flags,
             storage,
         };
         self.by_id.insert(id.0, desc);
-        self.by_path.insert(path, id);
+        self.by_path.insert(path.to_owned(), id);
     }
 
-    fn id_for_path(&mut self, path: &str) -> PropertyId {
-        if let Some(id) = self.by_path.get(path) {
-            return *id;
-        }
+    fn id_for_path(path: &str) -> PropertyId {
         match path {
             "TransformComponent.position" => PropertyId::TRANSFORM_POSITION,
             "TransformComponent.rotation" => PropertyId::TRANSFORM_ROTATION,
@@ -169,11 +171,7 @@ impl PropertyRegistry {
             "DrawMaterial.uri" => PropertyId::DRAW_MATERIAL_URI,
             "CharacterController.velocity" => PropertyId::CHARACTER_CONTROLLER_VELOCITY,
             "CharacterController.grounded" => PropertyId::CHARACTER_CONTROLLER_GROUNDED,
-            _ => {
-                let id = PropertyId(self.next_id);
-                self.next_id += 1;
-                id
-            }
+            _ => PropertyId::from_name_hash(crate::util::name_hash(path)),
         }
     }
 
@@ -210,12 +208,11 @@ impl Default for PropertyRegistry {
     }
 }
 
-fn canonical_property_path(path: &str) -> String {
-    let path = path.trim();
-    match path {
-        "Mesh3D.mesh" => "Mesh3D.uri".to_string(),
-        "DrawMaterial.material" => "DrawMaterial.uri".to_string(),
-        other => other.to_string(),
+fn canonical_property_path(path: &str) -> &str {
+    match path.trim() {
+        "Mesh3D.mesh" => "Mesh3D.uri",
+        "DrawMaterial.material" => "DrawMaterial.uri",
+        other => other,
     }
 }
 
@@ -276,6 +273,39 @@ mod tests {
     use super::*;
     use crate::layout_meta::WireKind;
     use crate::network::field_path::{Cursor, FieldValue};
+
+    #[test]
+    fn adding_components_and_reordering_fields_preserves_ids() {
+        let mut layout = crate::layout_meta::transform_component_layout();
+        layout.name = "Pose".into();
+        let mut a = PropertyRegistry::new();
+        a.register_layout(91, &layout);
+        let mut b = PropertyRegistry::new();
+        layout.name = "Extra".into();
+        b.register_layout(91, &layout);
+        layout.name = "Pose".into();
+        layout.fields.reverse();
+        b.register_layout(92, &layout);
+        b.register_layout(93, &layout);
+        for name in ["Pose.position", "Pose.rotation", "Pose.scale"] {
+            let id = a.resolve_path(name).unwrap();
+            assert!(id.0 >= PropertyId::FIRST_DYNAMIC);
+            assert_eq!(b.resolve_path(name), Some(id));
+            assert_eq!(b.get(id).unwrap().path, name);
+        }
+        assert_ne!(b.resolve_path("Extra.scale"), b.resolve_path("Pose.scale"));
+    }
+
+    #[test]
+    #[should_panic(expected = "property id collision")]
+    fn conflicting_property_never_replaces_another_path() {
+        let mut reg = PropertyRegistry::new();
+        let mut layout = crate::layout_meta::transform_component_layout();
+        layout.name = "Pose".into();
+        let id = PropertyRegistry::id_for_path("Pose.position");
+        reg.insert_whole(id, "Other", FieldFlags::SAVE);
+        reg.register_layout(1, &layout);
+    }
 
     /// The two CharacterController move-state paths resolve to the stable
     /// exported ids with hot-only flags (no interpolation: the client rewinds

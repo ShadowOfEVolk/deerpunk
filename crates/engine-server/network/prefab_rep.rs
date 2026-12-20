@@ -21,8 +21,8 @@ use deerpunk_engine_common::components::{
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::{
-    encode_update_batch_packet, PrefabDefRpc, PrefabNetId, PrefabNetRegistry, StreamEntityUpdate,
-    StreamInRpc, StreamOutRpc,
+    encode_update_batch_packet, PrefabDefRpc, PrefabNetId, PrefabNetRegistry, SendTable,
+    StreamEntityUpdate, StreamInRpc, StreamOutRpc,
 };
 use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::scene::PrefabManager;
@@ -105,6 +105,7 @@ pub struct ServerPrefabReplication {
     /// snapshot / bind broadcast).
     per_slot_spawned: HashMap<u32, HashSet<u16>>,
     prefab_ids: PrefabNetRegistry,
+    fields: SendTable,
     /// Extra classnames registered before connect (dynamic spawns).
     catalog_prefabs: HashSet<String>,
     /// Staged input for the replication systems (written by [`Self::stage_aoi`]).
@@ -177,6 +178,11 @@ impl ServerPrefabReplication {
     pub fn baseline(&mut self, world: &World) -> Vec<Vec<u8>> {
         self.clear();
         self.snapshot(world)
+    }
+
+    /// The same mapping must precede every slot's first baseline, including late joins.
+    pub fn field_table_packet(&mut self) -> &[u8] {
+        self.fields.join_packet()
     }
 
     /// Prefab bodies for all classnames referenced in the current world (connect init).
@@ -353,12 +359,18 @@ impl ServerPrefabReplication {
                 {
                     batch.push(update);
                     if batch.len() == 255 {
-                        out.push_slot(slot, encode_update_batch_packet(batch.drain(..)));
+                        out.push_slot(
+                            slot,
+                            encode_update_batch_packet(batch.drain(..), &self.fields),
+                        );
                     }
                 }
             }
             if !batch.is_empty() {
-                out.push_slot(slot, encode_update_batch_packet(batch.drain(..)));
+                out.push_slot(
+                    slot,
+                    encode_update_batch_packet(batch.drain(..), &self.fields),
+                );
             }
         }
         out
@@ -571,7 +583,7 @@ impl ServerPrefabReplication {
             cold,
             hot,
         })
-        .map(|rpc| rpc.to_packet())
+        .map(|rpc| rpc.to_packet(&self.fields))
     }
 
     /// Store `hot` as the entity's delta baseline and return the stream
@@ -997,7 +1009,7 @@ mod dirty_delta_tests {
         let spawn_packets = rep.snapshot(&world);
         let stream_ins = spawn_packets
             .iter()
-            .filter(|p| StreamInRpc::decode(&p[1..]).is_some())
+            .filter(|p| StreamInRpc::decode(&p[1..], &Default::default()).is_some())
             .count();
         assert_eq!(stream_ins, 2, "snapshot sends full state per entity");
 
@@ -1021,7 +1033,8 @@ mod dirty_delta_tests {
         assert!(!world.has(e2, dirty_id), "unwritten entity stays clean");
         let packets = rep.tick(&world);
         assert_eq!(packets.len(), 1, "one update batch packet");
-        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..]).expect("decode batch");
+        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..], &Default::default())
+            .expect("decode batch");
         assert_eq!(batch.updates.len(), 1, "only the written entity");
         assert_eq!(batch.updates[0].net_id, rep.net_id_of(&world, e1).unwrap());
         assert_eq!(batch.updates[0].fields.len(), 1, "only the changed field");
@@ -1103,7 +1116,8 @@ mod dirty_delta_tests {
         assert_eq!(net_id(&out.per_slot, 1), 1, "near slot gets stream.in");
         assert_eq!(net_id(&out.per_slot, 2), 0, "far slot gets nothing");
         let pkt = &out.per_slot.iter().find(|(s, _)| *s == 1).unwrap().1[0];
-        let stream_in = StreamInRpc::decode(&pkt[1..]).expect("decode stream.in");
+        let stream_in =
+            StreamInRpc::decode(&pkt[1..], &Default::default()).expect("decode stream.in");
         assert_eq!(stream_in.net_id, rep.net_id_of(&world, e).unwrap());
 
         // No writes: idle.
@@ -1245,7 +1259,7 @@ mod dirty_delta_tests {
             .1;
         let stream_ins = pkts
             .iter()
-            .filter(|p| StreamInRpc::decode(&p[1..]).is_some())
+            .filter(|p| StreamInRpc::decode(&p[1..], &Default::default()).is_some())
             .count();
         assert_eq!(stream_ins, 1, "far entity streams in on pawn approach");
 
@@ -1306,7 +1320,8 @@ mod dirty_delta_tests {
         // Spawn: stream.in carries the initial move state.
         let packets = rep.snapshot(&world);
         assert_eq!(packets.len(), 1, "pawn binds with one stream.in");
-        let stream_in = StreamInRpc::decode(&packets[0][1..]).expect("decode stream.in");
+        let stream_in =
+            StreamInRpc::decode(&packets[0][1..], &Default::default()).expect("decode stream.in");
         assert_eq!(stream_in.hot.len(), 2, "velocity + grounded in baseline");
 
         // No writes since spawn: no packets.
@@ -1319,7 +1334,8 @@ mod dirty_delta_tests {
         world.set(pawn, cc_id, cc);
         let packets = rep.tick(&world);
         assert_eq!(packets.len(), 1, "one update batch packet");
-        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..]).expect("decode batch");
+        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..], &Default::default())
+            .expect("decode batch");
         assert_eq!(batch.updates.len(), 1, "only the pawn");
         let fields = &batch.updates[0].fields;
         assert_eq!(fields.len(), 2, "velocity + grounded changed together");
@@ -1374,7 +1390,8 @@ mod dirty_delta_tests {
         // Bind: the hot snapshot skips the missing component.
         let packets = rep.snapshot(&world);
         assert_eq!(packets.len(), 1, "ghost binds with one stream.in");
-        let stream_in = StreamInRpc::decode(&packets[0][1..]).expect("decode stream.in");
+        let stream_in =
+            StreamInRpc::decode(&packets[0][1..], &Default::default()).expect("decode stream.in");
         assert!(
             stream_in.hot.is_empty(),
             "missing component → no hot values"
@@ -1439,7 +1456,8 @@ mod dirty_delta_tests {
         let mut seen: HashMap<u16, FieldValue> = HashMap::new();
         for pkt in &packets {
             assert_eq!(pkt[0], SVC::StreamUpdate as u8);
-            let batch = StreamUpdateBatchRpc::decode(&pkt[1..]).expect("decode batch");
+            let batch =
+                StreamUpdateBatchRpc::decode(&pkt[1..], &Default::default()).expect("decode batch");
             assert!(batch.updates.len() <= 255);
             for u in batch.updates {
                 // "exactly once without another change": each net id once,
@@ -1515,7 +1533,8 @@ mod dirty_delta_tests {
         let out = rep.tick_aoi(&world, &[slot_a, slot_b_far], 64.0);
         let a_pkts = per_slot(&out, 1);
         assert_eq!(a_pkts.len(), 1, "A streams the entity in");
-        let stream_in = StreamInRpc::decode(&a_pkts[0][1..]).expect("decode stream.in");
+        let stream_in =
+            StreamInRpc::decode(&a_pkts[0][1..], &Default::default()).expect("decode stream.in");
         let net_id = stream_in.net_id;
         match &stream_in.hot[0].1 {
             FieldValue::Vec3(v) => assert_eq!(v, &[10.0, 0.0, 0.0]),
@@ -1541,7 +1560,7 @@ mod dirty_delta_tests {
         // may additionally receive the same-tick delta idempotently.
         let b_in = b_pkts
             .iter()
-            .map(|p| StreamInRpc::decode(&p[1..]))
+            .map(|p| StreamInRpc::decode(&p[1..], &Default::default()))
             .find(|d| d.is_some())
             .expect("B streams in with current state")
             .expect("decode B stream.in");
@@ -1561,7 +1580,8 @@ mod dirty_delta_tests {
             1,
             "A — already holding the entity — gets the delta"
         );
-        let batch = StreamUpdateBatchRpc::decode(&a_pkts[0][1..]).expect("decode A delta");
+        let batch = StreamUpdateBatchRpc::decode(&a_pkts[0][1..], &Default::default())
+            .expect("decode A delta");
         assert_eq!(batch.updates.len(), 1);
         assert_eq!(batch.updates[0].net_id, net_id);
         match &batch.updates[0].fields[0].1 {
@@ -1782,7 +1802,7 @@ mod pvs_tests {
         let pkts2 = fx.rep.snapshot_for_slot(&fx.world, 2);
         let delivered: HashSet<u16> = pkts2
             .iter()
-            .filter_map(|p| StreamInRpc::decode(&p[1..]))
+            .filter_map(|p| StreamInRpc::decode(&p[1..], &Default::default()))
             .map(|d| d.net_id)
             .collect();
         assert!(delivered.contains(&fx.rep.net_id_of(&fx.world, shown).unwrap()));
@@ -1934,7 +1954,7 @@ mod pvs_tests {
                 .iter()
                 .filter(|(s, _)| *s == slot)
                 .flat_map(|(_, p)| p.iter())
-                .filter_map(|p| StreamInRpc::decode(&p[1..]))
+                .filter_map(|p| StreamInRpc::decode(&p[1..], &Default::default()))
                 .map(|d| d.net_id)
                 .collect();
             assert!(!got.contains(&hidden_net), "PVS hides the near entity");
@@ -1956,7 +1976,7 @@ mod pvs_tests {
         let pkts = fx.rep.snapshot_for_slot(&fx.world, 1);
         let delivered: HashSet<u16> = pkts
             .iter()
-            .filter_map(|p| StreamInRpc::decode(&p[1..]))
+            .filter_map(|p| StreamInRpc::decode(&p[1..], &Default::default()))
             .map(|d| d.net_id)
             .collect();
         assert!(

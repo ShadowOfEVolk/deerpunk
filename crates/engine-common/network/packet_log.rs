@@ -2,7 +2,6 @@
 
 use super::protocol::{CLC, SVC};
 use super::server_perf::ServerPerfRpc;
-use super::stream_rep::StreamInRpc;
 use super::user_message::UserMessageRpc;
 
 /// Log outbound packets when non-zero and not `2` (Xash: hide `-->`).
@@ -71,6 +70,7 @@ pub fn svc_label(cmd: u8) -> &'static str {
         Some(SVC::Voice) => "SVC::Voice",
         Some(SVC::BlobChunk) => "SVC::BlobChunk",
         Some(SVC::ServerPerf) => "SVC::ServerPerf",
+        Some(SVC::FieldTable) => "SVC::FieldTable",
         None => "SVC::?",
     }
 }
@@ -95,14 +95,13 @@ pub fn describe_svc_payload(packet: &[u8]) -> String {
     let payload = packet.get(1..).unwrap_or(&[]);
     match SVC::from_u8(cmd) {
         Some(SVC::StreamIn) => {
-            if let Some(r) = StreamInRpc::decode(payload) {
+            // Packet logging has no connection dictionary. Only read the fixed header.
+            if let &[lo, hi, generation, a, b, cold, ..] = payload {
                 format!(
-                    "net_id={} gen={} prefab_id={} cold={} hot={}",
-                    r.net_id,
-                    r.generation,
-                    r.prefab_id.0,
-                    r.cold.len(),
-                    r.hot.len()
+                    "net_id={} gen={generation} prefab_id={} cold={cold} payload={}",
+                    u16::from_le_bytes([lo, hi]),
+                    u16::from_le_bytes([a, b]),
+                    payload.len()
                 )
             } else {
                 "decode_err".into()

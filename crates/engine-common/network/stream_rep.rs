@@ -1,8 +1,8 @@
 //! Entity streaming: visibility baseline (`stream.in`), leave (`stream.out`), batched hot updates.
 
 use super::field_path::{Cursor, FieldPathId, FieldValue};
+use super::field_table::{ReceiveTable, SendTable};
 use super::prefab_net_registry::PrefabNetId;
-use super::prefab_rep::{decode_fields, encode_fields};
 use super::protocol::SVC;
 
 /// Client spawns from registered [`PrefabNetId`] + cold/hot net fields (no prefab JSON on wire).
@@ -36,24 +36,28 @@ pub struct StreamEntityUpdate {
 }
 
 impl StreamInRpc {
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(64);
+    fn write(&self, out: &mut Vec<u8>, table: &SendTable) {
         out.extend_from_slice(&self.net_id.to_le_bytes());
         out.push(self.generation);
         out.extend_from_slice(&self.prefab_id.0.to_le_bytes());
-        encode_fields(&mut out, &self.cold);
-        encode_fields(&mut out, &self.hot);
+        table.encode_fields(out, &self.cold);
+        table.encode_fields(out, &self.hot);
+    }
+
+    pub fn encode(&self, table: &SendTable) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        self.write(&mut out, table);
         out
     }
 
-    pub fn decode(payload: &[u8]) -> Option<Self> {
+    pub fn decode(payload: &[u8], table: &ReceiveTable) -> Option<Self> {
         let mut c = Cursor::new(payload);
         let net_id = c.u16()?;
         let generation = c.u8()?;
         let prefab_id = PrefabNetId(c.u16()?);
-        let cold = decode_fields(&mut c)?;
-        let hot = decode_fields(&mut c)?;
-        Some(Self {
+        let cold = table.decode_fields(&mut c)?;
+        let hot = table.decode_fields(&mut c)?;
+        (c.remaining() == 0).then_some(Self {
             net_id,
             generation,
             prefab_id,
@@ -62,10 +66,10 @@ impl StreamInRpc {
         })
     }
 
-    pub fn to_packet(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(self.encode().len() + 1);
+    pub fn to_packet(&self, table: &SendTable) -> Vec<u8> {
+        let mut p = Vec::with_capacity(64);
         p.push(SVC::StreamIn as u8);
-        p.extend_from_slice(&self.encode());
+        self.write(&mut p, table);
         p
     }
 }
@@ -93,54 +97,51 @@ impl StreamOutRpc {
 /// cloning field values.
 pub fn encode_update_batch_packet<'a>(
     updates: impl Iterator<Item = &'a StreamEntityUpdate>,
+    table: &SendTable,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.push(SVC::StreamUpdate as u8);
+    write_updates(&mut out, updates, table);
+    out
+}
+
+fn write_updates<'a>(
+    out: &mut Vec<u8>,
+    updates: impl Iterator<Item = &'a StreamEntityUpdate>,
+    table: &SendTable,
+) {
     let count_pos = out.len();
     out.push(0);
     let mut count = 0u8;
     for u in updates {
+        count = count.checked_add(1).expect("split batches at 255 updates");
         out.extend_from_slice(&u.net_id.to_le_bytes());
-        encode_fields(&mut out, &u.fields);
-        count += 1;
+        table.encode_fields(out, &u.fields);
     }
     out[count_pos] = count;
-    out
 }
 
 impl StreamUpdateBatchRpc {
-    pub fn encode(&self) -> Vec<u8> {
-        debug_assert!(
-            self.updates.len() <= 255,
-            "batch exceeds 255 updates — split per recipient before encoding"
-        );
+    pub fn encode(&self, table: &SendTable) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
-        let n = self.updates.len().min(255);
-        out.push(n as u8);
-        for u in self.updates.iter().take(n) {
-            out.extend_from_slice(&u.net_id.to_le_bytes());
-            encode_fields(&mut out, &u.fields);
-        }
+        write_updates(&mut out, self.updates.iter(), table);
         out
     }
 
-    pub fn decode(payload: &[u8]) -> Option<Self> {
+    pub fn decode(payload: &[u8], table: &ReceiveTable) -> Option<Self> {
         let mut c = Cursor::new(payload);
         let count = c.u8()? as usize;
         let mut updates = Vec::with_capacity(count.min(64));
         for _ in 0..count {
             let net_id = c.u16()?;
-            let fields = decode_fields(&mut c)?;
+            let fields = table.decode_fields(&mut c)?;
             updates.push(StreamEntityUpdate { net_id, fields });
         }
-        Some(Self { updates })
+        (c.remaining() == 0).then_some(Self { updates })
     }
 
-    pub fn to_packet(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(self.encode().len() + 1);
-        p.push(SVC::StreamUpdate as u8);
-        p.extend_from_slice(&self.encode());
-        p
+    pub fn to_packet(&self, table: &SendTable) -> Vec<u8> {
+        encode_update_batch_packet(self.updates.iter(), table)
     }
 }
 
@@ -165,14 +166,16 @@ mod batch_codec_tests {
                 ],
             })
             .collect();
+        let table = SendTable::default();
         let expected = StreamUpdateBatchRpc {
             updates: updates.clone(),
         }
-        .encode();
-        let got = encode_update_batch_packet(updates.iter());
+        .encode(&table);
+        let got = encode_update_batch_packet(updates.iter(), &table);
         assert_eq!(got[0], SVC::StreamUpdate as u8);
         assert_eq!(got[1..], expected, "borrowed encode matches owned encode");
-        let decoded = StreamUpdateBatchRpc::decode(&got[1..]).expect("decode");
+        let decoded =
+            StreamUpdateBatchRpc::decode(&got[1..], &ReceiveTable::default()).expect("decode");
         assert_eq!(decoded.updates.len(), 255);
         for (d, u) in decoded.updates.iter().zip(&updates) {
             assert_eq!(d.net_id, u.net_id);

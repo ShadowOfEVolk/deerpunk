@@ -127,7 +127,14 @@ pub fn decode_challenge(packet: &[u8]) -> Option<(u64, u64, SocketAddr)> {
     i += 8;
     let protocol_id = u64::from_le_bytes(packet[i..i + 8].try_into().ok()?);
     i += 8;
+    // Transport id zero is reserved for the in-process client.
+    if client_id == 0 {
+        return None;
+    }
     if protocol_id != PROTOCOL_ID {
+        log::debug!(
+            "[connect_auth] incompatible protocol {protocol_id:#x}, expected {PROTOCOL_ID:#x}"
+        );
         return None;
     }
     let (connect_addr, _) = decode_sockaddr(packet, i)?;
@@ -183,7 +190,7 @@ pub fn try_answer_challenge(
         );
         return Some(Some(connect_addr));
     }
-    // No password / extra auth yet — always approve.
+    // This token only opens the transport. No game slot until proof verification.
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
@@ -216,54 +223,90 @@ pub fn try_answer_challenge(
     Some(None)
 }
 
-/// Client: connectionless challenge → token on an existing UDP socket (same socket as netcode).
-pub fn fetch_connect_token_on_socket(
-    sock: &UdpSocket,
-    server_addr: SocketAddr,
-    client_id: u64,
-) -> Result<ConnectToken, String> {
-    let _challenge = encode_challenge(client_id, server_addr);
-    let deadline = std::time::Instant::now() + FETCH_TIMEOUT;
-    let mut buf = [0u8; 2048];
-    let mut last_send = std::time::Instant::now() - Duration::from_secs(1);
-    loop {
-        if std::time::Instant::now() >= deadline {
+/// Non-blocking token exchange. A lost link must not stall the render thread
+/// or prevent the user from cancelling a pending reconnect.
+pub(crate) struct TokenRequest {
+    pub socket: UdpSocket,
+    pub addr: SocketAddr,
+    id: u64,
+    challenge: Vec<u8>,
+    deadline: std::time::Instant,
+    next_send: std::time::Instant,
+}
+
+impl TokenRequest {
+    pub fn new(addr: SocketAddr, retry: bool) -> Result<Self, String> {
+        let bind = if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let socket = UdpSocket::bind(bind).map_err(|e| format!("bind: {e}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|e| format!("nonblocking: {e}"))?;
+        let id = rand::Rng::gen_range(&mut rand::rngs::OsRng, 1..=u64::MAX);
+        let now = std::time::Instant::now();
+        let timeout = if retry {
+            Duration::from_secs(30)
+        } else {
+            FETCH_TIMEOUT
+        };
+        Ok(Self {
+            socket,
+            addr,
+            id,
+            challenge: encode_challenge(id, addr),
+            deadline: now + timeout,
+            next_send: now,
+        })
+    }
+
+    pub fn poll(&mut self) -> Result<Option<ConnectToken>, String> {
+        let now = std::time::Instant::now();
+        if now >= self.deadline {
             return Err("connect challenge timeout (no token)".into());
         }
-        if last_send.elapsed() > Duration::from_millis(400) {
-            let challenge = encode_challenge(client_id, server_addr);
-            sock.send_to(&challenge, server_addr)
+        if now >= self.next_send {
+            self.socket
+                .send_to(&self.challenge, self.addr)
                 .map_err(|e| format!("send challenge: {e}"))?;
-            last_send = std::time::Instant::now();
+            self.next_send = now + Duration::from_millis(400);
         }
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) => {
-                if from.ip() != server_addr.ip() && !server_addr.ip().is_unspecified() {
-                    continue;
-                }
-                if let Some(tok) = decode_token_response(&buf[..n]) {
-                    if tok.client_id != client_id {
-                        continue;
+        let mut buf = [0u8; 2048];
+        for _ in 0..16 {
+            match self.socket.recv_from(&mut buf) {
+                Ok((n, from))
+                    if from == self.addr
+                        || (self.addr.ip().is_unspecified() && from.port() == self.addr.port()) =>
+                {
+                    if let Some(token) = decode_token_response(&buf[..n])
+                        .filter(|t| t.client_id == self.id && t.protocol_id == PROTOCOL_ID)
+                    {
+                        return Ok(Some(token));
                     }
-                    return Ok(tok);
                 }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(format!("recv: {e}")),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-            Err(e) => return Err(format!("recv: {e}")),
         }
+        Ok(None)
     }
 }
 
-/// Ephemeral socket (tests / tools).
-pub fn fetch_connect_token(
-    server_addr: SocketAddr,
-    client_id: u64,
-) -> Result<ConnectToken, String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("bind: {e}"))?;
-    sock.set_nonblocking(true)
-        .map_err(|e| format!("nonblocking: {e}"))?;
-    fetch_connect_token_on_socket(&sock, server_addr, client_id)
+#[test]
+fn rejects_unauthenticated_protocol_and_reserved_loopback_id_before_join() {
+    let addr = "127.0.0.1:28015".parse().unwrap();
+    let mut packet = encode_challenge(7, addr);
+    assert_eq!(decode_challenge(&packet), Some((7, PROTOCOL_ID, addr)));
+    let offset = HEADER.len() + CHALLENGE_TAG.len() + 8;
+    packet[offset..offset + 8].copy_from_slice(&0x4445_4552_5055_4e32u64.to_le_bytes());
+    assert!(decode_challenge(&packet).is_none());
+    assert!(decode_challenge(&encode_challenge(0, addr)).is_none());
 }

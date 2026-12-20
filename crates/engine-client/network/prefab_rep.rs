@@ -10,13 +10,13 @@ use deerpunk_engine_common::network::field_apply::apply_field_ex;
 use deerpunk_engine_common::network::field_path::{FieldValue, NetFieldId};
 use deerpunk_engine_common::network::protocol::SVC;
 use deerpunk_engine_common::network::{
-    NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, PrefabNetRegistry, SpawnPrefabRpc, StreamInRpc,
-    StreamOutRpc, StreamUpdateBatchRpc,
+    NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, PrefabNetRegistry, ReceiveTable, SpawnPrefabRpc,
+    StreamInRpc, StreamOutRpc, StreamUpdateBatchRpc,
 };
 use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::scene::spawn_prefab_filtered_with_component_overrides_cached;
-use deerpunk_engine_common::scene::PrefabManager;
+use deerpunk_engine_common::scene::{EntityDef, PrefabManager};
 use deerpunk_engine_common::world::{EntityId, World};
 
 use crate::client_engine::ClientEngine;
@@ -27,6 +27,25 @@ fn client_prefab_component_allowed(world: &World, name: &str) -> bool {
     world
         .layout_registry()
         .client_receives_prefab_component(name)
+}
+
+// The local prefab loader is deliberately strict. Prune only unknown paths
+// in server-supplied definitions, once at join, not on every AOI re-entry.
+fn retain_local_paths(def: &mut EntityDef) {
+    let Some(net) = def.components.get_mut("NetworkEntity") else {
+        return;
+    };
+    let reg = PropertyRegistry::global()
+        .lock()
+        .expect("property registry");
+    for channel in ["hot", "cold"] {
+        if let Some(paths) = net.get_mut(channel).and_then(|v| v.as_array_mut()) {
+            paths.retain(|v| {
+                v.as_str()
+                    .is_none_or(|path| reg.resolve_path(path).is_some())
+            });
+        }
+    }
 }
 
 /// Fields the interpolation sampler knows how to apply. `INTERPOLATE`-marked
@@ -68,6 +87,7 @@ fn interp_capture(
 pub struct ClientPrefabReplication {
     network_prefabs: PrefabManager,
     prefab_ids: PrefabNetRegistry,
+    fields: Option<ReceiveTable>,
     /// net_id → (client entity, stream generation)
     map: HashMap<u16, (EntityId, u8)>,
     static_entities: Vec<EntityId>,
@@ -85,6 +105,11 @@ impl ClientPrefabReplication {
         self.view_net_id = None;
         self.network_prefabs.clear_cache();
         self.prefab_ids.clear();
+        self.fields = None;
+    }
+
+    pub fn has_field_table(&self) -> bool {
+        self.fields.is_some()
     }
 
     pub fn replicated_entities(&self) -> Vec<EntityId> {
@@ -151,8 +176,17 @@ impl ClientPrefabReplication {
         let Some((&cmd, payload)) = packet.split_first() else {
             return false;
         };
-        if cmd == SVC::StreamIn as u8 {
-            match StreamInRpc::decode(payload) {
+        if cmd == SVC::FieldTable as u8 {
+            self.fields = ReceiveTable::decode(payload);
+            if self.fields.is_none() {
+                log::error!("[stream] invalid field dictionary");
+            }
+            true
+        } else if cmd == SVC::StreamIn as u8 {
+            let Some(table) = &self.fields else {
+                return false;
+            };
+            match StreamInRpc::decode(payload, table) {
                 Some(rpc) => {
                     if let Err(e) = self.apply_stream_in(client, meshes, gamedir, resources, rpc) {
                         log::error!("[stream] in: {e}");
@@ -188,7 +222,10 @@ impl ClientPrefabReplication {
                 }
             }
         } else if cmd == SVC::StreamUpdate as u8 {
-            match StreamUpdateBatchRpc::decode(payload) {
+            let Some(table) = &self.fields else {
+                return false;
+            };
+            match StreamUpdateBatchRpc::decode(payload, table) {
                 Some(batch) => {
                     self.apply_stream_update_batch(client, meshes, gamedir, resources, batch);
                     true
@@ -229,7 +266,8 @@ impl ClientPrefabReplication {
             }
         } else if cmd == SVC::PrefabDef as u8 {
             match PrefabDefRpc::decode(payload) {
-                Some(rpc) => {
+                Some(mut rpc) => {
+                    retain_local_paths(&mut rpc.def);
                     if let Err(e) = self.prefab_ids.register(rpc.prefab_id, &rpc.name) {
                         log::warn!("[stream] PrefabDef id: {e}");
                     }
@@ -506,8 +544,24 @@ impl ClientPrefabReplication {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deerpunk_engine_common::scene::EntityDef;
     use deerpunk_engine_common::world::World;
+
+    #[test]
+    fn new_network_paths_do_not_abort_replica_spawn() {
+        let mut def: EntityDef = serde_json::from_str(
+            r#"{"components":{"NetworkEntity":{
+                "hot":["NewComponent.foo","TransformComponent.position"],
+                "cold":["CharacterController","NewComponent.bar"],"interpolate":false
+            }}}"#,
+        )
+        .unwrap();
+        retain_local_paths(&mut def);
+        let net = &def.components["NetworkEntity"];
+        assert_eq!(net["hot"][0], "TransformComponent.position");
+        assert_eq!(net["cold"][0], "CharacterController");
+        assert_eq!(net["cold"].as_array().unwrap().len(), 1);
+        assert!(def.interp_opt_out());
+    }
 
     #[test]
     fn interp_opt_out_replica_skips_component_mut() {

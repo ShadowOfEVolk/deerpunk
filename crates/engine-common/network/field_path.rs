@@ -69,7 +69,10 @@ impl FieldValue {
     }
 }
 
-fn decode_wire(wire: crate::layout_meta::WireKind, data: &mut Cursor<'_>) -> Option<FieldValue> {
+pub(super) fn decode_wire(
+    wire: crate::layout_meta::WireKind,
+    data: &mut Cursor<'_>,
+) -> Option<FieldValue> {
     use crate::layout_meta::WireKind;
     match wire {
         WireKind::Vec3 => Some(FieldValue::Vec3([data.f32()?, data.f32()?, data.f32()?])),

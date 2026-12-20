@@ -61,6 +61,18 @@ type DestroyPartsFn = extern "C" fn(*mut u8, u32) -> i32;
 type CastCapsuleFn =
     extern "C" fn(*mut u8, *const f32, f32, f32, *const f32, f32, u64, *mut CapsuleCastHit) -> i32;
 
+type CastCapsuleMaskedFn = extern "C" fn(
+    *mut u8,
+    *const f32,
+    f32,
+    f32,
+    *const f32,
+    f32,
+    u64,
+    u32,
+    *mut CapsuleCastHit,
+) -> i32;
+
 type TraceLineFn =
     extern "C" fn(*mut u8, f32, f32, f32, f32, f32, f32, u64, *mut PhysicsTraceResult) -> i32;
 
@@ -138,6 +150,7 @@ pub struct PhysicsApiResolved {
     create_parts_fn: CreatePartsFn,
     destroy_parts_fn: DestroyPartsFn,
     cast_capsule_fn: CastCapsuleFn,
+    cast_capsule_masked_fn: CastCapsuleMaskedFn,
     trace_line_fn: TraceLineFn,
     set_body_linvel_fn: SetBodyLinvelFn,
     /// Server contact-force events. Optional: absent on clients and on hosts
@@ -171,6 +184,9 @@ impl PhysicsApiResolved {
             },
             cast_capsule_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:physics:cast_capsule"))
+            },
+            cast_capsule_masked_fn: unsafe {
+                crate::fn_from_erased(resolve(r, "v1:physics:cast_capsule_masked"))
             },
             trace_line_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:physics:trace_line")) },
             set_body_linvel_fn: unsafe {
@@ -238,6 +254,32 @@ impl PhysicsApiResolved {
         } else {
             None
         }
+    }
+
+    /// As [`Self::cast_capsule`], restricted to categories matching `mask`.
+    pub fn cast_capsule_masked(
+        &self,
+        center: [f32; 3],
+        half_height: f32,
+        radius: f32,
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: u64,
+        mask: u32,
+    ) -> Option<CapsuleCastHit> {
+        let mut out = CapsuleCastHit::default();
+        let rc = (self.cast_capsule_masked_fn)(
+            self.ctx,
+            center.as_ptr(),
+            half_height,
+            radius,
+            dir.as_ptr(),
+            max_dist,
+            exclude_entity,
+            mask,
+            &mut out,
+        );
+        (rc >= 0 && out.hit != 0).then_some(out)
     }
 
     /// Segment trace vs Rapier colliders (`exclude_entity` = 0 for none).

@@ -57,6 +57,12 @@ deerpunk_engine_common::cvar_def!(
     RENDERINFO
 );
 deerpunk_engine_common::cvar_def!(
+    "r_low_latency",
+    "1",
+    "Wait for a drawable before sampling input and request one queued frame (0 = throughput mode, 2 queued frames). Ignored during benchmarks.",
+    RENDERINFO
+);
+deerpunk_engine_common::cvar_def!(
     "r_benchmark",
     "0",
     "Benchmark: every frame renders offscreen and the swapchain is presented at most every 250 ms, so fps counters show the uncapped rate (macOS paces nextDrawable at the display refresh even with r_vsync 0).",

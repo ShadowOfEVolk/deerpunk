@@ -25,9 +25,13 @@ then runs, in `Host::render_frame`:
 3. `ClientEngine::tick_inner` runs prepare, then encode, then hands the finished
    command buffer to submit and present.
 
-The wait happens *after* the game frame and before extract: console, networking and the
-sim keep running while the submit thread works, so encode never starts on a GPU that is
-still consuming the previous frame.
+With `r_low_latency 1` (default), visible windowed frames complete the previous
+present, reserve a drawable and wait out any `cl_maxfps` limit **before** polling
+input. The swapchain requests one frame of latency; drivers may impose a higher
+minimum. See `frame.low_latency_wait` in the profiler. This does not wait for GPU
+idle or change `r_vsync`. If throughput matters more, `r_low_latency 0` requests
+two frames and overlaps the previous submit with the game frame, waiting before
+extract instead. Benchmarks use the throughput path; manual steps stay offscreen.
 
 ## Extract: the world becomes a RenderScene
 

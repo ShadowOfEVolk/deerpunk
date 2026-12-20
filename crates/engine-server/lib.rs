@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod client_net;
 pub mod connect_auth;
 pub mod lan_advertiser;

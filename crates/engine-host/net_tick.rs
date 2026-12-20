@@ -85,16 +85,29 @@ deerpunk_engine_common::cvar_def!(
 );
 
 impl Host {
-    /// Client render thread: remote UDP client only.
+    #[cfg(feature = "client")]
+    pub(crate) fn send_auth_proof(&mut self) {
+        let Some(client) = self.client_engine.as_mut() else {
+            return;
+        };
+        let Some(body) = client.network.auth.take_proof() else {
+            return;
+        };
+        let packet = deerpunk_engine_server::server_net::auth_frame(body);
+        if client.network.is_active() {
+            client.network.send_c2s(packet);
+        } else {
+            self.loopback.send_client_packet(packet);
+        }
+    }
+
     #[cfg(feature = "client")]
     pub(crate) fn tick_net_client(&mut self, dt: f32) {
-        // Net console queue: only the main client host may touch UDP client / forward to server thread.
-        #[cfg(feature = "client")]
         if self.client_engine.is_some() {
             self.drain_pending_net_cmds();
         }
-        #[cfg(not(feature = "client"))]
-        self.drain_pending_net_cmds();
+        // External providers can complete asynchronously between network ticks.
+        self.send_auth_proof();
         let duration = std::time::Duration::from_secs_f32(dt.max(0.0));
         let s2c = self
             .client_engine
@@ -111,23 +124,20 @@ impl Host {
             })
             .unwrap_or_default();
 
-        if self
-            .client_engine
-            .as_ref()
-            .is_some_and(|c| c.network.is_active())
-            && self
-                .client_engine
-                .as_ref()
-                .is_some_and(|c| c.network.is_connected())
-        {
-            if let Some(client) = self.client_engine.as_mut() {
-                if client.join_phase == ClientSessionPhase::Idle {
-                    client.join_phase = ClientSessionPhase::Init;
-                    log::info!("[net] transport up → waiting init");
-                }
+        if let Some(client) = self.client_engine.as_mut() {
+            if client
+                .network
+                .finish_disconnect(client.join_phase == ClientSessionPhase::Play)
+            {
+                self.disconnect_local_client();
+                self.flush_client_scene();
+                return;
+            }
+            if client.network.is_connected() && client.join_phase == ClientSessionPhase::Idle {
+                client.join_phase = ClientSessionPhase::Init;
+                log::info!("[net] transport up, waiting for authentication");
             }
         }
-
         self.apply_remote_udp_s2c(&s2c);
     }
 

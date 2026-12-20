@@ -2,7 +2,7 @@
 
 use crate::property::registry::PropertyRegistry;
 
-/// Canonical property identifier (same id on disk, net packets, and ECS accessors).
+/// Stable local property key. Stream packets use negotiated short indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PropertyId(pub u32);
 
@@ -22,6 +22,19 @@ impl PropertyId {
     pub const CHARACTER_CONTROLLER_VELOCITY: Self = Self(23);
     pub const CHARACTER_CONTROLLER_GROUNDED: Self = Self(24);
 
+    /// Small ids are reserved for engine properties. Never probe on collision:
+    /// that would make persistent ids depend on registration order again.
+    pub(crate) const FIRST_DYNAMIC: u32 = 32;
+
+    pub(crate) fn from_name_hash(hash: u64) -> Self {
+        let key = hash as u32;
+        Self(if key < Self::FIRST_DYNAMIC {
+            key | (1 << 31)
+        } else {
+            key
+        })
+    }
+
     #[inline]
     pub const fn from_u32(v: u32) -> Self {
         Self(v)
@@ -38,10 +51,6 @@ impl PropertyId {
 
     pub fn as_u32(self) -> u32 {
         self.0
-    }
-
-    pub fn encode_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.0.to_le_bytes());
     }
 
     pub fn parse(path: &str) -> Option<Self> {

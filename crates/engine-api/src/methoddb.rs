@@ -69,11 +69,11 @@ impl AbiSignature {
     }
 }
 
-/// Hand-declared ABI of every `v1:world:*` / `v1:client_world:*` method the
-/// wrappers in [`crate::world`] and [`crate::client_world`] resolve.
+/// Declared ABI of the world, client world and auth SDK wrappers.
 pub fn api_abi_signatures() -> impl Iterator<Item = (&'static str, AbiSignature)> {
     crate::world::WORLD_API_ABI
         .iter()
         .chain(crate::client_world::CLIENT_WORLD_API_ABI.iter())
+        .chain(crate::auth::AUTH_API_ABI.iter())
         .copied()
 }

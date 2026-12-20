@@ -2463,8 +2463,17 @@ impl ClientEngine {
         self.app.is_hidden() || std::time::Instant::now() < self.surface_retry_at
     }
 
+    /// Complete the previous present before reserving the next swapchain image.
+    pub fn prepare_low_latency_frame(&mut self) {
+        self.pipelined_submit_wait();
+        if let Err(err) = self.renderer.reserve_drawable() {
+            self.handle_surface_frame_error(err);
+        }
+    }
+
     /// Submit may still be in flight. Drop the drawable instead of presenting it.
     pub fn discard_pending_present(&mut self) {
+        self.renderer.discard_early_drawable();
         let Some(ps) = self.pipelined_submit.as_mut() else {
             return;
         };

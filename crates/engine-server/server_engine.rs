@@ -268,10 +268,6 @@ impl ServerEngine {
         self.rep.take_output()
     }
 
-    pub fn on_udp_player_connected(&mut self, slot: u32) {
-        self.players.connect_remote(slot, format!("player{slot}"));
-    }
-
     pub fn on_udp_player_disconnected(&mut self, slot: u32) {
         self.pending_client_commands
             .retain(|(owner, _)| *owner != slot);
@@ -324,12 +320,12 @@ mod tests {
     #[test]
     fn queued_commands_never_follow_a_reused_slot_or_map() {
         let mut server = ServerEngine::new();
-        server.on_udp_player_connected(1);
+        server.players.connect_remote(1, "player1");
         server
             .pending_client_commands
             .extend([(1, "drop".into()), (2, "use".into())]);
         server.on_udp_player_disconnected(1);
-        server.on_udp_player_connected(1);
+        server.players.connect_remote(1, "player1");
         assert_eq!(
             server.pending_client_commands.front(),
             Some(&(2, "use".into()))

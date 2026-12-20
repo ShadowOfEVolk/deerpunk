@@ -147,6 +147,11 @@ struct MotionOverride {
     lock_rotations: u32,
 }
 
+struct VoxelBody {
+    handles: Vec<ShapeHandle>,
+    category_bits: u32,
+}
+
 /// Rapier backend + shape/parts arenas + kinematic characters.
 pub struct RapierPhysicsBackend {
     world: PhysicsWorld,
@@ -162,7 +167,7 @@ pub struct RapierPhysicsBackend {
     /// body uses a parry `Voxels` shape built through the generic
     /// `build_shared_shape`/`insert_body` pipeline, AND these volumes stay
     /// registered here for the DDA sweeps in `cast_ray`/`cast_capsule`.
-    voxel_entities: HashMap<u64, Vec<ShapeHandle>>,
+    voxel_entities: HashMap<u64, VoxelBody>,
     /// Flecs world + component ids for observers (ecs_get_id fallback).
     transform_id: u64,
     collider_id: u64,
@@ -1341,7 +1346,7 @@ impl RapierPhysicsBackend {
         excluded: &[u64],
     ) -> Option<RayCastHit> {
         let mut best: Option<RayCastHit> = None;
-        for (entity, handles) in &self.voxel_entities {
+        for (entity, VoxelBody { handles, .. }) in &self.voxel_entities {
             if excluded.contains(entity) {
                 continue;
             }
@@ -1375,13 +1380,14 @@ impl RapierPhysicsBackend {
         dir: [f32; 3],
         max_dist: f32,
         excluded: &[u64],
+        mask: u32,
     ) -> Option<CapsuleCastHit> {
         let mut best: Option<CapsuleCastHit> = None;
-        for (entity, handles) in &self.voxel_entities {
-            if excluded.contains(entity) {
+        for (entity, body) in &self.voxel_entities {
+            if body.category_bits & mask == 0 || excluded.contains(entity) {
                 continue;
             }
-            for &h in handles {
+            for &h in &body.handles {
                 let Some(vol) = self.voxel_shapes.get(shape_arena_index(h)) else {
                     continue;
                 };
@@ -1407,7 +1413,7 @@ impl RapierPhysicsBackend {
         best
     }
 
-    /// Shared core of [`PhysicsBackend::cast_capsule`] /
+    /// Shared core of [`PhysicsBackend::cast_capsule_masked`] /
     /// [`PhysicsBackend::cast_capsule_excluding`]: exactly one of
     /// `exclude_entity` (single-body fast path) / `excluded` (list) is active.
     fn cast_capsule_impl(
@@ -1419,6 +1425,7 @@ impl RapierPhysicsBackend {
         max_dist: f32,
         exclude_entity: u64,
         excluded: &[u64],
+        mask: u32,
     ) -> Option<CapsuleCastHit> {
         let half_height = half_height.max(0.1);
         let radius = radius.max(0.1);
@@ -1445,13 +1452,17 @@ impl RapierPhysicsBackend {
             Vec3::from_array(center),
             Quat::from_rotation_x(core::f32::consts::FRAC_PI_2),
         );
-        // Same groups as character colliders: hit terrain/etc., skip other players.
         let skip = self.not_excluded_predicate(excluded);
-        let filter = self.cast_query_filter(
+        let mut filter = self.cast_query_filter(
             exclude_entity,
             excluded,
             (!excluded.is_empty()).then_some(&skip),
         );
+        // Filter before selecting the closest hit: an ignored object can
+        // overlap the hull or sit directly in front of a solid wall.
+        if let Some(groups) = &mut filter.groups {
+            groups.filter &= Group::from(mask);
+        }
         let queries = self.world.inner.query_pipeline_with_filter(filter);
         // Contact skin so slide casts don't leave the capsule embedded
         // (HL DIST_EPSILON / Rapier KCC offset). stop_at_penetration=false lets
@@ -1494,6 +1505,7 @@ impl RapierPhysicsBackend {
             dir,
             max_dist,
             voxel_excluded!(exclude_entity, excluded),
+            mask,
         );
         merge_capsule(rapier_hit, voxel_hit)
     }
@@ -1800,7 +1812,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
         self.parts.get(handle).cloned()
     }
 
-    fn cast_capsule(
+    fn cast_capsule_masked(
         &mut self,
         center: [f32; 3],
         half_height: f32,
@@ -1808,6 +1820,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
         dir: [f32; 3],
         max_dist: f32,
         exclude_entity: u64,
+        mask: u32,
     ) -> Option<CapsuleCastHit> {
         self.cast_capsule_impl(
             center,
@@ -1817,6 +1830,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
             max_dist,
             exclude_entity,
             &[],
+            mask,
         )
     }
 
@@ -1829,7 +1843,16 @@ impl PhysicsBackend for RapierPhysicsBackend {
         max_dist: f32,
         excluded: &[u64],
     ) -> Option<CapsuleCastHit> {
-        self.cast_capsule_impl(center, half_height, radius, dir, max_dist, 0, excluded)
+        self.cast_capsule_impl(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            0,
+            excluded,
+            u32::MAX,
+        )
     }
 
     fn cast_ray(
@@ -1879,7 +1902,13 @@ impl PhysicsBackend for RapierPhysicsBackend {
             // `insert_body` destroys the previous body first.
             let parts = self.parts.get(collider.parts).cloned().unwrap_or_default();
             let handles: Vec<ShapeHandle> = parts.iter().map(|p| p.shape).collect();
-            self.voxel_entities.insert(entity, handles);
+            self.voxel_entities.insert(
+                entity,
+                VoxelBody {
+                    handles,
+                    category_bits: collider.category_bits,
+                },
+            );
             // Invariant (game-side): a voxel collider's `TransformComponent`
             // position equals its `VoxelVolume` origin and its rotation — like
             // every part's local pose — is identity. This pins the parry grid
@@ -1887,7 +1916,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
             if let Some(vol) = self
                 .voxel_entities
                 .get(&entity)
-                .and_then(|hs| hs.first())
+                .and_then(|body| body.handles.first())
                 .and_then(|h| self.voxel_shapes.get(shape_arena_index(*h)))
             {
                 let origin = Vec3::new(
@@ -2493,7 +2522,7 @@ mod tests {
             });
         assert!(voxels.is_some());
         // Old shape handle deregistered, exactly one DDA registration.
-        assert_eq!(backend.voxel_entities.get(&ENTITY).map(Vec::len), Some(1));
+        assert_eq!(backend.voxel_entities[&ENTITY].handles.len(), 1);
     }
 
     #[test]
@@ -2532,7 +2561,7 @@ mod tests {
 
         let box_abi = encode_shape_box([1.0, 1.0, 1.0]);
         let box_shape = backend.create_shape(&box_abi);
-        let voxel_shape = backend.voxel_entities.get(&ENTITY).unwrap()[0];
+        let voxel_shape = backend.voxel_entities[&ENTITY].handles[0];
         let parts = backend.create_parts(&[
             ColliderPart::identity(box_shape),
             ColliderPart::identity(voxel_shape),
@@ -3660,6 +3689,17 @@ mod tests {
         );
 
         let center = [ray_origin[0], ray_origin[1], ray_origin[2]];
+        assert!(backend
+            .cast_capsule_masked(
+                center,
+                0.5,
+                0.5,
+                [0.0, 0.0, -1.0],
+                200.0,
+                0,
+                !categories::TERRAIN,
+            )
+            .is_none());
         let hit = backend
             .cast_capsule(center, 0.5, 0.5, [0.0, 0.0, -1.0], 200.0, ENTITY)
             .unwrap();

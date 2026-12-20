@@ -117,6 +117,7 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `r_vram_budget_mb` | `1024` | VRAM assumed for the `r_speeds` memory bar. |
 | `r_fullbright` | `0` | Skip mesh lighting (albedo only). |
 | `r_vsync` | `1` | Vertical sync; 0 = uncapped where the GPU supports Immediate present. |
+| `r_low_latency` | `1` | Wait for the swapchain and `cl_maxfps` before reading input. Request one frame of presentation latency. Set to `0` for throughput (two frames requested). The driver can clamp the request. Independent of `r_vsync`; disabled during `r_benchmark`. |
 | `r_benchmark` | `0` | Every frame renders offscreen; the swapchain is presented at most every 250 ms so fps counters show the uncapped rate. |
 | `r_drawworld` | `1` | Draw world meshes (0 skips the scene mesh extract; UI and sky stay). |
 | `r_drawsky` | `1` | Draw the sky pass. |

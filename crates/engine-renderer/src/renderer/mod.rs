@@ -837,6 +837,9 @@ pub struct Renderer {
     surface_config: Option<wgpu::SurfaceConfiguration>,
     /// `r_vsync` — when true, swapchain uses FIFO (vsync).
     vsync_enabled: bool,
+    low_latency: bool,
+    /// Reserved before input sampling. Never keep a drawable across reconfiguration.
+    early_drawable: Option<wgpu::SurfaceTexture>,
     /// `r_benchmark` — render every frame offscreen and present the swapchain
     /// at most every [`BENCHMARK_PRESENT_INTERVAL`]: macOS paces
     /// `nextDrawable` at the display refresh even with `r_vsync 0`, so
@@ -2319,6 +2322,8 @@ impl Renderer {
             surface: None,
             surface_config: None,
             vsync_enabled: true,
+            low_latency: true,
+            early_drawable: None,
             benchmark: false,
             manual_stepping: false,
             benchmark_last_present: None,
@@ -2776,13 +2781,26 @@ impl Renderer {
         out
     }
 
-    /// VSync on (`Fifo`) vs uncapped (`Immediate` when supported).
-    pub fn set_vsync(&mut self, on: bool) {
-        if self.vsync_enabled == on {
+    /// Update both swapchain settings in one reconfiguration.
+    pub fn set_presentation(&mut self, vsync: bool, low_latency: bool) {
+        if (self.vsync_enabled, self.low_latency) == (vsync, low_latency) {
             return;
         }
-        self.vsync_enabled = on;
+        self.vsync_enabled = vsync;
+        self.low_latency = low_latency;
         self.reconfigure_surface_present_mode();
+    }
+
+    fn requested_frame_latency(&self) -> u32 {
+        if self.low_latency {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn low_latency_enabled(&self) -> bool {
+        self.low_latency && !self.benchmark && !self.manual_stepping
     }
 
     pub fn vsync_enabled(&self) -> bool {
@@ -2806,6 +2824,9 @@ impl Renderer {
 
     /// See the `manual_stepping` field.
     pub fn set_manual_stepping(&mut self, on: bool) {
+        if on {
+            self.discard_early_drawable();
+        }
         self.manual_stepping = on;
     }
 
@@ -2957,29 +2978,33 @@ impl Renderer {
     }
 
     fn reconfigure_surface_present_mode(&mut self) {
+        self.discard_early_drawable();
         self.frame_capture_texture = None; // configure() with a live stash is fatal
         let Some(surface) = &self.surface else {
             return;
         };
         let caps = surface.get_capabilities(&self.gpu.adapter);
         let mode = select_present_mode(&caps, self.vsync_enabled);
+        let latency = self.requested_frame_latency();
         log::info!(
-            "[renderer] r_vsync {} -> present mode {:?} (supported {:?})",
+            "[renderer] r_vsync {} -> present mode {mode:?}, requested latency {latency} (supported {:?})",
             u8::from(self.vsync_enabled),
-            mode,
             caps.present_modes
         );
         if let Some(config) = &mut self.surface_config {
-            if config.present_mode == mode {
+            if config.present_mode == mode && config.desired_maximum_frame_latency == latency {
                 return;
             }
             config.present_mode = mode;
+            config.desired_maximum_frame_latency = latency;
             surface.configure(&self.gpu.device, config);
         }
     }
 
     /// Подключает поверхность окна.
     pub fn set_surface(&mut self, surface: wgpu::Surface<'static>, width: u32, height: u32) {
+        self.discard_early_drawable();
+        self.frame_capture_texture = None;
         let caps = surface.get_capabilities(&self.gpu.adapter);
         let format = pick_surface_format(&caps);
         let config = wgpu::SurfaceConfiguration {
@@ -2990,14 +3015,15 @@ impl Renderer {
             present_mode: select_present_mode(&caps, self.vsync_enabled),
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: self.requested_frame_latency(),
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&self.gpu.device, &config);
         log::info!(
-            "[renderer] surface {width}x{height} {:?}, present mode {:?}",
+            "[renderer] surface {width}x{height} {:?}, present mode {:?}, requested latency {}",
             format,
-            config.present_mode
+            config.present_mode,
+            config.desired_maximum_frame_latency
         );
         self.surface_config = Some(config);
         self.surface = Some(surface);
@@ -3050,7 +3076,8 @@ impl Renderer {
     /// Пересобрать swapchain и все ресурсы кадра после resize окна.
     pub fn resize_framebuffer(&mut self, width: u32, height: u32) {
         // wgpu forbids configure()/get_current_texture() while a surface
-        // texture is alive; drop a stale capture stash first.
+        // texture is alive. SDL may report a resize after early acquisition.
+        self.discard_early_drawable();
         self.frame_capture_texture = None;
         let w = width.max(1);
         let h = height.max(1);
@@ -3359,6 +3386,36 @@ impl Renderer {
         )
     }
 
+    /// Put swapchain backpressure ahead of input and simulation, without a GPU idle wait.
+    pub fn reserve_drawable(&mut self) -> Result<(), FrameError> {
+        if self.early_drawable.is_some() {
+            return Ok(());
+        }
+        let Some(surface) = &self.surface else {
+            return Ok(());
+        };
+        self.frame_capture_texture = None;
+        let start = std::time::Instant::now();
+        crate::gamelib_profile::zone_begin("render.acquire");
+        let acquired = surface.get_current_texture();
+        crate::gamelib_profile::zone_end();
+        self.last_profile.surface_acquire_ms = start.elapsed().as_secs_f32() * 1000.0;
+        self.early_drawable = Some(match acquired {
+            wgpu::CurrentSurfaceTexture::Success(st)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
+            wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
+            wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
+            wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
+            wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
+            wgpu::CurrentSurfaceTexture::Validation => return Err(FrameError::SurfaceValidation),
+        });
+        Ok(())
+    }
+
+    pub fn discard_early_drawable(&mut self) {
+        self.early_drawable = None;
+    }
+
     pub fn render_to_surface_compose_with_game_frame(
         &mut self,
         cameras: &[RenderSnapshot],
@@ -3375,9 +3432,9 @@ impl Renderer {
         self.gpu_timer.poll();
         crate::gamelib_profile::zone_end();
 
-        let Some(surface) = &self.surface else {
+        if self.surface.is_none() {
             return Ok(());
-        };
+        }
 
         // `r_benchmark`: acquire + present only when a present is due. macOS
         // paces `nextDrawable` at the display refresh even with `r_vsync 0`,
@@ -3391,24 +3448,12 @@ impl Renderer {
             if self.benchmark {
                 self.benchmark_last_present = Some(std::time::Instant::now());
             }
-            let acquire_start = std::time::Instant::now();
-            crate::gamelib_profile::zone_begin("render.acquire");
-            let acquired = surface.get_current_texture();
-            crate::gamelib_profile::zone_end();
-            let current = match acquired {
-                wgpu::CurrentSurfaceTexture::Success(st) => st,
-                wgpu::CurrentSurfaceTexture::Suboptimal(st) => st,
-                wgpu::CurrentSurfaceTexture::Timeout => return Err(FrameError::SurfaceTimeout),
-                wgpu::CurrentSurfaceTexture::Occluded => return Err(FrameError::SurfaceOccluded),
-                wgpu::CurrentSurfaceTexture::Outdated => return Err(FrameError::SurfaceOutdated),
-                wgpu::CurrentSurfaceTexture::Lost => return Err(FrameError::SurfaceLost),
-                wgpu::CurrentSurfaceTexture::Validation => {
-                    return Err(FrameError::SurfaceValidation);
-                }
-            };
-            self.last_profile.surface_acquire_ms = acquire_start.elapsed().as_secs_f32() * 1000.0;
-            Some(current)
+            // Late acquisition for throughput mode, first frame, or a resize after polling.
+            self.reserve_drawable()?;
+            self.early_drawable.take()
         } else {
+            self.discard_early_drawable();
+            self.last_profile.surface_acquire_ms = 0.0;
             None
         };
         let format = self

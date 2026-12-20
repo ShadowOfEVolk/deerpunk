@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, SystemTime};
 
+use deerpunk_engine_api::auth::AuthId;
 use deerpunk_engine_common::network::lan::{LanAdvertiseState, DEFAULT_GAME_PORT};
 use deerpunk_engine_common::network::protocol::SVC;
 use renet::{ClientId, ConnectionConfig, DefaultChannel, RenetServer, ServerEvent};
@@ -13,7 +14,23 @@ use crate::connect_auth;
 use crate::net::NetHudStats;
 use crate::udp_demux::DemuxServerTransport;
 
-pub const PROTOCOL_ID: u64 = 0x4445_4552_5055_4e4b;
+/// DEERPUN3 requires proof of identity before the field dictionary and join.
+pub const PROTOCOL_ID: u64 = 0x4445_4552_5055_4e33;
+/// Private transport envelope, never part of a game packet or demo.
+pub const AUTH_FRAME: u8 = 0xff;
+
+pub fn auth_frame(mut body: Vec<u8>) -> Vec<u8> {
+    body.insert(0, AUTH_FRAME);
+    body
+}
+
+pub struct Admission {
+    pub slot: u32,
+    connection: ClientId,
+    auth_id: AuthId,
+    local_name: Option<String>,
+}
+
 pub const DEFAULT_PORT: u16 = DEFAULT_GAME_PORT;
 const MAX_PLAYERS: u32 = 16;
 
@@ -38,7 +55,9 @@ pub struct ServerNet {
     host: Option<HostSession>,
     max_players: u32,
     first_remote_slot: u32,
-    pub pending_player_connect: Vec<u32>,
+    pub auth: crate::auth::ServerAuth,
+    local_name: Option<String>,
+    pub local_auth_failed: bool,
     pub pending_player_disconnect: Vec<u32>,
     public_address_extra: Vec<SocketAddr>,
     last_listen_bind: Option<SocketAddr>,
@@ -51,7 +70,9 @@ impl Default for ServerNet {
             host: None,
             max_players: MAX_PLAYERS,
             first_remote_slot: 0,
-            pending_player_connect: Vec::new(),
+            auth: Default::default(),
+            local_name: None,
+            local_auth_failed: false,
             pending_player_disconnect: Vec::new(),
             public_address_extra: Vec::new(),
             last_listen_bind: None,
@@ -84,14 +105,11 @@ impl ServerNet {
     pub fn disconnect(&mut self) {
         if let Some(mut h) = self.host.take() {
             h.transport.disconnect_all(&mut h.server);
-            let pending_connects = &self.pending_player_connect;
-            self.pending_player_disconnect.extend(
-                h.client_slots
-                    .into_values()
-                    .filter(|slot| !pending_connects.contains(slot)),
-            );
+            self.pending_player_disconnect
+                .extend(h.client_slots.into_values());
         }
-        self.pending_player_connect.clear();
+        self.auth.clear();
+        self.local_name = None;
         log::info!("[net] server disconnected");
     }
 
@@ -125,7 +143,8 @@ impl ServerNet {
             .unwrap_or_default();
         let server_config = ServerConfig {
             current_time,
-            max_clients: (self.max_players - self.first_remote_slot) as usize,
+            // A full map must still be able to authenticate a replacement for a lost link.
+            max_clients: (self.max_players - self.first_remote_slot) as usize + 4,
             protocol_id: PROTOCOL_ID,
             public_addresses: public_addresses.clone(),
             authentication: ServerAuthentication::Secure { private_key },
@@ -172,7 +191,6 @@ impl ServerNet {
     pub fn poll(
         &mut self,
         dt: Duration,
-        existing_slots: &[u32],
         lan_reply: Option<&LanAdvertiseState>,
     ) -> (Vec<(u32, Vec<u8>)>, Option<SocketAddr>) {
         let mut inbound_c2s = Vec::new();
@@ -193,11 +211,26 @@ impl ServerNet {
             Err(e) => log::warn!("[net] server transport.update: {e}"),
         }
 
-        let mut connects = Vec::new();
         while let Some(event) = h.server.get_event() {
             match event {
-                ServerEvent::ClientConnected { client_id } => connects.push(client_id),
+                ServerEvent::ClientConnected { client_id } => {
+                    if !h.server.is_connected(client_id) || client_id == 0 {
+                        h.server.disconnect(client_id);
+                        continue;
+                    }
+                    match self.auth.begin(client_id) {
+                        Ok(challenge) => h.server.send_message(
+                            client_id,
+                            DefaultChannel::ReliableOrdered,
+                            auth_frame(challenge),
+                        ),
+                        Err(_) => h.server.disconnect(client_id),
+                    }
+                }
                 ServerEvent::ClientDisconnected { client_id, reason } => {
+                    if client_id != 0 {
+                        self.auth.cancel(client_id);
+                    }
                     if let Some(slot) = h.client_slots.remove(&client_id) {
                         self.pending_player_disconnect.push(slot);
                         log::info!(
@@ -207,46 +240,132 @@ impl ServerNet {
                 }
             }
         }
-        for client_id in connects {
-            if !h.server.is_connected(client_id) || h.client_slots.contains_key(&client_id) {
-                continue;
-            }
-            // The host applies leaves before joins, so a slot released this tick is free.
-            let slot = (self.first_remote_slot..self.max_players).find(|slot| {
-                !h.client_slots.values().any(|used| used == slot)
-                    && (!existing_slots.contains(slot)
-                        || self.pending_player_disconnect.contains(slot))
-            });
-            let Some(slot) = slot else {
-                h.server.disconnect(client_id);
-                log::info!("[net] remote client {client_id} rejected: no free player slot");
-                continue;
-            };
-            h.client_slots.insert(client_id, slot);
-            self.pending_player_connect.push(slot);
-            log::info!("[net] remote client {client_id} → slot={slot}");
-        }
 
         for client_id in h.server.clients_id() {
-            let Some(&slot) = h.client_slots.get(&client_id) else {
-                continue;
-            };
+            let slot = h.client_slots.get(&client_id).copied();
             while let Some(msg) = h
                 .server
                 .receive_message(client_id, DefaultChannel::Unreliable)
             {
-                inbound_c2s.push((slot, msg.to_vec()));
+                if let Some(slot) = slot {
+                    if msg.first() != Some(&AUTH_FRAME) {
+                        inbound_c2s.push((slot, msg.to_vec()));
+                    }
+                }
             }
             while let Some(msg) = h
                 .server
                 .receive_message(client_id, DefaultChannel::ReliableOrdered)
             {
-                inbound_c2s.push((slot, msg.to_vec()));
+                if let Some(slot) = slot {
+                    if msg.first() != Some(&AUTH_FRAME) {
+                        inbound_c2s.push((slot, msg.to_vec()));
+                    }
+                } else if !msg
+                    .strip_prefix(&[AUTH_FRAME])
+                    .is_some_and(|proof| self.auth.proof(client_id, proof))
+                {
+                    self.auth.cancel(client_id);
+                    h.server.disconnect(client_id);
+                    break;
+                }
             }
         }
 
         h.transport.send_packets(&mut h.server);
         (inbound_c2s, need_public)
+    }
+
+    pub fn begin_local(&mut self, name: String) -> Result<Vec<u8>, String> {
+        self.cancel_local();
+        let challenge = self.auth.begin(0)?;
+        self.local_name = Some(name);
+        Ok(auth_frame(challenge))
+    }
+
+    pub fn cancel_local(&mut self) {
+        self.auth.cancel(0);
+        self.local_name = None;
+        self.local_auth_failed = false;
+    }
+
+    pub fn local_proof(&mut self, body: &[u8]) {
+        if self.local_name.is_some() && !self.auth.proof(0, body) {
+            self.cancel_local();
+            self.local_auth_failed = true;
+        }
+    }
+
+    /// Call after draining leaves. Consume each admission before asking for another:
+    /// a verified but silent old connection must leave before its successor joins.
+    pub fn next_admission(&mut self, players: &crate::PlayerConnections) -> Option<Admission> {
+        while let Some((connection, result)) = self.auth.take_result() {
+            let duplicate = players.list().iter().find(|p| p.auth_id == result);
+            if connection == 0 {
+                if let (Some(auth_id), Some(name)) = (result, self.local_name.take()) {
+                    if duplicate.is_none() && players.get(0).is_none() {
+                        return Some(Admission {
+                            slot: 0,
+                            connection,
+                            auth_id,
+                            local_name: Some(name),
+                        });
+                    }
+                }
+                self.local_auth_failed = true;
+                continue;
+            }
+            let Some(h) = self.host.as_mut() else {
+                continue;
+            };
+            if !h.server.is_connected(connection) {
+                continue;
+            }
+            let Some(auth_id) = result else {
+                h.server.disconnect(connection);
+                continue;
+            };
+            let slot = if let Some(old) = duplicate {
+                // Never evict a healthy peer (including a listen host).
+                let stale = h.client_slots.iter().find_map(|(&id, &slot)| {
+                    (slot == old.slot
+                        && h.transport
+                            .receive_silence(id)
+                            .is_some_and(|t| t >= Duration::from_secs(3)))
+                    .then_some(id)
+                });
+                stale.map(|id| {
+                    h.client_slots.remove(&id);
+                    h.server.disconnect(id);
+                    old.slot
+                })
+            } else {
+                (self.first_remote_slot..self.max_players).find(|&slot| players.get(slot).is_none())
+            };
+            if let Some(slot) = slot {
+                return Some(Admission {
+                    slot,
+                    connection,
+                    auth_id,
+                    local_name: None,
+                });
+            }
+            log::info!("[net] join rejected: active identity or no free player slot");
+            h.server.disconnect(connection);
+        }
+        None
+    }
+
+    pub fn attach(&mut self, players: &mut crate::PlayerConnections, join: Admission) {
+        let slot = join.slot;
+        if let Some(name) = join.local_name {
+            players.connect_local(name);
+        } else {
+            let h = self.host.as_mut().expect("admitted UDP transport");
+            h.client_slots.insert(join.connection, slot);
+            players.connect_remote(slot, format!("player{slot}"));
+        }
+        players.get_mut(slot).expect("admitted player").auth_id = Some(join.auth_id);
     }
 
     pub fn broadcast_s2c(&mut self, packets: &[Vec<u8>]) {
@@ -257,8 +376,14 @@ impl ServerNet {
             let Some(&cmd) = packet.first() else {
                 continue;
             };
-            h.server
-                .broadcast_message(channel_for_svc(cmd), packet.clone());
+            // Renet also contains peers waiting for authentication.
+            if !h.client_slots.is_empty() {
+                let bytes = renet::Bytes::copy_from_slice(packet);
+                for &id in h.client_slots.keys() {
+                    h.server
+                        .send_message(id, channel_for_svc(cmd), bytes.clone());
+                }
+            }
         }
     }
 
@@ -290,13 +415,12 @@ impl ServerNet {
                 remote_clients: 0,
             };
         };
-        let ids = h.server.clients_id();
         let mut rtt = 0.0f64;
         let mut loss = 0.0f64;
         let mut bin = 0.0f64;
         let mut bout = 0.0f64;
         let mut n = 0u32;
-        for id in ids {
+        for &id in h.client_slots.keys() {
             if let Ok(info) = h.server.network_info(id) {
                 rtt += info.rtt;
                 loss += info.packet_loss;
@@ -362,13 +486,15 @@ mod tests {
     fn poll(server: &mut ServerEngine) {
         // Loopback delivery is asynchronous on macOS, even on the same thread.
         std::thread::sleep(Duration::from_millis(2));
-        let slots = server.players.slots();
-        server.network.poll(STEP, &slots, None);
+        server.network.poll(STEP, None);
         for slot in std::mem::take(&mut server.network.pending_player_disconnect) {
             server.on_udp_player_disconnected(slot);
         }
-        for slot in std::mem::take(&mut server.network.pending_player_connect) {
-            server.on_udp_player_connected(slot);
+        while let Some(join) = server.network.next_admission(&server.players) {
+            if server.players.get(join.slot).is_some() {
+                server.on_udp_player_disconnected(join.slot);
+            }
+            server.network.attach(&mut server.players, join);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -391,14 +517,151 @@ mod tests {
         addr: SocketAddr,
         id: ClientId,
     ) -> (DemuxClientTransport, RenetClient) {
-        let (mut transport, mut client) = client(addr, id);
-        for _ in 0..8 {
+        let profile = tempfile::tempdir().unwrap();
+        let (transport, client) = client(addr, id);
+        authenticate(server, id, transport, client, profile.path())
+    }
+
+    fn authenticate(
+        server: &mut ServerEngine,
+        id: ClientId,
+        mut transport: DemuxClientTransport,
+        mut client: RenetClient,
+        profile: &std::path::Path,
+    ) -> (DemuxClientTransport, RenetClient) {
+        let mut auth = crate::auth::ClientAuth::default();
+        for _ in 0..20 {
             poll(server);
-            if transport.update(STEP, &mut client).is_err() || client.is_connected() {
+            client.update(STEP);
+            if transport.update(STEP, &mut client).is_err() || client.is_disconnected() {
                 break;
             }
+            if server
+                .network
+                .host
+                .as_ref()
+                .unwrap()
+                .client_slots
+                .contains_key(&id)
+            {
+                assert!(client.is_connected());
+                return (transport, client);
+            }
+            if client.is_connected() {
+                if let Some(msg) = client.receive_message(DefaultChannel::ReliableOrdered) {
+                    auth.challenge(profile, id, msg.strip_prefix(&[AUTH_FRAME]).unwrap())
+                        .unwrap();
+                    client.send_message(
+                        DefaultChannel::ReliableOrdered,
+                        auth_frame(auth.take_proof().unwrap()),
+                    );
+                }
+                let _ = transport.send_packets(&mut client);
+            }
         }
+        assert!(client.is_disconnected(), "join never completed");
         (transport, client)
+    }
+
+    #[test]
+    fn proof_required_before_slot_and_broadcast() {
+        let mut server = ServerEngine::new();
+        let addr = listen(&mut server);
+        let (mut transport, mut peer) = client(addr, 77);
+        let mut challenged = false;
+        for _ in 0..10 {
+            poll(&mut server);
+            server.network.broadcast_s2c(&[vec![SVC::InitDone as u8]]);
+            peer.update(STEP);
+            transport.update(STEP, &mut peer).unwrap();
+            while let Some(msg) = peer.receive_message(DefaultChannel::ReliableOrdered) {
+                assert_eq!(msg[0], AUTH_FRAME);
+                challenged = true;
+            }
+        }
+        assert!(challenged && server.players.list().is_empty());
+        peer.send_message(DefaultChannel::ReliableOrdered, vec![AUTH_FRAME, 0]);
+        transport.send_packets(&mut peer).unwrap();
+        for _ in 0..5 {
+            poll(&mut server);
+            let _ = transport.update(STEP, &mut peer);
+        }
+        assert!(peer.is_disconnected());
+        assert!(server.players.list().is_empty());
+    }
+
+    #[test]
+    fn same_profile_rejects_live_duplicate_and_replaces_silent_connection_on_full_map() {
+        let mut server = ServerEngine::new();
+        server.configure_player_slots(1, false);
+        let addr = listen(&mut server);
+        let profile = tempfile::tempdir().unwrap();
+        let (t, c) = client(addr, 10);
+        let (old, _) = authenticate(&mut server, 10, t, c, profile.path());
+        let auth_id = server.players.get(0).unwrap().auth_id.unwrap();
+        server.players.set_entity(0, 123);
+        let (t, c) = client(addr, 11);
+        let (_, duplicate) = authenticate(&mut server, 11, t, c, profile.path());
+        assert!(duplicate.is_disconnected());
+        assert_eq!(server.players.get(0).unwrap().entity, Some(123));
+        for _ in 0..11 {
+            poll(&mut server);
+        }
+        let (t, c) = client(addr, 12);
+        let (mut replacement, next) = authenticate(&mut server, 12, t, c, profile.path());
+        assert!(next.is_connected());
+        assert_eq!(server.players.get(0).unwrap().entity, None);
+        assert_eq!(server.players.get(0).unwrap().auth_id, Some(auth_id));
+        drop(old);
+        poll(&mut server);
+        assert_eq!(server.players.list().len(), 1);
+        replacement.disconnect();
+        poll(&mut server);
+        assert!(server.players.list().is_empty());
+        let (_other, _) = join(&mut server, addr, 13);
+        assert_ne!(server.players.get(0).unwrap().auth_id, Some(auth_id));
+    }
+
+    #[test]
+    fn udp_timeout_reauthenticates_but_user_disconnect_stays_offline() {
+        let mut server = ServerEngine::new();
+        let addr = listen(&mut server);
+        let profile = tempfile::tempdir().unwrap();
+        let mut net = crate::ClientNet::default();
+        net.connect(addr).unwrap();
+        let connect = |net: &mut crate::ClientNet, server: &mut ServerEngine| {
+            for _ in 0..25 {
+                for msg in net.poll(STEP) {
+                    net.handle_challenge(profile.path(), msg.strip_prefix(&[AUTH_FRAME]).unwrap())
+                        .unwrap();
+                    let proof = net.auth.take_proof().unwrap();
+                    net.send_c2s(auth_frame(proof));
+                }
+                poll(server);
+                if let Some(player) = server.players.get(0) {
+                    return player.auth_id.unwrap();
+                }
+            }
+            panic!("no verified player");
+        };
+        let id = connect(&mut net, &mut server);
+        // Advance both ends without delivering packets until netcode expires.
+        for _ in 0..55 {
+            net.poll(STEP);
+        }
+        assert!(net.finish_disconnect(true));
+        assert!(net.is_active());
+        for _ in 0..55 {
+            poll(&mut server);
+        }
+        assert!(server.players.list().is_empty());
+        assert_eq!(connect(&mut net, &mut server), id);
+        net.disconnect();
+        poll(&mut server);
+        assert!(!net.finish_disconnect(true) && !net.is_active());
+        assert!(server.players.list().is_empty());
+        net.connect(addr).unwrap();
+        assert_eq!(connect(&mut net, &mut server), id);
     }
 
     #[test]
@@ -413,11 +676,10 @@ mod tests {
         let start = std::time::Instant::now();
         client.send_message(DefaultChannel::Unreliable, b"ping".to_vec());
         transport.send_packets(&mut client).unwrap();
-        let slots = server.players.slots();
         let mut sent = None;
         loop {
             assert!(start.elapsed() < Duration::from_secs(2), "no UDP echo");
-            let (packets, _) = server.network.poll(step, &slots, None);
+            let (packets, _) = server.network.poll(step, None);
             for (slot, packet) in packets {
                 assert_eq!(packet, b"ping");
                 assert!(start.elapsed() >= Duration::from_millis(50));
@@ -448,7 +710,7 @@ mod tests {
                 let first = u32::from(reserve_local);
                 let mut remotes = Vec::new();
                 for slot in first..max_players {
-                    let (transport, client) = join(&mut server, addr, u64::from(slot));
+                    let (transport, client) = join(&mut server, addr, u64::from(slot) + 10);
                     assert!(client.is_connected(), "slot {slot} should accept a client");
                     let expected = transport.client_addr().unwrap().to_string();
                     assert!(server
@@ -460,7 +722,7 @@ mod tests {
                 let (_, overflow) = join(&mut server, addr, u64::from(max_players));
                 assert!(
                     overflow.is_disconnected(),
-                    "the transport must refuse a full map"
+                    "verified peers must still respect map capacity"
                 );
 
                 // The first remote arrived before the local client, but could not take its slot.
@@ -496,8 +758,23 @@ mod tests {
         let (mut replacement, mut new_client) = client(addr, 2);
         replacement.update(STEP, &mut new_client).unwrap();
         poll(&mut server);
+        let profile = tempfile::tempdir().unwrap();
+        let mut auth = crate::auth::ClientAuth::default();
+        for _ in 0..10 {
+            replacement.update(STEP, &mut new_client).unwrap();
+            if let Some(msg) = new_client.receive_message(DefaultChannel::ReliableOrdered) {
+                auth.challenge(profile.path(), 2, msg.strip_prefix(&[AUTH_FRAME]).unwrap())
+                    .unwrap();
+                break;
+            }
+            poll(&mut server);
+        }
+        new_client.send_message(
+            DefaultChannel::ReliableOrdered,
+            auth_frame(auth.take_proof().unwrap()),
+        );
+        replacement.send_packets(&mut new_client).unwrap();
         departing.disconnect();
-        replacement.update(STEP, &mut new_client).unwrap();
         poll(&mut server);
         let expected = replacement.client_addr().unwrap().to_string();
         assert_eq!(server.network.remote_slot_debug(), [(1, expected)]);

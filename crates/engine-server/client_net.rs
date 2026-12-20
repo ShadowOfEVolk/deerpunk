@@ -1,6 +1,6 @@
 //! Client UDP socket (connect + renet). Game wire = `CLC` / `SVC` bytes.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant, SystemTime};
 
 use deerpunk_engine_common::network::protocol::CLC;
@@ -50,6 +50,8 @@ impl LinkHealth {
 }
 
 struct ClientSession {
+    addr: SocketAddr,
+    id: u64,
     client: RenetClient,
     transport: DemuxClientTransport,
     health: LinkHealth,
@@ -59,6 +61,8 @@ struct ClientSession {
 #[derive(Default)]
 pub struct ClientNet {
     session: Option<ClientSession>,
+    pending: Option<connect_auth::TokenRequest>,
+    pub auth: crate::auth::ClientAuth,
 }
 
 impl ClientNet {
@@ -70,10 +74,33 @@ impl ClientNet {
 
     /// Transport up (connecting or connected).
     pub fn is_active(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || self.pending.is_some()
+    }
+
+    pub fn handle_challenge(
+        &mut self,
+        gamedir: &std::path::Path,
+        challenge: &[u8],
+    ) -> Result<(), String> {
+        let connection = self.session.as_ref().map_or(0, |s| s.id);
+        // Multiple local test clients can share game content without sharing an identity.
+        let profile;
+        let root = if let Some(value) = std::env::var_os("DEERPUNK_AUTH_PROFILE") {
+            let index = value
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .ok_or("DEERPUNK_AUTH_PROFILE must be a numeric profile index")?;
+            profile = gamedir.join("profiles").join(index.to_string());
+            profile.as_path()
+        } else {
+            gamedir
+        };
+        self.auth.challenge(root, connection, challenge)
     }
 
     pub fn disconnect(&mut self) {
+        self.pending = None;
+        self.auth.cancel();
         if let Some(s) = &mut self.session {
             s.transport.disconnect();
         }
@@ -83,27 +110,52 @@ impl ClientNet {
 
     pub fn connect(&mut self, server_addr: SocketAddr) -> Result<(), String> {
         self.disconnect();
-        let bind: SocketAddr = if server_addr.is_ipv4() {
-            "0.0.0.0:0".parse().unwrap()
-        } else {
-            "[::]:0".parse().unwrap()
+        self.pending = Some(connect_auth::TokenRequest::new(server_addr, false)?);
+        Ok(())
+    }
+
+    /// Only a transport timeout after entering play initiates an automatic retry.
+    /// A refusal, local disconnect or server kick is terminal.
+    pub fn finish_disconnect(&mut self, was_playing: bool) -> bool {
+        let Some(session) = self.session.as_ref().filter(|s| s.client.is_disconnected()) else {
+            return false;
         };
-        let socket = UdpSocket::bind(bind).map_err(|e| format!("bind: {e}"))?;
-        socket
-            .set_nonblocking(true)
-            .map_err(|e| format!("nonblocking: {e}"))?;
+        let addr = session.addr;
+        let retry = was_playing && session.transport.timed_out();
+        self.disconnect();
+        if retry {
+            log::info!("[net] connection timed out; reconnecting to {addr}");
+            match connect_auth::TokenRequest::new(addr, true) {
+                Ok(request) => self.pending = Some(request),
+                Err(e) => log::warn!("[net] reconnect failed: {e}"),
+            }
+        }
+        true
+    }
+
+    fn poll_token(&mut self) -> Result<(), String> {
+        let Some(request) = self.pending.as_mut() else {
+            return Ok(());
+        };
+        let Some(connect_token) = request.poll()? else {
+            return Ok(());
+        };
+        let connect_auth::TokenRequest {
+            socket,
+            addr: server_addr,
+            ..
+        } = self.pending.take().unwrap();
         let current_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
-        let client_id = current_time.as_millis() as u64;
-        log::info!("[net] connect challenge → {server_addr} client_id={client_id}");
-        let connect_token =
-            connect_auth::fetch_connect_token_on_socket(&socket, server_addr, client_id)?;
+        let id = connect_token.client_id;
         let authentication = ClientAuthentication::Secure { connect_token };
         let transport = DemuxClientTransport::new(current_time, authentication, socket)
             .map_err(|e| format!("DemuxClientTransport: {e}"))?;
         let client = RenetClient::new(ConnectionConfig::default());
         self.session = Some(ClientSession {
+            addr: server_addr,
+            id,
             client,
             transport,
             health: LinkHealth::default(),
@@ -140,11 +192,15 @@ impl ClientNet {
 
     pub fn poll(&mut self, dt: Duration) -> Vec<Vec<u8>> {
         let mut inbound_s2c = Vec::new();
+        if self.pending.is_some() {
+            if let Err(e) = self.poll_token() {
+                log::warn!("[net] connect failed: {e}");
+                self.disconnect();
+            }
+        }
         let Some(s) = &mut self.session else {
             return inbound_s2c;
         };
-        // A timed-out session stays visible until disconnect or reconnect.
-        // Don't retry the dead transport and log the same error every frame.
         if s.client.is_disconnected() {
             return inbound_s2c;
         }

@@ -379,8 +379,9 @@ A URI without a scheme is relative to the gamedir `SHADER_DIR` (`shaders/` by de
 | `create_parts` / `destroy_parts` | Compound bodies |
 | `set_body_linvel` | Set a body's linear velocity by entity |
 | `cast_capsule` | Swept capsule (dynamic) |
+| `cast_capsule_masked` | Same sweep, restricted to colliders matching a `u32` category mask before choosing the closest hit (client and server). Does not change physical contacts. |
 
-Implemented against the server world's physics engine (`ServerThreadCtx`); the registered binds fall back to doing nothing when there is no server thread.
+Server queries use the simulation world (`ServerThreadCtx`). Client queries use the local prediction world.
 
 ---
 

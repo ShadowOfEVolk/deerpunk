@@ -15,6 +15,7 @@ pub use deerpunk_engine_network::{
 
 pub mod field_apply;
 pub mod field_path;
+mod field_table;
 pub mod net_field;
 pub mod packet_log;
 pub mod prefab_net_registry;
@@ -23,6 +24,7 @@ pub mod stream_components;
 pub mod stream_rep;
 
 pub use field_path::{FieldPathId, FieldValue, NetFieldId};
+pub use field_table::{ReceiveTable, SendTable};
 pub use net_field::{NetFieldDescriptor, NetFieldKind, NetFieldRegistry};
 pub use packet_log::{
     clc_label, describe_svc_payload, format_clc_line, format_svc_line, should_log_clc,

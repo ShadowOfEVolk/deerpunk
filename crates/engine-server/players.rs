@@ -25,6 +25,8 @@ pub enum CmdMode {
 #[derive(Debug, Clone)]
 pub struct PlayerConnection {
     pub slot: u32,
+    /// Verified identity, independent of both transport id and player slot.
+    pub auth_id: Option<deerpunk_engine_api::auth::AuthId>,
     pub name: String,
     pub local: bool,
     pub entity: Option<EntityId>,
@@ -293,6 +295,7 @@ impl PlayerConnection {
     fn new(slot: u32, name: String, local: bool) -> Self {
         Self {
             slot,
+            auth_id: None,
             name,
             local,
             entity: None,

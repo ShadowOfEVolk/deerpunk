@@ -15,12 +15,7 @@ pub const ANIM_PARAMS_MAX: usize = 16;
 /// component itself never sees strings, so it stays plain POD across the
 /// host ⇄ gamelib FFI.
 pub fn anim_param_key(name: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in name.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+    crate::util::name_hash(name)
 }
 
 /// Named scalar parameters on an animated entity. POD: game libraries keep

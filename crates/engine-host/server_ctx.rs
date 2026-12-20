@@ -285,6 +285,7 @@ impl ServerThreadCtx {
             self.disconnect_udp_players();
             self.engine.lan_advertiser = None;
         }
+        self.engine.network.cancel_local();
         // Activation reconnects the local client with sequence 1. Retire its
         // old play gate and ACK cursor before the new world can stream.
         if let Some(slot) = self.engine.players.local_slot() {
@@ -785,9 +786,14 @@ impl ServerThreadCtx {
     }
 
     fn drain_loopback_client_packets(&mut self) {
-        let slot = self.engine.players.local_slot().unwrap_or(0);
         for packet in self.loopback.receive_client_packets() {
-            self.parse_client_message(slot, &packet);
+            if let Some(body) =
+                packet.strip_prefix(&[deerpunk_engine_server::server_net::AUTH_FRAME])
+            {
+                self.engine.network.local_proof(body);
+            } else if let Some(slot) = self.engine.players.local_slot() {
+                self.parse_client_message(slot, &packet);
+            }
         }
     }
 
@@ -826,22 +832,17 @@ impl ServerThreadCtx {
             .store(self.engine.enabled, Ordering::Relaxed);
     }
 
-    /// Engine teardown of one slot, then a single gamelib
-    /// `player_disconnected` callback — but only when the slot was actually
-    /// connected (UDP pending disconnects and explicit disables can race or
-    /// duplicate; a gone slot is not reported twice). The DLL call is scoped
-    /// like [`Self::finish_client_join`]'s: the borrow ends before re-entrant
-    /// MethodDB calls through the stored facade pointer can alias the ctx.
+    /// Keep the verified identity readable through the last gamelib callback.
     pub(crate) fn on_player_left(&mut self, slot: u32) {
-        let was_active = self.engine.players.get(slot).is_some();
-        self.engine.on_udp_player_disconnected(slot);
-        if was_active {
-            if let Some(dll) = &self.engine.dll {
-                unsafe {
-                    dll.player_disconnected(slot);
-                }
+        if self.engine.players.get(slot).is_none() {
+            return;
+        }
+        if let Some(dll) = &self.engine.dll {
+            unsafe {
+                dll.player_disconnected(slot);
             }
         }
+        self.engine.on_udp_player_disconnected(slot);
     }
 
     /// Explicit host disable (`ServerThreadCmd::SetEnabled(false)` —
@@ -852,6 +853,7 @@ impl ServerThreadCtx {
     /// Idempotent — loopback stop sends the disable twice; the second pass
     /// finds no attached slots and notifies nothing.
     pub fn detach_all_players_for_disable(&mut self) {
+        self.engine.network.cancel_local();
         for slot in self.engine.players.slots() {
             self.on_player_left(slot);
         }
@@ -873,17 +875,13 @@ impl ServerThreadCtx {
         crate::particles_net::drain_pending_sv_emits(self);
         self.drain_pending_net_cmds();
         self.tick_lan();
-        let slots = self.engine.players.slots();
         let duration = std::time::Duration::from_secs_f32(dt.max(0.0));
         let lan_reply = if self.engine.network.is_listening() {
             Some(self.lan_advertise_state())
         } else {
             None
         };
-        let (c2s, need_public) = self
-            .engine
-            .network
-            .poll(duration, &slots, lan_reply.as_ref());
+        let (c2s, need_public) = self.engine.network.poll(duration, lan_reply.as_ref());
         let rebound =
             need_public.is_some_and(|addr| self.engine.network.apply_need_public_addr(addr));
 
@@ -892,17 +890,22 @@ impl ServerThreadCtx {
         if rebound {
             return;
         }
-        let udp_connects = std::mem::take(&mut self.engine.network.pending_player_connect);
-        for &slot in &udp_connects {
-            self.engine.on_udp_player_connected(slot);
-        }
-        if !udp_connects.is_empty() {
-            self.finish_client_join(&udp_connects);
-        }
-
+        // Deliver the old connection's last packets before any slot handoff.
         for (slot, packet) in c2s {
             self.parse_client_message(slot, &packet);
         }
+        let mut joined = Vec::new();
+        while let Some(join) = self.engine.network.next_admission(&self.engine.players) {
+            self.on_player_left(join.slot);
+            joined.push(join.slot);
+            self.engine.network.attach(&mut self.engine.players, join);
+        }
+        if std::mem::take(&mut self.engine.network.local_auth_failed) {
+            log::warn!("[net] local authentication rejected");
+            self.loopback
+                .send_server_packet(vec![deerpunk_engine_server::server_net::AUTH_FRAME]);
+        }
+        self.finish_client_join(&joined);
     }
 
     fn start_lan_advertiser(&mut self, port: u16) {
@@ -1065,6 +1068,8 @@ impl ServerThreadCtx {
 
     /// Join init bundle for one slot (then play via `InitDone`).
     fn send_join_init(&mut self, slot: u32) {
+        let fields = self.engine.rep.field_table_packet().to_vec();
+        self.deliver_s2c_to_slot(slot, &[fields]);
         let engine = &mut self.engine;
         let defs = engine
             .rep
@@ -1100,9 +1105,15 @@ impl ServerThreadCtx {
 
     /// Local listen client joins the running server (channel hop from main).
     pub fn connect_local(&mut self, name: String) {
-        if self.engine.players.connect_local(name).is_some() {
-            let slot = self.engine.players.local_slot().unwrap_or(0);
-            self.finish_client_join(&[slot]);
+        if let Some(slot) = self.engine.players.local_slot() {
+            self.on_player_left(slot);
+        }
+        match self.engine.network.begin_local(name) {
+            Ok(packet) => self.loopback.send_server_packet(packet),
+            Err(e) => {
+                log::warn!("[net] cannot start local authentication: {e}");
+                self.engine.network.local_auth_failed = true;
+            }
         }
     }
 
@@ -2022,30 +2033,42 @@ impl ServerThreadCtx {
         exclude_entity: u64,
         out: &mut crate::engine_api::physics::CapsuleCastHitOut,
     ) -> i32 {
-        if center.is_null() || dir.is_null() {
-            return -1;
-        }
-        let center = unsafe { [*center, *center.add(1), *center.add(2)] };
-        let dir = unsafe { [*dir, *dir.add(1), *dir.add(2)] };
-        *out = crate::engine_api::physics::CapsuleCastHitOut::default();
-        match self.engine.physics.cast_capsule(
+        self.api_physics_cast_capsule_masked(
             center,
             half_height,
             radius,
             dir,
             max_dist,
             exclude_entity,
-        ) {
-            Some(hit) => {
-                out.hit = 1;
-                out.start_solid = u32::from(hit.start_solid);
-                out.toi = hit.toi;
-                out.normal = hit.normal;
-                out.point = hit.point;
-                out.entity = hit.entity;
-                1
-            }
-            None => 0,
+            u32::MAX,
+            out,
+        )
+    }
+
+    #[methoddb::bind(name = "cast_capsule_masked")]
+    pub fn api_physics_cast_capsule_masked(
+        &mut self,
+        center: *const f32,
+        half_height: f32,
+        radius: f32,
+        dir: *const f32,
+        max_dist: f32,
+        exclude_entity: u64,
+        mask: u32,
+        out: &mut crate::engine_api::physics::CapsuleCastHitOut,
+    ) -> i32 {
+        // SAFETY: both input vectors are borrowed from the SDK for this call.
+        unsafe {
+            out.cast(
+                self.engine.physics.as_mut(),
+                center,
+                half_height,
+                radius,
+                dir,
+                max_dist,
+                exclude_entity,
+                mask,
+            )
         }
     }
 
@@ -3092,6 +3115,52 @@ pub(super) mod tests {
             map_started: false,
             last_overload_warn: None,
         }
+    }
+
+    #[test]
+    fn loopback_requires_provider_acceptance_before_join_and_rejects_stale_results() {
+        use deerpunk_engine_server::server_net::{auth_frame, AUTH_FRAME};
+        let mut ctx = test_ctx();
+        ctx.engine.set_enabled(true);
+        let mut client = deerpunk_engine_server::ClientNet::default();
+        assert!(client.auth.register(12));
+        assert!(ctx.engine.network.auth.register(12));
+        let mut buf = [0; 128];
+        let mut request = |ctx: &mut ServerThreadCtx| {
+            ctx.connect_local("host".into());
+            let packets = ctx.loopback.receive_server_packets();
+            let challenge = packets[0].strip_prefix(&[AUTH_FRAME]).unwrap();
+            client.auth.cancel();
+            client.handle_challenge(&ctx.gamedir, challenge).unwrap();
+            let (id, n) = client.auth.poll(&mut buf).unwrap().unwrap();
+            assert_eq!(n, 32);
+            assert!(client.auth.submit(id, b"external credential"));
+            ctx.loopback
+                .send_client_packet(auth_frame(client.auth.take_proof().unwrap()));
+            ctx.tick_net_server(0.01);
+            ctx.drain_loopback_client_packets();
+            assert!(ctx.engine.players.list().is_empty());
+            let (request, len) = ctx.engine.network.auth.poll(&mut buf).unwrap().unwrap();
+            assert_eq!(&buf[32..len], b"external credential");
+            request
+        };
+        let stale = request(&mut ctx);
+        ctx.detach_all_players_for_disable();
+        let denied = request(&mut ctx);
+        assert!(!ctx.engine.network.auth.accept(stale, &[1; 16]));
+        assert!(ctx.engine.network.auth.reject(denied));
+        ctx.tick_net_server(0.01);
+        assert!(ctx.engine.players.list().is_empty());
+        assert_eq!(ctx.loopback.receive_server_packets(), [vec![AUTH_FRAME]]);
+        let accepted = request(&mut ctx);
+        assert!(ctx.engine.network.auth.accept(accepted, &[3; 16]));
+        ctx.tick_net_server(0.01);
+        let id = ctx.engine.players.get(0).unwrap().auth_id.unwrap();
+        assert_eq!(&id[..4], &12u32.to_le_bytes());
+        assert_eq!(&id[4..], &[3; 16]);
+        assert!(ctx.engine.slots_play.is_ready(0));
+        ctx.detach_all_players_for_disable();
+        assert!(ctx.engine.players.list().is_empty());
     }
 
     #[cfg(feature = "client")]

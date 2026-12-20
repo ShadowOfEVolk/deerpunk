@@ -45,6 +45,8 @@ pub enum SVC {
     /// Server performance telemetry (`super::server_perf::ServerPerfRpc`).
     /// Body: `[f32 LE tps][f32 LE target][f32 LE tick_ms]`.
     ServerPerf = 17,
+    /// Reliable join dictionary: u16 count, then (u64 path hash, u8 wire kind).
+    FieldTable = 18,
 }
 
 impl SVC {
@@ -68,6 +70,7 @@ impl SVC {
             15 => Some(Self::Voice),
             16 => Some(Self::BlobChunk),
             17 => Some(Self::ServerPerf),
+            18 => Some(Self::FieldTable),
             _ => None,
         }
     }

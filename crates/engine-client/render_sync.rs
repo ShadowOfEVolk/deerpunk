@@ -40,8 +40,12 @@ pub fn apply_renderer_cvars(cvar: &CvarSystem, client: &mut ClientEngine) {
         cvar.get_f32_or("r_light_quantize_rgb", 0.0) >= 0.5,
     );
     r.set_ambient_min(cvar.get_f32_or("r_ambient_min", 0.015));
-    r.set_vsync(cvar.get_bool_or("r_vsync", true));
-    r.set_benchmark(cvar.get_bool_or("r_benchmark", false));
+    let benchmark = cvar.get_bool_or("r_benchmark", false);
+    r.set_presentation(
+        cvar.get_bool_or("r_vsync", true),
+        !benchmark && cvar.get_bool_or("r_low_latency", true),
+    );
+    r.set_benchmark(benchmark);
     let e = cvar.get_f32_or("r_exposure", 1.0);
     r.set_exposure_override(if e < 0.0 { None } else { Some(e) });
     r.set_exposure_compensation(cvar.get_f32_or("r_exposure_compensation", 0.0));

@@ -637,7 +637,8 @@ mod tests {
             cold,
             hot,
         };
-        let decoded = StreamInRpc::decode(&rpc.encode()).unwrap();
+        let bytes = rpc.encode(&Default::default());
+        let decoded = StreamInRpc::decode(&bytes, &Default::default()).unwrap();
         assert!(decoded
             .cold
             .iter()

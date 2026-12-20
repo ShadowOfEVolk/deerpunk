@@ -1,6 +1,6 @@
 //! Prefab-driven replication wire packets (SVC payloads without command byte).
 use super::field_path::{Cursor, FieldValue, PropertyId};
-use super::net_field::PropertyStorage;
+use super::field_table::{ReceiveTable, SendTable};
 use super::prefab_net_registry::PrefabNetId;
 use super::protocol::SVC;
 use crate::components::NetworkDirty;
@@ -52,53 +52,8 @@ pub struct PrefabDefRpc {
     pub def: EntityDef,
 }
 
-/// `Mesh3D.uri` uses a length tag: `0` = prefab default, `1..255` = UTF-8 URI bytes.
-fn encode_field(path: PropertyId, value: &FieldValue, out: &mut Vec<u8>) {
-    use crate::property::PropertyRegistry;
-    let reg = PropertyRegistry::global()
-        .lock()
-        .expect("net field registry lock poisoned");
-    let tagged_str = reg.get(path).map(|d| {
-        matches!(
-            d.storage,
-            PropertyStorage::Mesh3dUri | PropertyStorage::DrawMaterialUri
-        )
-    });
-    if tagged_str == Some(true) {
-        match value {
-            FieldValue::PrefabDefault => out.push(0),
-            FieldValue::Str(s) => {
-                let b = s.as_bytes();
-                let n = b.len().min(255);
-                out.push(n as u8);
-                out.extend_from_slice(&b[..n]);
-            }
-            _ => value.encode(out),
-        }
-        return;
-    }
-    value.encode(out);
-}
-
-pub(crate) fn encode_fields(out: &mut Vec<u8>, fields: &[(PropertyId, FieldValue)]) {
-    out.push(fields.len().min(255) as u8);
-    for (path, value) in fields.iter().take(255) {
-        path.encode_le(out);
-        encode_field(*path, value, out);
-    }
-}
-
-pub(crate) fn decode_fields(c: &mut Cursor<'_>) -> Option<Vec<(PropertyId, FieldValue)>> {
-    let count = c.u8()? as usize;
-    let mut fields = Vec::with_capacity(count.min(32));
-    for _ in 0..count {
-        let path = PropertyId::decode(c.u32()?)?;
-        let value = FieldValue::decode(path, c)?;
-        fields.push((path, value));
-    }
-    Some(fields)
-}
-
+// Standalone RPCs do not depend on ordered stream initialization. An empty
+// table uses fixed indices and inline signatures for game-defined properties.
 impl SpawnPrefabRpc {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(64);
@@ -107,8 +62,9 @@ impl SpawnPrefabRpc {
         let n = name.len().min(255);
         out.push(n as u8);
         out.extend_from_slice(&name[..n]);
-        encode_fields(&mut out, &self.cold);
-        encode_fields(&mut out, &self.hot);
+        let table = SendTable::default();
+        table.encode_fields(&mut out, &self.cold);
+        table.encode_fields(&mut out, &self.hot);
         out
     }
 
@@ -116,8 +72,9 @@ impl SpawnPrefabRpc {
         let mut c = Cursor::new(payload);
         let net_id = c.u16()?;
         let prefab = c.string()?;
-        let cold = decode_fields(&mut c)?;
-        let hot = decode_fields(&mut c)?;
+        let table = ReceiveTable::default();
+        let cold = table.decode_fields(&mut c)?;
+        let hot = table.decode_fields(&mut c)?;
         Some(Self {
             net_id,
             prefab,
@@ -138,14 +95,14 @@ impl NetDeltaRpc {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(32);
         out.extend_from_slice(&self.net_id.to_le_bytes());
-        encode_fields(&mut out, &self.fields);
+        SendTable::default().encode_fields(&mut out, &self.fields);
         out
     }
 
     pub fn decode(payload: &[u8]) -> Option<Self> {
         let mut c = Cursor::new(payload);
         let net_id = c.u16()?;
-        let fields = decode_fields(&mut c)?;
+        let fields = ReceiveTable::default().decode_fields(&mut c)?;
         Some(Self { net_id, fields })
     }
 
@@ -232,8 +189,10 @@ mod tests {
             )],
             hot: vec![],
         };
-        let bytes = rpc.encode();
-        let decoded = super::super::stream_rep::StreamInRpc::decode(&bytes).unwrap();
+        let bytes = rpc.encode(&SendTable::default());
+        let decoded =
+            super::super::stream_rep::StreamInRpc::decode(&bytes, &ReceiveTable::default())
+                .unwrap();
         assert_eq!(decoded.net_id, 9);
         assert_eq!(decoded.generation, 2);
         assert_eq!(decoded.prefab_id.0, 3);

@@ -211,7 +211,38 @@ pub trait PhysicsBackend: Send {
         max_dist: f32,
         exclude_entity: u64,
     ) -> Option<CapsuleCastHit> {
-        let _ = (center, half_height, radius, dir, max_dist, exclude_entity);
+        self.cast_capsule_masked(
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            exclude_entity,
+            u32::MAX,
+        )
+    }
+
+    /// As [`Self::cast_capsule`], restricted to colliders whose category
+    /// intersects `mask`. Narrow the query, not the body's solver groups.
+    fn cast_capsule_masked(
+        &mut self,
+        center: [f32; 3],
+        half_height: f32,
+        radius: f32,
+        dir: [f32; 3],
+        max_dist: f32,
+        exclude_entity: u64,
+        mask: u32,
+    ) -> Option<CapsuleCastHit> {
+        let _ = (
+            center,
+            half_height,
+            radius,
+            dir,
+            max_dist,
+            exclude_entity,
+            mask,
+        );
         None
     }
 

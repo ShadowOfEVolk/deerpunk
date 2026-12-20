@@ -2903,30 +2903,42 @@ impl crate::Host {
         exclude_entity: u64,
         out: &mut CapsuleCastHitOut,
     ) -> i32 {
-        if center.is_null() || dir.is_null() {
-            return -1;
-        }
-        let center = unsafe { [*center, *center.add(1), *center.add(2)] };
-        let dir = unsafe { [*dir, *dir.add(1), *dir.add(2)] };
-        *out = CapsuleCastHitOut::default();
-        match self.client_physics.cast_capsule(
+        self.api_physics_cast_capsule_masked(
             center,
             half_height,
             radius,
             dir,
             max_dist,
             exclude_entity,
-        ) {
-            Some(hit) => {
-                out.hit = 1;
-                out.start_solid = u32::from(hit.start_solid);
-                out.toi = hit.toi;
-                out.normal = hit.normal;
-                out.point = hit.point;
-                out.entity = hit.entity;
-                1
-            }
-            None => 0,
+            u32::MAX,
+            out,
+        )
+    }
+
+    #[methoddb::bind(name = "cast_capsule_masked")]
+    pub fn api_physics_cast_capsule_masked(
+        &mut self,
+        center: *const f32,
+        half_height: f32,
+        radius: f32,
+        dir: *const f32,
+        max_dist: f32,
+        exclude_entity: u64,
+        mask: u32,
+        out: &mut CapsuleCastHitOut,
+    ) -> i32 {
+        // SAFETY: both input vectors are borrowed from the SDK for this call.
+        unsafe {
+            out.cast(
+                self.client_physics.as_mut(),
+                center,
+                half_height,
+                radius,
+                dir,
+                max_dist,
+                exclude_entity,
+                mask,
+            )
         }
     }
 

@@ -84,6 +84,10 @@ impl DemuxServerTransport {
         self.netcode_server.client_addr(client_id)
     }
 
+    pub(crate) fn receive_silence(&self, id: ClientId) -> Option<Duration> {
+        self.netcode_server.time_since_last_received_packet(id)
+    }
+
     pub fn disconnect_all(&mut self, server: &mut RenetServer) {
         for client_id in self.netcode_server.clients_id() {
             let server_result = self.netcode_server.disconnect(client_id);
@@ -264,6 +268,11 @@ impl DemuxClientTransport {
             self.lag = None;
         }
         Ok(())
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        self.netcode_client.disconnect_reason()
+            == Some(renetcode::DisconnectReason::ConnectionTimedOut)
     }
 
     pub(crate) fn receive_silence(&self) -> Duration {
