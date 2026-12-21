@@ -45,6 +45,68 @@ pub struct FrameCtx<'a> {
     pub res: &'a mut FrameResources,
 }
 
+impl FrameCtx<'_> {
+    /// Resolve the attachment load op for an HDR color pass. A material
+    /// camera's first writer initializes the shared scratch; later passes
+    /// accumulate into it. Ordinary cameras keep their existing load ops.
+    pub(crate) fn hdr_color_load(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::LoadOp<wgpu::Color> {
+        let Some(color) = &mut self.res.material_camera_color else {
+            return load;
+        };
+        if std::mem::replace(&mut color.written, true) {
+            return wgpu::LoadOp::Load;
+        }
+        match (self.snapshot.color_load, load) {
+            (_, wgpu::LoadOp::Clear(value)) => wgpu::LoadOp::Clear(value),
+            (deerpunk_engine_common::components::ColorLoad::Load, _) => {
+                // The sampled output is not bound as an attachment. Restore
+                // its old content before opening the first color pass.
+                let scratch = self.hdr_view.texture();
+                encoder.copy_texture_to_texture(
+                    color.output.as_image_copy(),
+                    scratch.as_image_copy(),
+                    scratch.size(),
+                );
+                wgpu::LoadOp::Load
+            }
+            (deerpunk_engine_common::components::ColorLoad::Clear, _) => {
+                let [r, g, b, a] = self.snapshot.clear.map(f64::from);
+                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+            }
+        }
+    }
+}
+
+/// Persistent sampled output of a material camera, and whether this encode
+/// wrote any HDR color. No color pass means the old output stays intact.
+pub(crate) struct MaterialCameraColor {
+    output: wgpu::Texture,
+    written: bool,
+}
+
+impl MaterialCameraColor {
+    pub(crate) fn new(output: wgpu::Texture) -> Self {
+        Self {
+            output,
+            written: false,
+        }
+    }
+
+    pub(crate) fn copy_to_output(&self, encoder: &mut wgpu::CommandEncoder, scratch: &wgpu::Texture) {
+        if self.written {
+            encoder.copy_texture_to_texture(
+                scratch.as_image_copy(),
+                self.output.as_image_copy(),
+                scratch.size(),
+            );
+        }
+    }
+}
+
 /// Cross-pass artifacts of one frame, published by the pass that produces
 /// them and consumed by the passes that read them. Created fresh by the
 /// encoder per frame, so nothing leaks between frames.
@@ -54,6 +116,7 @@ pub struct FrameCtx<'a> {
 /// (debug views, bloom input) bridge the camera phase into the post phase.
 #[derive(Default)]
 pub struct FrameResources {
+    pub(crate) material_camera_color: Option<MaterialCameraColor>,
     /// This camera's depth ring slot (provider-published, per camera).
     pub depth: Option<DepthViews>,
     /// The primary camera's G-buffer colour targets of this frame's geometry

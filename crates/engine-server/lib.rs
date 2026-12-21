@@ -1,7 +1,6 @@
 pub mod auth;
 pub mod client_net;
 pub mod connect_auth;
-pub mod lan_advertiser;
 pub mod net;
 pub mod network;
 pub mod players;
@@ -13,7 +12,6 @@ pub mod server_net;
 pub mod systems;
 pub mod udp_demux;
 
-pub use lan_advertiser::LanAdvertiser;
 pub use net::{ClientNet, NetHudStats, ServerNet, DEFAULT_PORT, PROTOCOL_ID};
 pub use network::ServerPrefabReplication;
 pub use players::{PlayerConnection, PlayerConnections};

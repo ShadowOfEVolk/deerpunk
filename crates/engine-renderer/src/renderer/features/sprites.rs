@@ -31,6 +31,7 @@ impl Renderer {
         let gpu_insts = self.build_instances_from(&ctx.snapshot.instances);
         self.write_buffers(&gpu_insts, ctx.snapshot.view_proj);
         {
+            let color_load = ctx.hdr_color_load(encoder, wgpu::LoadOp::Load);
             ctx.draw_acc.note_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3d pass"),
@@ -39,7 +40,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: color_load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],

@@ -13,10 +13,11 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::slice;
+use std::sync::Arc;
 
 use crate::network::visibility::Visibility;
 use deerpunk_engine_common::components::{
-    BaselineEntry, NetworkBaseline, NetworkDirty, NetworkEntity,
+    BaselineEntry, NetworkBaseline, NetworkDirty, NetworkEntity, TransformComponent, NET_FIELDS_MAX,
 };
 use deerpunk_engine_common::network::field_apply::{read_field, stream_in_field_snapshot};
 use deerpunk_engine_common::network::field_path::FieldValue;
@@ -24,7 +25,7 @@ use deerpunk_engine_common::network::{
     encode_update_batch_packet, PrefabDefRpc, PrefabNetId, PrefabNetRegistry, SendTable,
     StreamEntityUpdate, StreamInRpc, StreamOutRpc,
 };
-use deerpunk_engine_common::property::PropertyId;
+use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::scene::PrefabManager;
 use deerpunk_engine_common::world::{
     ComponentId, EntityId, SystemId, SystemSchedule, WatchEvent, World,
@@ -84,6 +85,17 @@ struct BindOutcome {
     dormant: bool,
 }
 
+// Bit i addresses hot[i], not a component id or a negotiated wire index.
+const _: () = assert!(NET_FIELDS_MAX < u32::BITS as usize);
+type HotPlan = Arc<[(ComponentId, u32)]>;
+
+struct BoundEntity {
+    net_id: u16,
+    plan: HotPlan,
+    pending: u32,
+    layout_changed: bool,
+}
+
 #[derive(Default)]
 pub struct ServerPrefabReplication {
     /// Zone/PVS visibility filter (unconfigured = no restriction).
@@ -94,7 +106,9 @@ pub struct ServerPrefabReplication {
     bindings: HashMap<u16, PrefabNetId>,
     /// Reverse of [`Self::bindings`]: entity → net id. Lets the OnRemove
     /// observer unbind without reading the (possibly already freed) component.
-    entity_net: HashMap<EntityId, u16>,
+    entity_net: HashMap<EntityId, BoundEntity>,
+    /// Resolve names in this world once per distinct ordered set of hot paths.
+    hot_plans: HashMap<Vec<u32>, HotPlan>,
     /// Net ids whose entity / component went away since the last
     /// [`Self::run_systems`], with the slots that held them; drained as
     /// per-holder `StreamOut`s at the next run (invisible recipients —
@@ -415,6 +429,40 @@ impl ServerPrefabReplication {
         None
     }
 
+    fn hot_plan(&mut self, world: &World, net: &NetworkEntity) -> HotPlan {
+        let paths = &net.hot[..net.hot_count as usize];
+        if let Some(plan) = self.hot_plans.get(paths) {
+            return Arc::clone(plan);
+        }
+        let reg = PropertyRegistry::global()
+            .lock()
+            .expect("property registry");
+        let mut owners: Vec<(ComponentId, u32)> = Vec::new();
+        for (index, &path) in paths.iter().enumerate() {
+            // Registry descriptors can originate in another world. Resolve
+            // the local Flecs id even if the entity lacks this component yet.
+            let Some(id) = reg
+                .component_key(PropertyId::from_u32(path))
+                .and_then(|key| world.component_lookup(key))
+            else {
+                log::warn!(
+                    "[prefab_rep] unresolved hot property {path} on {}",
+                    net.prefab_str()
+                );
+                continue;
+            };
+            let bit = 1 << index;
+            if let Some((_, mask)) = owners.iter_mut().find(|(owner, _)| *owner == id) {
+                *mask |= bit;
+            } else {
+                owners.push((id, bit));
+            }
+        }
+        let plan = HotPlan::from(owners);
+        self.hot_plans.insert(paths.to_vec(), Arc::clone(&plan));
+        plan
+    }
+
     /// Bind one [`NetworkEntity`]: validate the prefab, assign/keep `net_id`
     /// (in-place component write — no Flecs event, no dirty mark) and record
     /// the binding. Returns `None` for entities that cannot stream (empty
@@ -436,8 +484,19 @@ impl ServerPrefabReplication {
         // Fast path: already bound by THIS entity (the common per-tick case).
         // The prefab id was resolved at bind time; no name work, no registry
         // lookups. A binding recorded under another entity's id is not ours.
-        if net.net_id != 0 && self.entity_net.get(&entity) == Some(&net.net_id) {
+        if let Some(bound) = self
+            .entity_net
+            .get(&entity)
+            .filter(|b| b.net_id == net.net_id)
+        {
             if let Some(&prefab_id) = self.bindings.get(&net.net_id) {
+                if bound.layout_changed {
+                    let plan = self.hot_plan(world, net);
+                    let bound = self.entity_net.get_mut(&entity).unwrap();
+                    bound.plan = plan;
+                    bound.layout_changed = false;
+                    bound.pending = (1u32 << net.hot_count) - 1;
+                }
                 return Some(BindOutcome {
                     net_id: net.net_id,
                     prefab_id,
@@ -479,14 +538,23 @@ impl ServerPrefabReplication {
         // A replaced `NetworkEntity` (component re-`set` with a fresh id) is
         // not an OnRemove: retire the entity's previous binding so the client
         // sees StreamOut(old) before StreamIn(new).
-        if let Some(&old_net_id) = self.entity_net.get(&entity) {
+        if let Some(old_net_id) = self.entity_net.get(&entity).map(|b| b.net_id) {
             if old_net_id != net_id && self.bindings.remove(&old_net_id).is_some() {
                 self.retire_binding(old_net_id);
             }
         }
         net.net_id = net_id;
         self.bindings.insert(net_id, prefab_id);
-        self.entity_net.insert(entity, net_id);
+        let plan = self.hot_plan(world, net);
+        self.entity_net.insert(
+            entity,
+            BoundEntity {
+                net_id,
+                plan,
+                pending: 0,
+                layout_changed: false,
+            },
+        );
         Some(BindOutcome {
             net_id,
             prefab_id,
@@ -608,9 +676,8 @@ impl ServerPrefabReplication {
         let ptr = world.get_raw(entity, baseline_id) as *mut NetworkBaseline;
         if ptr.is_null() {
             // Deferred Flecs run (spawn gate): the component add is queued, so
-            // route the first write through the API. Its `OnSet` event re-adds
-            // the dirty tag after this queued removal; the next hot-delta pass
-            // compares against this baseline and drains the tag — no packet.
+            // route the first write through the API. The observer ignores
+            // baseline bookkeeping.
             let mut value = NetworkBaseline {
                 generation,
                 ..Default::default()
@@ -651,12 +718,13 @@ impl ServerPrefabReplication {
             world,
             rep: self,
             ne_id,
+            transform_id: world.component_init::<TransformComponent>(),
             dirty_id,
             baseline_id,
         }));
         let ctx_ptr = (ctx as *mut RepFfiCtx) as *mut c_void;
         if world
-            .register_observer("_", &[WatchEvent::OnSet], ctx_ptr, on_set_mark_dirty)
+            .register_component_observer("_", &[WatchEvent::OnSet], ctx_ptr, on_set_mark_dirty)
             .is_err()
         {
             log::warn!("[prefab_rep] OnSet observer failed — replicated writes stay unmarked");
@@ -714,29 +782,36 @@ struct RepFfiCtx {
     world: *const World,
     rep: *mut ServerPrefabReplication,
     ne_id: ComponentId,
+    transform_id: ComponentId,
     dirty_id: ComponentId,
     baseline_id: ComponentId,
 }
 
-/// Flecs `OnSet` bridge: tag every written entity for the next hot-delta emit.
-///
-/// `ecs_add_id` fires `OnAdd` (not `OnSet`), so the observer cannot recurse;
-/// the `has` guard additionally skips entities already tagged in this batch.
-extern "C-unwind" fn on_set_mark_dirty(
-    entities: *const EntityId,
-    count: u32,
-    _dt: f32,
-    ctx: *mut c_void,
-) {
-    if entities.is_null() || count == 0 {
+/// Merge all component writes before the next emit, even while Flecs defers
+/// structural changes (an added tag may not yet be visible to `has`).
+fn on_set_mark_dirty(entities: &[EntityId], component: ComponentId, ctx: *mut c_void) {
+    // SAFETY: see RepFfiCtx. Replication's own component writes must not
+    // re-enter the binding map while stream-in is recording a baseline.
+    let c = unsafe { &*(ctx as *const RepFfiCtx) };
+    if component == c.baseline_id || component == c.dirty_id {
         return;
     }
-    // SAFETY: `ctx` is the `RepFfiCtx` leaked at registration (see its SAFETY
-    // contract); `world` is address-stable and alive for the server lifetime.
-    let c = unsafe { &*(ctx as *const RepFfiCtx) };
     let world = unsafe { &*c.world };
-    for i in 0..count as usize {
-        let entity = unsafe { *entities.add(i) };
+    for &entity in entities {
+        // SAFETY: server writes and replication run serially. Release the
+        // binding borrow before adding a tag, which can fire other observers.
+        let bindings = unsafe { &mut (*c.rep).entity_net };
+        let Some(bound) = bindings.get_mut(&entity) else {
+            continue; // first stream-in always reads the whole entity
+        };
+        if component == c.ne_id {
+            bound.layout_changed = true;
+        } else if let Some((_, mask)) = bound.plan.iter().find(|(id, _)| *id == component) {
+            bound.pending |= mask;
+        } else if component != c.transform_id {
+            continue;
+        }
+        // Movement matters for AOI even when the transform is cold.
         if !world.has(entity, c.dirty_id) {
             world.add_component(entity, c.dirty_id);
         }
@@ -768,7 +843,7 @@ extern "C-unwind" fn on_net_entity_removed(
         let entity = unsafe { *entities.add(i) };
         // Stale membership must not bleed into a reused entity id.
         rep.visibility.remove_entity(entity);
-        let Some(net_id) = rep.entity_net.remove(&entity) else {
+        let Some(BoundEntity { net_id, .. }) = rep.entity_net.remove(&entity) else {
             continue;
         };
         if rep.bindings.remove(&net_id).is_none() {
@@ -914,6 +989,11 @@ extern "C-unwind" fn rep_hot_delta_system(
             world.remove(entity, c.dirty_id);
             continue;
         }
+        let Some(bound) = rep.entity_net.get_mut(&entity) else {
+            world.remove(entity, c.dirty_id);
+            continue;
+        };
+        let mut pending = std::mem::take(&mut bound.pending);
         let baseline_ptr = world.get_raw(entity, c.baseline_id) as *mut NetworkBaseline;
         let baseline = unsafe { baseline_ptr.as_ref() };
         let Some(baseline) = baseline else {
@@ -924,7 +1004,10 @@ extern "C-unwind" fn rep_hot_delta_system(
             continue;
         };
         changed.clear();
-        for path in net.hot_paths() {
+        while pending != 0 {
+            let index = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            let path = PropertyId::from_u32(net.hot[index]);
             let Some(val) = read_field(world, entity, path) else {
                 continue;
             };
@@ -1060,6 +1143,65 @@ mod dirty_delta_tests {
             e2_net
         );
         assert!(rep.net_id_of(&world, e2).is_none());
+    }
+
+    #[test]
+    fn movement_does_not_resend_hot_uri_and_rejoin_keeps_pending_edits() {
+        use deerpunk_engine_common::components::Mesh3D;
+        use deerpunk_engine_common::network::field_apply::apply_field;
+
+        let mut rep = ServerPrefabReplication::new();
+        rep.prefab_ids.register(PrefabNetId(1), "actor").unwrap();
+        let world = World::new();
+        register_engine_layout_properties(&world);
+        let actor = world.spawn();
+        let mesh = world.component_init::<Mesh3D>();
+        let position = PropertyId::TRANSFORM_POSITION;
+        let uri = PropertyId::MESH3D_MESH;
+        let mut net = NetworkEntity::from_paths(&[uri, position], &[]);
+        net.set_prefab("actor");
+        world.set(actor, mesh, Mesh3D::with_uri("original"));
+        world.set(
+            actor,
+            world.component_init::<TransformComponent>(),
+            TransformComponent::default(),
+        );
+        world.set(actor, world.component_init::<NetworkEntity>(), net);
+        let snapshot = rep.snapshot_for_slot(&world, 0);
+        let initial = StreamInRpc::decode(&snapshot[0][1..], &Default::default()).unwrap();
+        assert_eq!(initial.hot.len(), 2);
+        assert!(rep.tick(&world).is_empty());
+
+        // An indirect URI has no POD baseline and would always be sent if read.
+        apply_field(&world, actor, position, &FieldValue::Vec3([1.0; 3]));
+        let packets = rep.tick(&world);
+        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..], &Default::default()).unwrap();
+        assert!(matches!(
+            batch.updates[0].fields.as_slice(),
+            [(p, FieldValue::Vec3(v))] if *p == position && *v == [1.0; 3]
+        ));
+
+        // Repeated writes coalesce; an intervening snapshot must neither
+        // consume the existing holder's update nor serve stale data.
+        world.set(actor, mesh, Mesh3D::with_uri("intermediate"));
+        apply_field(&world, actor, position, &FieldValue::Vec3([2.0; 3]));
+        world.set(actor, mesh, Mesh3D::with_uri("final"));
+        let check = |fields: &[(PropertyId, FieldValue)]| {
+            assert!(matches!(
+                fields,
+                [(u, FieldValue::Str(s)), (p, FieldValue::Vec3(v))]
+                    if *u == uri && s == "final" && *p == position && *v == [2.0; 3]
+            ));
+        };
+        for _ in 0..2 {
+            let packets = rep.snapshot_for_slot(&world, 1);
+            let join = StreamInRpc::decode(&packets[0][1..], &Default::default()).unwrap();
+            check(&join.hot);
+        }
+        let packets = rep.tick(&world);
+        let batch = StreamUpdateBatchRpc::decode(&packets[0][1..], &Default::default()).unwrap();
+        check(&batch.updates[0].fields);
+        assert!(rep.tick(&world).is_empty());
     }
 
     /// AOI: near slot gets `stream.in` + hot deltas, far slot gets nothing,

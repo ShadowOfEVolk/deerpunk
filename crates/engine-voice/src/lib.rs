@@ -105,18 +105,27 @@ impl VoiceEncoder {
     /// rejected the block — the caller should reset the backlog rather than
     /// retry the same samples.
     pub fn encode_frame(&mut self) -> Option<Result<Vec<u8>, String>> {
-        if self.pending.len() < FRAME_SAMPLES {
-            return None;
-        }
-        let block: Vec<i16> = self.pending.drain(..FRAME_SAMPLES).collect();
+        self.encode_frame_with(|_| {})
+    }
+
+    /// Like `encode_frame`, but exposes the source block for a successfully
+    /// encoded packet. Meter-only samples never enter this queue.
+    pub fn encode_frame_with(
+        &mut self,
+        on_encoded: impl FnOnce(&[i16; FRAME_SAMPLES]),
+    ) -> Option<Result<Vec<u8>, String>> {
+        let block = self.pending.first_chunk::<FRAME_SAMPLES>()?;
         let mut out = vec![0u8; MAX_OPUS_BYTES];
-        match self.enc.encode(&block, &mut out) {
+        let result = match self.enc.encode(block, &mut out) {
             Ok(len) => {
+                on_encoded(block);
                 out.truncate(len);
-                Some(Ok(out))
+                Ok(out)
             }
-            Err(e) => Some(Err(format!("opus encode: {}", e.description()))),
-        }
+            Err(e) => Err(format!("opus encode: {}", e.description())),
+        };
+        self.pending.drain(..FRAME_SAMPLES);
+        Some(result)
     }
 
     /// Meter without queueing. Keep the loudest block in this update so a

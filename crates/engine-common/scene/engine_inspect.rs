@@ -279,6 +279,7 @@ fn dump_arena_colliders(
                 "restitution": e.restitution,
                 "mass": e.mass,
                 "contact_skin": e.contact_skin,
+                "restitution_combine": e.restitution_combine,
             })
         })
         .collect();

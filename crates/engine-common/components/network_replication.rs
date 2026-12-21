@@ -15,10 +15,9 @@ pub const REPL_VEC3_EPS: f32 = 0.002;
 /// Tag: entity has replicated-field writes since the last server hot-delta
 /// emit.
 ///
-/// Added by the server's Flecs `OnSet` observer and the field-write choke
-/// points ([`crate::network::field_apply`], property access); removed by the
-/// server hot-delta system after the entity was compared against its
-/// [`NetworkBaseline`]. Dormant entities keep the tag until they wake up.
+/// The server's Flecs `OnSet` observer schedules bound entities for hot
+/// comparisons or movement relevance. The binding records which fields
+/// need a comparison. The hot-delta system drains the tag each tick.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NetworkDirty {
@@ -73,8 +72,7 @@ impl BaselineEntry {
     ///
     /// `Str` / `Bytes` / `PrefabDefault` payloads do not fit the entry: they
     /// become `KIND_ALWAYS_SEND`, which only records that the path exists and
-    /// compares as changed on every dirty emit (hot paths in current gamelib
-    /// content are POD-only — string fields are cold).
+    /// compares as changed when the owning component is written.
     pub fn from_field_value(path: PropertyId, value: &FieldValue) -> Self {
         let mut entry = Self::default();
         entry.path = path.as_u32();

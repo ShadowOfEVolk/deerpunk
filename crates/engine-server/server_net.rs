@@ -1,10 +1,11 @@
 //! Server UDP socket (bind + renet host). Game wire = `CLC` / `SVC` bytes.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::time::{Duration, SystemTime};
 
 use deerpunk_engine_api::auth::AuthId;
+use deerpunk_engine_common::cvar_def::ARCHIVE;
 use deerpunk_engine_common::network::lan::{LanAdvertiseState, DEFAULT_GAME_PORT};
 use deerpunk_engine_common::network::protocol::SVC;
 use renet::{ClientId, ConnectionConfig, DefaultChannel, RenetServer, ServerEvent};
@@ -13,6 +14,49 @@ use renet_netcode::{ServerAuthentication, ServerConfig, NETCODE_KEY_BYTES};
 use crate::connect_auth;
 use crate::net::NetHudStats;
 use crate::udp_demux::DemuxServerTransport;
+
+deerpunk_engine_common::cvar_def!(
+    "sv_port",
+    "28015",
+    "UDP game port and additional port to scan for LAN games.",
+    ARCHIVE
+);
+deerpunk_engine_common::cvar_def!(
+    "hostname",
+    "My Server",
+    "Server name shown in LAN browser.",
+    ARCHIVE
+);
+deerpunk_engine_common::cvar_def!(
+    "net_lan_advertise",
+    "0",
+    "1 enables the game UDP socket and LAN discovery, 0 keeps the listen server in-process only. sv_lan controls UDP access. Applied when the server listens.",
+    ARCHIVE
+);
+
+deerpunk_engine_common::cvar_def!(
+    "sv_lan",
+    "1",
+    "With UDP enabled: 1 accepts only private, link-local, and loopback IPv4 peers; 0 also accepts internet clients. Applied when the server listens."
+);
+deerpunk_engine_common::cvar_def!(
+    "sv_public_ip",
+    "",
+    "Optional external IP of this WAN server behind NAT. Forward the same UDP game port. Applied when the server listens."
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpAccess {
+    Lan,
+    Wan,
+}
+
+impl UdpAccess {
+    pub(crate) fn allows(self, ip: IpAddr) -> bool {
+        self == Self::Wan
+            || matches!(ip, IpAddr::V4(ip) if ip.is_loopback() || ip.is_private() || ip.is_link_local())
+    }
+}
 
 /// DEERPUN3 requires proof of identity before the field dictionary and join.
 pub const PROTOCOL_ID: u64 = 0x4445_4552_5055_4e33;
@@ -59,9 +103,6 @@ pub struct ServerNet {
     local_name: Option<String>,
     pub local_auth_failed: bool,
     pub pending_player_disconnect: Vec<u32>,
-    public_address_extra: Vec<SocketAddr>,
-    last_listen_bind: Option<SocketAddr>,
-    last_private_key: Option<[u8; NETCODE_KEY_BYTES]>,
 }
 
 impl Default for ServerNet {
@@ -74,9 +115,6 @@ impl Default for ServerNet {
             local_name: None,
             local_auth_failed: false,
             pending_player_disconnect: Vec::new(),
-            public_address_extra: Vec::new(),
-            last_listen_bind: None,
-            last_private_key: None,
         }
     }
 }
@@ -113,31 +151,20 @@ impl ServerNet {
         log::info!("[net] server disconnected");
     }
 
-    fn merged_public_addresses(&self, bind: SocketAddr) -> Vec<SocketAddr> {
-        let mut v = connect_auth::listen_public_addresses(bind);
-        for a in &self.public_address_extra {
-            if !v.contains(a) {
-                v.push(*a);
-            }
-        }
-        v
-    }
-
     pub fn listen(
         &mut self,
         addr: SocketAddr,
         private_key: [u8; NETCODE_KEY_BYTES],
+        access: UdpAccess,
+        public_ip: Option<IpAddr>,
     ) -> Result<(), String> {
         self.disconnect();
-        let socket = deerpunk_engine_common::network::lan::bind_reuse_broadcast(addr.port())?;
-        let port = socket
+        let socket = UdpSocket::bind(addr).map_err(|e| format!("listen bind {addr}: {e}"))?;
+        let addr = socket
             .local_addr()
-            .map_err(|e| format!("listen address: {e}"))?
-            .port();
-        let addr = SocketAddr::new(addr.ip(), port);
-        let public_addresses = self.merged_public_addresses(addr);
-        self.last_listen_bind = Some(addr);
-        self.last_private_key = Some(private_key);
+            .map_err(|e| format!("listen address: {e}"))?;
+        let port = addr.port();
+        let public_addresses = connect_auth::listen_public_addresses(addr, access, public_ip)?;
         let current_time = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default();
@@ -149,11 +176,11 @@ impl ServerNet {
             public_addresses: public_addresses.clone(),
             authentication: ServerAuthentication::Secure { private_key },
         };
-        let transport = DemuxServerTransport::new(server_config, socket, port)
+        let transport = DemuxServerTransport::new(server_config, socket, port, access)
             .map_err(|e| format!("DemuxServerTransport: {e}"))?;
         let server = RenetServer::new(ConnectionConfig::default());
         log::info!(
-            "[net] listening on {addr} protocol={PROTOCOL_ID:#x} public={:?}",
+            "[net] listening on {addr} ({access:?}) protocol={PROTOCOL_ID:#x} addresses={:?}",
             public_addresses
         );
         self.host = Some(HostSession {
@@ -166,49 +193,29 @@ impl ServerNet {
         Ok(())
     }
 
-    /// Returns whether the listener was replaced, invalidating packets from the old socket.
-    pub fn apply_need_public_addr(&mut self, addr: SocketAddr) -> bool {
-        if self.public_address_extra.contains(&addr) {
-            return false;
-        }
-        self.public_address_extra.push(addr);
-        if let (Some(bind), Some(key)) = (self.last_listen_bind, self.last_private_key) {
-            log::info!("[connect_auth] re-listen with public addr {addr}");
-            if let Err(e) = self.listen(bind, key) {
-                log::error!("[net] re-listen failed: {e}");
-            }
-            return true;
-        }
-        false
-    }
-
     pub fn listen_port(&self) -> Option<u16> {
-        self.host
-            .as_ref()
-            .and_then(|h| h.transport.addresses().first().map(|a| a.port()))
+        self.host.as_ref().map(|h| h.transport.listen_port())
     }
 
     pub fn poll(
         &mut self,
         dt: Duration,
         lan_reply: Option<&LanAdvertiseState>,
-    ) -> (Vec<(u32, Vec<u8>)>, Option<SocketAddr>) {
+    ) -> Vec<(u32, Vec<u8>)> {
         let mut inbound_c2s = Vec::new();
-        let mut need_public = None;
         let Some(h) = &mut self.host else {
-            return (inbound_c2s, need_public);
+            return inbound_c2s;
         };
 
         h.server.update(dt);
-        match h.transport.update(
+        if let Err(e) = h.transport.update(
             dt,
             &mut h.server,
             &h.private_key,
             &h.public_addresses,
             lan_reply,
         ) {
-            Ok(n) => need_public = n,
-            Err(e) => log::warn!("[net] server transport.update: {e}"),
+            log::warn!("[net] server transport.update: {e}");
         }
 
         while let Some(event) = h.server.get_event() {
@@ -273,7 +280,7 @@ impl ServerNet {
         }
 
         h.transport.send_packets(&mut h.server);
-        (inbound_c2s, need_public)
+        inbound_c2s
     }
 
     pub fn begin_local(&mut self, name: String) -> Result<Vec<u8>, String> {
@@ -478,7 +485,7 @@ mod tests {
     fn listen(server: &mut ServerEngine) -> SocketAddr {
         server
             .network
-            .listen(([127, 0, 0, 1], 0).into(), KEY)
+            .listen(([127, 0, 0, 1], 0).into(), KEY, UdpAccess::Lan, None)
             .unwrap();
         ([127, 0, 0, 1], server.network.listen_port().unwrap()).into()
     }
@@ -561,6 +568,49 @@ mod tests {
         }
         assert!(client.is_disconnected(), "join never completed");
         (transport, client)
+    }
+
+    #[test]
+    fn lan_query_gets_unicast_reply_from_game_socket() {
+        use deerpunk_engine_common::network::lan::{decode_info, HEADER, QUERY_TAG};
+
+        let mut server = ServerEngine::new();
+        let addr = listen(&mut server);
+        let browser = UdpSocket::bind("127.0.0.1:0").unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let packet = [HEADER, QUERY_TAG].concat();
+        let state = LanAdvertiseState {
+            hostname: "LAN host".into(),
+            map: "test_map".into(),
+            port: addr.port(),
+            players: 1,
+            max_players: 4,
+        };
+        browser.send_to(&packet, addr).unwrap();
+        let mut buf = [0; 512];
+        for _ in 0..20 {
+            server.network.poll(STEP, Some(&state));
+            match browser.recv_from(&mut buf) {
+                Ok((len, source)) => {
+                    let reply = decode_info(&buf[..len]).expect("LAN info response");
+                    assert_eq!(source, addr);
+                    assert_eq!(reply.port, addr.port());
+                    assert_eq!(reply.hostname, state.hostname);
+                    assert_eq!(reply.map, state.map);
+                    assert_eq!((reply.players, reply.max_players), (1, 4));
+                    return;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("LAN discovery receive: {e}"),
+            }
+        }
+        panic!("game socket did not answer the LAN query");
     }
 
     #[test]
@@ -679,8 +729,7 @@ mod tests {
         let mut sent = None;
         loop {
             assert!(start.elapsed() < Duration::from_secs(2), "no UDP echo");
-            let (packets, _) = server.network.poll(step, None);
-            for (slot, packet) in packets {
+            for (slot, packet) in server.network.poll(step, None) {
                 assert_eq!(packet, b"ping");
                 assert!(start.elapsed() >= Duration::from_millis(50));
                 sent = Some(std::time::Instant::now());
@@ -782,21 +831,72 @@ mod tests {
     }
 
     #[test]
-    fn transport_rebind_releases_old_slots_and_keeps_map_capacity() {
+    fn lan_only_allows_local_ipv4_networks() {
+        for address in [
+            "127.0.0.1",
+            "10.0.1.2",
+            "172.31.0.2",
+            "192.168.1.2",
+            "169.254.1.2",
+        ] {
+            assert!(UdpAccess::Lan.allows(address.parse().unwrap()), "{address}");
+        }
+        for address in ["198.51.100.2", "100.64.0.2", "0.0.0.0", "::1"] {
+            assert!(
+                !UdpAccess::Lan.allows(address.parse().unwrap()),
+                "{address}"
+            );
+            assert!(UdpAccess::Wan.allows(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn wan_registered_address_gets_token_without_disconnecting_local_peer() {
         let mut server = ServerEngine::new();
         server.configure_player_slots(2, true);
-        let addr = listen(&mut server);
-        let (_old_transport, old_client) = join(&mut server, addr, 1);
-        assert!(old_client.is_connected());
-        assert!(server
+        let public_ip = "198.51.100.2".parse().unwrap();
+        server
             .network
-            .apply_need_public_addr(([127, 0, 0, 2], addr.port()).into()));
-        poll(&mut server);
-        assert!(server.players.get(1).is_none());
-        let (_new_transport, new_client) = join(&mut server, addr, 2);
-        assert!(new_client.is_connected());
-        let (_, overflow) = join(&mut server, addr, 3);
-        assert!(overflow.is_disconnected());
+            .listen(
+                ([127, 0, 0, 1], 0).into(),
+                KEY,
+                UdpAccess::Wan,
+                Some(public_ip),
+            )
+            .unwrap();
+        let listen_port = server.network.listen_port().unwrap();
+        let local = ([127, 0, 0, 1], listen_port).into();
+        let (_transport, peer) = join(&mut server, local, 1);
+        assert!(peer.is_connected());
+
+        let browser = UdpSocket::bind("127.0.0.1:0").unwrap();
+        browser
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let endpoint = SocketAddr::new(public_ip, listen_port);
+        browser
+            .send_to(&connect_auth::encode_challenge(2, endpoint), local)
+            .unwrap();
+        let mut buf = [0; 2048];
+        for _ in 0..20 {
+            poll(&mut server);
+            match browser.recv_from(&mut buf) {
+                Ok((len, source)) => {
+                    let token = connect_auth::decode_token_response(&buf[..len]).unwrap();
+                    assert_eq!(source, local);
+                    assert_eq!(token.server_addresses[0], Some(endpoint));
+                    assert!(server.players.get(1).is_some());
+                    return;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("WAN token receive: {e}"),
+            }
+        }
+        panic!("server did not answer the registered WAN endpoint");
     }
 }
 

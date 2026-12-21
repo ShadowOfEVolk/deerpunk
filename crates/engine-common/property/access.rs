@@ -94,13 +94,9 @@ pub fn write(
         return Err(PropertyError::ChannelDenied);
     }
 
-    if field_apply::apply_field_ex(world, None, None, None, entity, id, &value) {
-        crate::network::mark_replication_dirty(world, entity);
-        return Ok(());
-    }
-
-    if write_memory_from_desc(world, entity, &desc.storage, &value) {
-        crate::network::mark_replication_dirty(world, entity);
+    if field_apply::apply_field_ex(world, None, None, None, entity, id, &value)
+        || write_memory_from_desc(world, entity, &desc.storage, &value)
+    {
         Ok(())
     } else {
         Err(PropertyError::WriteFailed)
@@ -225,6 +221,7 @@ fn write_pod_u8(
     unsafe {
         *(ptr.add(offset as usize) as *mut u8) = v;
     }
+    world.mark_changed(entity, component_id);
     true
 }
 
@@ -245,6 +242,7 @@ fn write_pod_i32(
     unsafe {
         *(ptr.add(offset as usize) as *mut i32) = v;
     }
+    world.mark_changed(entity, component_id);
     true
 }
 
@@ -265,5 +263,6 @@ fn write_pod_f32(
     unsafe {
         *(ptr.add(offset as usize) as *mut f32) = v;
     }
+    world.mark_changed(entity, component_id);
     true
 }

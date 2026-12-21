@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tiny_skia::Pixmap;
 
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
-use deerpunk_engine_common::components::LightFlags;
+use deerpunk_engine_common::components::{CameraMaterialTarget, LightFlags};
 
 pub use deerpunk_engine_common::material::ShaderId;
 pub use deerpunk_engine_common::resource::mesh_handle::MeshHandle;
@@ -313,14 +313,14 @@ pub fn rgba_u8_4(rgba: [u8; 4]) -> [f32; 4] {
 #[derive(Clone, Debug)]
 pub enum RenderTarget {
     Surface,
-    /// Offscreen target for UI (`CameraTextureTarget`): keyed by `handle` in
-    /// the renderer's camera-texture registry, rendered only while a camera
-    /// snapshot carries it.
+    /// Offscreen target. UI and capture use a camera-texture handle; material
+    /// output uses its allocated texture slot as the handle.
     Texture {
         handle: u32,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
+        material: Option<CameraMaterialTarget>,
     },
     None,
 }
@@ -383,8 +383,30 @@ impl CameraDefinition {
         )
     }
 
-    pub fn projection_matrix(&self, aspect: f32) -> glam::Mat4 {
-        deerpunk_engine_common::coord::perspective_rh_wgpu(self.fov_y, aspect, self.near, self.far)
+    /// Builds the projection using the target aspect for offscreen cameras,
+    /// or `surface_aspect` otherwise.
+    pub fn projection_matrix(&self, surface_aspect: f32) -> glam::Mat4 {
+        let (aspect, material) = match &self.target {
+            RenderTarget::Texture {
+                width,
+                height,
+                material,
+                ..
+            } => (
+                (*width).max(1) as f32 / (*height).max(1) as f32,
+                material.as_ref(),
+            ),
+            _ => (surface_aspect, None),
+        };
+        let mut projection =
+            deerpunk_engine_common::coord::perspective_rh_wgpu(self.fov_y, aspect, self.near, self.far);
+        if let Some(material) = material {
+            // In RH view space, clip.w = -view.z. These entries subtract
+            // the specified window center from NDC x/y after division.
+            projection.z_axis.x = material.shift[0];
+            projection.z_axis.y = material.shift[1];
+        }
+        projection
     }
 }
 
@@ -531,14 +553,6 @@ impl RenderScene {
             std::sync::Arc::from(self.volume_lights.as_slice());
         for cam in &self.cameras {
             let view = cam.view_matrix();
-            // Texture-target cameras project with their own aspect, not the
-            // surface's (a square preview must not inherit 16:9).
-            let aspect = match cam.target {
-                RenderTarget::Texture { width, height, .. } => {
-                    width.max(1) as f32 / height.max(1) as f32
-                }
-                _ => aspect,
-            };
             let projection = cam.projection_matrix(aspect);
             let view_proj_cull = projection * view;
             let view_proj =

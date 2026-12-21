@@ -23,6 +23,8 @@
 //! declares a cap — for textures whose shaders sample at an explicit LOD
 //! (the BSP lightmap atlas), where unsampled levels are pure VRAM.
 
+use std::collections::HashMap;
+
 use deerpunk_engine_common::texture_image::{CompressedFormat, CompressedImage};
 use deerpunk_engine_common::MeshTexture;
 
@@ -32,6 +34,10 @@ pub const COLOR_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unor
 /// Uncompressed data format of the pool: linear storage, the sampler returns
 /// the stored bytes (normal, ORM and any other data map).
 pub const DATA_TEX_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Linear HDR storage shared by camera rendering and material camera outputs.
+pub(crate) const CAMERA_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const MAX_CAMERA_TEXTURE_DIMENSION: u32 = 2048;
 
 /// Texture-index bits of a slot. The top 16 bits name the pool entry; bit 15
 /// of the low half is the filter flag ([`FILTER_LINEAR_BIT`]) and bits
@@ -106,8 +112,8 @@ pub enum TexturePoolError {
     /// Compressed dimensions must be whole 4×4 blocks (wgpu copies address
     /// whole blocks only); resize the source texture.
     BlockAlignment { width: u32, height: u32 },
-    /// The slot is not an uploaded texture (default texture, unknown, or
-    /// already released): there is nothing to rewrite.
+    /// The slot is not an uploaded texture (default, camera output, unknown,
+    /// or already released): there is nothing to rewrite.
     UnknownSlot { slot: u32 },
     /// The slot stores block-compressed data; in-place RGBA rewrites are not
     /// supported for it.
@@ -159,9 +165,8 @@ impl std::fmt::Display for TexturePoolError {
 /// One pooled texture: an independent D2 texture with its own mip chain and
 /// the view bound into the texture set.
 struct TextureEntry {
-    /// `None` → an uncompressed texture ([`COLOR_TEX_FORMAT`] or
-    /// [`DATA_TEX_FORMAT`]); `Some` → the block-compressed family (the sRGB
-    /// variant of the family is chosen at creation).
+    /// `None` for uncompressed textures (including camera targets); `Some`
+    /// for the block-compressed family.
     compressed: Option<CompressedFormat>,
     /// wgpu format of the texture.
     format: wgpu::TextureFormat,
@@ -175,17 +180,26 @@ struct TextureEntry {
     released: bool,
 }
 
-/// One row of `memreport`'s per-texture VRAM table: a pool entry (released
-/// slots included — their bytes are still reserved) or a renderer-owned
-/// texture that lives outside the pool (sprite atlas, map texture).
+impl TextureEntry {
+    fn bytes(&self) -> u64 {
+        if self.format == CAMERA_TEXTURE_FORMAT {
+            u64::from(self.width) * u64::from(self.height) * 8
+        } else {
+            chain_bytes(self.compressed, self.width, self.height, self.mips)
+        }
+    }
+}
+
+/// One row of `memreport`'s per-texture VRAM table: a pooled allocation
+/// (including released uploads still reserved for reuse), or a renderer-owned
+/// texture outside the pool.
 pub struct TextureInfoRow {
     /// Pool slot index; `None` for renderer-owned textures outside the pool.
     pub slot: Option<u32>,
     /// Released slot awaiting reuse: no live material references it, but its
     /// bytes still count toward [`TexturePool::allocated_bytes`].
     pub released: bool,
-    /// Short tag for pool-external textures (e.g. `sprite atlas`); pool rows
-    /// carry `None` and are joined with their resource URI by the caller.
+    /// Short tag for textures without a resource URI (e.g. `sprite atlas`).
     pub tag: Option<&'static str>,
     /// Debug name of the texture's wgpu format (e.g. `Rgba8UnormSrgb`).
     pub format: String,
@@ -207,11 +221,14 @@ pub struct TextureInfoRow {
 /// variants.
 pub struct TexturePool {
     label: &'static str,
-    /// Textures by global slot index, including retained allocations in `free`.
-    entries: Vec<TextureEntry>,
+    /// Textures by global slot index. Released camera allocations drop their
+    /// backing texture; ordinary uploads retain their backing until reuse.
+    entries: Vec<Option<TextureEntry>>,
     /// Released slot indices, reused by the next upload (any size or format
     /// — entries are independent textures and are retargeted on reuse).
     free: Vec<u32>,
+    /// Pool indices minted as camera outputs and their last submitted revision.
+    camera_revisions: HashMap<u32, Option<u32>>,
     /// Bumped when an available view changes or a slot becomes unavailable.
     generation: u64,
 }
@@ -226,6 +243,7 @@ impl TexturePool {
             label,
             entries: Vec::new(),
             free: Vec::new(),
+            camera_revisions: HashMap::new(),
             generation: 0,
         };
         // The four default slots in index order — the packing below is the
@@ -255,6 +273,99 @@ impl TexturePool {
             .expect("default textures cannot exhaust the pool");
         debug_assert_eq!(slot, DEFAULT_ORM);
         pool
+    }
+
+    pub(crate) fn alloc_camera_texture(
+        &mut self,
+        device: &wgpu::Device,
+        width: u32,
+        height: u32,
+    ) -> Option<MeshTexture> {
+        let limit = MAX_CAMERA_TEXTURE_DIMENSION.min(device.limits().max_texture_dimension_2d);
+        if !(1..=limit).contains(&width) || !(1..=limit).contains(&height) {
+            log::warn!(target: "renderer", "camera texture {width}x{height} is outside 1..={limit}");
+            return None;
+        }
+        // Do not mint the same camera slot twice. A late snapshot for a freed
+        // target must not alias a new target, even when their sizes match.
+        let index = self.entries.len() as u32;
+        if index >= MAX_POOL_ENTRIES {
+            log::warn!(target: "renderer", "no new texture slot for camera texture {width}x{height}");
+            return None;
+        }
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("material camera texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: CAMERA_TEXTURE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        if let Some(err) = pollster::block_on(scope.pop()) {
+            log::warn!(target: "renderer", "camera texture {width}x{height} allocation failed: {err}");
+            return None;
+        }
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.entries.push(Some(TextureEntry {
+            compressed: None,
+            format: CAMERA_TEXTURE_FORMAT,
+            width,
+            height,
+            mips: 1,
+            texture,
+            view,
+            released: false,
+        }));
+        self.camera_revisions.insert(index, None);
+        self.generation += 1;
+        Some(pack_slot(index))
+    }
+
+    pub(crate) fn camera_texture_to_update(
+        &self,
+        slot: u32,
+        width: u32,
+        height: u32,
+        revision: u32,
+    ) -> Option<&wgpu::Texture> {
+        if slot & LOW_BITS_MASK != 0 {
+            return None;
+        }
+        let index = slot_index(slot);
+        if *self.camera_revisions.get(&index)? == Some(revision) {
+            return None;
+        }
+        let entry = self.entries[index as usize].as_ref()?;
+        (entry.width == width && entry.height == height).then_some(&entry.texture)
+    }
+
+    pub(crate) fn set_camera_revision(&mut self, slot: u32, revision: u32) {
+        if let Some(last_revision) = self.camera_revisions.get_mut(&slot_index(slot)) {
+            *last_revision = Some(revision);
+        }
+    }
+
+    pub(crate) fn has_camera_textures(&self) -> bool {
+        !self.camera_revisions.is_empty()
+    }
+
+    pub(crate) fn flush_camera_textures(&mut self) {
+        for (index, _) in self.camera_revisions.drain() {
+            self.entries[index as usize] = None;
+            self.free.push(index);
+            self.generation += 1;
+        }
     }
 
     /// Add `pixels` (RGBA8, `width * height * 4` bytes) as a new pool
@@ -301,12 +412,12 @@ impl TexturePool {
         );
         let mips = mip_level_count(None, width, height).min(max_mips.unwrap_or(u32::MAX));
         let index = self.acquire_slot(device, None, format, width, height, mips)?;
-        let texture = self.entries[index as usize].texture.clone();
+        let texture = &self.entries[index as usize].as_ref().unwrap().texture;
         let chain = crate::renderer::build_rgba_mipmap_chain(pixels, width, height, mips);
         for (mip_level, (w, h, data)) in chain.into_iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: mip_level as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -367,7 +478,7 @@ impl TexturePool {
             height,
             compressed_mip_levels(width, height),
         )?;
-        let texture = self.entries[index as usize].texture.clone();
+        let texture = &self.entries[index as usize].as_ref().unwrap().texture;
         // Only the block-aligned prefix of the chain is writable (see
         // `compressed_mip_levels`); the file keeps the full chain.
         let uploadable = compressed_mip_levels(width, height) as usize;
@@ -396,7 +507,7 @@ impl TexturePool {
             };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: mip_level as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -418,7 +529,7 @@ impl TexturePool {
         Ok(pack_slot(index))
     }
 
-    /// Allocated slots, including defaults and released slots awaiting reuse.
+    /// Pool slots, including defaults and released slots awaiting reuse.
     pub fn texture_count(&self) -> usize {
         self.entries.len()
     }
@@ -433,7 +544,8 @@ impl TexturePool {
     pub fn allocated_bytes(&self) -> u64 {
         self.entries
             .iter()
-            .map(|e| chain_bytes(e.compressed, e.width, e.height, e.mips))
+            .flatten()
+            .map(TextureEntry::bytes)
             .sum()
     }
 
@@ -441,21 +553,21 @@ impl TexturePool {
         self.generation
     }
 
-    /// Every pool entry as a [`TextureInfoRow`], in slot order (released
-    /// slots included), for `memreport`'s per-texture table.
+    /// Every allocated pool texture as a [`TextureInfoRow`], in slot order.
     pub fn info_rows(&self) -> Vec<TextureInfoRow> {
         self.entries
             .iter()
             .enumerate()
+            .filter_map(|(index, entry)| entry.as_ref().map(|entry| (index, entry)))
             .map(|(index, entry)| TextureInfoRow {
                 slot: Some(index as u32),
                 released: entry.released,
-                tag: None,
+                tag: (entry.format == CAMERA_TEXTURE_FORMAT).then_some("material camera"),
                 format: format!("{:?}", entry.texture.format()),
                 width: entry.texture.width(),
                 height: entry.texture.height(),
                 mips: entry.texture.mip_level_count(),
-                bytes: chain_bytes(entry.compressed, entry.width, entry.height, entry.mips),
+                bytes: entry.bytes(),
             })
             .collect()
     }
@@ -466,7 +578,7 @@ impl TexturePool {
         if raw & LOW_BITS_MASK != 0 {
             return None;
         }
-        let entry = self.entries.get(slot_index(raw) as usize)?;
+        let entry = self.entries.get(slot_index(raw) as usize)?.as_ref()?;
         (!entry.released).then_some(&entry.view)
     }
 
@@ -480,13 +592,20 @@ impl TexturePool {
             return false;
         }
         let index = slot_index(raw);
-        let Some(entry) = self.entries.get_mut(index as usize) else {
+        let Some(cell) = self.entries.get_mut(index as usize) else {
+            return false;
+        };
+        let Some(entry) = cell.as_mut() else {
             return false;
         };
         if entry.released {
             return false;
         }
-        entry.released = true;
+        if self.camera_revisions.remove(&index).is_some() {
+            *cell = None;
+        } else {
+            entry.released = true;
+        }
         self.free.push(index);
         self.generation += 1;
         true
@@ -513,10 +632,10 @@ impl TexturePool {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         let index = slot_index(raw);
-        let Some(entry) = self.entries.get(index as usize) else {
+        let Some(entry) = self.entries.get(index as usize).and_then(Option::as_ref) else {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         };
-        if entry.released {
+        if entry.released || self.camera_revisions.contains_key(&index) {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         if entry.compressed.is_some() {
@@ -535,12 +654,12 @@ impl TexturePool {
         // full chain (an upload-declared mip cap does not survive a rewrite).
         let mips = mip_level_count(None, width, height);
         self.retarget(device, index, None, format, width, height, mips);
-        let texture = self.entries[index as usize].texture.clone();
+        let texture = &self.entries[index as usize].as_ref().unwrap().texture;
         let chain = crate::renderer::build_rgba_mipmap_chain(pixels, width, height, mips);
         for (mip_level, (w, h, data)) in chain.into_iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: mip_level as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -590,10 +709,12 @@ impl TexturePool {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
         let index = slot_index(raw);
-        if self
-            .entries
-            .get(index as usize)
-            .is_none_or(|entry| entry.released)
+        if self.camera_revisions.contains_key(&index)
+            || self
+                .entries
+                .get(index as usize)
+                .and_then(Option::as_ref)
+                .is_none_or(|entry| entry.released)
         {
             return Err(TexturePoolError::UnknownSlot { slot: raw });
         }
@@ -607,7 +728,7 @@ impl TexturePool {
             height,
             compressed_mip_levels(width, height),
         );
-        let texture = self.entries[index as usize].texture.clone();
+        let texture = &self.entries[index as usize].as_ref().unwrap().texture;
         let uploadable = compressed_mip_levels(width, height) as usize;
         for (mip_level, data) in levels.iter().take(uploadable).enumerate() {
             let level_width = (width >> mip_level).max(1);
@@ -630,7 +751,7 @@ impl TexturePool {
             };
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
+                    texture,
                     mip_level: mip_level as u32,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -660,7 +781,7 @@ impl TexturePool {
         if raw & LOW_BITS_MASK != 0 || is_default_slot(raw) {
             return None;
         }
-        let entry = self.entries.get(slot_index(raw) as usize)?;
+        let entry = self.entries.get(slot_index(raw) as usize)?.as_ref()?;
         if entry.released {
             return None;
         }
@@ -687,7 +808,7 @@ impl TexturePool {
             return Err(TexturePoolError::PoolFull { width, height });
         }
         let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
-        self.entries.push(TextureEntry {
+        self.entries.push(Some(TextureEntry {
             compressed,
             format,
             width,
@@ -696,7 +817,7 @@ impl TexturePool {
             texture,
             view,
             released: false,
-        });
+        }));
         self.generation += 1;
         log::debug!(
             "[tex-pool] {} NEW TEXTURE {format:?} {width}x{height} at slot {}",
@@ -718,13 +839,14 @@ impl TexturePool {
         height: u32,
         mips: u32,
     ) {
-        let entry = &mut self.entries[index as usize];
-        let same_shape = entry.compressed == compressed
-            && entry.format == format
-            && entry.width == width
-            && entry.height == height
-            && entry.mips == mips;
-        if same_shape {
+        let cell = &mut self.entries[index as usize];
+        if let Some(entry) = cell.as_mut().filter(|entry| {
+            entry.compressed == compressed
+                && entry.format == format
+                && entry.width == width
+                && entry.height == height
+                && entry.mips == mips
+        }) {
             if entry.released {
                 entry.released = false;
                 self.generation += 1;
@@ -732,7 +854,7 @@ impl TexturePool {
             return;
         }
         let (texture, view) = Self::create_texture(device, self.label, format, width, height, mips);
-        *entry = TextureEntry {
+        *cell = Some(TextureEntry {
             compressed,
             format,
             width,
@@ -741,7 +863,7 @@ impl TexturePool {
             texture,
             view,
             released: false,
-        };
+        });
         self.generation += 1;
     }
 
@@ -1067,6 +1189,35 @@ mod tests {
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
     }
 
+    #[test]
+    fn camera_target_rejects_stale_slots_and_preserves_other_textures() {
+        let Some((device, queue)) = headless_device() else {
+            return;
+        };
+        let mut pool = TexturePool::new(&device, &queue, "test");
+        let camera = pool.alloc_camera_texture(&device, 4, 3).unwrap();
+        assert!(pool.camera_texture_to_update(camera.0, 3, 4, 1).is_none());
+        assert!(pool.camera_texture_to_update(camera.0, 4, 3, 1).is_some());
+
+        pool.set_camera_revision(camera.0, 1);
+        assert!(pool.camera_texture_to_update(camera.0, 4, 3, 1).is_none());
+        assert!(pool.camera_texture_to_update(camera.0, 4, 3, 2).is_some());
+        assert!(pool.rewrite_rgba(&device, &queue, camera, 1, 1, &[255; 4]).is_err());
+
+        assert!(pool.release(camera));
+        let replacement = pool.alloc_camera_texture(&device, 4, 3).unwrap();
+        assert_ne!(camera, replacement, "a stale camera must not alias a new camera");
+        let image = pool
+            .upload(&device, &queue, DATA_TEX_FORMAT, 4, 3, &[255; 4 * 4 * 3], Some(1))
+            .unwrap();
+        assert_eq!(image, camera, "ordinary uploads can re-use freed camera indices");
+        assert!(pool.camera_texture_to_update(camera.0, 4, 3, 2).is_none());
+
+        pool.flush_camera_textures();
+        assert!(pool.texture_view(image.0).is_some());
+        assert!(pool.texture_view(replacement.0).is_none());
+    }
+
     /// wgpu format a compressed texture of `srgb` colour space uses (mirror
     /// of `compressed_pool_format` for assertions).
     fn pool_compressed_format(format: CompressedFormat, srgb: bool) -> wgpu::TextureFormat {
@@ -1287,7 +1438,7 @@ mod tests {
             .expect("capped upload");
         let capped_index = slot_index(capped.0) as usize;
         assert_eq!(
-            pool.entries[capped_index].texture.mip_level_count(),
+            pool.entries[capped_index].as_ref().unwrap().texture.mip_level_count(),
             1,
             "the cap includes the base level only"
         );
@@ -1302,11 +1453,11 @@ mod tests {
             .expect("full-chain upload");
         let full_index = slot_index(full.0) as usize;
         assert_eq!(
-            pool.entries[full_index].texture.mip_level_count(),
+            pool.entries[full_index].as_ref().unwrap().texture.mip_level_count(),
             crate::renderer::texture_mip_levels(w, h)
         );
         assert_eq!(
-            pool.entries[full_index].texture.mip_level_count(),
+            pool.entries[full_index].as_ref().unwrap().texture.mip_level_count(),
             4,
             "8×8 full chain = 4 levels"
         );
@@ -1315,6 +1466,7 @@ mod tests {
             pool.allocated_bytes(),
             pool.entries
                 .iter()
+                .flatten()
                 .map(|e| chain_bytes(e.compressed, e.width, e.height, e.mips))
                 .sum::<u64>()
         );
@@ -1386,7 +1538,7 @@ mod tests {
         // The compressed texture keeps its own format (the sRGB variant) and
         // only mip 0 (the sub-block tail of a 4×4 chain is not writable).
         let compressed_index = slot_index(slots[0].0) as usize;
-        let compressed_entry = &pool.entries[compressed_index];
+        let compressed_entry = pool.entries[compressed_index].as_ref().unwrap();
         assert_eq!(compressed_entry.compressed, Some(format));
         assert_eq!(
             compressed_entry.format,
@@ -1395,6 +1547,8 @@ mod tests {
         );
         assert_eq!(compressed_entry.texture.mip_level_count(), 1);
         assert!(pool.entries[slot_index(rgba_slot.0) as usize]
+            .as_ref()
+            .unwrap()
             .compressed
             .is_none());
         // Slots stay stable: compressed uploads pack in upload order.
@@ -1462,7 +1616,7 @@ mod tests {
         let slot = pool
             .upload_compressed(&device, &queue, format, false, SIZE, SIZE, &levels)
             .expect("compressed upload");
-        let entry = &pool.entries[slot_index(slot.0) as usize];
+        let entry = pool.entries[slot_index(slot.0) as usize].as_ref().unwrap();
         let mip_levels = entry.texture.mip_level_count();
         assert_eq!(
             mip_levels as usize,
@@ -1591,7 +1745,7 @@ mod tests {
                 });
                 encoder.copy_texture_to_buffer(
                     wgpu::TexelCopyTextureInfo {
-                        texture: &pool.entries[index as usize].texture,
+                        texture: &pool.entries[index as usize].as_ref().unwrap().texture,
                         mip_level: level as u32,
                         origin: wgpu::Origin3d::ZERO,
                         aspect: wgpu::TextureAspect::All,
@@ -1638,7 +1792,7 @@ mod tests {
             .expect("resize rewrite");
         assert_eq!(slot_index(slot.0), index, "the slot keeps its identity");
         assert_ne!(pool.generation(), generation, "a new view entered the set");
-        let entry = &pool.entries[index as usize];
+        let entry = pool.entries[index as usize].as_ref().unwrap();
         assert_eq!((entry.width, entry.height), (4, 4));
         assert_eq!(
             entry.texture.mip_level_count(),

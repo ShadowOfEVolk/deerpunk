@@ -42,7 +42,7 @@ struct HostUi {
     struct nk_vec2 saved_win_scrollbar_size;
     struct nk_vec2 saved_group_padding;
     struct nk_style_scrollbar saved_scrollv;
-    struct nk_style_edit saved_edit;
+    struct nk_color saved_group_border;
     struct nk_style_selectable saved_selectable;
 };
 
@@ -63,7 +63,26 @@ struct HostUiCmd {
     int tex;
 };
 
-struct HostUi *host_ui_create(float console_font_px) {
+/* Only bake ranges present in the vendored Roboto Mono with a single-cell
+ * advance. Other codepoints use the same-width '?' fallback. */
+static const nk_rune host_ui_console_ranges[] = {
+    /* Printable ASCII, Latin-1 Supplement and Latin Extended. */
+    0x0020, 0x007E, 0x00A0, 0x017F,
+    0x0192, 0x0192, 0x01A0, 0x01A1, 0x01AF, 0x01B0, 0x01F0, 0x01F0,
+    0x01FA, 0x01FF, 0x0218, 0x021B, 0x0237, 0x0237, 0x02BC, 0x02BC,
+    /* Cyrillic and the supported part of Cyrillic Supplement. */
+    0x0400, 0x0486, 0x0488, 0x0513,
+    /* Latin Extended Additional, punctuation and common symbols. */
+    0x1E00, 0x1E01, 0x1E3E, 0x1E3F, 0x1E80, 0x1E85, 0x1EA0, 0x1EF9,
+    0x2013, 0x2015, 0x2017, 0x201E, 0x2020, 0x2022, 0x2025, 0x2026,
+    0x2030, 0x2030, 0x2032, 0x2033, 0x2039, 0x203A, 0x203C, 0x203C,
+    0x2044, 0x2044, 0x20A3, 0x20A4, 0x20A7, 0x20A7, 0x20AB, 0x20AC,
+    0x2116, 0x2116, 0x2212, 0x2212,
+    0
+};
+
+struct HostUi *host_ui_create(float console_font_px, const unsigned char *console_ttf,
+    size_t console_ttf_size) {
     struct HostUi *ui = (struct HostUi *)calloc(1, sizeof(struct HostUi));
     if (!ui) return 0;
     nk_font_atlas_init_default(&ui->atlas);
@@ -80,34 +99,41 @@ struct HostUi *host_ui_create(float console_font_px) {
         (nk_size)host_ui_proggy_clean_ttf_size,
         13.0f,
         &font_cfg);
-    /* Console font: the caller passes a screen-scaled size (an integer
-     * multiple of the 13px design size so the pixel font stays crisp). */
-    if (console_font_px > 13.0f) {
-        struct nk_font_config ccfg = nk_font_config(console_font_px);
-        ccfg.oversample_h = 1;
-        ccfg.oversample_v = 1;
-        ccfg.pixel_snap = nk_true;
-        ccfg.spacing = nk_vec2(0, 0);
-        ui->console_font = nk_font_atlas_add_from_memory(
-            &ui->atlas,
-            (void *)host_ui_proggy_clean_ttf,
-            (nk_size)host_ui_proggy_clean_ttf_size,
-            console_font_px,
-            &ccfg);
-    }
-    if (!ui->console_font) ui->console_font = ui->font;
+    if (!ui->font) goto failed;
+
+    struct nk_font_config ccfg = nk_font_config(console_font_px);
+    ccfg.range = host_ui_console_ranges;
+    ccfg.oversample_h = 1;
+    ccfg.oversample_v = 1;
+    ccfg.pixel_snap = nk_true;
+    ui->console_font = nk_font_atlas_add_from_memory(
+        &ui->atlas, (void *)console_ttf, (nk_size)console_ttf_size, console_font_px, &ccfg);
+    if (!ui->console_font) goto failed;
+
     int w = 0, h = 0;
     const void *image = nk_font_atlas_bake(&ui->atlas, &w, &h, NK_FONT_ATLAS_RGBA32);
+    if (!image) goto failed;
+    size_t bytes = (size_t)w * (size_t)h * 4;
+    ui->atlas_pixels = (unsigned char *)malloc(bytes);
+    if (!ui->atlas_pixels) {
+        nk_font_atlas_end(&ui->atlas, nk_handle_id(1), 0);
+        goto failed;
+    }
     ui->atlas_w = w;
     ui->atlas_h = h;
-    size_t bytes = (size_t)w * (size_t)h * 4;
-    if (image && bytes) {
-        ui->atlas_pixels = (unsigned char *)malloc(bytes);
-        if (ui->atlas_pixels) {
-            memcpy(ui->atlas_pixels, image, bytes);
-            for (size_t i = 3; i < bytes; i += 4) {
-                ui->atlas_pixels[i] = ui->atlas_pixels[i] >= 128 ? 255 : 0;
-            }
+    memcpy(ui->atlas_pixels, image, bytes);
+    /* Keep ProggyClean pixel-crisp without discarding the console font's
+     * antialiasing. Glyph UVs bound the packed texels in the shared atlas. */
+    for (nk_rune i = 0; i < ui->font->info.glyph_count; ++i) {
+        const struct nk_font_glyph *g = &ui->font->glyphs[i];
+        int x0 = (int)(g->u0 * w + 0.5f);
+        int x1 = (int)(g->u1 * w + 0.5f);
+        int y0 = (int)(g->v0 * h + 0.5f);
+        int y1 = (int)(g->v1 * h + 0.5f);
+        for (int y = y0; y < y1; ++y) {
+            unsigned char *alpha = ui->atlas_pixels + ((size_t)y * w + x0) * 4 + 3;
+            for (int x = x0; x < x1; ++x, alpha += 4)
+                *alpha = *alpha >= 128 ? 255 : 0;
         }
     }
     nk_init_default(&ui->ctx, &ui->font->handle);
@@ -115,6 +141,11 @@ struct HostUi *host_ui_create(float console_font_px) {
     nk_buffer_init_default(&ui->vbuf);
     nk_buffer_init_default(&ui->ibuf);
     return ui;
+
+failed:
+    nk_font_atlas_clear(&ui->atlas);
+    free(ui);
+    return 0;
 }
 
 void host_ui_atlas_end(struct HostUi *ui) {
@@ -203,13 +234,15 @@ static void console_style_push(struct HostUi *ui) {
     ui->saved_win_scrollbar_size = s->window.scrollbar_size;
     ui->saved_group_padding = s->window.group_padding;
     ui->saved_scrollv = s->scrollv;
-    ui->saved_edit = s->edit;
+    ui->saved_group_border = s->window.group_border_color;
     ui->saved_selectable = s->selectable;
 
-    struct nk_color bg = nk_rgba(12, 12, 15, 242);
+    /* The host shader writes linear vertex colors into an sRGB target. */
+    struct nk_color bg = nk_rgba(2, 3, 5, 248);
     s->window.fixed_background = nk_style_item_color(bg);
     s->window.background = bg;
-    s->window.border_color = nk_rgba(96, 104, 122, 150);
+    s->window.border_color = nk_rgb(10, 16, 22);
+    s->window.group_border_color = nk_rgb(6, 10, 14);
     s->window.border = 1.0f;
     /* Rust console layout mirrors these: WINDOW_PAD_X/Y, ROW_GAP_Y, and the
      * group padding/border via GROUP_PAD_X/Y + GROUP_BORDER. */
@@ -218,68 +251,38 @@ static void console_style_push(struct HostUi *ui) {
     s->window.group_padding = nk_vec2(4.0f, 4.0f);
 
     /* Slim scrollbar for the log / suggestion groups. */
-    s->scrollv.normal = nk_style_item_color(nk_rgba(28, 30, 36, 120));
-    s->scrollv.hover = nk_style_item_color(nk_rgba(28, 30, 36, 160));
-    s->scrollv.active = nk_style_item_color(nk_rgba(28, 30, 36, 200));
+    s->scrollv.normal = nk_style_item_color(nk_rgb(3, 5, 8));
+    s->scrollv.hover = nk_style_item_color(nk_rgb(5, 7, 10));
+    s->scrollv.active = nk_style_item_color(nk_rgb(7, 11, 15));
     s->scrollv.border_color = nk_rgba(0, 0, 0, 0);
-    s->scrollv.cursor_normal = nk_style_item_color(nk_rgba(110, 118, 132, 180));
-    s->scrollv.cursor_hover = nk_style_item_color(nk_rgba(140, 148, 162, 200));
-    s->scrollv.cursor_active = nk_style_item_color(nk_rgba(160, 168, 182, 220));
+    s->scrollv.cursor_normal = nk_style_item_color(nk_rgb(17, 29, 40));
+    s->scrollv.cursor_hover = nk_style_item_color(nk_rgb(111, 155, 172));
+    s->scrollv.cursor_active = nk_style_item_color(nk_rgb(127, 220, 239));
     s->scrollv.cursor_border_color = nk_rgba(0, 0, 0, 0);
     s->scrollv.border = 0.0f;
     s->scrollv.border_cursor = 0.0f;
     s->scrollv.rounding = 2.0f;
     s->scrollv.rounding_cursor = 2.0f;
-    /* Rust console layout mirrors this: SCROLLBAR_W. */
-    s->window.scrollbar_size = nk_vec2(12.0f, 12.0f);
+    /* Only vertical scrolling. Nuklear reserves the horizontal bar's height
+     * even for wrapped content, clipping the last suggestion otherwise. */
+    s->window.scrollbar_size = nk_vec2(12.0f, 0.0f);
 
-    /* Edit line: dark field, light text, bright icy caret; the focused state
-     * lifts the field a step so the always-focused command row reads as the
-     * keyboard owner. */
-    struct nk_color field = nk_rgb(24, 26, 32);
-    struct nk_color field_active = nk_rgb(31, 35, 44);
-    struct nk_color text = nk_rgb(232, 234, 240);
-    struct nk_color caret = nk_rgb(122, 200, 255);
-    s->edit.normal = nk_style_item_color(field);
-    s->edit.hover = nk_style_item_color(field);
-    s->edit.active = nk_style_item_color(field_active);
-    s->edit.text_normal = text;
-    s->edit.text_hover = text;
-    s->edit.text_active = text;
-    s->edit.selected_normal = nk_rgba(60, 84, 130, 255);
-    s->edit.selected_hover = nk_rgba(70, 94, 140, 255);
-    s->edit.selected_text_normal = nk_rgb(255, 255, 255);
-    s->edit.selected_text_hover = nk_rgb(255, 255, 255);
-    s->edit.cursor_normal = caret;
-    s->edit.cursor_hover = caret;
-    s->edit.cursor_text_normal = nk_rgb(10, 12, 16);
-    s->edit.cursor_text_hover = nk_rgb(10, 12, 16);
-    s->edit.border_color = nk_rgba(96, 104, 122, 150);
-    s->edit.border = 1.0f;
-    s->edit.rounding = 2.0f;
-    /* Caret width follows the console font so it stays one proportional
-     * block at every screen-scaled size (8 px at the 13 px base). */
-    s->edit.cursor_size = ui->console_font->handle.height * 8.0f / 13.0f;
-    s->edit.padding = nk_vec2(6.0f, 4.0f);
-    s->edit.row_padding = 2.0f;
-
-    /* Suggestion rows: transparent at rest, subtle hover, blue highlight for
-     * the active completion. */
+    struct nk_color text = nk_rgb(201, 215, 223);
     struct nk_style_selectable *sel = &s->selectable;
     sel->normal = nk_style_item_color(nk_rgba(0, 0, 0, 0));
-    sel->hover = nk_style_item_color(nk_rgba(38, 44, 56, 200));
-    sel->pressed = nk_style_item_color(nk_rgba(48, 56, 72, 220));
-    sel->normal_active = nk_style_item_color(nk_rgba(50, 82, 138, 235));
-    sel->hover_active = nk_style_item_color(nk_rgba(60, 94, 154, 240));
-    sel->pressed_active = nk_style_item_color(nk_rgba(70, 106, 168, 245));
+    sel->hover = nk_style_item_color(nk_rgb(6, 12, 17));
+    sel->pressed = nk_style_item_color(nk_rgb(9, 19, 26));
+    sel->normal_active = nk_style_item_color(nk_rgb(5, 24, 34));
+    sel->hover_active = nk_style_item_color(nk_rgb(7, 32, 45));
+    sel->pressed_active = nk_style_item_color(nk_rgb(10, 40, 52));
     sel->text_normal = text;
     sel->text_hover = nk_rgb(255, 255, 255);
     sel->text_pressed = nk_rgb(255, 255, 255);
-    sel->text_normal_active = nk_rgb(255, 255, 255);
+    sel->text_normal_active = nk_rgb(160, 238, 250);
     sel->text_hover_active = nk_rgb(255, 255, 255);
     sel->text_pressed_active = nk_rgb(255, 255, 255);
     sel->rounding = 2.0f;
-    sel->padding = nk_vec2(4.0f, 0.0f);
+    sel->padding = nk_vec2(10.0f, 0.0f);
 
     s->font = &ui->console_font->handle;
     ui->console_style = 1;
@@ -297,7 +300,7 @@ static void console_style_pop(struct HostUi *ui) {
     s->window.group_padding = ui->saved_group_padding;
     s->window.scrollbar_size = ui->saved_win_scrollbar_size;
     s->scrollv = ui->saved_scrollv;
-    s->edit = ui->saved_edit;
+    s->window.group_border_color = ui->saved_group_border;
     s->selectable = ui->saved_selectable;
     ui->console_style = 0;
 }
@@ -597,68 +600,100 @@ void host_ui_label_wrap(struct HostUi *ui, const char *text, float r, float g, f
     nk_label_colored_wrap(&ui->ctx, text, nk_rgba_f(r, g, b, a));
 }
 
-/* Full-width console command row of `h` px: the edit field fills the whole
- * row. The row is the console's only keyboard target, so the edit is focused
- * every frame and keeps the keyboard on click frames: a press outside the
- * edit field (log, suggestions, scrollbar, another window) is masked from
- * the edit for that one call, so text and Enter typed on the click frame are
- * not dropped — the clicked widget consumed the press independently, and
- * clicks inside the field still use nuklear's native caret placement and
- * selection. `caret_glyph_index` parks the caret at a glyph index after a
- * programmatic text replacement (nuklear's edit cursor counts glyphs, not
- * bytes — pass the glyph count to place it after the whole text); negative
- * keeps the user's caret. Returns the edit flags (commit = NK_EDIT_COMMITED). */
-int host_ui_console_edit(struct HostUi *ui, char *buf, int cap, float h,
-                         int caret_glyph_index) {
-    if (!ui || !buf || cap <= 1) return 0;
-    if (!ui->ctx.current || !ui->ctx.current->layout) return 0;
-    struct nk_window *win = ui->ctx.current;
-    /* The edit draws its text top-aligned inside the inner area while the
-     * caret is centered in it; pad so the text line centers in the
-     * caller-provided row height (nk_do_edit then derives its single-line
-     * row_height from the inner area again, keeping caret and selection
-     * aligned with the glyphs). */
-    const struct nk_user_font *f = &ui->console_font->handle;
-    float pad_y = (h - f->height) * 0.5f - ui->ctx.style.edit.border;
-    if (pad_y < 0.0f) pad_y = 0.0f;
-    ui->ctx.style.edit.padding.y = pad_y;
+/* The console owns its UTF-8 editor; Nuklear only paints the resulting line.
+ * Measure with the baked font, not the nominal font size, for hit testing. */
+static float console_cell(const struct nk_user_font *font) {
+    return font->width(font->userdata, font->height, "M", 1);
+}
+
+static void console_caption(struct nk_command_buffer *canvas, const struct nk_user_font *font,
+                            float x, float y, float w, const char *text, struct nk_color color) {
+    if (w > 0) nk_draw_text(canvas, nk_rect(x, y, w, font->height), text, (int)strlen(text),
+                            font, nk_rgba(0,0,0,0), color);
+}
+
+void host_ui_console_header(struct HostUi *ui, float h, int pick, int count, int live) {
+    struct nk_rect b;
     nk_layout_row_dynamic(&ui->ctx, h, 1);
-    nk_edit_focus(&ui->ctx, NK_EDIT_ALWAYS_INSERT_MODE);
-    if (caret_glyph_index >= 0) {
-        /* Clamp a miscounting caller: past-the-end glyph indices are never
-         * drawn by nuklear (neither cursor branch matches). */
-        int glyphs = nk_utf_len(buf, (int)strlen(buf));
-        int pos = caret_glyph_index < glyphs ? caret_glyph_index : glyphs;
-        if (pos < 0) pos = 0;
-        win->edit.cursor = pos;
-        win->edit.sel_start = pos;
-        win->edit.sel_end = pos;
+    if (!nk_widget(&b, &ui->ctx)) return;
+    struct nk_command_buffer *canvas = nk_window_get_canvas(&ui->ctx);
+    const struct nk_user_font *font = &ui->console_font->handle;
+    float cell = console_cell(font);
+    float y = b.y + (int)((h - font->height) / 2);
+    const struct nk_color bone = nk_rgb(194,171,133), ice = nk_rgb(54,183,220);
+    const struct nk_color rust = nk_rgb(190,45,12), steel = nk_rgb(48,64,76);
+    /* Pixel mark from docs/src/assets/brand/logo-pixel.svg. */
+    const struct nk_color ink[] = {steel, bone, rust, nk_rgb(11,16,22), ice};
+    static const unsigned char pixels[][5] = {
+        {3,1,1,2,1},{5,1,1,2,1},{4,3,1,3,1},{10,1,1,2,2},{12,1,1,2,2},{11,3,1,3,2},
+        {4,6,8,1,0},{3,7,1,1,0},{12,7,1,1,0},{5,7,6,4,0},{6,11,4,2,0},
+        {6,8,1,1,3},{9,8,1,1,4},{7,13,2,1,3}
+    };
+    int scale = (int)(h / 16);
+    if (scale < 1) scale = 1;
+    float top = b.y + (int)((h - scale * 15) / 2);
+    for (unsigned i = 0; i < sizeof(pixels)/sizeof(pixels[0]); ++i) {
+        const unsigned char *p = pixels[i];
+        nk_fill_rect(canvas, nk_rect(b.x + p[0]*scale, top + p[1]*scale, p[2]*scale, p[3]*scale), 0, ink[p[4]]);
     }
-    nk_flags flags = NK_EDIT_FIELD | NK_EDIT_SIG_ENTER | NK_EDIT_SELECTABLE
-        | NK_EDIT_CLIPBOARD | NK_EDIT_GOTO_END_ON_ACTIVATE;
-    /* nk_begin marks a background window read-only when another window
-     * overlaps it (nuklear.h ~20781); scoped to this edit call only, the
-     * console keeps keyboard ownership while every other widget of the
-     * window stays ROM'd and reads no input. */
-    nk_flags saved_layout_flags = win->layout->flags;
-    win->layout->flags = saved_layout_flags & ~(nk_flags)NK_WINDOW_ROM;
-    /* A press outside the edit field (log, suggestions, scrollbar, another
-     * window) must not deactivate the edit on its click frame — that would
-     * drop the text and Enter typed on that same frame. The clicked widget
-     * consumed the press independently, so mask the click for the edit only
-     * and restore it right after; clicks inside the field keep nuklear's
-     * native caret placement and selection. */
-    struct nk_rect edit_bounds = nk_widget_bounds(&ui->ctx);
-    struct nk_input *in = &ui->ctx.input;
-    unsigned char saved_click = in->mouse.buttons[NK_BUTTON_LEFT].clicked;
-    if (saved_click && !NK_INBOX(in->mouse.pos.x, in->mouse.pos.y,
-                                 edit_bounds.x, edit_bounds.y,
-                                 edit_bounds.w, edit_bounds.h)) {
-        in->mouse.buttons[NK_BUTTON_LEFT].clicked = 0;
+    float x = b.x + 16*scale + cell;
+    console_caption(canvas, font, x, y, 10*cell, "deerpunk", bone);
+    x += 9*cell;
+    console_caption(canvas, font, x, y, 10*cell, "/ console", steel);
+    x += 12*cell;
+    char status[64];
+    if (count && pick) snprintf(status, sizeof status, "%d / %d", pick, count);
+    else if (count) snprintf(status, sizeof status, "%d match%s", count, count == 1 ? "" : "es");
+    else snprintf(status, sizeof status, "%s", live ? "LIVE" : "SCROLLBACK");
+    float right = b.x + b.w - (1 + strlen(status))*cell;
+    if (right > x)
+        console_caption(canvas, font, right, y, b.x+b.w-right, status, count || live ? ice : rust);
+    const char *keys = count ? "Up/Down  select    Tab  cycle    Esc  dismiss" :
+                               "Up/Down  history    Ctrl+L  clear    Esc  close";
+    float start = right - (4 + strlen(keys))*cell;
+    if (start > x) console_caption(canvas, font, start, y, right-start, keys, nk_rgb(72,96,115));
+}
+
+/* x, y, width, height, glyph advance, first visible column. */
+void host_ui_console_line(struct HostUi *ui, const char *text, int len, float h,
+                          int caret, int anchor, int blink, float *metrics) {
+    struct nk_rect b;
+    nk_layout_row_dynamic(&ui->ctx, h, 1);
+    if (!nk_widget(&b, &ui->ctx)) return;
+    struct nk_command_buffer *canvas = nk_window_get_canvas(&ui->ctx);
+    const struct nk_user_font *font = &ui->console_font->handle;
+    float cell = console_cell(font);
+    float y = b.y + (int)((b.h - font->height)/2);
+    float left = b.x + 4*cell, width = b.w - 5*cell;
+    nk_fill_rect(canvas, b, 0, nk_rgb(5,9,14));
+    nk_fill_rect(canvas, nk_rect(b.x, b.y, 3, b.h), 0, nk_rgb(190,45,12));
+    console_caption(canvas, font, b.x + 2*cell, y, 2*cell, ">", nk_rgb(245,148,84));
+    if (width <= cell || cell <= 0) return;
+    int cols = (int)((width-2)/cell);
+    int pos = nk_utf_len(text, caret), other = nk_utf_len(text, anchor);
+    int total = nk_utf_len(text, len);
+    int first = (int)metrics[5];
+    if (first > total-cols) first = total-cols;
+    if (first > pos) first = pos;
+    if (first < pos-cols) first = pos-cols;
+    if (first < 0) first = 0;
+    metrics[0] = left; metrics[1] = b.y; metrics[2] = width;
+    metrics[3] = b.h; metrics[4] = cell; metrics[5] = (float)first;
+    int lo = NK_MAX(0, NK_MIN(pos,other)-first);
+    int hi = NK_MIN(cols, NK_MAX(pos,other)-first);
+    if (hi > lo) nk_fill_rect(canvas, nk_rect(left+lo*cell, y-2, (hi-lo)*cell, font->height+4),
+                              0, nk_rgb(49,95,115));
+    if (len) {
+        int off = 0;
+        for (int i = 0; i < first; ++i) {
+            nk_rune rune;
+            off += nk_utf_decode(text+off, &rune, len-off);
+        }
+        nk_draw_text(canvas, nk_rect(left,y,width,font->height), text+off, len-off,
+                     font, nk_rgba(0,0,0,0), nk_rgb(229,237,240));
+    } else {
+        console_caption(canvas, font, left, y, width, "Enter a command or variable", nk_rgb(50,68,80));
     }
-    int ret = (int)nk_edit_string_zero_terminated(&ui->ctx, flags, buf, cap,
-                                                  nk_filter_default);
-    in->mouse.buttons[NK_BUTTON_LEFT].clicked = saved_click;
-    win->layout->flags = saved_layout_flags;
-    return ret;
+    if (blink) nk_fill_rect(canvas, nk_rect(left+(pos-first)*cell, y-1, 2, font->height+2),
+                            0, nk_rgb(127,220,239));
 }

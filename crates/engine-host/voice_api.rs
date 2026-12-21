@@ -62,6 +62,40 @@ impl Host {
         }
     }
 
+    /// Opt into a bounded local copy of outgoing PCM. Never opens a device.
+    #[methoddb::bind(name = "set_transmit_tap")]
+    pub fn api_voice_set_transmit_tap(&mut self, enabled: bool) -> i32 {
+        #[cfg(feature = "client")]
+        if let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) {
+            voice.set_transmit_tap(enabled);
+            return 0;
+        }
+        #[cfg(not(feature = "client"))]
+        let _ = enabled;
+        -1
+    }
+
+    /// Copy one outgoing 48 kHz mono signed-16 native-endian block to caller
+    /// storage. Capacity and return value are bytes. Zero means no new block.
+    #[methoddb::bind(name = "read_transmit_pcm")]
+    pub fn api_voice_read_transmit_pcm(&mut self, out: *mut u8, capacity: usize) -> i32 {
+        const BYTES: usize = std::mem::size_of::<[i16; FRAME_SAMPLES]>();
+        if out.is_null() || capacity < BYTES {
+            return -1;
+        }
+        #[cfg(feature = "client")]
+        if let Some(voice) = self.client_engine.as_mut().and_then(|c| c.voice.as_mut()) {
+            let Some(block) = voice.read_transmit_pcm() else {
+                return 0;
+            };
+            // SAFETY: the caller supplies at least BYTES writable bytes. The
+            // owned stack block is disjoint and we require no output alignment.
+            unsafe { std::ptr::copy_nonoverlapping(block.as_ptr().cast::<u8>(), out, BYTES) };
+            return BYTES as i32;
+        }
+        -1
+    }
+
     /// Peak of the last outgoing voice burst, independent of mic monitoring.
     #[methoddb::bind(name = "transmit_peak")]
     pub fn api_voice_transmit_peak(&mut self) -> f32 {

@@ -1,4 +1,4 @@
-//! In-game Nuklear console (GoldSrc/Source style). Cvar: `cl_console_show`.
+//! In-game Deerpunk console. Cvar: `cl_console_show`.
 //!
 //! Source-style layout, all heights derived from [`ConsoleLayout::compute`]
 //! before any widget call: the log (wrapped, level-colored, scrollable) on
@@ -29,16 +29,18 @@ deerpunk_engine_common::cvar_def!(
     "Dev helper: seed the in-game console input with this text when it opens."
 );
 
+use crate::app::{App, EditEvent};
 use deerpunk_engine_common::console_cmd::ConsoleCmdSink;
 use deerpunk_engine_common::cvar::CvarSystem;
-use deerpunk_engine_common::input::{
-    Input, KEY_DOWN, KEY_ESCAPE, KEY_GRAVE, KEY_L, KEY_LCTRL, KEY_LSHIFT, KEY_PAGE_DOWN,
-    KEY_PAGE_UP, KEY_RCTRL, KEY_RSHIFT, KEY_TAB, KEY_UP,
-};
+use deerpunk_engine_common::input::{Input, KEY_GRAVE};
+use sdl2::keyboard::{Mod, Scancode as Key};
+use std::time::Instant;
+
+mod line;
 use deerpunk_engine_common::logger;
 use deerpunk_engine_renderer::host_ui;
+use line::Line;
 
-const INPUT_CAP: usize = 512;
 const HISTORY_CAP: usize = 128;
 const LINE_TMP: usize = 64;
 
@@ -89,6 +91,7 @@ const LOG_CELL_EPS: f32 = 2.0;
 struct ConsoleLayout {
     window_w: f32,
     window_h: f32,
+    header_h: f32,
     /// Log group height; at least [`MIN_LOG_ROWS`] text lines whenever the
     /// screen allows it, never negative.
     log_h: f32,
@@ -120,12 +123,13 @@ impl ConsoleLayout {
         let inner_w = (window_w - 2.0 * WINDOW_PAD_X).max(80.0);
         let log_wrap_w = (inner_w - GROUP_CHROME_X).max(80.0);
         let log_wrap_w_scrollbar = (log_wrap_w - SCROLLBAR_W).max(80.0);
-        let gaps = if suggestion_count > 0 { 2.0 } else { 1.0 } * ROW_GAP_Y;
-        let chrome = 2.0 * WINDOW_PAD_Y + 2.0 * GROUP_CHROME_Y + gaps;
+        let header_h = (font_h + 12.0).max(32.0);
+        let gaps = if suggestion_count > 0 { 3.0 } else { 2.0 } * ROW_GAP_Y;
+        let chrome = header_h + 2.0 * WINDOW_PAD_Y + 2.0 * GROUP_CHROME_Y + gaps;
 
         // Suggestion rows: at most MAX_SUGGESTION_ROWS, and never so many
         // that the input line would not fit on the screen.
-        let rows_on_screen = ((sh.max(1.0) - chrome - input_h) / line_h) as usize;
+        let rows_on_screen = ((sh - chrome - input_h + ROW_GAP_Y) / (line_h + ROW_GAP_Y)) as usize;
         let suggestion_visible = suggestion_count
             .min(MAX_SUGGESTION_ROWS)
             .min(rows_on_screen);
@@ -140,7 +144,7 @@ impl ConsoleLayout {
             0.0
         };
 
-        let top_pad = WINDOW_PAD_Y;
+        let top_pad = WINDOW_PAD_Y + header_h;
         let bottom_pad = WINDOW_PAD_Y;
         let fixed = top_pad + bottom_pad + gaps + suggestion_h + input_h;
         let min_window_h = fixed + MIN_LOG_ROWS as f32 * line_h;
@@ -149,7 +153,7 @@ impl ConsoleLayout {
             .min(sh.max(1.0))
             .max(fixed);
         let log_h = (window_h - fixed).max(0.0);
-        let log_y_end = top_pad + log_h;
+        let log_y_end = top_pad + ROW_GAP_Y + log_h;
         let input_y = if suggestion_h > 0.0 {
             log_y_end + ROW_GAP_Y + suggestion_h + ROW_GAP_Y
         } else {
@@ -158,6 +162,7 @@ impl ConsoleLayout {
         Self {
             window_w,
             window_h,
+            header_h,
             log_h,
             log_wrap_w,
             log_wrap_w_scrollbar,
@@ -476,80 +481,111 @@ impl LogCache {
 }
 
 pub struct Console {
-    input_buf: [u8; INPUT_CAP],
+    pub(crate) events: Vec<EditEvent>,
+    line: Line,
+    field: host_ui::ConsoleField,
+    dragging: bool,
+    blink: Instant,
     grave_down: bool,
-    escape_down: bool,
-    history: Vec<String>,
-    /// Index into `history` for Up/Down navigation (`history.len()` = draft line).
-    history_nav: usize,
-    completion_names: Vec<String>,
-    /// Tab-completion cycle index into current `autocomplete_candidates()`.
-    completion_pick: usize,
-    /// Auto-scroll log to bottom until the user scrolls up.
-    log_follow_tail: bool,
-    /// Log scroll offset last frame; while tailing, the bottom offset only
-    /// grows, so a decrease can only be the user wheeling up.
-    log_prev_sy: u32,
-    /// Whole log pages pending from PageUp/PageDown (+ = up).
-    pending_log_page: i32,
-    /// Last frame ended with a page down that may have hit the bottom.
-    paged_down: bool,
-    /// Re-anchor the suggestion scroll to keep the picked row visible.
-    sug_scroll_dirty: bool,
-    /// The input text was replaced programmatically this frame (prefill,
-    /// Tab completion, history): park the caret at the new text end before
-    /// the edit widget runs.
-    refocus_input: bool,
-    /// Ctrl+L pressed this frame: clear the log before drawing.
-    clear_log: bool,
-    /// Log cells cached across frames (see [`LogCache`]).
-    log_cache: LogCache,
-    /// Visible last frame, for the opening transition (`cl_console_prefill`).
     was_visible: bool,
-    prev_up: bool,
-    prev_down: bool,
-    prev_tab: bool,
-    prev_page_up: bool,
-    prev_page_down: bool,
-    prev_ctrl_l: bool,
-    edge_up: bool,
-    edge_down: bool,
-    edge_tab: bool,
-    /// Modifier samples for this frame (Shift+Tab backwards, Ctrl chords).
-    edge_shift: bool,
-    edge_ctrl: bool,
+    history: Vec<String>,
+    history_nav: usize,
+    draft: String,
+    completion_names: Vec<String>,
+    suggestions: Suggestions,
+    log_follow_tail: bool,
+    log_prev_sy: u32,
+    log_prev_height: f32,
+    pending_log_page: i32,
+    paged_down: bool,
+    log_cache: LogCache,
+}
+
+/// Tab previews a row without overwriting the draft or re-querying the
+/// command system. A subsequent edit commits the preview as one undo step.
+#[derive(Default)]
+struct Suggestions {
+    rows: Vec<String>,
+    pick: Option<usize>,
+    preview: bool,
+    suffix_len: usize,
+    scroll_dirty: bool,
+}
+
+impl Suggestions {
+    fn refresh(&mut self, line: &Line, cmd: &impl ConsoleCmdSink, names: &[String]) {
+        self.dismiss();
+        let prefix = &line.text()[..line.caret()];
+        if prefix.trim().is_empty() || !line.selected().is_empty() {
+            return;
+        }
+        self.rows = cmd.cmd_autocomplete(prefix, names);
+        // Completing in the middle of a command must preserve later arguments.
+        let rest = &line.text()[line.caret()..];
+        let suffix = &rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..];
+        self.suffix_len = suffix.len();
+        for row in &mut self.rows {
+            row.push_str(suffix);
+        }
+        if self.rows.len() == 1 && self.rows[0] == line.text() {
+            self.rows.clear();
+        }
+        self.scroll_dirty = true;
+    }
+
+    fn dismiss(&mut self) {
+        self.rows.clear();
+        self.pick = None;
+        self.preview = false;
+    }
+
+    fn step(&mut self, backward: bool, tab: bool) {
+        let n = self.rows.len();
+        if n == 0 {
+            return;
+        }
+        self.pick = Some(match self.pick {
+            Some(i) if tab && !self.preview => i,
+            Some(i) if backward => (i + n - 1) % n,
+            Some(i) => (i + 1) % n,
+            None if backward => n - 1,
+            None => 0,
+        });
+        self.preview |= tab;
+        self.scroll_dirty = true;
+    }
+
+    fn accept(&mut self, line: &mut Line) {
+        if let Some(i) = self.pick {
+            let row = &self.rows[i];
+            line.replace(row);
+            line.place(row.len() - self.suffix_len, false);
+        }
+        self.dismiss();
+    }
 }
 
 impl Console {
     pub fn new() -> Self {
         Self {
-            input_buf: [0; INPUT_CAP],
+            events: Vec::new(),
+            line: Line::default(),
+            field: host_ui::ConsoleField::default(),
+            dragging: false,
+            blink: Instant::now(),
             grave_down: false,
-            escape_down: false,
+            was_visible: false,
             history: Vec::new(),
             history_nav: 0,
+            draft: String::new(),
             completion_names: Vec::new(),
-            completion_pick: 0,
+            suggestions: Suggestions::default(),
             log_follow_tail: true,
             log_prev_sy: 0,
+            log_prev_height: 0.0,
             pending_log_page: 0,
             paged_down: false,
-            sug_scroll_dirty: false,
-            refocus_input: false,
-            clear_log: false,
             log_cache: LogCache::new(),
-            was_visible: false,
-            prev_up: false,
-            prev_down: false,
-            prev_tab: false,
-            prev_page_up: false,
-            prev_page_down: false,
-            prev_ctrl_l: false,
-            edge_up: false,
-            edge_down: false,
-            edge_tab: false,
-            edge_shift: false,
-            edge_ctrl: false,
         }
     }
 
@@ -561,198 +597,228 @@ impl Console {
         let _ = cvar.set("cl_console_show", if on { "1" } else { "0" });
     }
 
-    /// Toggle (`~`) / close (Esc). Call before gamelib frame. Does not draw.
+    /// Toggle before gamelib input. Esc is an ordered editor action so that
+    /// cancelling a completion never also opens the game's pause menu.
     pub fn tick_input(&mut self, cvar: &CvarSystem, input: &mut Input) {
         let grave = input.is_down(KEY_GRAVE);
-        let escape = input.is_down(KEY_ESCAPE);
         if grave && !self.grave_down {
-            let on = !Self::visible(cvar);
-            Self::set_visible(cvar, on);
-            if on {
-                self.on_opened();
-            } else {
-                self.on_closed();
-            }
-            // Swallow the `~` keystroke so it does not land in the input line.
-            let mut dump = [0u8; LINE_TMP];
-            let _ = input.take_text(&mut dump);
-        } else if escape && !self.escape_down && Self::visible(cvar) {
-            Self::set_visible(cvar, false);
-            self.on_closed();
+            Self::set_visible(cvar, !Self::visible(cvar));
+            let _ = input.take_text(&mut [0; LINE_TMP]);
+            self.events.clear();
         }
         self.grave_down = grave;
-        self.escape_down = escape;
     }
 
-    fn on_opened(&mut self) {
-        self.input_buf = [0; INPUT_CAP];
-        self.history_nav = self.history.len();
-        self.log_follow_tail = true;
-        self.completion_pick = 0;
-        self.pending_log_page = 0;
-        self.paged_down = false;
-    }
-
-    fn on_closed(&mut self) {
-        self.input_buf = [0; INPUT_CAP];
-        self.history_nav = self.history.len();
-        self.completion_pick = 0;
-        self.pending_log_page = 0;
-        self.paged_down = false;
-    }
-
-    /// Nuklear widgets — must run between `host_ui_begin_frame` and `host_ui_end_frame`.
-    pub fn tick_draw(
-        &mut self,
-        cvar: &CvarSystem,
-        cmd: &impl ConsoleCmdSink,
-        cvar_sys: &CvarSystem,
-    ) {
+    pub(crate) fn tick_draw(&mut self, cvar: &CvarSystem, cmd: &impl ConsoleCmdSink, app: &App) {
         if !Self::visible(cvar) {
             self.was_visible = false;
+            self.events.clear();
             return;
         }
         if !self.was_visible {
-            // Opening transition (also covers `cl_console_show 1` without the
-            // key): focus the input, seed the dev prefill, follow the tail.
-            self.on_opened();
-            // Name pool once per open, not per frame: `cmd_names` and
-            // `CvarSystem::dump` clone and sort every entry they return.
-            // Commands registered while the console stays open (e.g. a map
-            // load) appear at the next open.
-            self.refresh_completion_names(cmd, cvar_sys);
-            let prefill = cvar.get_string("cl_console_prefill").unwrap_or_default();
-            if !prefill.is_empty() {
-                self.set_input_str(&prefill);
-                self.refocus_input = true;
-            }
             self.was_visible = true;
-        }
-        if self.clear_log {
-            logger::clear();
-            self.clear_log = false;
-            self.log_cache.reset();
+            self.dragging = false;
+            self.blink = Instant::now();
+            self.history_nav = self.history.len();
             self.log_follow_tail = true;
             self.log_prev_sy = 0;
+            self.pending_log_page = 0;
+            self.paged_down = false;
+            self.completion_names = cmd.cmd_names();
+            self.completion_names
+                .extend(cvar.dump().into_iter().map(|(name, _)| name));
+            self.completion_names.sort_unstable();
+            self.completion_names.dedup();
+            self.line
+                .reset(&cvar.get_string("cl_console_prefill").unwrap_or_default());
+            self.suggestions
+                .refresh(&self.line, cmd, &self.completion_names);
         }
-        self.draw(cmd, cvar_sys);
-    }
-
-    pub fn tick(
-        &mut self,
-        cvar: &CvarSystem,
-        cmd: &impl ConsoleCmdSink,
-        cvar_sys: &CvarSystem,
-        input: &mut Input,
-    ) {
-        self.tick_input(cvar, input);
-        self.tick_draw(cvar, cmd, cvar_sys);
-    }
-
-    /// Sample the keys the console owns. Runs while the console is open,
-    /// before the host clears the keymap for the gamelib.
-    pub fn capture_keys(&mut self, input: &deerpunk_engine_common::input::Input) {
-        let up = input.is_down(KEY_UP);
-        let down = input.is_down(KEY_DOWN);
-        let tab = input.is_down(KEY_TAB);
-        self.edge_up = up && !self.prev_up;
-        self.edge_down = down && !self.prev_down;
-        self.edge_tab = tab && !self.prev_tab;
-        // Modifiers are samples, not edges: Shift+Tab cycles completions
-        // backwards, Ctrl disambiguates chords from plain Up/Down.
-        self.edge_shift = input.is_down(KEY_LSHIFT) || input.is_down(KEY_RSHIFT);
-        self.edge_ctrl = input.is_down(KEY_LCTRL) || input.is_down(KEY_RCTRL);
-        let page_up = input.is_down(KEY_PAGE_UP);
-        let page_down = input.is_down(KEY_PAGE_DOWN);
-        if page_up && !self.prev_page_up {
-            self.pending_log_page += 1;
-        }
-        if page_down && !self.prev_page_down {
-            self.pending_log_page -= 1;
-        }
-        let ctrl_l = self.edge_ctrl && input.is_down(KEY_L);
-        if ctrl_l && !self.prev_ctrl_l {
-            self.clear_log = true;
-        }
-        self.prev_up = up;
-        self.prev_down = down;
-        self.prev_tab = tab;
-        self.prev_page_up = page_up;
-        self.prev_page_down = page_down;
-        self.prev_ctrl_l = ctrl_l;
-    }
-
-    fn refresh_completion_names(&mut self, cmd: &impl ConsoleCmdSink, cvar_sys: &CvarSystem) {
-        self.completion_names.clear();
-        self.completion_names.extend(cmd.cmd_names());
-        for (name, _) in cvar_sys.dump() {
-            if !self.completion_names.iter().any(|n| n == &name) {
-                self.completion_names.push(name);
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            self.blink = Instant::now();
+            match event {
+                EditEvent::Key(Key::Escape, _) if self.suggestions.rows.is_empty() => {
+                    Self::set_visible(cvar, false);
+                    self.was_visible = false;
+                    break;
+                }
+                EditEvent::Key(key, mods) => self.key(key, mods, cmd, app),
+                EditEvent::Text(text) => {
+                    self.commit_preview();
+                    self.line.insert(&text);
+                    self.edited(cmd);
+                }
+                EditEvent::Press {
+                    x,
+                    y,
+                    clicks,
+                    extend,
+                } if self.field.contains(x, y) => {
+                    self.commit_preview();
+                    self.suggestions.dismiss();
+                    let byte = self.field.byte_at(self.line.text(), x);
+                    self.dragging = clicks == 1;
+                    match clicks {
+                        2 => self.line.select_word(byte),
+                        3.. => self.line.select_all(),
+                        _ => self.line.place(byte, extend),
+                    }
+                }
+                EditEvent::Drag(x) if self.dragging => {
+                    self.line
+                        .place(self.field.byte_at(self.line.text(), x), true);
+                }
+                EditEvent::Release => self.dragging = false,
+                _ => {}
             }
         }
-        self.completion_names.sort();
-    }
-
-    fn input_str(&self) -> &str {
-        let end = self
-            .input_buf
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(INPUT_CAP);
-        std::str::from_utf8(&self.input_buf[..end]).unwrap_or("")
-    }
-
-    fn set_input_str(&mut self, s: &str) {
-        let bytes = s.as_bytes();
-        let n = bytes.len().min(INPUT_CAP - 1);
-        self.input_buf[..n].copy_from_slice(&bytes[..n]);
-        self.input_buf[n] = 0;
-        for i in n + 1..INPUT_CAP {
-            self.input_buf[i] = 0;
+        self.events = events;
+        if self.was_visible {
+            self.draw();
         }
     }
 
-    fn push_history(&mut self, line: &str) {
-        if line.is_empty() {
-            return;
+    fn commit_preview(&mut self) {
+        if self.suggestions.preview {
+            self.suggestions.accept(&mut self.line);
+            self.history_nav = self.history.len();
         }
-        if self.history.last().map(|s| s.as_str()) == Some(line) {
-            return;
-        }
-        self.history.push(line.to_string());
-        if self.history.len() > HISTORY_CAP {
-            self.history.remove(0);
-        }
+    }
+
+    fn edited(&mut self, cmd: &impl ConsoleCmdSink) {
         self.history_nav = self.history.len();
+        self.suggestions
+            .refresh(&self.line, cmd, &self.completion_names);
+    }
+
+    fn key(&mut self, key: Key, mods: Mod, cmd: &impl ConsoleCmdSink, app: &App) {
+        let ctrl = mods.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD | Mod::LGUIMOD | Mod::RGUIMOD)
+            && !mods.intersects(Mod::RALTMOD);
+        let shift = mods.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
+        match key {
+            Key::Escape => self.suggestions.dismiss(),
+            Key::PageUp => self.pending_log_page += 1,
+            Key::PageDown => self.pending_log_page -= 1,
+            Key::L if ctrl => {
+                logger::clear();
+                self.log_cache.reset();
+                self.log_follow_tail = true;
+                self.log_prev_sy = 0;
+            }
+            Key::C if ctrl && shift => {
+                let mut log = String::new();
+                for cell in &self.log_cache.cells {
+                    log.push_str(&cell.text);
+                    log.push('\n');
+                }
+                app.set_clipboard_text(&log);
+            }
+            Key::Tab => {
+                if self.suggestions.rows.is_empty() {
+                    self.suggestions
+                        .refresh(&self.line, cmd, &self.completion_names);
+                }
+                self.suggestions.step(shift, true);
+            }
+            Key::Up | Key::Down if !ctrl && !self.suggestions.rows.is_empty() => {
+                self.suggestions.step(key == Key::Up, false);
+            }
+            Key::Up | Key::Down => self.history_step(key == Key::Up),
+            Key::Return | Key::KpEnter => {
+                if self.suggestions.pick.is_some() && !self.suggestions.preview {
+                    self.suggestions.accept(&mut self.line);
+                    self.history_nav = self.history.len();
+                } else {
+                    self.commit_preview();
+                    self.submit(cmd);
+                }
+            }
+            Key::Left | Key::Right | Key::Home | Key::End | Key::A if key != Key::A || ctrl => {
+                self.commit_preview();
+                self.suggestions.dismiss();
+                match key {
+                    Key::A => self.line.select_all(),
+                    Key::Home => self.line.place(0, shift),
+                    Key::End => self.line.place(self.line.text().len(), shift),
+                    _ => self.line.move_by(key == Key::Right, ctrl, shift),
+                }
+            }
+            Key::C | Key::X | Key::Insert | Key::Delete
+                if (ctrl && matches!(key, Key::C | Key::X | Key::Insert))
+                    || (shift && key == Key::Delete) =>
+            {
+                self.commit_preview();
+                if !self.line.selected().is_empty()
+                    && app.set_clipboard_text(self.line.selected())
+                    && matches!(key, Key::X | Key::Delete)
+                {
+                    self.line.delete(true, false);
+                    self.edited(cmd);
+                }
+            }
+            Key::Insert | Key::V if (key == Key::Insert && shift) || (key == Key::V && ctrl) => {
+                if let Some(text) = app.clipboard_text() {
+                    self.commit_preview();
+                    self.line.paste(&text);
+                    self.edited(cmd);
+                }
+            }
+            Key::Backspace | Key::Delete => {
+                self.commit_preview();
+                self.line.delete(key == Key::Delete, ctrl);
+                self.edited(cmd);
+            }
+            Key::Z | Key::Y if ctrl => {
+                self.commit_preview();
+                if key == Key::Y || shift {
+                    self.line.redo();
+                } else {
+                    self.line.undo();
+                }
+                self.edited(cmd);
+            }
+            _ => {}
+        }
+    }
+
+    fn history_step(&mut self, older: bool) {
+        let end = self.history.len();
+        if older && self.history_nav > 0 {
+            if self.history_nav == end {
+                self.draft.clear();
+                self.draft.push_str(self.line.text());
+            }
+            self.history_nav -= 1;
+        } else if !older && self.history_nav < end {
+            self.history_nav += 1;
+        } else {
+            return;
+        }
+        self.suggestions.dismiss();
+        self.line
+            .reset(self.history.get(self.history_nav).unwrap_or(&self.draft));
     }
 
     fn submit(&mut self, cmd: &impl ConsoleCmdSink) {
-        let line = self.input_str().trim().to_string();
+        let line = self.line.text().trim();
         if line.is_empty() {
             return;
         }
-        log::info!(target: "console", "{}", line);
-        self.push_history(&line);
-        cmd.cmd_add(line);
+        log::info!(target: "console", "{line}");
+        if self.history.last().map(String::as_str) != Some(line) {
+            self.history.push(line.to_owned());
+            if self.history.len() > HISTORY_CAP {
+                self.history.remove(0);
+            }
+        }
+        cmd.cmd_add(line.to_owned());
         cmd.cmd_process();
-        self.set_input_str("");
+        self.line.reset("");
         self.history_nav = self.history.len();
-        self.completion_pick = 0;
+        self.suggestions.dismiss();
         self.log_follow_tail = true;
         self.log_prev_sy = 0;
-    }
-
-    fn autocomplete_candidates(&self, cmd: &impl ConsoleCmdSink) -> Vec<String> {
-        let line = self.input_str();
-        if line.trim().is_empty() {
-            return Vec::new();
-        }
-        cmd.cmd_autocomplete(line, &self.completion_names)
-    }
-
-    fn apply_completion(&mut self, candidate: &str) {
-        self.set_input_str(candidate);
-        self.refocus_input = true;
     }
 
     /// Log scroll bookkeeping before the log group opens: detect the user
@@ -777,12 +843,19 @@ impl Console {
             } else {
                 self.paged_down = true;
             }
-            let target = (sy as f32 + page).max(0.0);
+            let target = (sy as f32 - page).max(0.0);
             host_ui::group_scroll_set(LOG_ID, sx, target as u32);
             offset = target as u32;
             self.pending_log_page = 0;
         }
-        self.log_prev_sy = sy;
+        // On the next frame Nuklear may clamp the offset down because the
+        // suggestion block vanished, not because the user scrolled up.
+        self.log_prev_sy = if layout.log_h > self.log_prev_height {
+            0
+        } else {
+            sy
+        };
+        self.log_prev_height = layout.log_h;
         offset
     }
 
@@ -862,56 +935,45 @@ impl Console {
         }
     }
 
-    /// Bring the picked suggestion into the visible band when Tab cycled past
-    /// it; manual wheel scrolling is left alone between Tab presses.
-    fn anchor_suggestions(&mut self, layout: &ConsoleLayout, count: usize) {
-        if !self.sug_scroll_dirty {
+    fn draw_suggestions(&mut self, layout: &ConsoleLayout) {
+        let s = &mut self.suggestions;
+        let pitch = layout.line_h + ROW_GAP_Y;
+        let viewport = layout.suggestion_h - GROUP_CHROME_Y;
+        let mut top = host_ui::group_scroll(SUGGESTION_ID).1 as f32;
+        if std::mem::take(&mut s.scroll_dirty) {
+            let y = s.pick.unwrap_or(0) as f32 * pitch;
+            top = top.min(y).max(y + layout.line_h - viewport);
+            host_ui::group_scroll_set(SUGGESTION_ID, 0, top as u32);
+        }
+        if !host_ui::group_begin(SUGGESTION_ID, layout.suggestion_h) {
             return;
         }
-        self.sug_scroll_dirty = false;
-        let pick = self.completion_pick.min(count.saturating_sub(1)) as u32;
-        let visible = (layout.suggestion_visible as u32).max(1);
-        let top_row = pick.saturating_sub(visible - 1);
-        host_ui::group_scroll_set(SUGGESTION_ID, 0, (top_row as f32 * layout.line_h) as u32);
-    }
-
-    fn draw(&mut self, cmd: &impl ConsoleCmdSink, _cvar_sys: &CvarSystem) {
-        let suggestions = self.autocomplete_candidates(cmd);
-        let count = suggestions.len();
-
-        // Key edges captured by `capture_keys` earlier this frame.
-        if self.edge_tab && count > 0 {
-            let idx = self.completion_pick.min(count - 1);
-            let pick = suggestions[idx].clone();
-            self.apply_completion(&pick);
-            self.completion_pick = if self.edge_shift {
-                (idx + count - 1) % count
-            } else {
-                (idx + 1) % count
-            };
-            self.sug_scroll_dirty = true;
-        } else if self.edge_up && !self.edge_ctrl {
-            if self.history_nav > 0 {
-                self.history_nav -= 1;
-                let line = self.history[self.history_nav].clone();
-                self.set_input_str(&line);
-                self.refocus_input = true;
-            }
-        } else if self.edge_down && !self.edge_ctrl {
-            if self.history_nav + 1 < self.history.len() {
-                self.history_nav += 1;
-                let line = self.history[self.history_nav].clone();
-                self.set_input_str(&line);
-                self.refocus_input = true;
-            } else {
-                self.history_nav = self.history.len();
-                self.set_input_str("");
+        // Keep the native wheel and scrollbar, but only submit visible rows.
+        let first = ((top / pitch) as usize).saturating_sub(1).min(s.rows.len());
+        let last = (first + layout.suggestion_visible + 3).min(s.rows.len());
+        if first > 0 {
+            host_ui::row_height(first as f32 * pitch - ROW_GAP_Y);
+        }
+        let mut clicked = None;
+        for i in first..last {
+            if host_ui::selectable_h(&s.rows[i], s.pick == Some(i), layout.line_h) {
+                clicked = Some(i);
             }
         }
-        self.edge_up = false;
-        self.edge_down = false;
-        self.edge_tab = false;
+        if last < s.rows.len() {
+            host_ui::row_height((s.rows.len() - last) as f32 * pitch - ROW_GAP_Y);
+        }
+        host_ui::group_end(SUGGESTION_ID, false);
+        if let Some(i) = clicked {
+            s.pick = Some(i);
+            s.accept(&mut self.line);
+            self.history_nav = self.history.len();
+            self.blink = Instant::now();
+        }
+    }
 
+    fn draw(&mut self) {
+        let count = self.suggestions.rows.len();
         let [sw, sh] = host_ui::screen();
         let font_h = host_ui::console_font_height();
         let layout = ConsoleLayout::compute(sw, sh, font_h, count);
@@ -923,6 +985,12 @@ impl Console {
         }
 
         let sy = self.resolve_log_scroll(&layout);
+        host_ui::console_header(
+            layout.header_h,
+            self.suggestions.pick,
+            count,
+            self.log_follow_tail,
+        );
         self.sync_log_cache(&layout);
         if host_ui::group_begin(LOG_ID, layout.log_h) {
             // One reserved row per display cell, sized to the exact wrapped
@@ -937,29 +1005,21 @@ impl Console {
         }
 
         if layout.suggestion_h > 0.0 {
-            self.anchor_suggestions(&layout, count);
-            if host_ui::group_begin(SUGGESTION_ID, layout.suggestion_h) {
-                for (i, s) in suggestions.iter().enumerate() {
-                    if host_ui::selectable_h(s, i == self.completion_pick, layout.line_h) {
-                        self.apply_completion(s);
-                        self.completion_pick = i;
-                    }
-                }
-                host_ui::group_end(SUGGESTION_ID, false);
-            }
+            self.draw_suggestions(&layout);
         }
-
-        // The edit self-focuses every frame; on programmatic replacement
-        // frames (prefill, Tab completion, history) park the caret at the
-        // text end — nuklear's edit cursor is glyph-indexed, so pass the
-        // char count, not the byte length.
-        let caret = if std::mem::take(&mut self.refocus_input) {
-            Some(self.input_str().chars().count())
+        let blink = self.blink.elapsed().as_millis() % 1000 < 600;
+        if let Some(i) = self.suggestions.pick.filter(|_| self.suggestions.preview) {
+            let row = &self.suggestions.rows[i];
+            let end = row.len() - self.suggestions.suffix_len;
+            self.field.draw(row, layout.input_h, end, end, blink);
         } else {
-            None
-        };
-        if host_ui::console_edit(&mut self.input_buf, layout.input_h, caret) {
-            self.submit(cmd);
+            self.field.draw(
+                self.line.text(),
+                layout.input_h,
+                self.line.caret(),
+                self.line.anchor(),
+                blink,
+            );
         }
         host_ui::end_window();
     }

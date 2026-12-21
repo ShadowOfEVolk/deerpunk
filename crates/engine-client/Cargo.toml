@@ -25,6 +25,7 @@ raw-window-handle.workspace = true
 wgpu.workspace = true
 log.workspace = true
 image = "0.25"
+if-addrs = { version = "0.16", features = ["link-local"] }
 inventory = "0.3"
 crossbeam-channel = "0.5"
 libloading = "0.8"

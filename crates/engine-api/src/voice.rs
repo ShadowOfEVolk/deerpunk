@@ -70,6 +70,10 @@ type ReadPcmFn =
 type ReceiveFn = extern "C" fn(*mut u8, *mut f32, *mut u8, usize) -> i32;
 type SendFn = extern "C" fn(*mut u8, u8, u8, u8, u32, *const u8, usize) -> i32;
 
+/// One outgoing 20 ms block, mono signed PCM at 48 kHz.
+pub type TransmitPcm = [i16; 960];
+
+#[deerpunk_engine_macro::api_table(VOICE_TAP_API_ABI)]
 pub struct VoiceApi {
     ctx: *mut u8,
     capture_start_fn: Option<CaptureFn>,
@@ -77,6 +81,10 @@ pub struct VoiceApi {
     set_transmit_fn: Option<SetTransmitFn>,
     level_fn: Option<LevelFn>,
     transmit_peak_fn: Option<extern "C" fn(*mut u8) -> f32>,
+    #[api("v1:voice:set_transmit_tap")]
+    set_transmit_tap_fn: Option<extern "C" fn(*mut u8, i32) -> i32>,
+    #[api("v1:voice:read_transmit_pcm")]
+    read_transmit_pcm_fn: Option<extern "C" fn(*mut u8, *mut u8, usize) -> i32>,
     read_pcm_fn: Option<ReadPcmFn>,
     receive_fn: Option<ReceiveFn>,
     send_fn: Option<SendFn>,
@@ -108,6 +116,8 @@ impl VoiceApi {
             set_transmit_fn: opt_fn(r, "v1:voice:set_transmit"),
             level_fn: opt_fn(r, "v1:voice:level"),
             transmit_peak_fn: opt_fn(r, "v1:voice:transmit_peak"),
+            set_transmit_tap_fn: opt_fn(r, "v1:voice:set_transmit_tap"),
+            read_transmit_pcm_fn: opt_fn(r, "v1:voice:read_transmit_pcm"),
             read_pcm_fn: opt_fn(r, "v1:voice:read_pcm"),
             receive_fn: opt_fn(r, "v1:voice:receive"),
             send_fn: opt_fn(r, "v1:voice:send"),
@@ -143,6 +153,30 @@ impl VoiceApi {
     /// CLIENT — peak of outgoing audio (mic or file), zero when silent.
     pub fn transmit_peak(&self) -> Option<f32> {
         self.transmit_peak_fn.map(|f| f(self.ctx))
+    }
+
+    /// CLIENT — copy future outgoing frames (mic after transmit gating or
+    /// explicit file playback). Does not start capture. Disable to discard.
+    pub fn set_transmit_tap(&self, enabled: bool) -> Result<(), VoiceError> {
+        let f = self
+            .set_transmit_tap_fn
+            .ok_or(VoiceError::Unsupported("v1:voice:set_transmit_tap"))?;
+        self.rc("set_transmit_tap", f(self.ctx, i32::from(enabled)))
+    }
+
+    /// CLIENT — drain one encoder input block; `false` if the queue is empty.
+    pub fn read_transmit_pcm(&self, out: &mut TransmitPcm) -> Result<bool, VoiceError> {
+        let f = self
+            .read_transmit_pcm_fn
+            .ok_or(VoiceError::Unsupported("v1:voice:read_transmit_pcm"))?;
+        let bytes = std::mem::size_of_val(out);
+        match f(self.ctx, out.as_mut_ptr().cast(), bytes) {
+            0 => Ok(false),
+            n if n == bytes as i32 => Ok(true),
+            n => Err(VoiceError::Failed(format!(
+                "v1:voice:read_transmit_pcm: {n} bytes"
+            ))),
+        }
     }
 
     /// CLIENT — current capture level (RMS, peak), 0..1; zero before the

@@ -17,6 +17,7 @@ use renet_netcode::{ConnectToken, NETCODE_KEY_BYTES};
 use deerpunk_engine_common::network::lan::HEADER;
 
 use crate::net::PROTOCOL_ID;
+use crate::server_net::UdpAccess;
 
 pub const CHALLENGE_TAG: &[u8] = b"deerpunk_connect_ch";
 pub const TOKEN_TAG: &[u8] = b"deerpunk_connect_tok";
@@ -51,15 +52,41 @@ pub fn load_or_create_private_key(gamedir: &Path) -> Result<[u8; NETCODE_KEY_BYT
     Ok(key)
 }
 
-/// Addresses clients may use in tokens (host-list check in netcode).
-pub fn listen_public_addresses(bind: SocketAddr) -> Vec<SocketAddr> {
-    let port = bind.port();
-    let mut out = Vec::new();
-    out.push(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
-    if !bind.ip().is_unspecified() && !bind.ip().is_loopback() {
-        out.push(bind);
+/// Register actual local endpoints and the operator's WAN IP before accepting clients.
+pub(crate) fn listen_public_addresses(
+    bind: SocketAddr,
+    access: UdpAccess,
+    public_ip: Option<IpAddr>,
+) -> Result<Vec<SocketAddr>, String> {
+    let mut addresses = if bind.ip().is_unspecified() {
+        if_addrs::get_if_addrs()
+            .map_err(|e| format!("list network interfaces: {e}"))?
+            .into_iter()
+            .filter(|iface| iface.is_oper_up() || iface.is_loopback())
+            .map(|iface| SocketAddr::new(iface.ip(), bind.port()))
+            .filter(|addr| addr.is_ipv4() == bind.is_ipv4() && access.allows(addr.ip()))
+            .collect()
+    } else if access.allows(bind.ip()) {
+        vec![bind]
+    } else {
+        return Err(format!("address {bind} is not allowed in LAN mode"));
+    };
+    if let (UdpAccess::Wan, Some(ip)) = (access, public_ip) {
+        if ip.is_ipv4() != bind.is_ipv4()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip == IpAddr::V4(Ipv4Addr::BROADCAST)
+        {
+            return Err(format!("invalid sv_public_ip {ip} for listener {bind}"));
+        }
+        addresses.push(SocketAddr::new(ip, bind.port()));
     }
-    out
+    addresses.sort_unstable();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return Err(format!("no usable local addresses for listener {bind}"));
+    }
+    Ok(addresses)
 }
 
 pub fn encode_challenge(client_id: u64, connect_addr: SocketAddr) -> Vec<u8> {
@@ -165,30 +192,25 @@ pub fn decode_token_response(packet: &[u8]) -> Option<ConnectToken> {
     ConnectToken::read(&mut cur).ok()
 }
 
-/// Host: answer one challenge if packet matches.
-/// `Some(addr)` → host should add `addr` to netcode public list and re-listen.
-pub fn try_answer_challenge(
+/// Host: answer only for a destination registered when this listener started.
+pub(crate) fn try_answer_challenge(
     packet: &[u8],
     reply_to: SocketAddr,
     private_key: &[u8; NETCODE_KEY_BYTES],
     public_addresses: &[SocketAddr],
     listen_port: u16,
+    access: UdpAccess,
     socket: &UdpSocket,
-) -> Option<Option<SocketAddr>> {
+) {
     let Some((client_id, _proto, connect_addr)) = decode_challenge(packet) else {
-        return None;
+        return;
     };
-    if connect_addr.port() != listen_port {
-        log::debug!("[connect_auth] reject challenge: port mismatch");
-        return Some(None);
-    }
-    if !public_addresses.contains(&connect_addr) {
-        log::info!(
-            "[connect_auth] need public addr {:?} (from {})",
-            connect_addr,
-            reply_to
-        );
-        return Some(Some(connect_addr));
+    if !access.allows(connect_addr.ip())
+        || connect_addr.port() != listen_port
+        || !public_addresses.contains(&connect_addr)
+    {
+        log::debug!("[connect_auth] reject unregistered destination {connect_addr}");
+        return;
     }
     // This token only opens the transport. No game slot until proof verification.
     let now = SystemTime::now()
@@ -207,7 +229,7 @@ pub fn try_answer_challenge(
         Ok(t) => t,
         Err(e) => {
             log::warn!("[connect_auth] token generate: {:?}", e);
-            return Some(None);
+            return;
         }
     };
     match encode_token_response(&token) {
@@ -220,7 +242,6 @@ pub fn try_answer_challenge(
         }
         Err(e) => log::warn!("[connect_auth] encode: {e}"),
     }
-    Some(None)
 }
 
 /// Non-blocking token exchange. A lost link must not stall the render thread
@@ -298,6 +319,16 @@ impl TokenRequest {
         }
         Ok(None)
     }
+}
+
+#[test]
+fn lan_listener_registers_only_its_local_endpoint() {
+    let local = "127.0.0.1:28015".parse().unwrap();
+    let external = "198.51.100.2".parse().unwrap();
+    assert_eq!(
+        listen_public_addresses(local, UdpAccess::Lan, Some(external)).unwrap(),
+        vec![local],
+    );
 }
 
 #[test]

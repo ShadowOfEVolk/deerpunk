@@ -96,7 +96,6 @@ use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend, RapierPhysics
 use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::world::World;
 
-use crate::lan_advertiser::LanAdvertiser;
 use crate::network::prefab_rep::{AoiSlot, ReplicationOutput};
 use crate::network::ServerPrefabReplication;
 use crate::players::PlayerConnections;
@@ -122,7 +121,6 @@ pub struct ServerEngine {
     pub players: PlayerConnections,
     pub dll: Option<ServerDll>,
     pub rep: ServerPrefabReplication,
-    pub lan_advertiser: Option<LanAdvertiser>,
     pub lan_map: String,
     /// Monotonic ids for `SoundPlay` / `SoundStop` (server authority).
     pub next_sound_id: u32,
@@ -158,7 +156,6 @@ impl ServerEngine {
             players: PlayerConnections::default(),
             dll: None,
             rep: ServerPrefabReplication::new(),
-            lan_advertiser: None,
             lan_map: String::new(),
             next_sound_id: 1,
             slots_play: SlotPlayGate::default(),

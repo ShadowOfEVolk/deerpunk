@@ -144,6 +144,8 @@ pub struct VoiceState {
     /// Peak (0..1) of the PCM behind the last pump that encoded sent frames;
     /// reset to 0 by any pump that sends none, and by capture stop.
     transmit_peak: f32,
+    /// Optional local copy of complete encoder input frames, never raw monitoring.
+    transmit_tap: Option<VecDeque<[i16; FRAME_SAMPLES]>>,
     budget: VoiceBudget,
     last_budget: Option<std::time::Instant>,
     quality: Option<VoiceQuality>,
@@ -172,6 +174,7 @@ impl Default for VoiceState {
             window_focused: true,
             file: None,
             transmit_peak: 0.0,
+            transmit_tap: None,
             budget: VoiceBudget::default(),
             last_budget: None,
             quality: None,
@@ -229,6 +232,9 @@ impl VoiceState {
         self.capture = None; // Drop closes the SDL device.
         self.transmit = false;
         self.transmit_peak = 0.0;
+        if let Some(tap) = &mut self.transmit_tap {
+            tap.clear();
+        }
         if self.file.is_none() {
             self.outbox.clear();
         }
@@ -249,6 +255,9 @@ impl VoiceState {
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
         } else if !on {
+            if let Some(tap) = &mut self.transmit_tap {
+                tap.clear();
+            }
             if let Some(encoder) = self.encoder.as_mut() {
                 encoder.reset();
             }
@@ -345,6 +354,21 @@ impl VoiceState {
         self.outbox_overflow = false;
     }
 
+    /// Subscribe to future encoder input only. Disabling drops all unread audio.
+    pub fn set_transmit_tap(&mut self, enabled: bool) {
+        if enabled {
+            self.transmit_tap
+                .get_or_insert_with(|| VecDeque::with_capacity(MAX_CAPTURE_FRAMES));
+        } else {
+            self.transmit_tap = None;
+        }
+    }
+
+    /// One 20 ms frame, in encoding order. Does not drain the network outbox.
+    pub fn read_transmit_pcm(&mut self) -> Option<[i16; FRAME_SAMPLES]> {
+        self.transmit_tap.as_mut()?.pop_front()
+    }
+
     /// Share one sender budget between the mic and file playback, including
     /// when PTT restarts the capture encoder.
     pub fn update_budget(
@@ -430,7 +454,15 @@ impl VoiceState {
         }
         let peak = encoder.pending_peak();
         self.transmit_peak = 0.0;
-        while let Some(result) = encoder.encode_frame() {
+        let tap = &mut self.transmit_tap;
+        while let Some(result) = encoder.encode_frame_with(|block| {
+            if let Some(queue) = tap {
+                if queue.len() == MAX_CAPTURE_FRAMES {
+                    queue.pop_front();
+                }
+                queue.push_back(*block);
+            }
+        }) {
             match result {
                 Ok(pkt) => {
                     self.transmit_peak = peak;
@@ -456,6 +488,14 @@ impl VoiceState {
     /// Drains queued `(sequence, opus)` frames for `CLC::Voice` sending.
     pub fn take_outbox(&mut self) -> Vec<(u32, Vec<u8>)> {
         self.outbox.drain(..).collect()
+    }
+
+    /// Sequence numbers and routes belong to the old scene's senders. A new
+    /// occupant of the same slot may start at zero, even on a local connection.
+    pub(crate) fn reset_playback(&mut self) {
+        self.streams.clear();
+        self.routes.clear();
+        self.read_cursor = 0;
     }
 
     /// Feeds a `SVC::Voice` body (after the discriminant) into the jitter.
@@ -577,6 +617,25 @@ mod tests {
         let second = state.read_pcm(&mut out).expect("second frame");
         assert_eq!(second.sequence, 2);
         assert!(state.read_pcm(&mut out).is_none());
+    }
+
+    #[test]
+    fn scene_change_drops_pending_audio_and_accepts_a_restarted_sender() {
+        let frames = encode_silence(2);
+        let mut state = VoiceState::default();
+        let mut out = [0.0; FRAME_SAMPLES];
+        for (i, frame) in frames.iter().enumerate() {
+            let packet = svc_voice_packet(3, 7, 1100 + i as u32, frame).unwrap();
+            state.push_svc_voice_body(svc_voice_body(&packet).unwrap());
+        }
+        assert_eq!(state.read_pcm(&mut out).unwrap().sequence, 1100);
+        state.reset_playback();
+        assert!(state.read_pcm(&mut out).is_none());
+        let packet = svc_voice_packet(3, 2, 0, &frames[0]).unwrap();
+        state.push_svc_voice_body(svc_voice_body(&packet).unwrap());
+        let first = state.read_pcm(&mut out).unwrap();
+        assert_eq!((first.sender_slot, first.route, first.sequence), (3, 2, 0));
+        assert!(first.talkspurt);
     }
 
     #[test]
@@ -706,6 +765,33 @@ mod tests {
         state.pump();
         assert!(state.take_outbox().is_empty());
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn transmit_tap_is_opt_in_bounded_and_does_not_consume_packets() {
+        let mut state = VoiceState::default();
+        let start = std::time::Instant::now();
+        let count = MAX_CAPTURE_FRAMES + 4;
+        state.file = Some(FileVoice {
+            encoder: VoiceEncoder::new().unwrap(),
+            samples: (1..=count)
+                .flat_map(|n| [n as i16; FRAME_SAMPLES])
+                .collect(),
+            pos: 0,
+            started: start,
+        });
+        state.pump_at(start);
+        state.set_transmit_tap(true);
+        assert!(state.read_transmit_pcm().is_none());
+        for i in 1..count {
+            state.pump_at(start + std::time::Duration::from_millis(i as u64 * 20));
+            assert!(!state.take_outbox().is_empty());
+        }
+        assert_eq!(state.read_transmit_pcm().unwrap(), [5; FRAME_SAMPLES]);
+        assert_eq!(state.read_transmit_pcm().unwrap(), [6; FRAME_SAMPLES]);
+        state.set_transmit_tap(false);
+        state.set_transmit_tap(true);
+        assert!(state.read_transmit_pcm().is_none());
     }
 
     #[test]

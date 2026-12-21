@@ -26,6 +26,7 @@ use deerpunk_engine_common::physics::{PhysicsStats, PhysicsUnits};
 use deerpunk_engine_common::property::PropertyId;
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::world::World;
+use deerpunk_engine_server::server_net::UdpAccess;
 
 use crate::cmd::CmdCallback;
 use crate::connect_auth;
@@ -283,7 +284,6 @@ impl ServerThreadCtx {
             self.engine.network.is_listening() && self.engine.max_players() != max_players;
         if restart_listener {
             self.disconnect_udp_players();
-            self.engine.lan_advertiser = None;
         }
         self.engine.network.cancel_local();
         // Activation reconnects the local client with sequence 1. Retire its
@@ -316,6 +316,7 @@ impl ServerThreadCtx {
         if restart_listener && self.engine.enabled && !self.engine.network.is_listening() {
             self.apply_set_server_enabled(true);
         }
+        self.engine.lan_map = world;
         // The server world exists now — inspector publishes may answer.
         self.inspect_world_ready = true;
     }
@@ -341,29 +342,41 @@ impl ServerThreadCtx {
                     log::info!(
                         "[net] loopback-only listen: net_lan_advertise 0 (no public socket, no LAN advertise)"
                     );
-                } else {
-                    let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
-                    let addr = format!("0.0.0.0:{port}")
-                        .parse()
-                        .unwrap_or_else(|_| ([0, 0, 0, 0], net::DEFAULT_PORT).into());
-                    match connect_auth::load_or_create_private_key(&self.gamedir) {
-                        Ok(key) => {
-                            if let Err(e) = self.engine.network.listen(addr, key) {
-                                log::error!("[net] auto-listen failed: {e}");
-                            } else {
-                                self.start_lan_advertiser(port);
-                            }
-                        }
-                        Err(e) => log::error!("[net] netcode.key: {e}"),
-                    }
+                } else if let Err(e) = self.start_udp_listener() {
+                    log::error!("[net] auto-listen failed: {e}");
                 }
             }
         } else {
-            self.engine.lan_advertiser = None;
             self.engine.lan_map.clear();
         }
         self.enabled_flag
             .store(self.engine.enabled, Ordering::Relaxed);
+    }
+
+    fn start_udp_listener(&mut self) -> Result<(), String> {
+        let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
+        let addr = (std::net::Ipv4Addr::UNSPECIFIED, port).into();
+        let (access, public_ip) = if self.cvar.get_bool_or("sv_lan", true) {
+            (UdpAccess::Lan, None)
+        } else {
+            let public_ip = self
+                .cvar
+                .with_string("sv_public_ip", |value| {
+                    let value = value.trim();
+                    if value.is_empty() {
+                        Ok(None)
+                    } else {
+                        value
+                            .parse()
+                            .map(Some)
+                            .map_err(|e| format!("invalid sv_public_ip '{value}': {e}"))
+                    }
+                })
+                .unwrap_or(Ok(None))?;
+            (UdpAccess::Wan, public_ip)
+        };
+        let key = connect_auth::load_or_create_private_key(&self.gamedir)?;
+        self.engine.network.listen(addr, key, access, public_ip)
     }
 
     /// Real-time half of one server frame slot: loopback drain → net →
@@ -797,12 +810,9 @@ impl ServerThreadCtx {
         }
     }
 
-    /// Server-side net console commands (the main host forwards `listen` /
-    /// `net_disconnect` here when a client host owns the console). Commands
-    /// the sim thread does not own go back to the queue for the main host.
+    /// Server-side net console commands; client commands stay in the queue.
     fn drain_pending_net_cmds(&mut self) {
-        let mut unowned = Vec::new();
-        for cmd in crate::net_console::take_pending() {
+        for cmd in crate::net_console::take_server_pending() {
             match cmd {
                 crate::net_console::PendingNetCmd::Listen(port_opt) => {
                     let port = port_opt.unwrap_or_else(|| {
@@ -814,14 +824,10 @@ impl ServerThreadCtx {
                 crate::net_console::PendingNetCmd::NetDisconnect => {
                     self.disconnect_all_server_net();
                     self.engine.slots_play.clear();
-                    self.engine.lan_advertiser = None;
                     println!("[net] net_disconnect (server)");
                 }
-                other => unowned.push(other),
+                _ => unreachable!("only server commands were taken"),
             }
-        }
-        if !unowned.is_empty() {
-            crate::net_console::requeue_pending(unowned);
         }
     }
 
@@ -874,22 +880,16 @@ impl ServerThreadCtx {
     pub fn tick_net_server(&mut self, dt: f32) {
         crate::particles_net::drain_pending_sv_emits(self);
         self.drain_pending_net_cmds();
-        self.tick_lan();
         let duration = std::time::Duration::from_secs_f32(dt.max(0.0));
-        let lan_reply = if self.engine.network.is_listening() {
-            Some(self.lan_advertise_state())
-        } else {
-            None
-        };
-        let (c2s, need_public) = self.engine.network.poll(duration, lan_reply.as_ref());
-        let rebound =
-            need_public.is_some_and(|addr| self.engine.network.apply_need_public_addr(addr));
+        let lan_reply = self
+            .engine
+            .network
+            .listen_port()
+            .map(|port| self.lan_advertise_state(port));
+        let c2s = self.engine.network.poll(duration, lan_reply.as_ref());
 
         // A freed slot can be reused in the same poll.
         self.drain_udp_disconnects();
-        if rebound {
-            return;
-        }
         // Deliver the old connection's last packets before any slot handoff.
         for (slot, packet) in c2s {
             self.parse_client_message(slot, &packet);
@@ -908,26 +908,11 @@ impl ServerThreadCtx {
         self.finish_client_join(&joined);
     }
 
-    fn start_lan_advertiser(&mut self, port: u16) {
-        match lan::LanAdvertiser::new(port) {
-            Ok(adv) => {
-                self.engine.lan_advertiser = Some(adv);
-                log::info!("[lan] advertising on port {port}");
-            }
-            Err(e) => {
-                self.engine.lan_advertiser = None;
-                log::warn!("[lan] advertiser: {e}");
-            }
-        }
-    }
-
-    fn lan_advertise_state(&self) -> lan::LanAdvertiseState {
+    fn lan_advertise_state(&self, port: u16) -> lan::LanAdvertiseState {
         let hostname = self
             .cvar
             .get_string("hostname")
             .unwrap_or_else(|| "My Server".into());
-        let default_port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
-        let port = self.engine.network.listen_port().unwrap_or(default_port);
         let map = if self.engine.lan_map.is_empty() {
             "?".into()
         } else {
@@ -940,15 +925,6 @@ impl ServerThreadCtx {
             port,
             players,
             max_players: self.engine.max_players() as u8,
-        }
-    }
-
-    fn tick_lan(&mut self) {
-        if self.engine.lan_advertiser.is_some() {
-            let state = self.lan_advertise_state();
-            if let Some(adv) = self.engine.lan_advertiser.as_mut() {
-                adv.tick(&state);
-            }
         }
     }
 }

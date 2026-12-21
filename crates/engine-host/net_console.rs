@@ -5,7 +5,6 @@ use std::sync::Mutex;
 use deerpunk_engine_common::network::ClientSessionPhase;
 
 use crate::cmd::CommandRegistration;
-use crate::lan;
 use crate::net;
 use crate::Host;
 
@@ -17,18 +16,20 @@ pub(crate) enum PendingNetCmd {
     LanStop,
 }
 
-/// Drain the queued net console commands (main client host + sim thread both
-/// call this; on listen clients the main host wins the race and forwards
-/// `listen` / `net_disconnect` to the sim thread as commands).
+/// Drain the main host's queued net console commands.
 pub(crate) fn take_pending() -> Vec<PendingNetCmd> {
     std::mem::take(&mut *PENDING.lock().unwrap())
 }
 
-/// Put commands back that this thread must not handle. The sim thread only
-/// owns `listen` / `net_disconnect`; without this its per-tick drain (which
-/// races the main host's) would silently swallow `connect` / `lan_*`.
-pub(crate) fn requeue_pending(cmds: Vec<PendingNetCmd>) {
-    PENDING.lock().unwrap().extend(cmds);
+/// Leave client commands in the queue, in order, for the main host.
+pub(crate) fn take_server_pending() -> Vec<PendingNetCmd> {
+    PENDING
+        .lock()
+        .unwrap()
+        .extract_if(.., |cmd| {
+            matches!(cmd, PendingNetCmd::Listen(_) | PendingNetCmd::NetDisconnect)
+        })
+        .collect()
 }
 
 static PENDING: Mutex<Vec<PendingNetCmd>> = Mutex::new(Vec::new());
@@ -115,27 +116,21 @@ impl Host {
                     self.disconnect_all_net();
                     println!("[net] net_disconnect");
                 }
-                PendingNetCmd::LanRefresh =>
-                {
+                PendingNetCmd::LanRefresh => {
                     #[cfg(feature = "client")]
                     if let Some(client) = self.client_engine.as_mut() {
                         let port = self.cvar.get_f32_or("sv_port", net::DEFAULT_PORT as f32) as u16;
-                        match client.lan_browser.ensure_listening(port) {
-                            Ok(()) => {
-                                client.lan_browser.send_query();
-                                println!("[lan] refresh port={port}");
-                            }
-                            Err(e) => println!("[lan] refresh failed: {e}"),
+                        if let Err(e) = client.lan_browser.refresh(port) {
+                            log::warn!(target: "lan", "start discovery: {e}");
                         }
                     }
                 }
-                PendingNetCmd::LanStop =>
-                {
+                PendingNetCmd::LanStop => {
                     #[cfg(feature = "client")]
                     if let Some(client) = self.client_engine.as_mut() {
-                        client.lan_browser.stop();
-                        lan::set_servers_json(&[]);
-                        deerpunk_ui::set_lan_servers_json("[]");
+                        if client.lan_browser.stop() {
+                            client.publish_lan_servers();
+                        }
                     }
                 }
             }

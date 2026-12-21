@@ -152,11 +152,14 @@ pub(in crate::renderer) fn mesh_vertex_attributes(
         .collect()
 }
 
-fn snapshot_depth_load(load: deerpunk_engine_common::components::DepthLoad) -> wgpu::LoadOp<f32> {
-    match load {
-        deerpunk_engine_common::components::DepthLoad::Clear(v) => wgpu::LoadOp::Clear(v),
-        deerpunk_engine_common::components::DepthLoad::Load => wgpu::LoadOp::Load,
-        deerpunk_engine_common::components::DepthLoad::None => wgpu::LoadOp::Clear(1.0),
+fn snapshot_depth_load(ctx: &FrameCtx<'_>) -> wgpu::LoadOp<f32> {
+    use deerpunk_engine_common::components::DepthLoad;
+
+    match ctx.snapshot.depth.load {
+        DepthLoad::Clear(v) => wgpu::LoadOp::Clear(v),
+        DepthLoad::Load if ctx.res.material_camera_color.is_none() => wgpu::LoadOp::Load,
+        // The depth scratch never carries state across material cameras.
+        DepthLoad::Load | DepthLoad::None => wgpu::LoadOp::Clear(1.0),
     }
 }
 
@@ -883,7 +886,7 @@ impl Renderer {
         if !ctx.depth_prepass_ran {
             return;
         }
-        let target = ctx.snapshot.depth.target;
+        let target = super::depth_targets::DepthTargets::key(ctx);
         let ring = self.frame_ring();
         let Some((src, dst)) = self.depth_targets.snapshot_copy_pair(ring, target) else {
             return;
@@ -937,7 +940,7 @@ impl Renderer {
             .expect("depth provider prepare must run before the mesh pass")
             .view
             .clone();
-        let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
+        let depth_load = snapshot_depth_load(ctx);
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
 
         let ring = self.frame_ring();
@@ -1020,12 +1023,11 @@ impl Renderer {
             render_scope!("encode_transparent_mesh_pass");
             // Refraction source: snapshot the opaque result (sky included)
             // into the scene-color texture before the transparent pass opens
-            // — the shaders that sample it are also writing the HDR target,
-            // so they must never read the target itself. Ordered on the same
-            // encoder: the copy lands between the two render passes (and per
-            // camera, so each camera's transparent stream reads its own
-            // opaque result).
-            if let (Some(src), Some(dst)) = (
+            // — the shaders that sample it are also writing the HDR target.
+            // Only the primary camera binds this scene-color snapshot;
+            // secondary cameras bind a dummy and must not touch these textures.
+            if let (true, Some(src), Some(dst)) = (
+                ctx.primary,
                 self.hdr.texture.as_ref(),
                 self.hdr.scene_color_texture.as_ref(),
             ) {
@@ -1121,19 +1123,20 @@ impl Renderer {
             .expect("depth provider prepare must run before the geometry prepass")
             .view
             .clone();
-        let depth_load = snapshot_depth_load(ctx.snapshot.depth.load);
+        let depth_load = snapshot_depth_load(ctx);
         let ring = self.frame_ring();
         let arena_slot = ring_index(ctx.camera.min(MAX_CAMERAS - 1), ring);
         // No draw accounting either way (the mesh pass reports the scene's
         // draws; the prepass is hidden).
         let mut shader_bins: HashMap<ShaderId, (u32, u64)> = HashMap::new();
         // Visible decals force the geometry prepass on the primary camera:
-        // the decal pass reads the G-buffer normals beside the depth.
-        let capture =
-            matches!(
-                ctx.snapshot.target,
-                crate::snapshot::RenderTarget::Texture { .. }
-            ) && ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::SKY != 0;
+        // the decal pass reads the G-buffer normals beside the depth. Only
+        // UI/capture targets opt into the capture path; material cameras
+        // still run the regular secondary-camera depth prepass.
+        let capture = matches!(
+            ctx.snapshot.target,
+            crate::snapshot::RenderTarget::Texture { material: None, .. }
+        ) && ctx.snapshot.pass_mask & deerpunk_engine_common::components::cam_pass::SKY != 0;
         if prepass_flavour(
             ctx.primary || capture,
             self.mesh_feature.gbuffer || !ctx.snapshot.decals.is_empty(),
@@ -1143,8 +1146,8 @@ impl Renderer {
             let gbuffer = {
                 let device = &self.gpu.device;
                 let ring = self.frame_ring();
-                self.depth_targets
-                    .ensure_gbuffer(device, ring, ctx.snapshot.depth.target, w, h)
+                let target = super::depth_targets::DepthTargets::key(ctx);
+                self.depth_targets.ensure_gbuffer(device, ring, target, w, h)
             };
             let normal = gbuffer.normal.clone();
             let albedo = gbuffer.albedo.clone();
@@ -1352,9 +1355,10 @@ impl Renderer {
             wgpu::LoadOp::Load
         };
         let mut pass = match color {
-            PassColor::Hdr(color_view) => begin_geometry_pass(
-                encoder, label, color_view, depth_view, color_load, depth_load,
-            ),
+            PassColor::Hdr(color_view) => {
+                let color_load = ctx.hdr_color_load(encoder, color_load);
+                begin_geometry_pass(encoder, label, color_view, depth_view, color_load, depth_load)
+            }
             PassColor::Gbuffer {
                 normal,
                 albedo,

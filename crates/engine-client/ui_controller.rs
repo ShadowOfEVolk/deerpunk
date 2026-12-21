@@ -1,6 +1,7 @@
 //! Client-side UI widget list (not ECS). Load via UI assets / RmlUi; show/hide toggles visibility.
 
 use std::collections::HashMap;
+use std::ffi::CStr;
 
 use deerpunk_ui::{DataModelOp, DataModelValue, UiDocument, UiRuntime};
 
@@ -139,6 +140,12 @@ impl UiController {
     /// True if any loaded document is shown (skip RmlUi update when false — saves CPU).
     pub fn any_visible(&self) -> bool {
         self.widgets.values().any(|w| w.visible)
+    }
+
+    pub(crate) fn dispatch_event(&self, event: &CStr) {
+        for widget in self.widgets.values().filter(|widget| widget.visible) {
+            widget.doc.dispatch_event(event);
+        }
     }
 
     /// Set a variable on the widget document's `data-model` (field name from RML `data-bind`).

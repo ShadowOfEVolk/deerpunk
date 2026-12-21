@@ -33,7 +33,11 @@ struct HostUiCmd {
 }
 
 unsafe extern "C" {
-    fn host_ui_create(console_font_px: f32) -> *mut HostUiOpaque;
+    fn host_ui_create(
+        console_font_px: f32,
+        console_ttf: *const u8,
+        console_ttf_size: usize,
+    ) -> *mut HostUiOpaque;
     fn host_ui_atlas_end(ui: *mut HostUiOpaque);
     fn host_ui_atlas_pixels(ui: *mut HostUiOpaque, w: *mut i32, h: *mut i32) -> *const u8;
     fn host_ui_destroy(ui: *mut HostUiOpaque);
@@ -69,13 +73,17 @@ unsafe extern "C" {
     fn host_ui_alert_label(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32);
     fn host_ui_console_wrap_lines(ui: *mut HostUiOpaque, text: *const i8, avail: f32) -> i32;
     fn host_ui_label_wrap(ui: *mut HostUiOpaque, text: *const i8, r: f32, g: f32, b: f32, a: f32);
-    fn host_ui_console_edit(
+    fn host_ui_console_header(ui: *mut HostUiOpaque, h: f32, pick: i32, count: i32, live: i32);
+    fn host_ui_console_line(
         ui: *mut HostUiOpaque,
-        buf: *mut i8,
-        cap: i32,
+        text: *const i8,
+        len: i32,
         h: f32,
-        caret_glyph_index: i32,
-    ) -> i32;
+        caret: i32,
+        anchor: i32,
+        blink: i32,
+        metrics: *mut f32,
+    );
     fn host_ui_selectable(ui: *mut HostUiOpaque, label: *const i8, selected: i32) -> i32;
     fn host_ui_checkbox(ui: *mut HostUiOpaque, label: *const i8, active: *mut i32) -> i32;
     fn host_ui_button_label(ui: *mut HostUiOpaque, label: *const i8) -> i32;
@@ -215,8 +223,19 @@ impl HostUi {
         format: wgpu::TextureFormat,
         console_font_px: f32,
     ) -> Self {
-        let ui = unsafe { host_ui_create(console_font_px) };
-        assert!(!ui.is_null(), "nuklear context");
+        // Google Fonts' Roboto Mono, vendored by RmlUi under SIL OFL 1.1
+        // (see LICENSE.txt beside the font).
+        static CONSOLE_FONT_TTF: &[u8] =
+            include_bytes!("../../../3rdparty/RmlUi/Samples/assets/RobotoMono-Regular.ttf");
+        // SAFETY: The byte pointer and length describe a static, valid TTF.
+        let ui = unsafe {
+            host_ui_create(
+                console_font_px,
+                CONSOLE_FONT_TTF.as_ptr(),
+                CONSOLE_FONT_TTF.len(),
+            )
+        };
+        assert!(!ui.is_null(), "failed to initialize the host UI font atlas");
         let (pixels, w, h) = unsafe {
             let mut w = 0;
             let mut h = 0;
@@ -832,28 +851,62 @@ pub fn selectable_h(label_text: &str, selected: bool, h: f32) -> bool {
     unsafe { host_ui_selectable(ui, t.as_ptr().cast(), if selected { 1 } else { 0 }) != 0 }
 }
 
-/// Full-width command input row of `h` px, always keyboard-focused while the
-/// console is open: a press on the log / suggestions / scrollbar (or another
-/// window) is masked from the edit on its click frame, so text and Enter
-/// typed on that frame survive, while a click inside the field keeps
-/// nuklear's native caret placement and selection. `caret` parks the caret at
-/// a glyph index after the text was replaced programmatically (nuklear's edit
-/// cursor counts glyphs, not bytes — pass `text.chars().count()` to place it
-/// after the whole text); `None` keeps the user's caret. True on Enter.
-pub fn console_edit(buf: &mut [u8], h: f32, caret: Option<usize>) -> bool {
+pub fn console_header(h: f32, pick: Option<usize>, count: usize, live: bool) {
     let ui = current();
-    if ui.is_null() || buf.is_empty() {
-        return false;
+    if !ui.is_null() {
+        // SAFETY: current() is the active host window; all arguments are scalars.
+        unsafe {
+            host_ui_console_header(
+                ui,
+                h,
+                pick.map_or(0, |i| i as i32 + 1),
+                count as i32,
+                live as i32,
+            )
+        };
     }
-    let caret = match caret {
-        Some(glyphs) => glyphs.min(i32::MAX as usize) as i32,
-        None => -1,
-    };
-    let flags = unsafe {
-        host_ui_console_edit(ui, buf.as_mut_ptr().cast(), buf.len() as i32, h, caret)
-            & host_ui_edit_committed()
-    };
-    flags != 0
+}
+
+/// Retains horizontal scrolling and the last drawn field for pointer events.
+#[derive(Default)]
+pub struct ConsoleField([f32; 6]);
+
+impl ConsoleField {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        let [left, top, w, h, cell, _] = self.0;
+        x >= left - cell * 4.0 && x < left + w + cell && y >= top && y < top + h
+    }
+
+    pub fn byte_at(&self, text: &str, x: f32) -> usize {
+        let [left, _, _, _, cell, first] = self.0;
+        let col = (first + (x - left) / cell.max(1.0)).round() as usize;
+        text.char_indices().nth(col).map_or(text.len(), |(i, _)| i)
+    }
+
+    pub fn draw(&mut self, text: &str, h: f32, caret: usize, anchor: usize, blink: bool) {
+        let ui = current();
+        if ui.is_null()
+            || !text.is_char_boundary(caret)
+            || !text.is_char_boundary(anchor)
+            || text.len() > i32::MAX as usize
+        {
+            return;
+        }
+        // SAFETY: C reads at most len bytes, with both indices checked above,
+        // and updates the six metrics in place. No pointers escape the call.
+        unsafe {
+            host_ui_console_line(
+                ui,
+                text.as_ptr().cast(),
+                text.len() as i32,
+                h,
+                caret as i32,
+                anchor as i32,
+                blink as i32,
+                self.0.as_mut_ptr(),
+            );
+        }
+    }
 }
 
 pub fn selectable(label_text: &str, selected: bool) -> bool {
@@ -1012,14 +1065,12 @@ pub fn screen() -> [f32; 2] {
     SCREEN.with(|s| s.get())
 }
 
-/// Console font size rule: integer multiples of the 13 px ProggyClean design
-/// size (a pixel font — fractional sizes would blur), driven by the shorter
-/// screen side with one 13 px step per full 720 px, clamped to 1..4 steps
-/// (13..52 px): 720p → 13, 1440p → 26, 4K → 39.
+/// Size the monospace console face in whole pixels. A readable floor on
+/// small windows, with no abrupt doubling at 1080p.
 pub fn console_font_px(screen_w: f32, screen_h: f32) -> f32 {
-    let shorter = screen_w.min(screen_h).max(1.0);
-    let steps = (shorter / 720.0).round().clamp(1.0, 4.0);
-    13.0 * steps
+    (screen_w.min(screen_h) * (26.0 / 1440.0))
+        .round()
+        .clamp(16.0, 52.0)
 }
 
 #[cfg(test)]
@@ -1028,12 +1079,18 @@ mod tests {
 
     #[test]
     fn console_font_scales_with_screen() {
-        assert_eq!(console_font_px(1280.0, 720.0), 13.0);
+        assert!(console_font_px(1280.0, 720.0) < console_font_px(1920.0, 1080.0));
         assert_eq!(console_font_px(2560.0, 1440.0), 26.0);
         assert_eq!(console_font_px(3840.0, 2160.0), 39.0);
         // Clamped at both ends; portrait uses the shorter side.
-        assert_eq!(console_font_px(500.0, 300.0), 13.0);
+        assert_eq!(
+            console_font_px(500.0, 300.0),
+            console_font_px(1280.0, 720.0)
+        );
         assert_eq!(console_font_px(7680.0, 4320.0), 52.0);
-        assert_eq!(console_font_px(720.0, 1280.0), 13.0);
+        assert_eq!(
+            console_font_px(720.0, 1280.0),
+            console_font_px(1280.0, 720.0)
+        );
     }
 }

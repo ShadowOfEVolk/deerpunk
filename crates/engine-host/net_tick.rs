@@ -113,6 +113,9 @@ impl Host {
             .client_engine
             .as_mut()
             .map(|c| {
+                if c.lan_browser.poll() {
+                    c.publish_lan_servers();
+                }
                 if c.network.is_connected() {
                     c.network.set_lag_simulation(
                         self.cvar.get_f32_or("net_fakelag", 0.0),

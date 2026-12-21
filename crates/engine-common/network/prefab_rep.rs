@@ -3,22 +3,7 @@ use super::field_path::{Cursor, FieldValue, PropertyId};
 use super::field_table::{ReceiveTable, SendTable};
 use super::prefab_net_registry::PrefabNetId;
 use super::protocol::SVC;
-use crate::components::NetworkDirty;
 use crate::scene::EntityDef;
-use crate::world::{EntityId, World};
-
-/// Mark `entity` for a hot-delta re-check on the next server replication tick.
-///
-/// Adds the [`NetworkDirty`] tag (O(1) bookkeeping; `ecs_add_id` fires `OnAdd`,
-/// never `OnSet`, so the server's write observer cannot recurse). Worlds
-/// without a running replication server simply carry the tag — only the
-/// server's hot-delta system consumes it.
-pub fn mark_replication_dirty(world: &World, entity: EntityId) {
-    let dirty_id = world.component_init::<NetworkDirty>();
-    if !world.has(entity, dirty_id) {
-        world.add_component(entity, dirty_id);
-    }
-}
 
 /// Spawn a prefab on the client. `net_id == 0` → not a NetworkEntity (static/scene entity).
 #[derive(Clone, Debug)]

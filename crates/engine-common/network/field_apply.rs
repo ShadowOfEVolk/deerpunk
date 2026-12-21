@@ -97,7 +97,6 @@ pub fn stream_in_field_snapshot(
 
 pub fn apply_field(world: &World, entity: EntityId, field: PropertyId, value: &FieldValue) {
     let _ = apply_field_ex(world, None, None, None, entity, field, value);
-    super::prefab_rep::mark_replication_dirty(world, entity);
 }
 
 pub fn apply_field_ex(
@@ -215,11 +214,7 @@ pub fn apply_memory_at(
     wire: WireKind,
     value: &FieldValue,
 ) -> bool {
-    let ok = apply_memory_field(world, entity, component_id, offset, size, wire, value);
-    if ok {
-        super::prefab_rep::mark_replication_dirty(world, entity);
-    }
-    ok
+    apply_memory_field(world, entity, component_id, offset, size, wire, value)
 }
 
 fn apply_memory_field(
@@ -618,6 +613,26 @@ mod tests {
         );
         assert!(ok);
         assert!(changed_entities(&world, q_mesh).is_empty());
+    }
+
+    #[test]
+    fn stream_in_includes_hot_fields_beyond_sixteen() {
+        let world = World::new();
+        let ent = world.spawn();
+        let tid = world.component_init::<TransformComponent>();
+        let mut tf = TransformComponent::default();
+        tf.position.x = 91.0;
+        world.set(ent, tid, tf);
+        let mut fields = vec![PropertyId::TRANSFORM_ROTATION; 16];
+        fields.extend([PropertyId::TRANSFORM_POSITION, PropertyId::TRANSFORM_SCALE]);
+        let net = NetworkEntity::from_paths(&fields, &[]);
+        let (cold, hot) = stream_in_field_snapshot(&world, ent, &net);
+        assert!(hot.iter().any(|(id, value)| {
+            *id == PropertyId::TRANSFORM_POSITION
+                && matches!(value, FieldValue::Vec3(v) if v[0] == 91.0)
+        }));
+        assert!(hot.iter().any(|(id, _)| *id == PropertyId::TRANSFORM_SCALE));
+        assert!(cold.is_empty());
     }
 
     #[test]

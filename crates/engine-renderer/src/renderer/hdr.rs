@@ -220,7 +220,7 @@ impl Hdr {
             *w /= weight_sum;
         }
         Self {
-            format: wgpu::TextureFormat::Rgba16Float,
+            format: crate::texture_pool::CAMERA_TEXTURE_FORMAT,
             texture: None,
             view: None,
             scene_color_texture: None,

@@ -59,7 +59,6 @@ use deerpunk_engine_ffi::audio_provider::AudioProvider;
 #[cfg(feature = "client")]
 pub use deerpunk_engine_client::{ClientDll, ClientInitData};
 pub use deerpunk_engine_common::network::{ClientSessionPhase, SlotPlayGate};
-pub use deerpunk_engine_server::lan_advertiser::LanAdvertiser;
 pub use deerpunk_engine_server::{
     PlayerConnection, PlayerConnections, ServerDll, ServerEngine, ServerInitData,
 };
@@ -91,7 +90,6 @@ pub mod lan {
     #[cfg(feature = "client")]
     pub use deerpunk_engine_client::lan_browser::*;
     pub use deerpunk_engine_common::network::lan::*;
-    pub use deerpunk_engine_server::lan_advertiser::LanAdvertiser;
 }
 
 pub mod user_messages;
@@ -630,6 +628,10 @@ impl Host {
             gamedir.as_ref(),
         );
         self.cvar.ensure_initialized();
+        // Dedicated command lines have historically allowed WAN when UDP
+        // was explicitly enabled. Configs and startup commands may override it.
+        #[cfg(not(feature = "client"))]
+        self.cvar.set_or_create("sv_lan", "0");
         self.cmd.initialize();
         binds::Binds::register_commands(&mut self.cmd);
         hooks::register_commands(&mut self.cmd);
@@ -1489,7 +1491,7 @@ impl Host {
         let Some(client) = self.client_engine.as_mut() else {
             return;
         };
-        client.console.tick_draw(&self.cvar, &self.cmd, &self.cvar);
+        client.draw_console(&self.cvar, &self.cmd);
         client.fastpanel.tick_draw(&self.cvar, &self.cmd);
         let (view_yaw, view_pitch) = view.map(|v| (v.yaw(), v.pitch())).unwrap_or((0.0, 0.0));
         let view_pose = deerpunk_engine_client::camera_util::active_world_camera_pose(

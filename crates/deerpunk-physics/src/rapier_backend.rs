@@ -19,8 +19,8 @@ use super::backend::{
 use super::character::CharacterController;
 use super::world::{categories, BodyType, PhysicsWorld};
 use super::{
-    ArenaCollider, ArenaColliders, Collider as PodCollider, PhysBodyHandle, RigidBody,
-    RigidBodyMotion, TransformView, Velocity, ARENA_COLLIDERS_MAX, SHAPE_DESC_KIND_BALL,
+    restitution_combine, ArenaCollider, ArenaColliders, Collider as PodCollider, PhysBodyHandle,
+    RigidBody, RigidBodyMotion, TransformView, Velocity, ARENA_COLLIDERS_MAX, SHAPE_DESC_KIND_BALL,
     SHAPE_DESC_KIND_BOX, SHAPE_DESC_KIND_CAPSULE,
 };
 use deerpunk_engine_world::{ComponentDescriptor, World};
@@ -1130,7 +1130,17 @@ impl RapierPhysicsBackend {
                 cb = cb.friction(entry.friction);
             }
             if entry.restitution.is_finite() {
-                cb = cb.restitution(entry.restitution);
+                let rule = match entry.restitution_combine {
+                    restitution_combine::MIN => CoefficientCombineRule::Min,
+                    restitution_combine::MULTIPLY => CoefficientCombineRule::Multiply,
+                    restitution_combine::MAX => CoefficientCombineRule::Max,
+                    restitution_combine::CLAMPED_SUM => CoefficientCombineRule::ClampedSum,
+                    restitution_combine::GEOMETRIC_MEAN => CoefficientCombineRule::GeometricMean,
+                    _ => CoefficientCombineRule::Average,
+                };
+                cb = cb
+                    .restitution(entry.restitution)
+                    .restitution_combine_rule(rule);
             }
             if entry.mass.is_finite() && entry.mass > 0.0 {
                 cb = cb.mass(entry.mass);
@@ -2713,6 +2723,7 @@ mod tests {
                     restitution: 0.0,
                     mass: 0.0,
                     contact_skin: 0.0,
+                    restitution_combine: restitution_combine::AVERAGE,
                 },
                 ArenaCollider::default(),
                 ArenaCollider::default(),
@@ -2720,6 +2731,79 @@ mod tests {
             ],
             count: 1,
         }
+    }
+
+    #[test]
+    fn arena_restitution_max_preserves_rebound_against_static_floor() {
+        const RADIUS: f32 = 4.0;
+        const DROP_HEIGHT: f32 = 64.0;
+        const DT: f32 = 1.0 / 120.0;
+
+        let (mut backend, world) = attached_backend();
+        let units = PhysicsUnits {
+            gravity: 800.0,
+            ..backend.units
+        };
+        backend.set_units(units);
+
+        // BSP-style static terrain: the floor's surface is at z = 0 and its
+        // restitution is zero.
+        let floor_shape = backend.create_shape(&encode_shape_box([64.0, 64.0, 8.0]));
+        let floor_parts = backend.create_parts(&[ColliderPart::identity(floor_shape)]);
+        backend.upsert_body(
+            world.spawn(),
+            [0.0, 0.0, -8.0],
+            Quat::IDENTITY.to_array(),
+            &Collider::static_parts(floor_parts, categories::TERRAIN, 0xFFFF),
+        );
+
+        let ball_shape = backend.create_shape(&encode_shape_ball(RADIUS));
+        let ball_parts = backend.create_parts(&[ColliderPart::identity(ball_shape)]);
+        let handles = [
+            (-16.0, restitution_combine::MAX),
+            (0.0, restitution_combine::AVERAGE),
+            (16.0, u32::MAX),
+        ]
+        .map(|(x, rule)| {
+            let entity = world.spawn();
+            let mut arena = arena_single(ball_parts, categories::PROJECTILE);
+            arena.entries[0].restitution = 0.92;
+            arena.entries[0].restitution_combine = rule;
+            world.set(
+                entity,
+                backend.transform_id,
+                transform_at([x, 0.0, RADIUS + DROP_HEIGHT]),
+            );
+            world.set(entity, backend.rigid_body_id, dynamic_body(1.0));
+            world.set(entity, backend.arena_colliders_id, arena);
+            backend.prepare_rigid_body(&world, entity);
+            backend.world.body_map[&entity]
+        });
+
+        let mut peaks = [0.0f32; 3];
+        for _ in 0..120 {
+            backend.step(DT);
+            for (peak, handle) in peaks.iter_mut().zip(handles) {
+                let body = backend.world.inner.bodies.get(handle).unwrap();
+                // Only upward motion contributes, not the initial drop.
+                if body.linvel().z > 0.0 {
+                    *peak = peak.max(body.translation().z - RADIUS);
+                }
+            }
+        }
+
+        // Ideal height is e² of the drop height: about 85% for Max and
+        // 21% for Average. Leave room for solver and sampling error.
+        let [elastic, ordinary, invalid] = peaks.map(|height| height / DROP_HEIGHT);
+        assert!((0.55..1.1).contains(&elastic), "Max rebound: {elastic}");
+        assert!(
+            (0.1..0.35).contains(&ordinary),
+            "Average rebound: {ordinary}"
+        );
+        assert!(
+            (invalid - ordinary).abs() < 0.01,
+            "unknown rule should use Average: {invalid} vs {ordinary}"
+        );
     }
 
     #[test]
@@ -2791,6 +2875,7 @@ mod tests {
                     restitution: 0.1,
                     mass: 3.0,
                     contact_skin: 0.05,
+                    restitution_combine: restitution_combine::AVERAGE,
                 },
                 ArenaCollider {
                     parts: p_cyl,
@@ -2800,6 +2885,7 @@ mod tests {
                     restitution: 0.0,
                     mass: 0.0,
                     contact_skin: 0.0,
+                    restitution_combine: restitution_combine::AVERAGE,
                 },
                 ArenaCollider::default(),
                 ArenaCollider::default(),
@@ -3117,6 +3203,7 @@ mod tests {
             restitution: 0.0,
             mass: 0.0,
             contact_skin: 0.0,
+            restitution_combine: restitution_combine::AVERAGE,
         });
         world.set(e1, backend.transform_id, transform_at([0.0; 3]));
         world.set(e1, backend.rigid_body_id, dynamic_body(1.0));
@@ -3161,6 +3248,7 @@ mod tests {
                 restitution: 0.0,
                 mass: -1.0,
                 contact_skin: -0.5,
+                restitution_combine: restitution_combine::AVERAGE,
             },
             ArenaCollider::default(),
         ];

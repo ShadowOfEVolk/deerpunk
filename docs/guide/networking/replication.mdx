@@ -297,21 +297,17 @@ rejects unknown ids, so a server with different layouts cannot corrupt the clien
 
 ## A field changing on the server
 
-The per-tick hot path is dirty-tag driven. A Flecs `OnSet` observer on the server world
-adds the `NetworkDirty` tag to every written entity (field writes through the property
-API mark the same way); the `rep.hot_delta` system runs once per replication tick over
-exactly the tagged entities, compares each hot path against the per-entity
-`NetworkBaseline` — the last values the server knows it sent — with a 0.002-unit epsilon
-that swallows physics jitter, and ships only real changes. After the comparison the tag
-is removed: an entity compared and found clean sends nothing. The client applies the
-batch to its shadow entities: fields marked `INTERPOLATE` become timestamped snapshots,
-everything else is written straight into the component.
+The server checks hot fields only when their owning component is written. Movement
+does not resend a model path on a different component. Multiple writes before the
+next replication tick are combined; only the final state is sampled. Use `set` or
+`mark_changed` after a raw component write so Flecs emits `OnSet`.
 
-<Aside title="Dormant entities keep their mark">
-`rep.hot_delta` skips dormant entities without removing the tag, so the next check
-happens only once the flag clears — a woken-up entity is compared immediately, not after
-a full scan.
-</Aside>
+The comparison uses the last sent values with a 0.002-unit epsilon for vector jitter.
+Byte arrays and strings are sent on writes to their component. A new recipient always
+gets the full current snapshot, including cold fields, without consuming changes
+pending for existing recipients. Dormant entities still send hot changes to holders.
+On the client, `INTERPOLATE` fields become timestamped snapshots; other fields are
+written straight into the component.
 
 ## Join and play, step by step
 

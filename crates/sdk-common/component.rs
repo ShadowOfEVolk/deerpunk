@@ -94,8 +94,8 @@ native_components! {
     deerpunk_engine_common::components::TransformComponent = "TransformComponent",
     deerpunk_engine_common::components::WorldTransformComponent = "WorldTransformComponent",
     deerpunk_engine_common::components::CameraComponent = "CameraComponent",
-    // Client-local only (UI preview): never listed in the DPK1 layout
-    // registry, so it stays out of the replicated wire layout.
+    // Client-local targets, not part of the replicated wire layout.
+    deerpunk_engine_common::components::CameraMaterialTarget = "CameraMaterialTarget",
     deerpunk_engine_common::components::CameraTextureTarget = "CameraTextureTarget",
     deerpunk_engine_common::physics::CharacterController = "CharacterController",
     deerpunk_engine_common::components::Mesh3D = "Mesh3D",

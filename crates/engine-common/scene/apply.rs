@@ -11,6 +11,60 @@ use crate::world::{EntityId, World};
 use glam::{Quat, Vec3};
 use serde_json::Value;
 
+fn network_paths(value: &Value, key: &str, dst: &mut [u32]) -> Result<u8, String> {
+    let Some(fields) = value.get(key) else {
+        return Ok(0);
+    };
+    let fields = fields
+        .as_array()
+        .ok_or_else(|| format!("NetworkEntity.{key} must be an array"))?;
+    if fields.len() > dst.len() {
+        return Err(format!(
+            "NetworkEntity.{key} has {} fields, maximum is {}",
+            fields.len(),
+            dst.len()
+        ));
+    }
+    for (field, slot) in fields.iter().zip(dst) {
+        let path = field
+            .as_str()
+            .ok_or_else(|| format!("NetworkEntity.{key} entry must be string"))?;
+        *slot = NetFieldId::parse(path)
+            .ok_or_else(|| format!("NetworkEntity.{key} unknown path: {path}"))?
+            .as_u32();
+    }
+    Ok(fields.len() as u8)
+}
+
+pub(super) fn network_entity(value: &Value) -> Result<NetworkEntity, String> {
+    let dormant = value
+        .get("dormant")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut net = NetworkEntity::from_prefab_paths(&[], &[], dormant);
+    net.hot_count = network_paths(value, "hot", &mut net.hot)?;
+    net.cold_count = network_paths(value, "cold", &mut net.cold)?;
+    net.set_interp_opt_out(
+        value.get("interpolate").and_then(Value::as_bool) == Some(false),
+    );
+    Ok(net)
+}
+
+#[test]
+fn network_entity_rejects_overflow_instead_of_losing_updates() {
+    let net = NetworkEntity::default();
+    for (key, limit) in [("hot", net.hot.len()), ("cold", net.cold.len())] {
+        let mut value = serde_json::json!({});
+        value[key] = serde_json::json!(vec!["TransformComponent.position"; limit]);
+        assert!(network_entity(&value).is_ok());
+        value[key]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!("TransformComponent.rotation"));
+        assert!(network_entity(&value).is_err());
+    }
+}
+
 pub fn apply_component(
     world: &World,
     _meshes: &mut MeshRegistry,
@@ -206,36 +260,7 @@ pub fn apply_component(
             Ok(())
         }
         "NetworkEntity" => {
-            let mut hot = Vec::new();
-            let mut cold = Vec::new();
-            if let Some(arr) = value.get("hot").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let Some(s) = item.as_str() else {
-                        return Err("NetworkEntity.hot entry must be string".into());
-                    };
-                    let path = NetFieldId::parse(s)
-                        .ok_or_else(|| format!("NetworkEntity.hot unknown path: {s}"))?;
-                    hot.push(path);
-                }
-            }
-            if let Some(arr) = value.get("cold").and_then(|v| v.as_array()) {
-                for item in arr {
-                    let Some(s) = item.as_str() else {
-                        return Err("NetworkEntity.cold entry must be string".into());
-                    };
-                    let path = NetFieldId::parse(s)
-                        .ok_or_else(|| format!("NetworkEntity.cold unknown path: {s}"))?;
-                    cold.push(path);
-                }
-            }
-            let dormant = value
-                .get("dormant")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let mut ne = NetworkEntity::from_prefab_paths(&hot, &cold, dormant);
-            ne.set_interp_opt_out(
-                value.get("interpolate").and_then(|v| v.as_bool()) == Some(false),
-            );
+            let ne = network_entity(value)?;
             let id = world.component_init::<NetworkEntity>();
             world.set(entity, id, ne);
             Ok(())

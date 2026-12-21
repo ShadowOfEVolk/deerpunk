@@ -670,6 +670,7 @@ impl Renderer {
         });
 
         // L = in-scattering + transmittance * lit surface.
+        let color_load = ctx.hdr_color_load(enc, wgpu::LoadOp::Load);
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("gpu_scene_volume_apply"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -677,7 +678,7 @@ impl Renderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
+                    load: color_load,
                     store: wgpu::StoreOp::Store,
                 },
             })],

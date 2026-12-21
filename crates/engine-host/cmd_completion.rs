@@ -2,8 +2,6 @@
 
 use crate::cvar::CvarSystem;
 
-pub const MAX_COMPLETIONS: usize = 12;
-
 /// Split input for completion: tokens before the edited word, partial token, trailing space.
 pub fn split_for_completion(line: &str) -> (Vec<String>, String, bool) {
     let ends_ws = line.ends_with(' ') || line.ends_with('\t');
@@ -38,14 +36,17 @@ pub fn build_completed_line(completed: &[String], new_token: &str) -> String {
     parts.join(" ")
 }
 
-pub fn filter_name_prefix(pool: &[String], partial: &str, max: usize) -> Vec<String> {
-    let p = partial.to_ascii_lowercase();
-    if p.is_empty() {
+fn matches_prefix(name: &str, partial: &str) -> bool {
+    name.get(..partial.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(partial))
+}
+
+pub fn filter_name_prefix(pool: &[String], partial: &str) -> Vec<String> {
+    if partial.is_empty() {
         return Vec::new();
     }
     pool.iter()
-        .filter(|n| n.to_ascii_lowercase().starts_with(&p))
-        .take(max)
+        .filter(|n| matches_prefix(n, partial))
         .cloned()
         .collect()
 }
@@ -65,16 +66,12 @@ pub fn suggest_command_arg_names(
     if cur_arg != Some(arg_index) {
         return Vec::new();
     }
-    let p = partial.to_ascii_lowercase();
     let mut out = Vec::new();
     for name in pool {
-        if !p.is_empty() && !name.to_ascii_lowercase().starts_with(&p) {
+        if !matches_prefix(name, &partial) {
             continue;
         }
         out.push(build_completed_line(&completed, name));
-        if out.len() >= MAX_COMPLETIONS {
-            break;
-        }
     }
     out
 }
@@ -111,9 +108,6 @@ pub fn suggest_cvar_assignment(line: &str, cvar: &CvarSystem) -> Vec<String> {
             continue;
         }
         out.push(build_completed_line(&completed, v));
-        if out.len() >= MAX_COMPLETIONS {
-            break;
-        }
     }
     out
 }

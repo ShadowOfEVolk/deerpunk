@@ -144,6 +144,17 @@ impl Velocity {
 /// Entry count of [`ArenaColliders`].
 pub const ARENA_COLLIDERS_MAX: usize = 4;
 
+/// Contact restitution rules for [`ArenaCollider::restitution_combine`].
+/// When two colliders specify different rules, the higher-numbered rule wins.
+pub mod restitution_combine {
+    pub const AVERAGE: u32 = 0;
+    pub const MIN: u32 = 1;
+    pub const MULTIPLY: u32 = 2;
+    pub const MAX: u32 = 3;
+    pub const CLAMPED_SUM: u32 = 4;
+    pub const GEOMETRIC_MEAN: u32 = 5;
+}
+
 /// One game-authored collider entry (POD). Each valid entry becomes a separate
 /// collider on the same rigid body, with its own collision groups, mass and
 /// contact skin.
@@ -165,6 +176,9 @@ pub struct ArenaCollider {
     pub mass: f32,
     /// Parry contact skin (patch tolerance). Non-finite → 0.
     pub contact_skin: f32,
+    /// Rule for combining this collider's restitution with the other collider's
+    /// restitution. Uses [`restitution_combine`] constants; unknown values use Average.
+    pub restitution_combine: u32,
 }
 
 /// Game-authored collider list for one body (POD). When present on an entity

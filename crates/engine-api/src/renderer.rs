@@ -6,6 +6,8 @@ pub struct RendererApiResolved {
     // stub, so every other method resolves lazily (`None`); `new` never fails.
     load_texture_fn: unsafe extern "C" fn(*mut u8, *const u8, usize) -> u32,
     upload_texture_raw_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize, u32, u32) -> u32>,
+    alloc_camera_texture_fn: Option<unsafe extern "C" fn(*mut u8, u32, u32) -> u32>,
+    surface_aspect_fn: Option<unsafe extern "C" fn(*mut u8) -> f32>,
     set_scene_lighting_fn:
         Option<unsafe extern "C" fn(*mut u8, *const u8, usize, *const u8, usize) -> i32>,
     set_scene_fog_fn: Option<unsafe extern "C" fn(*mut u8, *const u8, usize) -> i32>,
@@ -34,6 +36,10 @@ impl RendererApiResolved {
                 )
             },
             upload_texture_raw_fn: resolve_fn_opt(resolver, "v1:renderer:upload_texture_raw")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            alloc_camera_texture_fn: resolve_fn_opt(resolver, "v1:renderer:alloc_camera_texture")
+                .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
+            surface_aspect_fn: resolve_fn_opt(resolver, "v1:renderer:surface_aspect")
                 .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
             set_scene_lighting_fn: resolve_fn_opt(resolver, "v1:renderer:set_scene_lighting")
                 .map(|ptr| unsafe { crate::fn_from_erased(ptr) }),
@@ -70,6 +76,23 @@ impl RendererApiResolved {
     pub fn load_texture(&self, path: &str) -> u32 {
         let bytes = path.as_bytes();
         unsafe { (self.load_texture_fn)(self.ctx, bytes.as_ptr(), bytes.len()) }
+    }
+
+    /// Allocate a linear HDR camera output texture (one mip, 1–2048 pixels per side).
+    /// Use the returned slot in a material as `slot:N`; the last referencing
+    /// material releases it. Unclaimed slots are released when the client scene
+    /// is flushed. Returns 0 if unavailable or allocation fails.
+    pub fn alloc_camera_texture(&self, width: u32, height: u32) -> u32 {
+        // SAFETY: The optional symbol is resolved with this v1 ABI signature.
+        self.alloc_camera_texture_fn
+            .map_or(0, |f| unsafe { f(self.ctx, width, height) })
+    }
+
+    /// Aspect ratio of the client drawable in physical pixels, or 0 if unavailable.
+    pub fn surface_aspect(&self) -> f32 {
+        // SAFETY: The optional symbol is resolved with this v1 ABI signature.
+        self.surface_aspect_fn
+            .map_or(0.0, |f| unsafe { f(self.ctx) })
     }
 
     /// Upload a raw RGBA texture (atlas built in memory). Returns MeshTexture slot (0 = failed).

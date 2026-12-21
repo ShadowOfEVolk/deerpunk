@@ -22,7 +22,7 @@ use wgpu::util::DeviceExt;
 use crate::asset_inventory::{AssetEntry, AssetKind, ASSET_ID_MATERIAL};
 use crate::bone_gpu::GPU_BONE_BLOCK_SIZE;
 use crate::font::{build_font_atlas, ATLAS_H, ATLAS_W};
-use crate::frame::context::{FrameCtx, FrameResources};
+use crate::frame::context::{FrameCtx, FrameResources, MaterialCameraColor};
 use crate::gpu::texture_page_size;
 use crate::gpu_timing::{GpuFrameTimer, GpuTimer};
 use crate::render_profile::{FrameDrawAccum, FrameSpeedsHud, RenderFrameProfile};
@@ -866,6 +866,9 @@ pub struct Renderer {
     /// (see [`CameraTextureRt`]), created on first render, dropped on
     /// unlink/map change/device loss (a new Renderer starts empty).
     camera_textures: HashMap<u32, CameraTextureRt>,
+    /// Shared attachment for material cameras. Their sampled slots may be
+    /// bound by the draw itself, so they cannot also be its attachment.
+    material_camera_scratch: Option<wgpu::TextureView>,
     /// Handles whose RT is currently linked into the UI texture map (id =
     /// handle). Reconciled on every [`Self::render_camera_textures`]: a
     /// handle missing from this frame's texture snapshots is unlinked and its
@@ -2332,6 +2335,7 @@ impl Renderer {
             output_target: None,
             output_blit: None,
             camera_textures: HashMap::new(),
+            material_camera_scratch: None,
             linked_camera_handles: std::collections::HashSet::new(),
             capture_dof_bg_layout: None,
             capture_dof_pipeline: None,
@@ -2628,6 +2632,9 @@ impl Renderer {
         }
         if let Some(tex) = &self.hdr.lum_texture {
             targets += texture_bytes(tex);
+        }
+        if let Some(view) = &self.material_camera_scratch {
+            targets += texture_bytes(view.texture());
         }
         targets += texture_bytes(&self.hdr.lum_tex_256);
         targets += self.bloom.chain_texture_bytes();
@@ -4189,14 +4196,12 @@ impl Renderer {
     ) {
     }
 
-    fn encode_frame(
+    fn encode_texture_camera(
         &mut self,
         snapshot: &RenderSnapshot,
         view: &wgpu::TextureView,
-        format: wgpu::TextureFormat,
-        surface_view: Option<&wgpu::TextureView>,
         shaders: &ShaderRegistry,
-        primary: bool,
+        material_output: Option<wgpu::Texture>,
     ) -> wgpu::CommandEncoder {
         self.upload_prepped = false;
         // Bone palettes are pushed by both the shadow and the mesh prepare in
@@ -4248,20 +4253,23 @@ impl Renderer {
             });
         let mut gpu_timer = self.gpu_timer.begin(&mut encoder);
 
-        let mut res = FrameResources::default();
+        let mut res = FrameResources {
+            material_camera_color: material_output.map(MaterialCameraColor::new),
+            ..Default::default()
+        };
         let mut frame_ctx = FrameCtx {
             snapshot,
             hdr_view: view,
             hdr_format: self.hdr.format,
-            surface_format: format,
-            surface_view,
+            surface_format: self.hdr.format,
+            surface_view: None,
             shaders,
             prof: &mut prof,
             draw_acc: &mut draw_acc,
             lap: &mut lap,
-            primary,
+            primary: false,
             // A standalone texture camera must not sample the primary view's AO.
-            camera: usize::from(!primary),
+            camera: 1,
             sprite_pipeline: pipeline.clone(),
             hud_vp,
             depth_prepass_ran: false,
@@ -4276,6 +4284,10 @@ impl Renderer {
             crate::frame::scope::Phase::Camera,
             gpu_timer.as_mut(),
         );
+
+        if let Some(color) = res.material_camera_color {
+            color.copy_to_output(&mut encoder, view.texture());
+        }
 
         prof.total_encode_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         prof.mesh_draws = prof.mesh_stats.indirect_commands;
@@ -4417,15 +4429,31 @@ impl Renderer {
         self.ui_pass.set_screen_sprites(sprites);
     }
 
-    /// Renders every `RenderTarget::Texture` snapshot into its offscreen RT at
-    /// the component's size (a UI preview needs no scene-sized target; the
-    /// game keeps `pass_mask` to `cam_pass::MESH` so no sky/HiZ/post passes
-    /// run, and the depth provider sizes the preview's depth ring slot to the
-    /// RT — see `depth_targets::prepare`). The RT is linked into the UI
-    /// texture map under id = handle and unlinked (with the RT dropped) the
-    /// first frame its camera is gone — the appear/disappear path, no
-    /// per-frame API. Submitted before the surface frame so the UI pass reads
-    /// the RT after it is written.
+    /// Allocate a one-mip linear HDR output slot for a material camera.
+    /// Returns 0 if the dimensions are invalid or allocation fails.
+    pub fn alloc_camera_texture(&mut self, width: u32, height: u32) -> u32 {
+        self.texture_pool
+            .alloc_camera_texture(&self.gpu.device, width, height)
+            .map_or(0, |slot| slot.0)
+    }
+
+    /// Drop material camera outputs that were never adopted by a material.
+    /// Call after the scene's material slots have been released.
+    pub fn flush_camera_textures(&mut self) {
+        self.texture_pool.flush_camera_textures();
+        self.drop_material_camera_scratch();
+    }
+
+    fn drop_material_camera_scratch(&mut self) {
+        if self.material_camera_scratch.take().is_some() {
+            self.depth_targets.clear_material_camera();
+        }
+    }
+
+    /// Render offscreen cameras before the surface samples their output.
+    /// Material outputs update only on revision changes and remain owned by
+    /// their materials even if the camera is absent. UI previews and capture
+    /// use a separate game-chosen handle namespace and expire when absent.
     pub fn render_camera_textures(
         &mut self,
         snapshots: &[RenderSnapshot],
@@ -4436,15 +4464,30 @@ impl Renderer {
         // rendered): without this a typoed handle would block later captures.
         self.capture.tick_texture_capture();
         for snap in snapshots {
-            let (handle, w, h) = match &snap.target {
-                RenderTarget::Texture {
-                    handle,
-                    width,
-                    height,
-                    ..
-                } if *handle != 0 => (*handle, (*width).max(1), (*height).max(1)),
-                _ => continue,
+            let RenderTarget::Texture {
+                handle,
+                width,
+                height,
+                format,
+                material,
+            } = snap.target
+            else {
+                continue;
             };
+            if let Some(target) = material {
+                if handle == target.slot
+                    && width == target.width
+                    && height == target.height
+                    && format == self.hdr.format
+                {
+                    self.render_material_camera(snap, target, shaders);
+                }
+                continue;
+            }
+            if handle == 0 {
+                continue;
+            }
+            let (w, h) = (width.max(1), height.max(1));
             let recreate = match self.camera_textures.get(&handle) {
                 Some(rt) => rt.width != w || rt.height != h,
                 None => true,
@@ -4480,11 +4523,10 @@ impl Renderer {
             // Not the primary camera: camera_primary passes (sun shadow, HiZ,
             // occlusion cull, post) must not run for a small offscreen view,
             // even when a capture uses its own geometry prepass.
-            // The ring slot this frame's passes write (`encode_frame` does not
-            // advance it — compose does); the capture's DoF reads the slot's
-            // final depth off the same encoder.
+            // The capture's DoF reads the same slot's final depth on this
+            // encoder; only surface composition advances the ring.
             let ring = self.frame_ring();
-            let mut encoder = self.encode_frame(snap, &view, self.hdr.format, None, shaders, false);
+            let mut encoder = self.encode_texture_camera(snap, &view, shaders, None);
             // One-shot texture capture: tonemap the just-rendered HDR RT into
             // a fresh sRGB RGBA8 texture on the same encoder, then stage the
             // copy — the frame taken by `capture_take` is exactly the frame
@@ -4515,6 +4557,49 @@ impl Renderer {
             self.camera_textures.remove(&handle);
         }
         self.linked_camera_handles = rendered;
+    }
+
+    fn render_material_camera(
+        &mut self,
+        snapshot: &RenderSnapshot,
+        target: deerpunk_engine_common::components::CameraMaterialTarget,
+        shaders: &ShaderRegistry,
+    ) {
+        let Some(output) = self.texture_pool.camera_texture_to_update(
+            target.slot,
+            target.width,
+            target.height,
+            target.revision,
+        ) else {
+            return;
+        };
+        let size = output.size();
+        let output = output.clone();
+        if self
+            .material_camera_scratch
+            .as_ref()
+            .is_none_or(|view| view.texture().size() != size)
+        {
+            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("material camera scratch"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.hdr.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.material_camera_scratch =
+                Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        }
+        let view = self.material_camera_scratch.as_ref().unwrap().clone();
+        let encoder = self.encode_texture_camera(snapshot, &view, shaders, Some(output));
+        self.gpu.queue.submit([encoder.finish()]);
+        self.texture_pool
+            .set_camera_revision(target.slot, target.revision);
     }
 
     /// Tonemap a rendered camera-texture RT into a fresh sRGB RGBA8 texture

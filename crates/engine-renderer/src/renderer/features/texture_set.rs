@@ -254,7 +254,11 @@ impl Renderer {
     /// `set_texture` decide that). `false` for the fixed default slots and
     /// unknown or already-released slots.
     pub fn release_texture_slot(&mut self, slot: MeshTexture) -> bool {
-        self.texture_pool.release(slot)
+        let released = self.texture_pool.release(slot);
+        if released && !self.texture_pool.has_camera_textures() {
+            self.drop_material_camera_scratch();
+        }
+        released
     }
 
     /// `(textures, released slots)` of the texture pool, for `memreport` /

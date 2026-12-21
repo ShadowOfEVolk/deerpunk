@@ -1,8 +1,8 @@
 use deerpunk_engine_common::components::SkinnedMesh3D;
 use deerpunk_engine_common::components::WorldTransformComponent;
 use deerpunk_engine_common::components::{
-    CameraComponent, CameraTextureTarget, LightFlags, PointLight, SpotLight, TransformComponent,
-    VolumeShadow,
+    CameraComponent, CameraMaterialTarget, CameraTextureTarget, LightFlags, PointLight, SpotLight,
+    TransformComponent, VolumeShadow,
 };
 use deerpunk_engine_common::resource::mesh_registry::MeshRegistry;
 use deerpunk_engine_common::transform_hierarchy::camera_world_pose;
@@ -31,6 +31,8 @@ pub struct RenderExtractor {
     q_spots: QueryId,
     q_decals: QueryId,
     world_transform_id: ComponentId,
+    material_target_id: ComponentId,
+    texture_target_id: ComponentId,
     q_world_sync_roots: QueryId,
     q_world_sync_parented: QueryId,
     /// Persistent-scene diff sync for `Mesh3D` statics, `SkinnedMesh3D` and
@@ -48,6 +50,8 @@ impl RenderExtractor {
         // component nobody registered yet.
         let _ = world.component_init::<TransformComponent>();
         let _ = world.component_init::<CameraComponent>();
+        let material_target_id = world.component_init::<CameraMaterialTarget>();
+        let texture_target_id = world.component_init::<CameraTextureTarget>();
         let _ = world.component_init::<SkinnedMesh3D>();
         let _ = world.component_init::<PointLight>();
         let _ = world.component_init::<SpotLight>();
@@ -73,6 +77,8 @@ impl RenderExtractor {
             q_spots: world.query_prepare("WorldTransformComponent, SpotLight, ?VolumeShadow"),
             q_decals: world.query_prepare("WorldTransformComponent, DecalProjector"),
             world_transform_id,
+            material_target_id,
+            texture_target_id,
             q_world_sync_roots,
             q_world_sync_parented,
             scene_sync,
@@ -124,7 +130,8 @@ impl RenderExtractor {
         )
     }
 
-    /// `view_entity`: if set, only that pawn's camera is used (server SetView).
+    /// `view_entity`: if set, only that pawn's cameras and standalone material
+    /// cameras are used (server SetView).
     ///
     /// `Mesh3D` statics, `SkinnedMesh3D` slots and terrain splats go through
     /// [`SceneSync`] into the persistent [`GpuScene`] — this builds no
@@ -174,34 +181,51 @@ impl RenderExtractor {
                     )
                 };
                 for (i, (t, c)) in transforms.iter().zip(cameras.iter()).enumerate() {
-                    let ent = entities[i];
-                    if !camera_entity_in_view(world, view_entity, ent) {
-                        continue;
-                    }
-                    self.camera_list_scratch.push((ent, *t, *c));
+                    self.camera_list_scratch.push((entities[i], *t, *c));
                 }
             }
             self.camera_list_scratch
                 .sort_by_key(|(e, _, c)| (c.order, *e));
-            let q_texture_target = world.component_init::<CameraTextureTarget>();
             for (ent, t, c) in self.camera_list_scratch.drain(..) {
+                let target = if let Some(material) =
+                    world.get::<CameraMaterialTarget>(ent, self.material_target_id)
+                {
+                    // Material output is independent of the pawn view; a bad
+                    // target must not leak into UI or surface composition.
+                    if material.slot == 0
+                        || !(1..=2048).contains(&material.width)
+                        || !(1..=2048).contains(&material.height)
+                        || !material.shift.into_iter().all(f32::is_finite)
+                    {
+                        continue;
+                    }
+                    RenderTarget::Texture {
+                        handle: material.slot,
+                        width: material.width,
+                        height: material.height,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        material: Some(material),
+                    }
+                } else {
+                    if !camera_entity_in_view(world, view_entity, ent) {
+                        continue;
+                    }
+                    world
+                        .get::<CameraTextureTarget>(ent, self.texture_target_id)
+                        .filter(|t| t.handle != 0)
+                        .map(|t| RenderTarget::Texture {
+                            handle: t.handle,
+                            width: t.width.max(1),
+                            height: t.height.max(1),
+                            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                            material: None,
+                        })
+                        .unwrap_or(RenderTarget::Surface)
+                };
                 let (world_pos, world_rot) = world
                     .get::<WorldTransformComponent>(ent, self.world_transform_id)
                     .map(|w| (w.position, w.rotation))
                     .unwrap_or_else(|| camera_world_pose(world, ent, &t));
-                // Optional client-local component (no wire impact): a present
-                // target sends the camera into its offscreen UI texture
-                // instead of the surface compose.
-                let target = world
-                    .get::<CameraTextureTarget>(ent, q_texture_target)
-                    .filter(|t| t.handle != 0)
-                    .map(|t| RenderTarget::Texture {
-                        handle: t.handle,
-                        width: t.width.max(1),
-                        height: t.height.max(1),
-                        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    })
-                    .unwrap_or(RenderTarget::Surface);
                 scene.push_camera(CameraDefinition {
                     position: world_pos.to_array(),
                     rotation: world_rot,

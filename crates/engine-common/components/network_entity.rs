@@ -3,7 +3,9 @@
 use crate::network::field_path::PropertyId;
 
 pub const NET_PREFAB_MAX: usize = 64;
-pub const NET_FIELDS_MAX: usize = 16;
+/// Hot paths and the corresponding server delta baseline share this capacity.
+pub const NET_FIELDS_MAX: usize = 24;
+const NET_COLD_FIELDS_MAX: usize = 16;
 
 /// Skip per-frame hot replication after initial `stream.in` (map geometry, static func_wall, …).
 pub const NET_FLAG_DORMANT: u8 = 1;
@@ -25,7 +27,7 @@ pub struct NetworkEntity {
     pub cold_count: u8,
     pub flags: u8,
     pub hot: [u32; NET_FIELDS_MAX],
-    pub cold: [u32; NET_FIELDS_MAX],
+    pub cold: [u32; NET_COLD_FIELDS_MAX],
 }
 
 impl Default for NetworkEntity {
@@ -39,7 +41,7 @@ impl Default for NetworkEntity {
             cold_count: 0,
             flags: 0,
             hot: [0; NET_FIELDS_MAX],
-            cold: [0; NET_FIELDS_MAX],
+            cold: [0; NET_COLD_FIELDS_MAX],
         }
     }
 }
@@ -95,21 +97,11 @@ impl NetworkEntity {
     }
 
     pub fn set_hot(&mut self, paths: &[PropertyId]) {
-        let n = paths.len().min(NET_FIELDS_MAX);
-        self.hot_count = n as u8;
-        self.hot = [0; NET_FIELDS_MAX];
-        for (i, p) in paths.iter().take(n).enumerate() {
-            self.hot[i] = p.as_u32();
-        }
+        self.hot_count = set_paths(&mut self.hot, paths);
     }
 
     pub fn set_cold(&mut self, paths: &[PropertyId]) {
-        let n = paths.len().min(NET_FIELDS_MAX);
-        self.cold_count = n as u8;
-        self.cold = [0; NET_FIELDS_MAX];
-        for (i, p) in paths.iter().take(n).enumerate() {
-            self.cold[i] = p.as_u32();
-        }
+        self.cold_count = set_paths(&mut self.cold, paths);
     }
 
     pub fn hot_paths(&self) -> impl Iterator<Item = PropertyId> + '_ {
@@ -148,4 +140,13 @@ impl NetworkEntity {
         }
         keys
     }
+}
+
+fn set_paths(dst: &mut [u32], paths: &[PropertyId]) -> u8 {
+    assert!(paths.len() <= dst.len(), "network field capacity exceeded");
+    for (slot, path) in dst.iter_mut().zip(paths) {
+        *slot = path.as_u32();
+    }
+    dst[paths.len()..].fill(0);
+    paths.len() as u8
 }

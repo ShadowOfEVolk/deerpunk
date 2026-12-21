@@ -231,20 +231,19 @@ impl Default for ClusterAssignment {
     }
 }
 
-/// Camera axes of the mesh clip matrix: row 3 is the unit forward axis
-/// (`clip.w` = view depth along it), rows 0/1 the right/up axes scaled by
-/// the projection's x/y factors — normalizing recovers the axes.
+/// Row 3 is the camera's forward axis (`clip.w` is positive view depth).
+/// Off-axis projections add a forward component to rows 0/1; remove it
+/// before normalizing to recover the camera's orthogonal right/up axes.
 fn camera_axes(view_proj: &[[f32; 4]; 4]) -> ([f32; 3], [f32; 3], [f32; 3]) {
-    let axis = |r: usize| {
-        let a = [view_proj[0][r], view_proj[1][r], view_proj[2][r]];
-        let len = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
-        if len > 1e-9 {
-            [a[0] / len, a[1] / len, a[2] / len]
-        } else {
-            [0.0; 3]
-        }
+    let row = |r: usize| glam::Vec3::new(view_proj[0][r], view_proj[1][r], view_proj[2][r]);
+    let forward = row(3).normalize_or_zero();
+    let lateral = |r: usize| {
+        let axis = row(r);
+        (axis - forward * axis.dot(forward))
+            .normalize_or_zero()
+            .to_array()
     };
-    (axis(0), axis(1), axis(3))
+    (lateral(0), lateral(1), forward.to_array())
 }
 
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -995,6 +994,27 @@ mod tests {
                 assert_eq!(mask, 0);
             }
         }
+    }
+
+    #[test]
+    fn shifted_camera_assigns_light_to_window_center() {
+        let mut projection = perspective_rh_wgpu(std::f32::consts::FRAC_PI_2, 1.0, 0.1, 1024.0);
+        projection.z_axis.x = 0.75;
+        projection.z_axis.y = -0.5;
+        let rotation = Quat::from_rotation_y(0.3);
+        let matrix = view_proj_world_mesh_clip(projection, rotation).to_cols_array_2d();
+        let eye = glam::Vec3::new(3.0, -8.0, 2.0);
+        // At depth 20 the shifted window center is 15 right and 10 down.
+        let center = eye + rotation * glam::Vec3::new(15.0, 20.0, -10.0);
+        let lights = [light(center.to_array(), 1.0)];
+        let grid = grid_640(0.1, 1024.0);
+        let mut out = ClusterAssignment::default();
+
+        assert!(assign_for_upload(&lights, &matrix, eye.to_array(), grid, &mut out));
+        let base = (grid.slice_of_depth(20.0) * (grid.tiles_x + grid.tiles_y)) as usize;
+        let center_x = (grid.tiles_x / 2) as usize;
+        let center_y = (grid.tiles_x + grid.tiles_y / 2) as usize;
+        assert_eq!(out.indices[base + center_x] & out.indices[base + center_y], 1);
     }
 
     /// A light entirely behind the camera covers nothing.

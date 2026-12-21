@@ -23,6 +23,21 @@ impl crate::Host {
             .0
     }
 
+    #[methoddb::bind(name = "alloc_camera_texture")]
+    pub fn api_renderer_alloc_camera_texture(&mut self, width: u32, height: u32) -> u32 {
+        self.client_engine.as_mut().map_or(0, |client| {
+            client.renderer_mut().alloc_camera_texture(width, height)
+        })
+    }
+
+    #[methoddb::bind(name = "surface_aspect")]
+    pub fn api_renderer_surface_aspect(&self) -> f32 {
+        self.client_engine.as_ref().map_or(0.0, |client| {
+            let (width, height) = client.window_size();
+            width as f32 / height.max(1) as f32
+        })
+    }
+
     /// Set scene-level lighting (sun direction + ambient color).
     /// sun_dir_bytes = 16 bytes (4×f32: x, y, z, intensity; intensity 0 = sun off).
     /// ambient_bytes = 16 bytes (4×f32: r, g, b, _).
@@ -267,6 +282,16 @@ impl crate::Host {
     #[methoddb::bind(name = "upload_texture_raw")]
     pub fn api_renderer_upload_texture_raw(&mut self, _pixels: &[u8], _w: u32, _h: u32) -> u32 {
         0
+    }
+
+    #[methoddb::bind(name = "alloc_camera_texture")]
+    pub fn api_renderer_alloc_camera_texture(&mut self, _width: u32, _height: u32) -> u32 {
+        0
+    }
+
+    #[methoddb::bind(name = "surface_aspect")]
+    pub fn api_renderer_surface_aspect(&self) -> f32 {
+        0.0
     }
 
     #[methoddb::bind(name = "set_scene_lighting")]

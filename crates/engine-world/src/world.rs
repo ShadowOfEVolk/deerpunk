@@ -190,10 +190,15 @@ extern "C-unwind" fn transform_invalidation_bridge(
     pending.push_batch(batch);
 }
 
+enum Callback {
+    Batch(EcsCallback),
+    Component(fn(&[EntityId], ComponentId, *mut c_void)),
+}
+
 struct CallbackSlot {
     _name: CString,
     _query: CString,
-    cb: EcsCallback,
+    cb: Callback,
     ctx: *mut c_void,
 }
 
@@ -207,12 +212,19 @@ unsafe extern "C-unwind" fn callback_bridge(it: *mut sys::ecs_iter_t) {
             return;
         }
         let slot = &*(it_ref.ctx as *const CallbackSlot);
-        (slot.cb)(
-            it_ref.entities,
-            it_ref.count as u32,
-            it_ref.delta_time,
-            slot.ctx,
-        );
+        match slot.cb {
+            Callback::Batch(cb) => cb(
+                it_ref.entities,
+                it_ref.count as u32,
+                it_ref.delta_time,
+                slot.ctx,
+            ),
+            Callback::Component(cb) => {
+                // SAFETY: Flecs owns the non-empty event batch for this call.
+                let entities = std::slice::from_raw_parts(it_ref.entities, it_ref.count as usize);
+                cb(entities, it_ref.event_id, slot.ctx);
+            }
+        }
     }
 }
 
@@ -1111,7 +1123,7 @@ impl World {
         let slot = Box::leak(Box::new(CallbackSlot {
             _name: CString::new(name).expect("system name contains null byte"),
             _query: CString::new(query).expect("system query contains null byte"),
-            cb,
+            cb: Callback::Batch(cb),
             ctx,
         }));
         unsafe {
@@ -1147,6 +1159,28 @@ impl World {
         events: &[WatchEvent],
         ctx: *mut c_void,
         cb: EcsCallback,
+    ) -> Result<(), String> {
+        self.observe(query, events, ctx, Callback::Batch(cb))
+    }
+
+    /// Observe a batch together with the actual triggering id, even for a
+    /// wildcard query. The entity slice is valid only during the callback.
+    pub fn register_component_observer(
+        &self,
+        query: &str,
+        events: &[WatchEvent],
+        ctx: *mut c_void,
+        cb: fn(&[EntityId], ComponentId, *mut c_void),
+    ) -> Result<(), String> {
+        self.observe(query, events, ctx, Callback::Component(cb))
+    }
+
+    fn observe(
+        &self,
+        query: &str,
+        events: &[WatchEvent],
+        ctx: *mut c_void,
+        cb: Callback,
     ) -> Result<(), String> {
         if events.is_empty() {
             return Err("register_observer: no events".into());

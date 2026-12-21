@@ -1,137 +1,290 @@
-//! Menu LAN server browser (connectionless on `sv_port`).
+//! Active connectionless LAN queries to the game UDP port.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use deerpunk_engine_common::network::lan::{
-    bind_reuse_broadcast, decode_info, LanServerInfo, DEFAULT_GAME_PORT, HEADER, QUERY_TAG,
+    decode_info, LanServerInfo, DEFAULT_GAME_PORT, HEADER, QUERY_TAG,
 };
 
+const QUERY_INTERVAL: Duration = Duration::from_secs(2);
 const SERVER_TTL: Duration = Duration::from_secs(8);
+const MAX_SERVERS: usize = 256;
 
-#[derive(Clone, Debug)]
 struct SeenServer {
     info: LanServerInfo,
     last_seen: Instant,
 }
 
-pub struct LanBrowser {
-    socket: Option<UdpSocket>,
+struct Discovery {
+    socket: UdpSocket,
     port: u16,
-    seen: HashMap<String, SeenServer>,
+    next_query: Instant,
+    targets: Vec<Ipv4Addr>,
 }
 
-impl Default for LanBrowser {
-    fn default() -> Self {
-        Self {
-            socket: None,
-            port: DEFAULT_GAME_PORT,
-            seen: HashMap::new(),
-        }
-    }
+#[derive(Default)]
+pub struct LanBrowser {
+    discovery: Option<Discovery>,
+    seen: HashMap<SocketAddr, SeenServer>,
 }
 
 impl LanBrowser {
-    pub fn ensure_listening(&mut self, port: u16) -> Result<(), String> {
+    pub fn refresh(&mut self, port: u16) -> io::Result<()> {
         let port = if port == 0 { DEFAULT_GAME_PORT } else { port };
-        if self.socket.is_some() && self.port == port {
-            return Ok(());
+        let now = Instant::now();
+        let targets = discovery_targets();
+        match &mut self.discovery {
+            Some(discovery) => {
+                discovery.port = port;
+                discovery.next_query = now;
+                discovery.targets = targets;
+            }
+            None => {
+                // Replies are unicast to the query's source port. Never share the
+                // game port: doing so makes delivery of gameplay packets ambiguous.
+                let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+                socket.set_nonblocking(true)?;
+                socket.set_broadcast(true)?;
+                self.discovery = Some(Discovery {
+                    socket,
+                    port,
+                    next_query: now,
+                    targets,
+                });
+            }
         }
-        self.socket = None;
-        self.port = port;
-        let sock = bind_reuse_broadcast(port)?;
-        self.socket = Some(sock);
-        self.send_query();
-        log::info!("[lan] browser listening on 0.0.0.0:{port}");
         Ok(())
     }
 
-    pub fn stop(&mut self) {
-        self.socket = None;
+    pub fn stop(&mut self) -> bool {
+        self.discovery = None;
+        let changed = !self.seen.is_empty();
         self.seen.clear();
+        changed
     }
 
-    pub fn send_query(&self) {
-        let Some(sock) = self.socket.as_ref() else {
-            return;
+    /// Service the browser even if the menu receives no input.
+    /// Returns true only when the visible list changes.
+    pub fn poll(&mut self) -> bool {
+        let Some(discovery) = &mut self.discovery else {
+            return false;
         };
-        let mut pkt = Vec::with_capacity(4 + QUERY_TAG.len());
-        pkt.extend_from_slice(HEADER);
-        pkt.extend_from_slice(QUERY_TAG);
-        let bcast: SocketAddr = (Ipv4Addr::BROADCAST, self.port).into();
-        let local: SocketAddr = (Ipv4Addr::LOCALHOST, self.port).into();
-        let _ = sock.send_to(&pkt, bcast);
-        let _ = sock.send_to(&pkt, local);
-    }
+        let now = Instant::now();
+        if now >= discovery.next_query {
+            discovery.send_queries();
+            discovery.next_query = now + QUERY_INTERVAL;
+        }
 
-    pub fn poll(&mut self) {
-        let Some(sock) = self.socket.as_ref() else {
-            return;
-        };
-        let mut buf = [0u8; 512];
-        loop {
-            match sock.recv_from(&mut buf) {
-                Ok((n, from)) => {
-                    if let Some(mut info) = decode_info(&buf[..n]) {
-                        if info.port == 0 {
-                            info.port = from.port();
+        let mut changed = false;
+        let mut buf = [0; 512];
+        for _ in 0..64 {
+            match discovery.socket.recv_from(&mut buf) {
+                Ok((len, from)) => {
+                    if from.port() != discovery.port && from.port() != DEFAULT_GAME_PORT {
+                        continue;
+                    }
+                    let Some(mut info) = decode_info(&buf[..len]) else {
+                        continue;
+                    };
+                    // A query reply is sent by the game socket itself.
+                    if info.port != 0 && info.port != from.port() {
+                        continue;
+                    }
+                    info.addr = from;
+                    info.port = from.port();
+                    let has_capacity = self.seen.len() < MAX_SERVERS;
+                    match self.seen.entry(from) {
+                        Entry::Occupied(mut entry) => {
+                            let server = entry.get_mut();
+                            server.last_seen = now;
+                            if server.info != info {
+                                server.info = info;
+                                changed = true;
+                            }
                         }
-                        info.addr = SocketAddr::new(from.ip(), info.port);
-                        let key = info.addr.to_string();
-                        self.seen.insert(
-                            key,
-                            SeenServer {
+                        Entry::Vacant(entry) if has_capacity => {
+                            entry.insert(SeenServer {
                                 info,
-                                last_seen: Instant::now(),
-                            },
-                        );
+                                last_seen: now,
+                            });
+                            changed = true;
+                        }
+                        Entry::Vacant(_) => {}
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(ref e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Err(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    log::warn!(target: "lan", "receive discovery reply: {e}");
+                    return self.stop();
+                }
             }
         }
-        let now = Instant::now();
+        self.expire(now) || changed
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        let len = self.seen.len();
         self.seen
-            .retain(|_, s| now.duration_since(s.last_seen) < SERVER_TTL);
+            .retain(|_, server| now.duration_since(server.last_seen) < SERVER_TTL);
+        self.seen.len() != len
     }
 
-    pub fn servers(&self) -> Vec<LanServerInfo> {
-        let mut v: Vec<_> = self.seen.values().map(|s| s.info.clone()).collect();
-        v.sort_by(|a, b| a.addr.to_string().cmp(&b.addr.to_string()));
-        v
-    }
-}
-
-static LAN_SERVERS_JSON: Mutex<String> = Mutex::new(String::new());
-
-pub fn set_servers_json(servers: &[LanServerInfo]) {
-    let mut arr = Vec::with_capacity(servers.len());
-    for s in servers {
-        arr.push(serde_json::json!({
-            "addr": format!("{}:{}", s.addr.ip(), s.port),
-            "ip": s.addr.ip().to_string(),
-            "port": s.port,
-            "hostname": s.hostname,
-            "map": s.map,
-            "players": s.players,
-            "maxplayers": s.max_players,
-        }));
-    }
-    let json = serde_json::Value::Array(arr).to_string();
-    if let Ok(mut g) = LAN_SERVERS_JSON.lock() {
-        *g = json;
+    pub fn servers_json(&self) -> String {
+        let mut servers: Vec<_> = self.seen.values().map(|server| &server.info).collect();
+        // Keep each route's TTL independent so a vanished interface can fail
+        // over. Prefer loopback for local games, then a stable address.
+        servers.sort_unstable_by_key(|s| (s.listener_id, !s.addr.ip().is_loopback(), s.addr));
+        servers.dedup_by(|a, b| a.listener_id.is_some() && a.listener_id == b.listener_id);
+        servers.sort_unstable_by_key(|server| server.addr);
+        let entries: Vec<_> = servers
+            .into_iter()
+            .map(|server| {
+                serde_json::json!({
+                    "addr": server.addr.to_string(),
+                    "ip": server.addr.ip().to_string(),
+                    "port": server.port,
+                    "hostname": server.hostname,
+                    "map": server.map,
+                    "players": server.players,
+                    "maxplayers": server.max_players,
+                })
+            })
+            .collect();
+        serde_json::Value::Array(entries).to_string()
     }
 }
 
-pub fn servers_json() -> String {
-    LAN_SERVERS_JSON
-        .lock()
-        .ok()
-        .map(|g| g.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "[]".into())
+fn discovery_targets() -> Vec<Ipv4Addr> {
+    let mut targets = Vec::new();
+    // Directed broadcasts reach each active network instead of relying on
+    // the system's route for the limited broadcast (which may be a VPN).
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => {
+            for iface in interfaces {
+                if iface.is_oper_up() && !iface.is_loopback() {
+                    if let if_addrs::IfAddr::V4(addr) = iface.addr {
+                        if let Some(broadcast) = addr.broadcast {
+                            targets.push(broadcast);
+                        }
+                    }
+                }
+            }
+        }
+        Err(e) => log::debug!(target: "lan", "list discovery interfaces: {e}"),
+    }
+    if targets.is_empty() {
+        targets.push(Ipv4Addr::BROADCAST);
+    }
+    targets.push(Ipv4Addr::LOCALHOST);
+    targets.sort_unstable();
+    targets.dedup();
+    targets
+}
+
+impl Discovery {
+    fn send_queries(&self) {
+        let mut packet = [0; HEADER.len() + QUERY_TAG.len()];
+        packet[..HEADER.len()].copy_from_slice(HEADER);
+        packet[HEADER.len()..].copy_from_slice(QUERY_TAG);
+        for port in std::iter::once(self.port)
+            .chain((self.port != DEFAULT_GAME_PORT).then_some(DEFAULT_GAME_PORT))
+        {
+            for &ip in &self.targets {
+                if let Err(e) = self.socket.send_to(&packet, (ip, port)) {
+                    log::debug!(target: "lan", "send discovery query to {ip}:{port}: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deerpunk_engine_common::network::lan::{encode_info, LanAdvertiseState};
+
+    #[test]
+    fn lan_browser_publishes_reply_then_expires_server() {
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let host_addr = host.local_addr().unwrap();
+        let browser_socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        browser_socket.set_nonblocking(true).unwrap();
+        let browser_addr = browser_socket.local_addr().unwrap();
+        let now = Instant::now();
+        let mut browser = LanBrowser {
+            discovery: Some(Discovery {
+                socket: browser_socket,
+                port: host_addr.port(),
+                next_query: now + QUERY_INTERVAL,
+                targets: vec![Ipv4Addr::LOCALHOST],
+            }),
+            ..LanBrowser::default()
+        };
+        let packet = encode_info(
+            &LanAdvertiseState {
+                hostname: "A \"quoted\" LAN host".into(),
+                map: "test_map".into(),
+                port: host_addr.port(),
+                players: 1,
+                max_players: 4,
+            },
+            1,
+        );
+        host.send_to(&packet, browser_addr).unwrap();
+        // The local UDP stack can deliver asynchronously.
+        let received = (0..20).any(|_| {
+            let changed = browser.poll();
+            if !changed {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            changed
+        });
+        assert!(received, "browser missed the game socket's unicast reply");
+
+        let rows: serde_json::Value = serde_json::from_str(&browser.servers_json()).unwrap();
+        assert_eq!(rows[0]["addr"], host_addr.to_string());
+        assert_eq!(rows[0]["hostname"], "A \"quoted\" LAN host");
+        assert_eq!(rows[0]["map"], "test_map");
+        assert_eq!(rows[0]["players"], 1);
+
+        assert!(browser.expire(Instant::now() + SERVER_TTL));
+        assert_eq!(browser.servers_json(), "[]");
+    }
+
+    #[test]
+    fn one_row_per_listener_not_per_interface_or_hostname() {
+        let mut browser = LanBrowser::default();
+        let packet = encode_info(&LanAdvertiseState::default(), 23);
+        let legacy = &packet[..packet.len() - 8];
+        let now = Instant::now();
+        for (ip, bytes) in [
+            ("10.0.0.1", packet.as_slice()),
+            ("127.0.0.1", &packet),
+            ("10.0.0.2", &encode_info(&LanAdvertiseState::default(), 24)),
+            ("10.0.0.3", legacy),
+            ("10.0.0.4", legacy),
+        ] {
+            let mut info = decode_info(bytes).unwrap();
+            info.addr = SocketAddr::new(ip.parse().unwrap(), DEFAULT_GAME_PORT);
+            browser.seen.insert(
+                info.addr,
+                SeenServer {
+                    info,
+                    last_seen: now,
+                },
+            );
+        }
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&browser.servers_json()).unwrap();
+        let ips: Vec<_> = rows.iter().map(|r| r["ip"].as_str().unwrap()).collect();
+        assert_eq!(ips, ["10.0.0.2", "10.0.0.3", "10.0.0.4", "127.0.0.1"]);
+    }
 }

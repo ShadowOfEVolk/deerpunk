@@ -4,6 +4,7 @@ use deerpunk_engine_common::input::{self, Input, InputDevice, VirtualKey};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::Event;
+use sdl2::keyboard::{Mod, Scancode};
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::surface::Surface;
 use sdl2::video::Window;
@@ -34,6 +35,21 @@ impl HasDisplayHandle for SendableWindowHandle {
             None => Err(raw_window_handle::HandleError::Unavailable),
         }
     }
+}
+
+/// Ordered SDL input for the focused line editor. Keymap snapshots lose
+/// repeats, same-frame taps and modifiers released before the next draw.
+pub(crate) enum EditEvent {
+    Key(Scancode, Mod),
+    Text(String),
+    Press {
+        x: f32,
+        y: f32,
+        clicks: u8,
+        extend: bool,
+    },
+    Drag(f32),
+    Release,
 }
 
 pub struct App {
@@ -355,10 +371,12 @@ impl App {
         }
     }
 
-    pub fn set_clipboard_text(&self, text: &str) {
+    pub fn set_clipboard_text(&self, text: &str) -> bool {
         if let Err(e) = self.video.clipboard().set_clipboard_text(text) {
-            log::warn!("[app] set_clipboard_text: {e}");
+            log::warn!(target: "ui", "Cannot write clipboard: {e}");
+            return false;
         }
+        true
     }
 
     pub fn clipboard_text(&self) -> Option<String> {
@@ -389,7 +407,11 @@ impl App {
         }
     }
 
-    pub fn poll_events(&mut self, input: &mut Input) -> bool {
+    pub(crate) fn poll_events(
+        &mut self,
+        input: &mut Input,
+        mut edit: Option<&mut Vec<EditEvent>>,
+    ) -> bool {
         for event in self.event_pump.poll_iter() {
             match event {
                 Event::Quit { .. } => return false,
@@ -405,6 +427,9 @@ impl App {
                     }
                     sdl2::event::WindowEvent::FocusLost => {
                         self.pending_focus_lost = true;
+                        if let Some(events) = edit.as_deref_mut() {
+                            events.push(EditEvent::Release);
+                        }
                         self.window_focused = false;
                     }
                     sdl2::event::WindowEvent::FocusGained => {
@@ -417,9 +442,31 @@ impl App {
                 },
                 Event::KeyDown {
                     scancode: Some(scancode),
-                    repeat: false,
+                    keymod,
+                    repeat,
                     ..
                 } => {
+                    if let Some(events) = edit.as_deref_mut() {
+                        if !repeat
+                            || matches!(
+                                scancode,
+                                Scancode::Left
+                                    | Scancode::Right
+                                    | Scancode::Up
+                                    | Scancode::Down
+                                    | Scancode::Backspace
+                                    | Scancode::Delete
+                                    | Scancode::Tab
+                                    | Scancode::PageUp
+                                    | Scancode::PageDown
+                            )
+                        {
+                            events.push(EditEvent::Key(scancode, keymod));
+                        }
+                    }
+                    if repeat {
+                        continue;
+                    }
                     input.set_key(scancode as u16, true);
                     input.push_ui_key(scancode as i32, true);
                     input.mark_device(InputDevice::Keyboard);
@@ -434,7 +481,11 @@ impl App {
                     input.mark_device(InputDevice::Keyboard);
                 }
                 Event::TextInput { text, .. } => {
-                    input.push_text(&text);
+                    if let Some(events) = edit.as_deref_mut() {
+                        events.push(EditEvent::Text(text));
+                    } else {
+                        input.push_text(&text);
+                    }
                     input.mark_device(InputDevice::Keyboard);
                 }
                 Event::MouseMotion {
@@ -446,9 +497,36 @@ impl App {
                     let sx = dw as f32 / lw.max(1) as f32;
                     let sy = dh as f32 / lh.max(1) as f32;
                     input.set_mouse_position(x as f32 * sx, y as f32 * sy);
+                    if input.mouse_left() {
+                        if let Some(events) = edit.as_deref_mut() {
+                            events.push(EditEvent::Drag(x as f32 * sx));
+                        }
+                    }
                     input.mark_device(InputDevice::Mouse);
                 }
-                Event::MouseButtonDown { mouse_btn, .. } => {
+                Event::MouseButtonDown {
+                    mouse_btn,
+                    x,
+                    y,
+                    clicks,
+                    ..
+                } => {
+                    if mouse_btn == sdl2::mouse::MouseButton::Left {
+                        if let Some(events) = edit.as_deref_mut() {
+                            let (lw, lh) = self.window.size();
+                            let (dw, dh) = self.window.drawable_size();
+                            events.push(EditEvent::Press {
+                                x: x as f32 * dw as f32 / lw.max(1) as f32,
+                                y: y as f32 * dh as f32 / lh.max(1) as f32,
+                                clicks,
+                                extend: self
+                                    ._sdl
+                                    .keyboard()
+                                    .mod_state()
+                                    .intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+                            });
+                        }
+                    }
                     let bit = match mouse_btn {
                         sdl2::mouse::MouseButton::Left => 1u8,
                         sdl2::mouse::MouseButton::Right => 2,
@@ -459,6 +537,11 @@ impl App {
                     input.mark_device(InputDevice::Mouse);
                 }
                 Event::MouseButtonUp { mouse_btn, .. } => {
+                    if mouse_btn == sdl2::mouse::MouseButton::Left {
+                        if let Some(events) = edit.as_deref_mut() {
+                            events.push(EditEvent::Release);
+                        }
+                    }
                     let bit = match mouse_btn {
                         sdl2::mouse::MouseButton::Left => 1u8,
                         sdl2::mouse::MouseButton::Right => 2,

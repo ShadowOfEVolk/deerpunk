@@ -165,8 +165,8 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 
 | Cvar | Default | Meaning | Read in |
 |---|---|---|---|
-| `sv_port` | `28015` | UDP listen port for multiplayer. ARCHIVE. | `engine-server/lan_advertiser.rs`, `engine-host/net_console.rs` |
-| `hostname` | `My Server` | Server name shown in the LAN browser. ARCHIVE. | `engine-server/lan_advertiser.rs` |
+| `sv_port` | `28015` | UDP game port. The LAN browser scans `28015` as well as its local `sv_port`; set this on the client to discover hosts on a different game port. ARCHIVE. | `engine-server/server_net.rs`, `engine-host/net_console.rs` |
+| `hostname` | `My Server` | Server name shown in the LAN browser. ARCHIVE. | `engine-server/server_net.rs` |
 | `sv_tickrate` | `60` | Fixed ticks per second (at least 1, minimum period 1 ns). `0` runs unlimited with measured elapsed time and can saturate a CPU core. **Low server tickrate** shows actual/target TPS and mean tick time after two consecutive one-second windows below 85% of target. Clears at 95%, on pause or in unlimited mode. Independent of `net_show`. ARCHIVE. | `engine-host/net_tick.rs` |
 | `sv_maxcatchupticks` | `2` | Maximum extra fixed steps per wake. `0` disables catch-up. Live, non-negative integer. ARCHIVE. | `engine-host/net_tick.rs` |
 | `sv_maxcatchupms` | `200` | Maximum missed simulation time to recover (ms). When the server discards excess time it also trims stale timed input per player to this window, keeping at least the newest sample. `0` keeps only that sample on a missed tick. Live, non-negative integer. ARCHIVE. | `engine-host/net_tick.rs` |
@@ -174,7 +174,26 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 | `sv_thread_profile` | `1` | Log server ticks slower than 1.5× the tickrate budget. ARCHIVE. | `engine-host/net_tick.rs` |
 | `sv_aoi_radius` | `64.0` | Area-of-interest radius for per-player replication, in world units; 0 replicates everything. ARCHIVE. | `engine-host/server_ctx.rs` |
 | `net_showpackets` | `0` | Packet dump logging. | `engine-host/net_packet_log.rs` |
-| `net_lan_advertise` | `0` | Public server visibility: `1` binds the game UDP port (`sv_port`) and answers LAN discovery; `0` (default) keeps the listen server loopback-only — no socket is bound and remote clients fail with a connect timeout instead of hanging. Read when the server enables, so changing it needs `net_disconnect` + `listen`. ARCHIVE. | `engine-host/server_ctx.rs`, `engine-server/lan_advertiser.rs` |
+| `net_lan_advertise` | `0` | `1` binds the game UDP port (`sv_port`) and answers LAN discovery; `0` keeps the listen server loopback-only — no game socket is bound. ARCHIVE. | `engine-host/server_ctx.rs` |
+| `sv_lan` | `1` (client), `0` (dedicated) | When UDP is enabled, `1` allows only loopback, private, and link-local IPv4 peers. `0` also allows WAN connections by IP; LAN discovery is still local. Restart the listener to apply changes. | `engine-host/server_ctx.rs` |
+| `sv_public_ip` | empty | For a WAN server behind NAT, set your external IPv4 address before starting the listener and forward the same UDP port (`sv_port`). A directly bound public interface is registered automatically. | `engine-host/server_ctx.rs` |
+
+For a LAN match, set `net_lan_advertise 1` and `sv_lan 1` before starting the
+listener. For WAN hosting behind a router, first forward UDP `28015` to the
+host on UDP `28015`, then set:
+
+```text
+net_lan_advertise 1
+sv_lan 0
+sv_public_ip 203.0.113.10
+listen 28015
+```
+
+Replace `203.0.113.10` with your router's actual public IPv4. Outside players
+use `connect <public-ip>:28015`; local players can still use LAN discovery.
+Omit `sv_public_ip` if the server's local network interface already owns its
+public IPv4. If a listener is already running, stop it before applying these
+settings.
 
 ### Audio
 
@@ -192,15 +211,22 @@ All of these are RENDERINFO — saved to `configs/video.cfg`, and defined in `cr
 
 ## The in-game console
 
-`~` toggles the console overlay (`cl_console_show`), Esc or `~` closes it while it is open. The drop-down keeps the compact, severity-colored log on top, with autocomplete in its own block below. The command field spans the bottom row and stays focused while the console is open, so you can type immediately after scrolling the log or picking a suggestion. The console font scales with the screen — an integer multiple of the 13 px ProggyClean design size, one step per full 720 px of the shorter screen side, clamped to 1..4 steps (13 px at 720p, 26 px at 1440p, 39 px at 4K) — so the pixel font stays crisp at every size.
+`~` toggles the console overlay (`cl_console_show`). The command field stays focused while you scroll the log or pick a suggestion. The header shows the selection and match count, or whether the log is following new messages. The monospace font scales with the window and supports Cyrillic.
 
 | Key | Effect |
 |---|---|
 | `~` | Toggle the console (open or close). |
-| `Esc` | Close the console. |
-| `Enter` | Submit the input line (through the normal command buffer). |
-| `Up` / `Down` | Walk the command history (128 entries, most recent last). |
-| `Tab` / `Shift+Tab` | Cycle completions forward / backward; the active row is highlighted. |
+| `Esc` | Dismiss suggestions and restore the typed line. With no suggestions, close the console. |
+| `Enter` | Accept a row highlighted with arrows without running it. Otherwise submit the line, including a Tab preview. |
+| `Up` / `Down` | Highlight suggestions, wrapping at either end. Without suggestions, browse history. |
+| `Ctrl+Up` / `Ctrl+Down` | Browse the last 128 commands even with suggestions open. Moving past the newest entry restores the draft. |
+| `Tab` / `Shift+Tab` | Preview completions forward / backward from the same set of matches. |
+| `Left` / `Right`, `Home` / `End` | Move by character or to either end. Hold Shift to select and Ctrl to move by word. |
+| `Backspace` / `Delete` | Delete the selection or a character. Hold Ctrl to delete by word. |
+| Click, drag, double-click, triple-click | Position the caret, select a range, select a word or select the line. Shift+click extends the selection. |
+| `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Select all, copy, cut, paste. Pasted line breaks become spaces; pasting never submits. |
+| `Ctrl+Z`, `Ctrl+Y` or `Ctrl+Shift+Z` | Undo, redo. |
+| `Ctrl+Shift+C` | Copy the cached console log. |
 | `PageUp` / `PageDown` | Scroll the log by a page; paging back to the bottom resumes tail-following. |
 | Mouse wheel | Scroll the log or the suggestion block under the cursor. |
 | Click a suggestion | Pick that completion. |

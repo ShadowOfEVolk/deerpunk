@@ -173,6 +173,14 @@ impl UiDocument {
         }
     }
 
+    pub fn dispatch_event(&self, event: &CStr) {
+        if !self.handle.is_null() {
+            mark_ui_dirty();
+            // SAFETY: the document is live and `event` is a borrowed C string.
+            unsafe { ffi::rmlui_document_dispatch_event(self.handle, event.as_ptr()) };
+        }
+    }
+
     /// Set a field on this document's body `data-model` (RmlUi Lua binding + dirty).
     pub fn data_model_set_bool(&self, field: &str, value: bool) -> bool {
         if self.handle.is_null() || field.is_empty() {

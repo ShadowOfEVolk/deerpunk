@@ -1,8 +1,6 @@
 //! GoldSrc-style connectionless LAN packets on the game UDP port.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-
-use socket2::{Domain, Protocol, Socket, Type};
+use std::net::SocketAddr;
 
 pub const DEFAULT_GAME_PORT: u16 = 28015;
 
@@ -10,9 +8,11 @@ pub const HEADER: &[u8] = &[0xff, 0xff, 0xff, 0xff];
 pub const QUERY_TAG: &[u8] = b"deerpunk_lan_query";
 pub const INFO_TAG: &[u8] = b"deerpunk_lan_info";
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanServerInfo {
     pub addr: SocketAddr,
+    /// Same listener across network interfaces. Absent on older servers.
+    pub listener_id: Option<u64>,
     pub hostname: String,
     pub map: String,
     pub port: u16,
@@ -29,7 +29,7 @@ pub struct LanAdvertiseState {
     pub max_players: u8,
 }
 
-pub fn encode_info(state: &LanAdvertiseState) -> Vec<u8> {
+pub fn encode_info(state: &LanAdvertiseState, listener_id: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(HEADER);
     out.extend_from_slice(INFO_TAG);
@@ -39,6 +39,8 @@ pub fn encode_info(state: &LanAdvertiseState) -> Vec<u8> {
     out.extend_from_slice(&state.port.to_le_bytes());
     out.push(state.players);
     out.push(state.max_players);
+    // The original decoder ignores trailing bytes.
+    out.extend_from_slice(&listener_id.to_le_bytes());
     out
 }
 
@@ -68,6 +70,9 @@ pub fn decode_info(packet: &[u8]) -> Option<LanServerInfo> {
     let max_players = rest[i + 3];
     Some(LanServerInfo {
         addr: ([0, 0, 0, 0], port).into(),
+        listener_id: rest
+            .get(i + 4..i + 12)
+            .map(|id| u64::from_le_bytes(id.try_into().unwrap())),
         hostname,
         map,
         port,
@@ -85,9 +90,11 @@ pub fn is_connectionless_query(packet: &[u8]) -> bool {
 }
 
 fn push_cstr(out: &mut Vec<u8>, s: &str) {
-    let b = s.as_bytes();
-    let n = b.len().min(63);
-    out.extend_from_slice(&b[..n]);
+    let mut end = s.find('\0').unwrap_or(s.len()).min(63);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.extend_from_slice(&s.as_bytes()[..end]);
     out.push(0);
 }
 
@@ -101,29 +108,4 @@ fn read_cstr(buf: &[u8], start: usize) -> Option<(String, usize)> {
     }
     let s = String::from_utf8_lossy(&buf[start..i]).into_owned();
     Some((s, i + 1))
-}
-
-pub fn bind_reuse_broadcast(port: u16) -> Result<UdpSocket, String> {
-    let addr: SocketAddr = (Ipv4Addr::UNSPECIFIED, port).into();
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-        .map_err(|e| format!("lan socket: {e}"))?;
-    socket
-        .set_reuse_address(true)
-        .map_err(|e| format!("lan reuseaddr: {e}"))?;
-    // SO_REUSEPORT (socket2::set_reuse_port) is Linux-only in our socket2 version;
-    // macOS/others compile without it — broadcast + reuseaddr is enough for LAN discovery.
-    #[cfg(target_os = "linux")]
-    {
-        let _ = socket.set_reuse_port(true);
-    }
-    socket
-        .set_nonblocking(true)
-        .map_err(|e| format!("lan nonblocking: {e}"))?;
-    socket
-        .set_broadcast(true)
-        .map_err(|e| format!("lan broadcast: {e}"))?;
-    socket
-        .bind(&addr.into())
-        .map_err(|e| format!("lan bind {addr}: {e}"))?;
-    Ok(socket.into())
 }

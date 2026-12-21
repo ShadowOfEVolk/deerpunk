@@ -25,9 +25,8 @@ pub use client_command::{
 pub use component_types::ComponentType;
 pub use entity_state::EntityState;
 pub use lan::{
-    bind_reuse_broadcast, decode_info, encode_info, has_connectionless_header,
-    is_connectionless_query, LanAdvertiseState, LanServerInfo, DEFAULT_GAME_PORT, HEADER, INFO_TAG,
-    QUERY_TAG,
+    decode_info, encode_info, has_connectionless_header, is_connectionless_query,
+    LanAdvertiseState, LanServerInfo, DEFAULT_GAME_PORT, HEADER, INFO_TAG, QUERY_TAG,
 };
 pub use loopback::{HostCommand, NetLoopback};
 pub use move_ack::UserCmdAckRpc;

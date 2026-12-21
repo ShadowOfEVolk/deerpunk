@@ -200,9 +200,10 @@ impl GbufferRing {
 /// The depth/G-buffer pools, owned by this provider feature (moved off the
 /// renderer struct; ring semantics unchanged).
 pub(crate) struct DepthTargets {
-    depth_pool: HashMap<DepthTargetId, DepthRing>,
-    gbuffer_pool: HashMap<DepthTargetId, GbufferRing>,
-    snapshot_pool: HashMap<DepthTargetId, SnapshotTarget>,
+    // None is reserved for the material cameras' shared scratch depth.
+    depth_pool: HashMap<Option<DepthTargetId>, DepthRing>,
+    gbuffer_pool: HashMap<Option<DepthTargetId>, GbufferRing>,
+    snapshot_pool: HashMap<Option<DepthTargetId>, SnapshotTarget>,
 }
 
 impl DepthTargets {
@@ -224,7 +225,7 @@ impl DepthTargets {
         &mut self,
         device: &wgpu::Device,
         ring: usize,
-        target: DepthTargetId,
+        target: Option<DepthTargetId>,
         w: u32,
         h: u32,
     ) -> DepthViews {
@@ -266,7 +267,7 @@ impl DepthTargets {
         target: DepthTargetId,
     ) -> Option<wgpu::TextureView> {
         Some(
-            self.depth_pool.get(&target)?.slots[ring]
+            self.depth_pool.get(&Some(target))?.slots[ring]
                 .sample_view
                 .clone(),
         )
@@ -278,7 +279,7 @@ impl DepthTargets {
     pub(crate) fn snapshot_copy_pair(
         &self,
         ring: usize,
-        target: DepthTargetId,
+        target: Option<DepthTargetId>,
     ) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
         let src = &self.depth_pool.get(&target)?.slots[ring].texture;
         Some((src, &self.snapshot_pool.get(&target)?.texture))
@@ -294,7 +295,7 @@ impl DepthTargets {
         &mut self,
         device: &wgpu::Device,
         ring: usize,
-        target: DepthTargetId,
+        target: Option<DepthTargetId>,
         w: u32,
         h: u32,
     ) -> GbufferViews {
@@ -357,6 +358,19 @@ impl DepthTargets {
         self.depth_pool.clear();
         self.snapshot_pool.clear();
     }
+
+    pub(super) fn key(ctx: &FrameCtx<'_>) -> Option<DepthTargetId> {
+        ctx.res
+            .material_camera_color
+            .is_none()
+            .then_some(ctx.snapshot.depth.target)
+    }
+
+    pub(crate) fn clear_material_camera(&mut self) {
+        self.depth_pool.remove(&None);
+        self.gbuffer_pool.remove(&None);
+        self.snapshot_pool.remove(&None);
+    }
 }
 
 impl RenderFeature for DepthTargets {
@@ -368,7 +382,7 @@ impl RenderFeature for DepthTargets {
         // preview's color attachment is the component-sized RT, and render
         // passes need matching attachment sizes. The game gives the preview
         // camera its own DepthTargetId so the scene rings are untouched.
-        let target = ctx.snapshot.depth.target;
+        let target = Self::key(ctx);
         let (w, h) = match &ctx.snapshot.target {
             RenderTarget::Texture { width, height, .. } => ((*width).max(1), (*height).max(1)),
             _ => r.scene_size(),

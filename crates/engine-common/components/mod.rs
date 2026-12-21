@@ -3,6 +3,7 @@ pub mod animation_player;
 pub mod bone_buffer;
 pub mod cam_pass;
 pub mod camera;
+pub mod camera_material_target;
 pub mod camera_texture_target;
 pub mod decal_projector;
 pub mod draw_fx;
@@ -42,6 +43,7 @@ pub use animation_player::{
 };
 pub use bone_buffer::BoneBufferComponent;
 pub use camera::{CameraComponent, ColorLoad, DepthAttachment, DepthLoad, DepthTargetId};
+pub use camera_material_target::CameraMaterialTarget;
 pub use camera_texture_target::CameraTextureTarget;
 pub use decal_projector::DecalProjector;
 pub use draw_fx::DrawFx;

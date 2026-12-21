@@ -31,7 +31,6 @@ pub use packet_log::{
     should_log_in, should_log_out, should_log_svc, svc_label,
 };
 pub use prefab_net_registry::{PrefabNetId, PrefabNetRegistry};
-pub use prefab_rep::mark_replication_dirty;
 pub use prefab_rep::{NetDeltaRpc, NetDestroyRpc, PrefabDefRpc, SpawnPrefabRpc};
 pub use stream_components::build_stream_in_components;
 pub use stream_rep::{

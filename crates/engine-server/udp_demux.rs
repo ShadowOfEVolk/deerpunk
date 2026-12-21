@@ -12,6 +12,7 @@ use renetcode::{NetcodeClient, NetcodeServer, ServerResult, NETCODE_MAX_PACKET_B
 use deerpunk_engine_common::network::lan::{self, LanAdvertiseState};
 
 use crate::connect_auth;
+use crate::server_net::UdpAccess;
 
 fn handle_server_result(
     server_result: ServerResult,
@@ -56,9 +57,11 @@ fn handle_server_result(
 
 pub struct DemuxServerTransport {
     socket: UdpSocket,
+    lan_listener_id: u64,
     netcode_server: NetcodeServer,
     buffer: [u8; NETCODE_MAX_PACKET_BYTES],
     listen_port: u16,
+    access: UdpAccess,
 }
 
 impl DemuxServerTransport {
@@ -66,18 +69,21 @@ impl DemuxServerTransport {
         server_config: ServerConfig,
         socket: UdpSocket,
         listen_port: u16,
+        access: UdpAccess,
     ) -> Result<Self, io::Error> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket,
             netcode_server: NetcodeServer::new(server_config),
+            lan_listener_id: rand::random(),
             buffer: [0; NETCODE_MAX_PACKET_BYTES],
             listen_port,
+            access,
         })
     }
 
-    pub fn addresses(&self) -> Vec<SocketAddr> {
-        self.netcode_server.addresses()
+    pub(crate) fn listen_port(&self) -> u16 {
+        self.listen_port
     }
 
     pub fn client_addr(&self, client_id: ClientId) -> Option<SocketAddr> {
@@ -118,7 +124,6 @@ impl DemuxServerTransport {
         }
     }
 
-    /// `Some(addr)` → add to netcode public list and re-listen.
     pub fn update(
         &mut self,
         duration: Duration,
@@ -126,31 +131,34 @@ impl DemuxServerTransport {
         private_key: &[u8; 32],
         public_addresses: &[SocketAddr],
         lan_reply: Option<&LanAdvertiseState>,
-    ) -> Result<Option<SocketAddr>, NetcodeTransportError> {
+    ) -> Result<(), NetcodeTransportError> {
         self.netcode_server.update(duration);
-        let mut need_public = None;
 
         loop {
             match self.socket.recv_from(&mut self.buffer) {
                 Ok((len, addr)) => {
+                    if !self.access.allows(addr.ip()) {
+                        continue;
+                    }
                     let packet = &mut self.buffer[..len];
                     if lan::has_connectionless_header(packet) {
-                        if let Some(r) = connect_auth::try_answer_challenge(
-                            packet,
-                            addr,
-                            private_key,
-                            public_addresses,
-                            self.listen_port,
-                            &self.socket,
-                        ) {
-                            if let Some(pub_addr) = r {
-                                need_public = Some(pub_addr);
+                        if lan::is_connectionless_query(packet) {
+                            if UdpAccess::Lan.allows(addr.ip()) {
+                                if let Some(state) = lan_reply {
+                                    let reply = lan::encode_info(state, self.lan_listener_id);
+                                    let _ = self.socket.send_to(&reply, addr);
+                                }
                             }
-                        } else if lan::is_connectionless_query(packet) {
-                            if let Some(state) = lan_reply {
-                                let reply = lan::encode_info(state);
-                                let _ = self.socket.send_to(&reply, addr);
-                            }
+                        } else {
+                            connect_auth::try_answer_challenge(
+                                packet,
+                                addr,
+                                private_key,
+                                public_addresses,
+                                self.listen_port,
+                                self.access,
+                                &self.socket,
+                            );
                         }
                         continue;
                     }
@@ -174,7 +182,7 @@ impl DemuxServerTransport {
             handle_server_result(server_result, &self.socket, server);
         }
 
-        Ok(need_public)
+        Ok(())
     }
 }
 

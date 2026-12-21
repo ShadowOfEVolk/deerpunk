@@ -129,6 +129,7 @@ impl Renderer {
 
         // 1) Behind geometry — dim (depth test: farther than scene).
         if let Some(pipeline) = &self.debug_lines.pipeline_occluded {
+            let color_load = ctx.hdr_color_load(encoder, wgpu::LoadOp::Load);
             ctx.draw_acc.note_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("debug occluded"),
@@ -137,7 +138,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: color_load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -165,6 +166,7 @@ impl Renderer {
 
         // 2) In front / on surface — full color.
         if let Some(pipeline) = &self.debug_lines.pipeline {
+            let color_load = ctx.hdr_color_load(encoder, wgpu::LoadOp::Load);
             ctx.draw_acc.note_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("debug visible"),
@@ -173,7 +175,7 @@ impl Renderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
+                        load: color_load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],

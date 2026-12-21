@@ -118,6 +118,27 @@ pub fn gamelib_abi_fingerprint() -> u64 {
     abi_type!(&mut hash, "SpotLight", common::components::SpotLight);
     abi_type!(&mut hash, "RigidBody", common::physics::RigidBody);
     abi_type!(&mut hash, "Collider", common::physics::Collider);
+    abi_type!(
+        &mut hash,
+        "ArenaCollider",
+        common::physics::ArenaCollider,
+        [
+            parts,
+            category_bits,
+            mask_bits,
+            friction,
+            restitution,
+            mass,
+            contact_skin,
+            restitution_combine,
+        ]
+    );
+    abi_type!(
+        &mut hash,
+        "ArenaColliders",
+        common::physics::ArenaColliders,
+        [entries, count]
+    );
     abi_type!(&mut hash, "Velocity", common::physics::Velocity);
     abi_type!(&mut hash, "PhysBodyHandle", common::physics::PhysBodyHandle);
     abi_type!(&mut hash, "PrefabId", common::components::PrefabId);

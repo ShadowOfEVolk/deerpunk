@@ -7,7 +7,6 @@ use crate::components::{
     SimpleEntity, SoundEmitter, SpotLight, Sprite3D, SpriteDepth, SpriteSizeMode,
     TransformComponent, UiDocumentComponent,
 };
-use crate::network::field_path::NetFieldId;
 use crate::network::net_field::register_engine_layout_net_fields;
 use crate::physics::{
     categories, CharacterController, Collider, ColliderShapeDesc, RigidBody, SHAPE_DESC_KIND_BALL,
@@ -552,35 +551,7 @@ fn apply_network_entity(
     comp: ComponentId,
     value: &Value,
 ) -> Result<(), String> {
-    let mut hot = Vec::new();
-    let mut cold = Vec::new();
-    if let Some(arr) = value.get("hot").and_then(|v| v.as_array()) {
-        for item in arr {
-            let Some(s) = item.as_str() else {
-                return Err("NetworkEntity.hot entry must be string".into());
-            };
-            let path = NetFieldId::parse(s)
-                .ok_or_else(|| format!("NetworkEntity.hot unknown path: {s}"))?;
-            hot.push(path);
-        }
-    }
-    if let Some(arr) = value.get("cold").and_then(|v| v.as_array()) {
-        for item in arr {
-            let Some(s) = item.as_str() else {
-                return Err("NetworkEntity.cold entry must be string".into());
-            };
-            let path = NetFieldId::parse(s)
-                .ok_or_else(|| format!("NetworkEntity.cold unknown path: {s}"))?;
-            cold.push(path);
-        }
-    }
-    let dormant = value
-        .get("dormant")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut ne = NetworkEntity::from_prefab_paths(&hot, &cold, dormant);
-    ne.set_interp_opt_out(value.get("interpolate").and_then(|v| v.as_bool()) == Some(false));
-    world.set(entity, comp, ne);
+    world.set(entity, comp, super::apply::network_entity(value)?);
     Ok(())
 }
 

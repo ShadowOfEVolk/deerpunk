@@ -1,7 +1,9 @@
 use glam::{Quat, Vec3};
 
 use deerpunk_engine_common::components::render_layer::RENDER_LAYER_WORLD;
-use deerpunk_engine_common::components::{ColorLoad, DepthAttachment, DepthLoad, DepthTargetId};
+use deerpunk_engine_common::components::{
+    CameraMaterialTarget, ColorLoad, DepthAttachment, DepthLoad, DepthTargetId,
+};
 
 use crate::renderer::features::mesh::nearest_light_order;
 use crate::renderer::MAX_POINT_LIGHTS;
@@ -196,20 +198,19 @@ fn point_light_order_breaks_distance_ties_by_range() {
     assert_eq!(order[1], 0);
 }
 
-// ── H11: offscreen camera-texture targets (UI preview) ──────────────
-
-use crate::snapshot::RenderTarget as Rt;
+// ── Offscreen camera targets ───────────────────────────────────────
 
 /// A texture-target camera projects with its own aspect, not the scene's.
 #[test]
 fn texture_target_camera_projects_square() {
     let mut scene = RenderScene::new();
     let mut cam = CameraDefinition::default();
-    cam.target = Rt::Texture {
+    cam.target = RenderTarget::Texture {
         handle: 7,
         width: 256,
         height: 256,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        material: None,
     };
     scene.push_camera(cam);
     scene.push_camera(CameraDefinition::default()); // surface camera
@@ -220,8 +221,11 @@ fn texture_target_camera_projects_square() {
     let square = snaps[0].projection * snaps[0].view;
     let scene_aspect = snaps[1].projection * snaps[1].view;
     assert_ne!(square, scene_aspect, "preview must not inherit 16:9");
-    assert!(matches!(snaps[0].target, Rt::Texture { handle: 7, .. }));
-    assert!(matches!(snaps[1].target, Rt::Surface));
+    assert!(matches!(
+        snaps[0].target,
+        RenderTarget::Texture { handle: 7, material: None, .. }
+    ));
+    assert!(matches!(snaps[1].target, RenderTarget::Surface));
 }
 
 /// Degenerate texture sizes clamp to 1×1 for the projection aspect.
@@ -229,16 +233,17 @@ fn texture_target_camera_projects_square() {
 fn texture_target_camera_zero_size_clamps_to_square() {
     let mut scene = RenderScene::new();
     let mut cam = CameraDefinition::default();
-    cam.target = Rt::Texture {
+    cam.target = RenderTarget::Texture {
         handle: 1,
         width: 0,
         height: 0,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        material: None,
     };
     scene.push_camera(cam);
     let snaps = scene.build_snapshots(16.0 / 9.0);
     let square = CameraDefinition {
-        target: Rt::Surface,
+        target: RenderTarget::Surface,
         ..Default::default()
     };
     let mut ref_scene = RenderScene::new();
@@ -252,12 +257,93 @@ fn texture_target_camera_zero_size_clamps_to_square() {
 /// stays on the surface path.
 #[test]
 fn zero_handle_texture_target_routes_as_surface() {
-    let target = Rt::Texture {
+    let target = RenderTarget::Texture {
         handle: 0,
         width: 64,
         height: 64,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        material: None,
     };
-    let routes_to_texture = matches!(target, Rt::Texture { handle, .. } if handle != 0);
+    let routes_to_texture = matches!(target, RenderTarget::Texture { handle, .. } if handle != 0);
     assert!(!routes_to_texture);
+}
+
+fn material_camera(shift: [f32; 2]) -> CameraDefinition {
+    let material = CameraMaterialTarget {
+        slot: 7,
+        width: 640,
+        height: 320,
+        shift,
+        revision: 1,
+    };
+    CameraDefinition {
+        position: [8.0, -20.0, 10.0],
+        rotation: Quat::from_rotation_y(0.3),
+        fov_y: std::f32::consts::FRAC_PI_2,
+        near: 2.0,
+        far: 64.0,
+        target: RenderTarget::Texture {
+            handle: material.slot,
+            width: material.width,
+            height: material.height,
+            format: wgpu::TextureFormat::Rgba16Float,
+            material: Some(material),
+        },
+        ..Default::default()
+    }
+}
+
+#[test]
+fn material_window_projects_to_viewport_using_target_aspect() {
+    let cam = material_camera([0.5, -0.25]);
+    let eye = Vec3::from(cam.position);
+    let rotation = cam.rotation;
+    let mut scene = RenderScene::new();
+    scene.push_camera(cam);
+    let snaps = scene.build_snapshots(1.0);
+    let snap = &snaps[0];
+    let world_clip = snap.projection * snap.view;
+
+    // At depth 4 the 90° vertical FOV and 2:1 target yield half-extents
+    // (8, 4). The shifted window center is therefore (4, -1).
+    for (local, expected) in [
+        (Vec3::new(4.0, 4.0, -1.0), glam::Vec2::ZERO),
+        (Vec3::new(-4.0, 4.0, -5.0), glam::Vec2::splat(-1.0)),
+        (Vec3::new(12.0, 4.0, 3.0), glam::Vec2::ONE),
+    ] {
+        let world = eye + rotation * local;
+        let ndc = world_clip.project_point3(world);
+        let mesh_ndc = snap.view_proj.project_point3(world - eye);
+        assert!(ndc.truncate().abs_diff_eq(expected, 1e-5), "{ndc:?}");
+        assert!(mesh_ndc.abs_diff_eq(ndc, 1e-5), "{mesh_ndc:?} != {ndc:?}");
+    }
+}
+
+#[test]
+fn material_window_clips_behind_its_near_plane() {
+    let cam = material_camera([0.5, -0.25]);
+    let rotation = cam.rotation;
+    let mut scene = RenderScene::new();
+    scene.push_camera(cam);
+    let snaps = scene.build_snapshots(1.0);
+    let mesh_clip = snaps[0].view_proj;
+    let ndc_depth = |depth| {
+        let center_ray = Vec3::new(depth, depth, -0.25 * depth);
+        mesh_clip.project_point3(rotation * center_ray).z
+    };
+
+    assert!(ndc_depth(1.5) < 0.0);
+    assert!(ndc_depth(2.0).abs() < 1e-5);
+    assert!((0.0..1.0).contains(&ndc_depth(2.5)));
+}
+
+#[test]
+fn zero_shift_preserves_perspective_at_target_aspect() {
+    let cam = material_camera([0.0; 2]);
+    let surface = CameraDefinition {
+        target: RenderTarget::Surface,
+        ..cam.clone()
+    };
+
+    assert_eq!(cam.projection_matrix(1.0), surface.projection_matrix(2.0));
 }

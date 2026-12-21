@@ -5,10 +5,7 @@ use std::sync::Arc;
 use deerpunk_engine_common::components::{
     MultiMesh3D, NetworkEntity, SoundEmitter, TransformComponent,
 };
-use deerpunk_engine_common::input::{
-    Input, KEY_BACKSPACE, KEY_DELETE, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_RCTRL, KEY_RETURN,
-    KEY_RIGHT, KEY_RSHIFT,
-};
+use deerpunk_engine_common::input::Input;
 use deerpunk_engine_common::material::{MaterialHandle, ShaderPreprocessor};
 use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
@@ -226,12 +223,12 @@ pub struct ClientEngine {
     particle_dt: f32,
     /// Shared fallback mesh (stable `content_id`, retained on GPU).
     fallback_mesh: Arc<Mesh>,
-    /// In-game `~` console — keyboard routed to Nuklear before render.
+    /// In-game `~` console owns text input while open.
     console_open: bool,
     /// fastpanel visible — pointer events inside its rect go to Nuklear.
     fastpanel_open: bool,
-    /// A press the fastpanel swallowed; its release must not reach RmlUi alone.
-    fastpanel_owns_press: bool,
+    /// A press swallowed by host UI; its release must not reach RmlUi alone.
+    host_ui_owns_press: bool,
     pub dll: Option<ClientDll>,
     pub console: Console,
     /// `fp_*` fastpanel overlay, built from configs.
@@ -309,7 +306,9 @@ impl ClientEngine {
             !instance_desc
                 .flags
                 .contains(wgpu::InstanceFlags::DISCARD_HAL_LABELS),
-            instance_desc.flags.contains(wgpu::InstanceFlags::VALIDATION),
+            instance_desc
+                .flags
+                .contains(wgpu::InstanceFlags::VALIDATION),
             instance_desc
                 .flags
                 .contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL),
@@ -377,7 +376,7 @@ impl ClientEngine {
             fallback_mesh,
             console_open: false,
             fastpanel_open: false,
-            fastpanel_owns_press: false,
+            host_ui_owns_press: false,
             dll: None,
             console: Console::new(),
             fastpanel: crate::fastpanel::Fastpanel::default(),
@@ -549,6 +548,24 @@ impl ClientEngine {
 
     pub fn set_console_open(&mut self, open: bool) {
         self.console_open = open;
+        if open {
+            // The game DLL samples keys before tick_inner. The editor already
+            // owns its ordered events, so suppress the gameplay snapshot now.
+            self.input.clear_keys();
+        }
+    }
+
+    pub fn draw_console(
+        &mut self,
+        cvar: &deerpunk_engine_common::cvar::CvarSystem,
+        cmd: &impl deerpunk_engine_common::console_cmd::ConsoleCmdSink,
+    ) {
+        self.console.tick_draw(cvar, cmd, &self.app);
+    }
+
+    fn poll_window(&mut self) -> bool {
+        let events = self.console_open.then_some(&mut self.console.events);
+        self.app.poll_events(&mut self.input, events)
     }
 
     pub fn set_fastpanel_open(&mut self, open: bool) {
@@ -648,6 +665,7 @@ impl ClientEngine {
         for slot in reclaim.textures {
             self.renderer.release_texture_slot(slot);
         }
+        self.renderer.flush_camera_textures();
     }
 
     /// Release an entity's URI-resolved material, not a gamelib-owned handle.
@@ -930,6 +948,9 @@ impl ClientEngine {
         self.pending_debug_draw = DebugDraw::new();
         self.audio_started.clear();
         self.server_sound_loops.clear();
+        if let Some(voice) = self.voice.as_mut() {
+            voice.reset_playback();
+        }
         self.usercmd_channel.reset();
         self.low_tickrate = None;
         self.local_sim.clear();
@@ -1002,7 +1023,7 @@ impl ClientEngine {
 
     /// Poll OS events into [`Self::input`]. Returns `false` on quit.
     pub fn poll_events(&mut self) -> bool {
-        if !self.app.poll_events(&mut self.input) {
+        if !self.poll_window() {
             return false;
         }
         if let Some((w, h)) = self.app.take_pending_resize() {
@@ -1837,6 +1858,11 @@ impl ClientEngine {
         self.draw_ui = draw;
     }
 
+    pub fn publish_lan_servers(&self) {
+        deerpunk_ui::set_lan_servers_json(self.lan_browser.servers_json());
+        self.ui_controller.dispatch_event(c"lanserverschange");
+    }
+
     pub fn ui_runtime(&self) -> Option<&UiRuntime> {
         self.ui.as_ref()
     }
@@ -2060,25 +2086,24 @@ impl ClientEngine {
         // are swallowed; everything outside flows to RmlUi exactly as with
         // the panel closed. Keyboard stays with the game.
         let (mx, my) = self.input.mouse_position();
-        let inside = crate::fastpanel::Fastpanel::swallows_pointer(
-            self.fastpanel_open,
-            self.fastpanel.last_rect(),
-            mx,
-            my,
-        );
+        let inside = self.console_open
+            || crate::fastpanel::Fastpanel::swallows_pointer(
+                self.fastpanel_open,
+                self.fastpanel.last_rect(),
+                mx,
+                my,
+            );
         if self.input.mouse_button_pressed(0) {
-            self.fastpanel_owns_press = inside;
+            self.host_ui_owns_press = inside;
             if !inside {
                 self.ui_latch.clicks.push(true);
             }
         }
         if self.input.mouse_button_released(0) {
-            // A press the panel swallowed must not reach RmlUi later as a
-            // lone release (stuck press/hover state).
-            if !self.fastpanel_owns_press {
+            if !self.host_ui_owns_press {
                 self.ui_latch.clicks.push(false);
             }
-            self.fastpanel_owns_press = false;
+            self.host_ui_owns_press = false;
         }
         if self.console_open {
             return;
@@ -2183,7 +2208,7 @@ impl ClientEngine {
         delta_time: f32,
         poll: bool,
     ) -> bool {
-        if poll && !self.app.poll_events(&mut self.input) {
+        if poll && !self.poll_window() {
             return false;
         }
 
@@ -2203,41 +2228,6 @@ impl ClientEngine {
                 mx,
                 my,
             );
-            let mut text = String::new();
-            let mut keys = Vec::new();
-            if self.console_open {
-                self.console.capture_keys(&self.input);
-                let mut buf = [0u8; 512];
-                let n = self.input.take_text(&mut buf);
-                if n > 0 {
-                    text = String::from_utf8_lossy(&buf[..n]).into_owned();
-                }
-                let map = [
-                    (
-                        KEY_RETURN,
-                        deerpunk_engine_renderer::host_ui::UiKey::enter(),
-                    ),
-                    (
-                        KEY_BACKSPACE,
-                        deerpunk_engine_renderer::host_ui::UiKey::backspace(),
-                    ),
-                    (KEY_DELETE, deerpunk_engine_renderer::host_ui::UiKey::del()),
-                    (KEY_LEFT, deerpunk_engine_renderer::host_ui::UiKey::left()),
-                    (KEY_RIGHT, deerpunk_engine_renderer::host_ui::UiKey::right()),
-                ];
-                for (sc, key) in map {
-                    keys.push((key, self.input.is_down(sc)));
-                }
-                keys.push((
-                    deerpunk_engine_renderer::host_ui::UiKey::ctrl(),
-                    self.input.is_down(KEY_LCTRL) || self.input.is_down(KEY_RCTRL),
-                ));
-                keys.push((
-                    deerpunk_engine_renderer::host_ui::UiKey::shift(),
-                    self.input.is_down(KEY_LSHIFT) || self.input.is_down(KEY_RSHIFT),
-                ));
-                self.input.clear_keys();
-            }
             self.renderer
                 .set_host_ui_input(deerpunk_engine_renderer::host_ui::UiFrameInput {
                     mouse: [mx, my],
@@ -2247,8 +2237,7 @@ impl ClientEngine {
                     } else {
                         0.0
                     },
-                    text,
-                    keys,
+                    ..Default::default()
                 });
         }
         deerpunk_engine_renderer::gamelib_profile::zone_end();

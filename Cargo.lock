@@ -665,6 +665,7 @@ dependencies = [
  "deerpunk-engine-voice",
  "deerpunk-ui",
  "glam 0.33.3",
+ "if-addrs",
  "image",
  "inventory",
  "libloading",
@@ -782,9 +783,6 @@ dependencies = [
 [[package]]
 name = "deerpunk-engine-network"
 version = "0.1.0"
-dependencies = [
- "socket2",
-]
 
 [[package]]
 name = "deerpunk-engine-particles"
@@ -838,6 +836,7 @@ dependencies = [
  "deerpunk-engine-common",
  "deerpunk-engine-ffi",
  "glam 0.33.3",
+ "if-addrs",
  "inventory",
  "json_comments",
  "libloading",
@@ -849,7 +848,6 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
- "socket2",
  "tempfile",
  "windows-sys 0.61.2",
  "zeroize",
@@ -1491,6 +1489,16 @@ name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
+
+[[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "image"

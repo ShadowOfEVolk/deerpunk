@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::cmd_completion::{
     filter_name_prefix, split_for_completion, suggest_cvar_assignment, suggest_cvar_names_at_arg,
-    MAX_COMPLETIONS,
 };
 use crate::config_io::unescape_cfg;
 use crate::cvar::CvarSystem;
@@ -685,7 +684,7 @@ impl CmdSystem {
     pub fn autocomplete(&self, line: &str, name_pool: &[String]) -> Vec<String> {
         let (completed, partial, _ends_ws) = split_for_completion(line);
         if completed.is_empty() {
-            return filter_name_prefix(name_pool, &partial, MAX_COMPLETIONS);
+            return filter_name_prefix(name_pool, &partial);
         }
 
         let ctx = SuggestContext {

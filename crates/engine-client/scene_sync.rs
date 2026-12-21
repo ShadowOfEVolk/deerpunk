@@ -234,7 +234,6 @@ struct SyncedMultimesh {
     /// Identity of the caller-owned group array the slot was built from.
     groups_ptr: *const deerpunk_engine_common::components::MeshGroup,
     groups_count: u32,
-    material_row_revision: u64,
     hidden: bool,
 }
 
@@ -277,6 +276,8 @@ pub struct SceneSync {
     /// stale at once, so the next sync re-processes everything regardless of
     /// change flags.
     last_clear_epoch: u64,
+    /// Material rows can be retired without touching any ECS table.
+    material_row_revision: u64,
     /// Entities already logged for a material without a shader (logged once, ever).
     missing_shader: HashSet<EntityId>,
 }
@@ -329,6 +330,7 @@ impl SceneSync {
             mesh_draw_hidden_id: world.component_init::<MeshDrawHidden>(),
             stamp: 0,
             last_clear_epoch: 0,
+            material_row_revision: 0,
             missing_shader: HashSet::new(),
         }
     }
@@ -435,14 +437,20 @@ impl SceneSync {
         // pass to rebuild (and make the stamp touch below not resurrect
         // dead slot ids).
         let clear_epoch = scene.clear_epoch();
-        let force_full = clear_epoch != self.last_clear_epoch;
+        let cleared = clear_epoch != self.last_clear_epoch;
         self.last_clear_epoch = clear_epoch;
-        if force_full {
+        if cleared {
             self.slots.clear();
             self.skinned.clear();
             self.terrain_slots.clear();
             self.multimesh.clear();
         }
+
+        // A slot swap frees its old GPU row, which can immediately be reused
+        // by a different material. Don't skip unchanged tables in that frame.
+        let rows_changed = self.material_row_revision != material_store.row_revision();
+        self.material_row_revision = material_store.row_revision();
+        let force_full = cleared || rows_changed;
 
         // ── Statics ─────────────────────────────────────────────────────────
         if let Some(batches) = world.query_batches(self.q_static) {
@@ -1160,7 +1168,6 @@ impl SceneSync {
                     // material rows also invalidate the cached groups. Mask
                     // writes never come through here — the set path applies
                     // them straight into the slot's `scene_masks` range.
-                    let material_row_revision = material_store.row_revision();
                     let rebuild = match self.multimesh.get(&ent) {
                         None => true,
                         Some(synced) => {
@@ -1168,7 +1175,7 @@ impl SceneSync {
                                 || synced.layer_mask != m.layer_mask
                                 || synced.groups_ptr != m.groups
                                 || synced.groups_count != m.group_count
-                                || synced.material_row_revision != material_row_revision
+                                || rows_changed
                         }
                     };
                     if !rebuild {
@@ -1302,7 +1309,6 @@ impl SceneSync {
                                 draw_fx,
                                 groups_ptr: m.groups,
                                 groups_count: m.group_count,
-                                material_row_revision,
                                 hidden,
                             },
                         );

@@ -265,6 +265,15 @@ impl Renderer {
         }
         let pipeline = self.sky.sky_pipelines.get(&hdr_fmt).unwrap().clone();
 
+        let color_load = ctx.hdr_color_load(
+            encoder,
+            wgpu::LoadOp::Clear(wgpu::Color {
+                r: snapshot.clear[0] as f64,
+                g: snapshot.clear[1] as f64,
+                b: snapshot.clear[2] as f64,
+                a: snapshot.clear[3] as f64,
+            }),
+        );
         ctx.draw_acc.note_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("sky pass"),
@@ -273,12 +282,7 @@ impl Renderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: snapshot.clear[0] as f64,
-                        g: snapshot.clear[1] as f64,
-                        b: snapshot.clear[2] as f64,
-                        a: snapshot.clear[3] as f64,
-                    }),
+                    load: color_load,
                     store: wgpu::StoreOp::Store,
                 },
             })],
