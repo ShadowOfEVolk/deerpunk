@@ -2437,6 +2437,33 @@ mod tests {
     const ENTITY: u64 = 0xA11CE;
     const ORIGIN: [i32; 3] = [100, 200, -50];
 
+    #[test]
+    fn epa_recovers_touching_boxes_after_edge_collapse() {
+        use rapier3d::parry::query::epa::EPA;
+        use rapier3d::parry::query::gjk::{CsoPoint, VoronoiSimplex};
+        use rapier3d::parry::shape::Cuboid;
+
+        let shape = Cuboid::new(Vec3::ONE);
+        let pose = Pose::translation(2.0, 0.0, 0.0);
+        let mut simplex = VoronoiSimplex::new();
+        simplex.reset(CsoPoint::from_shapes(&pose, &shape, &shape, Vec3::X));
+        assert!(simplex.add_point(CsoPoint::from_shapes(&pose, &shape, &shape, -Vec3::X)));
+        // Moving the origin can round two distinct support points to the same location.
+        simplex.modify_pnts(&|p| {
+            p.translate_mut(Vec3::X * 1.0e9);
+            p.translate_mut(-Vec3::X * 1.0e9);
+        });
+        let mut epa = EPA::new();
+        let (a, b, normal) = epa.closest_points(&pose, &shape, &shape, &simplex).unwrap();
+        assert!((a - b).length() < 1.0e-4);
+        assert!(normal.x > 0.99, "expected a contact on the +X face: {normal:?}");
+
+        // An edge whose squared length overflows cannot yield a basis.
+        simplex.reset(CsoPoint::single_point(Vec3::X * 1.0e20));
+        assert!(simplex.add_point(CsoPoint::single_point(-Vec3::X * 1.0e20)));
+        assert!(epa.closest_points(&pose, &shape, &shape, &simplex).is_none());
+    }
+
     /// Bitset with `i = x + y*S + z*S*S` (LSB-first in `solid[i >> 3]`), same
     /// encoding the game's `voxel_solid_bitset` produces.
     fn solid_bitset(cells: &[[usize; 3]]) -> Box<[u8; VOXEL_VOLUME_BITSET_BYTES]> {
