@@ -234,6 +234,8 @@ pub fn engine_default_component_role(name: &str) -> ComponentRole {
         | "Mesh3D"
         | "DrawMaterial"
         | "CharacterController"
+        | "PointLight"
+        | "SpotLight"
         | "CameraComponent" => ComponentRole::Replicated,
         // Gamelib types without layout blob default to server-only (safe).
         _ => ComponentRole::ServerOnly,

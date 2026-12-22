@@ -278,7 +278,7 @@ impl RapierPhysicsBackend {
         }
     }
 
-    fn shared_shape(geom: &ShapeGeom) -> Option<SharedShape> {
+    fn shared_shape(geom: &ShapeGeom, ccd: bool) -> Option<SharedShape> {
         match geom {
             ShapeGeom::Box { half_extents } => Some(SharedShape::cuboid(
                 half_extents[0],
@@ -289,7 +289,21 @@ impl RapierPhysicsBackend {
             ShapeGeom::Cylinder {
                 radius,
                 half_height,
-            } => Some(SharedShape::cylinder(*half_height, *radius)),
+            } => {
+                if !ccd {
+                    return Some(SharedShape::cylinder(*half_height, *radius));
+                }
+                // Rapier 0.35 can miss a flat cylinder cap sweeping through a
+                // slab even with CCD enabled. Give the solver explicit faces
+                // (max radial error 1.93%) without fitting a hull to the model.
+                let cylinder = rapier3d::parry::shape::Cylinder::new(*half_height, *radius);
+                let (points, indices) = cylinder.to_trimesh(16);
+                SharedShape::convex_mesh(points, &indices)
+            }
+            ShapeGeom::Capsule {
+                radius,
+                half_height,
+            } => Some(SharedShape::capsule_z(*half_height, *radius)),
             ShapeGeom::Convex { vertices } => {
                 if vertices.len() < 4 {
                     log::warn!("[physics] convex needs ≥4 verts, got {}", vertices.len());
@@ -443,7 +457,7 @@ impl RapierPhysicsBackend {
         }
     }
 
-    fn resolve_part(&self, part: &ColliderPart) -> Option<(Pose, SharedShape)> {
+    fn resolve_part(&self, part: &ColliderPart, ccd: bool) -> Option<(Pose, SharedShape)> {
         let mut rot = Quat::from_xyzw(
             part.local_rot[0],
             part.local_rot[1],
@@ -462,7 +476,7 @@ impl RapierPhysicsBackend {
                 // the primitive first would nest compounds for multi-part shapes.
                 rot *= Quat::from_rotation_x(core::f32::consts::FRAC_PI_2);
             }
-            Self::shared_shape(geom)?
+            Self::shared_shape(geom, ccd)?
         };
         Some((
             Pose::from_parts(Vec3::from_array(part.local_pos), rot),
@@ -470,7 +484,7 @@ impl RapierPhysicsBackend {
         ))
     }
 
-    fn build_shared_shape(&self, parts_handle: PartsHandle) -> Option<SharedShape> {
+    fn build_shared_shape(&self, parts_handle: PartsHandle, ccd: bool) -> Option<SharedShape> {
         if parts_handle == PARTS_HANDLE_INVALID {
             return None;
         }
@@ -479,14 +493,14 @@ impl RapierPhysicsBackend {
             return None;
         }
         if parts.len() == 1 {
-            let (pose, shape) = self.resolve_part(&parts[0])?;
+            let (pose, shape) = self.resolve_part(&parts[0], ccd)?;
             if pose.translation == Vec3::ZERO && pose.rotation == Quat::IDENTITY {
                 return Some(shape);
             }
             return Some(SharedShape::compound(vec![(pose, shape)]));
         }
         let mut compound = Vec::with_capacity(parts.len());
-        compound.extend(parts.iter().filter_map(|part| self.resolve_part(part)));
+        compound.extend(parts.iter().filter_map(|part| self.resolve_part(part, ccd)));
         if compound.is_empty() {
             None
         } else {
@@ -930,9 +944,10 @@ impl RapierPhysicsBackend {
         let initial_vel = world.get::<Velocity>(entity, self.velocity_id);
         let motion_override = motion.map(|m| Self::sanitize_motion(&rb_desc, m));
         let rot = t.rotation.to_array();
+        let ccd = rb_desc.body_type == BODY_TYPE_DYNAMIC && rb_desc.ccd_enabled != 0;
         let arena_resolved = arena
             .filter(|a| a.count > 0)
-            .map(|a| (a, self.resolve_arena_colliders(&a)));
+            .map(|a| (a, self.resolve_arena_colliders(&a, ccd)));
         let handle = match arena_resolved {
             Some((_arena, resolved)) if !resolved.is_empty() => self.insert_arena_body(
                 entity,
@@ -1007,26 +1022,27 @@ impl RapierPhysicsBackend {
         rb_desc: &RigidBody,
         motion: Option<RigidBodyMotion>,
     ) {
-        match motion.map(|m| Self::sanitize_motion(rb_desc, m)) {
+        let (gravity, locked) = match motion.map(|m| Self::sanitize_motion(rb_desc, m)) {
             Some(ovr) => {
                 if self.applied_motion.get(&entity) == Some(&ovr) {
                     return;
                 }
-                if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                    body.set_gravity_scale(ovr.gravity_scale, true);
-                    body.lock_rotations(ovr.lock_rotations != 0, true);
-                }
                 self.applied_motion.insert(entity, ovr);
+                (ovr.gravity_scale, ovr.lock_rotations != 0)
             }
             None => {
-                if self.applied_motion.remove(&entity).is_some() {
-                    // Override removed: back to the authored baseline.
-                    if let Some(body) = self.world.inner.bodies.get_mut(handle) {
-                        body.set_gravity_scale(Self::sane_gravity(rb_desc.gravity_scale), true);
-                        body.lock_rotations(false, true);
-                    }
+                if self.applied_motion.remove(&entity).is_none() {
+                    return;
                 }
+                (Self::sane_gravity(rb_desc.gravity_scale), false)
             }
+        };
+        if let Some(body) = self.world.inner.bodies.get_mut(handle) {
+            // Rapier's set_gravity_scale(..., true) clears the asleep flag but
+            // not the sleep timer. The body can sleep again before integrating.
+            body.wake_up(true);
+            body.set_gravity_scale(gravity, false);
+            body.lock_rotations(locked, false);
         }
     }
 
@@ -1058,14 +1074,18 @@ impl RapierPhysicsBackend {
     /// 4-slot count) are skipped with a warning. The game keeps the shape/
     /// parts arena entries alive until its map is cleared — bodies own the
     /// resolved shapes.
-    fn resolve_arena_colliders(&self, arena: &ArenaColliders) -> Vec<(SharedShape, ArenaCollider)> {
+    fn resolve_arena_colliders(
+        &self,
+        arena: &ArenaColliders,
+        ccd: bool,
+    ) -> Vec<(SharedShape, ArenaCollider)> {
         let count = (arena.count as usize).min(ARENA_COLLIDERS_MAX);
         let mut out = Vec::with_capacity(count);
         for entry in &arena.entries[..count] {
             if entry.parts == PARTS_HANDLE_INVALID {
                 continue;
             }
-            match self.build_shared_shape(entry.parts) {
+            match self.build_shared_shape(entry.parts, ccd) {
                 Some(shape) => out.push((shape, *entry)),
                 None => log::warn!(
                     "[physics] arena collider: unresolvable parts {} (entry skipped)",
@@ -1976,7 +1996,7 @@ impl PhysicsBackend for RapierPhysicsBackend {
         } else {
             self.voxel_entities.remove(&entity);
         }
-        let Some(shape) = self.build_shared_shape(collider.parts) else {
+        let Some(shape) = self.build_shared_shape(collider.parts, false) else {
             log::warn!(
                 "[physics] upsert_body entity={entity:#x}: empty/invalid parts={}",
                 collider.parts
@@ -2625,7 +2645,9 @@ mod tests {
 
     // ── ArenaColliders / RigidBodyMotion / Velocity.angular bridge ──
 
-    use crate::{encode_shape_cylinder, ColliderShapeDesc, SHAPE_DESC_KIND_BOX};
+    use crate::{
+        encode_shape_capsule, encode_shape_cylinder, ColliderShapeDesc, SHAPE_DESC_KIND_BOX,
+    };
 
     /// Fresh flecs world + attached backend, ready for prepare-path tests.
     /// Both are boxed: `attach_ecs` stores raw `&self` in the observer contexts
@@ -2734,6 +2756,57 @@ mod tests {
     }
 
     #[test]
+    fn arena_ccd_cylinder_lands_on_thin_slab() {
+        let (mut backend, world) = attached_backend();
+        backend.set_units(PhysicsUnits {
+            gravity: 800.0,
+            length_unit: 64.0,
+            solver_iterations: 4,
+            prediction_distance: 0.16,
+            allowed_linear_error: 0.032,
+            ..backend.units
+        });
+        let slab = backend.create_shape(&encode_shape_box([100.0, 100.0, 1.0]));
+        let floor = backend.create_parts(&[ColliderPart::identity(slab)]);
+        backend.upsert_body(
+            world.spawn(),
+            [0.0, 0.0, -1.0],
+            Quat::IDENTITY.to_array(),
+            &Collider::static_parts(floor, categories::TERRAIN, 0xFFFF),
+        );
+        let cylinder = backend.create_shape(&encode_shape_cylinder(2.55, 0.89));
+        let parts = backend.create_parts(&[ColliderPart::with_pos(cylinder, [0.0, 0.0, 0.96])]);
+        let mut arena = arena_single(parts, categories::PROJECTILE);
+        arena.entries[0].contact_skin = 0.08;
+        let entities = [14.0, 36.0, 60.0].map(|height| {
+            let e = world.spawn();
+            world.set(e, backend.transform_id, transform_at([height, 0.0, height]));
+            world.set(
+                e,
+                backend.rigid_body_id,
+                RigidBody {
+                    ccd_enabled: 1,
+                    linear_damping: 0.35,
+                    ..dynamic_body(1.0)
+                },
+            );
+            world.set(e, backend.arena_colliders_id, arena);
+            e
+        });
+        for _ in 0..90 {
+            backend.advance(&world, 1.0 / 30.0);
+        }
+        for e in entities {
+            let pose = world.get::<TransformView>(e, backend.transform_id).unwrap();
+            assert!(
+                pose.position.z.abs() < 0.2,
+                "not resting on slab: {:?}",
+                pose.position
+            );
+        }
+    }
+
+    #[test]
     fn arena_restitution_max_preserves_rebound_against_static_floor() {
         const RADIUS: f32 = 4.0;
         const DROP_HEIGHT: f32 = 64.0;
@@ -2828,7 +2901,9 @@ mod tests {
             ColliderPart::identity(cylinder),
             ColliderPart::with_pos(box_shape, [0.5, 0.0, 0.0]),
         ]);
-        let shape = physics.build_shared_shape(parts).expect("compound builds");
+        let shape = physics
+            .build_shared_shape(parts, false)
+            .expect("compound builds");
         let aabb = shape.compute_local_aabb();
         assert!(
             (aabb.maxs.z - aabb.mins.z - 2.0).abs() < 1e-3,
@@ -2851,6 +2926,36 @@ mod tests {
             assert!(
                 decode_shape(&encode_shape_cylinder(r, h)).is_none(),
                 "r={r} h={h} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn capsule_abi_zup_and_part_rotation() {
+        let mut physics = RapierPhysicsBackend::new();
+        let capsule = physics.create_shape(&encode_shape_capsule(1.5, 2.5));
+        let mut rotated = ColliderPart::with_pos(capsule, [8.0, -2.0, 3.0]);
+        rotated.local_rot = Quat::from_rotation_y(core::f32::consts::FRAC_PI_2).to_array();
+
+        // The straight segment contributes 2.5 each way along the axis;
+        // the end caps extend it another 1.5 each way.
+        for (part, half_extents) in [
+            (ColliderPart::identity(capsule), Vec3::new(1.5, 1.5, 4.0)),
+            (rotated, Vec3::new(4.0, 1.5, 1.5)),
+        ] {
+            let parts = physics.create_parts(&[part]);
+            let shape = physics
+                .build_shared_shape(parts, true)
+                .expect("capsule builds");
+            let aabb = shape.compute_local_aabb();
+            let center = Vec3::from_array(part.local_pos);
+            assert!(
+                (aabb.mins - (center - half_extents)).abs().max_element() < 1e-5,
+                "unexpected minimum: {aabb:?}"
+            );
+            assert!(
+                (aabb.maxs - (center + half_extents)).abs().max_element() < 1e-5,
+                "unexpected maximum: {aabb:?}"
             );
         }
     }
@@ -3073,6 +3178,40 @@ mod tests {
 
         // Destroy entities while the world is alive: the OnRemove RigidBody
         // observer must never run during flecs teardown (ecs_fini).
+        world.destroy(e);
+    }
+
+    #[test]
+    fn removing_zero_gravity_after_sleep_starts_a_fall() {
+        let (mut backend, world) = attached_backend();
+        let e = world.spawn();
+        let shape = backend.create_shape(&encode_shape_ball(1.0));
+        let parts = backend.create_parts(&[ColliderPart::identity(shape)]);
+        world.set(e, backend.transform_id, transform_at([0.0, 0.0, 10.0]));
+        world.set(e, backend.rigid_body_id, dynamic_body(1.0));
+        world.set(e, backend.arena_colliders_id, arena_single(parts, 1));
+        world.set(e, backend.velocity_id, Velocity::zero());
+        world.set(
+            e,
+            backend.motion_id,
+            RigidBodyMotion {
+                gravity_scale: 0.0,
+                lock_rotations: 0,
+            },
+        );
+        for _ in 0..120 {
+            backend.advance(&world, 1.0 / 60.0);
+        }
+        let handle = backend.world.body_map[&e];
+        assert!(backend.world.inner.bodies[handle].is_sleeping());
+
+        world.remove(e, backend.motion_id);
+        backend.advance(&world, 1.0 / 60.0);
+        let pose = world.get::<TransformView>(e, backend.transform_id).unwrap();
+        assert!(
+            pose.position.z < 10.0,
+            "gravity must move the sleeping body"
+        );
         world.destroy(e);
     }
 

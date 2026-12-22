@@ -370,6 +370,14 @@ fn pick_world_part(
                     ray_obb(o, d, world_pos, half_extents, world_rot)
                         .map(|t| (t, o + d * t, Vec::new()))
                 }
+                ShapeGeom::Capsule {
+                    radius,
+                    half_height,
+                } => {
+                    let half_extents = Vec3::new(*radius, *radius, *half_height + *radius);
+                    ray_obb(o, d, world_pos, half_extents, world_rot)
+                        .map(|t| (t, o + d * t, Vec::new()))
+                }
                 ShapeGeom::Convex { vertices } => {
                     let world_verts: Vec<[f32; 3]> = vertices
                         .iter()
@@ -470,6 +478,42 @@ fn draw_geom_world(
                 out.line((a + height).into(), (b + height).into(), color);
                 if i % 4 == 0 {
                     out.line((a - height).into(), (a + height).into(), color);
+                }
+            }
+        }
+        ShapeGeom::Capsule {
+            radius,
+            half_height,
+        } => {
+            let center = Vec3::from_array(center);
+            let rotation = Quat::from_array(rot_xyzw);
+            let axis = rotation * Vec3::Z;
+            let height = axis * *half_height;
+            out.circle((center - height).into(), *radius, axis.into(), 16, color);
+            out.circle((center + height).into(), *radius, axis.into(), 16, color);
+
+            // Two meridian planes show the straight sides and the rounded ends.
+            for radial in [rotation * Vec3::X * *radius, rotation * Vec3::Y * *radius] {
+                for side in [radial, -radial] {
+                    out.line(
+                        (center + side - height).into(),
+                        (center + side + height).into(),
+                        color,
+                    );
+                }
+                let (mut prev_side, mut prev_height) = (radial, height);
+                for i in 1..=8 {
+                    let (s, c) = (i as f32 * (std::f32::consts::PI / 8.0)).sin_cos();
+                    let side = radial * c;
+                    let height = axis * (*half_height + *radius * s);
+                    for sign in [-1.0, 1.0] {
+                        out.line(
+                            (center + prev_side + prev_height * sign).into(),
+                            (center + side + height * sign).into(),
+                            color,
+                        );
+                    }
+                    (prev_side, prev_height) = (side, height);
                 }
             }
         }

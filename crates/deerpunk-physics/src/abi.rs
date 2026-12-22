@@ -16,6 +16,7 @@ pub const SHAPE_KIND_TRIMESH: u32 = 5;
 /// (no Rapier colliders). See `encode_shape_voxel_volume`.
 pub const SHAPE_KIND_VOXEL_VOLUME: u32 = 6;
 pub const SHAPE_KIND_CYLINDER: u32 = 7;
+pub const SHAPE_KIND_CAPSULE: u32 = 8;
 /// Side length of a voxel volume (cells per axis).
 pub const VOXEL_VOLUME_SIZE: usize = 16;
 /// Bytes in the solid bitset of a voxel volume (`VOXEL_VOLUME_SIZE`³ / 8).
@@ -161,6 +162,18 @@ pub fn encode_shape_cylinder(radius: f32, half_height: f32) -> Vec<u8> {
     out
 }
 
+/// Encode a Z-up capsule ABI blob. The straight segment runs from
+/// `-half_height` to `+half_height` along local Z; each hemispherical end adds
+/// `radius` to the total length.
+pub fn encode_shape_capsule(radius: f32, half_height: f32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&SHAPE_ABI_VERSION.to_le_bytes());
+    out.extend_from_slice(&SHAPE_KIND_CAPSULE.to_le_bytes());
+    out.extend_from_slice(&radius.to_le_bytes());
+    out.extend_from_slice(&half_height.to_le_bytes());
+    out
+}
+
 /// Encode a half-space (`outward_normal` unit-ish; solid is the side opposite the normal).
 pub fn encode_shape_halfspace(outward_normal: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 * 5);
@@ -239,6 +252,11 @@ pub enum ShapeGeom {
         radius: f32,
         half_height: f32,
     },
+    /// Z-up capsule with hemisphere centers at local `z = ±half_height`.
+    Capsule {
+        radius: f32,
+        half_height: f32,
+    },
     Convex {
         vertices: Vec<[f32; 3]>,
     },
@@ -259,7 +277,7 @@ pub enum ShapeGeom {
     },
 }
 
-/// Decode a shape ABI blob. `None` on truncated / unknown version/kind.
+/// Decode a shape ABI blob. Returns `None` for malformed data or an unknown version/kind.
 pub fn decode_shape(abi: &[u8]) -> Option<ShapeGeom> {
     if abi.len() < 8 {
         return None;
@@ -304,6 +322,18 @@ pub fn decode_shape(abi: &[u8]) -> Option<ShapeGeom> {
                 return None;
             }
             Some(ShapeGeom::Cylinder {
+                radius,
+                half_height,
+            })
+        }
+        SHAPE_KIND_CAPSULE => {
+            let radius = f32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+            let half_height = f32::from_le_bytes(rest.get(4..8)?.try_into().ok()?);
+            if !radius.is_finite() || radius <= 0.0 || !half_height.is_finite() || half_height <= 0.0
+            {
+                return None;
+            }
+            Some(ShapeGeom::Capsule {
                 radius,
                 half_height,
             })
@@ -389,5 +419,49 @@ pub fn decode_shape(abi: &[u8]) -> Option<ShapeGeom> {
             })
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capsule_abi_v1_layout() {
+        let abi = [
+            1, 0, 0, 0, // version
+            8, 0, 0, 0, // capsule kind
+            0, 0, 0xC0, 0x3F, // radius = 1.5
+            0, 0, 0x20, 0x40, // half_height = 2.5
+        ];
+        assert_eq!(encode_shape_capsule(1.5, 2.5).as_slice(), &abi);
+
+        let Some(ShapeGeom::Capsule {
+            radius,
+            half_height,
+        }) = decode_shape(&abi)
+        else {
+            panic!("ABI v1 capsule did not decode");
+        };
+        assert_eq!(radius, 1.5);
+        assert_eq!(half_height, 2.5);
+
+        for len in 0..abi.len() {
+            assert!(decode_shape(&abi[..len]).is_none(), "accepted {len} bytes");
+        }
+    }
+
+    #[test]
+    fn capsule_abi_rejects_nonpositive_and_nonfinite_dimensions() {
+        for value in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                decode_shape(&encode_shape_capsule(value, 2.5)).is_none(),
+                "accepted radius {value}"
+            );
+            assert!(
+                decode_shape(&encode_shape_capsule(1.5, value)).is_none(),
+                "accepted half_height {value}"
+            );
+        }
     }
 }
