@@ -130,6 +130,8 @@ pub struct ServerThreadCtx {
     pub loopback: Arc<NetLoopback>,
     /// Shared cvar table (internally locked; same `Arc` the main Host holds).
     pub cvar: Arc<CvarSystem>,
+    /// Same dictionary as the main host, including on a listen server.
+    pub strings: Arc<deerpunk_engine_common::string_pool::StringPool>,
     /// Game dir (the main Host owns the fs; the thread only needs the path).
     pub gamedir: PathBuf,
     /// Per-side user-message registry (ids must match the client side by
@@ -3065,16 +3067,23 @@ pub(super) mod tests {
     }
 
     pub(crate) fn test_ctx() -> ServerThreadCtx {
+        test_ctx_with_strings(Arc::default())
+    }
+
+    pub(crate) fn test_ctx_with_strings(
+        strings: Arc<deerpunk_engine_common::string_pool::StringPool>,
+    ) -> ServerThreadCtx {
         let (tx, _rx) = crossbeam_channel::unbounded();
         ServerThreadCtx {
-            engine: ServerEngine::new(),
+            engine: ServerEngine::with_strings(Arc::clone(&strings)),
             loopback: Default::default(),
             cvar: Arc::new(CvarSystem::new()),
+            strings: Arc::clone(&strings),
             gamedir: PathBuf::new(),
             um: Default::default(),
             um_packet_scratch: Vec::new(),
             gamelib_schedule: Schedule::new(),
-            signal_bus: crate::signal_bus::SignalBus::new(),
+            signal_bus: SignalBus::with_strings(strings),
             resources: ResourceManager::new(),
             mesh_registry: MeshRegistry::new(),
             server_to_host: tx,

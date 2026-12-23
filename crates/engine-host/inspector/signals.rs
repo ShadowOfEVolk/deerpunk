@@ -30,7 +30,7 @@ pub(crate) fn signals_value(snap: &SignalBusSnapshot, time_secs: f32) -> Value {
             let s = &topic.stats;
             json!({
                 "id": topic.def.id,
-                "name": topic.def.name,
+                "name": topic.def.name.as_ref(),
                 "metadata": metadata,
                 "stats": {
                     "published": s.published,
@@ -74,7 +74,7 @@ mod tests {
         SignalTopicSnapshot {
             def: SignalTopicDef {
                 id,
-                name: name.to_string(),
+                name: name.into(),
                 metadata: metadata.to_string(),
             },
             stats,

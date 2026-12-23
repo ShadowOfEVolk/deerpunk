@@ -11,6 +11,7 @@ use json_comments::StripComments;
 use serde_json::Value;
 
 use super::apply::apply_prefab_component_value;
+use super::entity_def::EntityDef;
 use super::format::PrefabFile;
 use super::prefab_manager::PrefabManager;
 
@@ -157,65 +158,40 @@ pub fn spawn_prefab_filtered_with_overrides(
     )
 }
 
-/// Spawn with server [`StreamIn`] component overrides (prefab JSON merge).
+/// Spawn using a cached server definition, with optional component overrides.
 pub fn spawn_prefab_filtered_with_component_overrides_cached(
     world: &World,
     meshes: &mut MeshRegistry,
     gamedir: &Path,
     resources: &ResourceManager,
     name: &str,
-    allow: Option<&[&str]>,
+    mut allow: impl FnMut(&str) -> bool,
     component_overrides: &HashMap<String, Value>,
-    prefab_cache: Option<&PrefabManager>,
+    def: &EntityDef,
 ) -> Result<EntityId, SceneLoadError> {
-    let mut prefab = if let Some(cache) = prefab_cache {
-        if let Some(def) = cache.get_cached(name) {
-            PrefabFile {
-                components: def.components.clone(),
-                children: Vec::new(),
-            }
-        } else {
-            load_prefab_file(gamedir, name)?
-        }
-    } else {
-        load_prefab_file(gamedir, name)?
-    };
-    if prefab.components.is_empty() && prefab.children.is_empty() {
+    if def.components.is_empty() {
         return Err(format!("prefab '{name}': no components").into());
     }
-    for (k, v) in component_overrides {
-        prefab.components.insert(k.clone(), v.clone());
-    }
     let entity = world.spawn();
-    for (comp_name, value) in &prefab.components {
-        if let Some(allow) = allow {
-            if !allow.contains(&comp_name.as_str()) {
-                continue;
-            }
+    let components = def
+        .components
+        .iter()
+        .filter(|(key, _)| !component_overrides.contains_key(*key))
+        .chain(component_overrides);
+    for (comp_name, value) in components {
+        if allow(comp_name) {
+            apply_prefab_component_value(world, meshes, gamedir, resources, entity, comp_name, value)
+                .map_err(|e| format!("prefab '{name}' {comp_name}: {e}"))?;
         }
-        apply_prefab_component_value(world, meshes, gamedir, resources, entity, comp_name, value)
-            .map_err(|e| format!("prefab '{name}' {comp_name}: {e}"))?;
     }
-    if prefab.children.is_empty() {
-        if let Ok(full) = load_prefab_file(gamedir, name) {
-            spawn_prefab_children(
-                world,
-                meshes,
-                gamedir,
-                resources,
-                entity,
-                &full.children,
-                name,
-            )?;
-        }
-    } else {
+    if let Ok(full) = load_prefab_file(gamedir, name) {
         spawn_prefab_children(
             world,
             meshes,
             gamedir,
             resources,
             entity,
-            &prefab.children,
+            &full.children,
             name,
         )?;
     }

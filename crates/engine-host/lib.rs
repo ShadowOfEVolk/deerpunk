@@ -48,6 +48,7 @@ mod server_systems;
 mod server_thread;
 mod signal_bus;
 pub mod stdin_cmd;
+mod strings_api;
 pub mod system_profiler;
 mod voice_api;
 mod world_host_api;
@@ -257,6 +258,8 @@ pub struct Host {
     pub(crate) server_thread: Option<server_thread::ServerThread>,
     /// Internally locked table, shared by value clones (main + sim thread).
     pub cvar: Arc<cvar::CvarSystem>,
+    /// Names shared across maps, the client and the simulation thread.
+    pub strings: Arc<deerpunk_engine_common::string_pool::StringPool>,
     pub cmd: cmd::CmdSystem,
     pub fs: fs::FileSystem,
     pub gameinfo: gameinfo::GameInfo,
@@ -447,6 +450,7 @@ impl Host {
             loopback,
             server_thread: None,
             cvar: Arc::new(cvar::CvarSystem::new()),
+            strings: Arc::default(),
             cmd: cmd::CmdSystem::new(),
             fs: fs::FileSystem::new(),
             gameinfo: gameinfo::GameInfo::from_gamedir(std::path::Path::new(".")),
@@ -666,16 +670,19 @@ impl Host {
         // Spawned in every build: the dedicated runtime has no client engine,
         // but the server simulation must still run.
         {
-            let server_thread = server_thread::ServerThread::spawn(
-                self.loopback.clone(),
+            let services = server_thread::SharedServices {
+                loopback: self.loopback.clone(),
+                cvar: self.cvar.clone(),
+                strings: self.strings.clone(),
+                enabled_flag: self.server_enabled_flag.clone(),
+                inspect_share: self.server_inspector_share.clone(),
+                phys_stats: self.server_phys_stats.clone(),
+                phys_debug: self.server_phys_debug.clone(),
+            };
+            self.server_thread = Some(server_thread::ServerThread::spawn(
                 gamedir.as_ref().to_path_buf(),
-                self.cvar.clone(),
-                self.server_enabled_flag.clone(),
-                self.server_inspector_share.clone(),
-                self.server_phys_stats.clone(),
-                self.server_phys_debug.clone(),
-            );
-            self.server_thread = Some(server_thread);
+                services,
+            ));
         }
 
         stdin_cmd::start();
@@ -699,7 +706,12 @@ impl Host {
             validation: self.cvar.get_bool_or("r_wgpu_validation", false),
             indirect_validation: self.cvar.get_bool_or("r_wgpu_indirect_validation", false),
         };
-        let mut client = ClientEngine::new(&self.resources, startup, self.audio_enabled);
+        let mut client = ClientEngine::with_strings(
+            &self.resources,
+            startup,
+            self.audio_enabled,
+            Arc::clone(&self.strings),
+        );
         client.fastpanel = std::mem::take(self.cmd.pending_fastpanel.get_mut());
         self.client_engine = Some(client);
 

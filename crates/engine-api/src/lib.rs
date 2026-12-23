@@ -27,6 +27,7 @@ pub mod scene;
 pub mod schedule;
 pub mod server;
 pub mod signal;
+pub mod strings;
 pub mod textures;
 pub mod ui;
 pub mod version;
@@ -39,6 +40,7 @@ pub use deerpunk_engine_ffi::{
     GAMELIB_API_VERSION,
 };
 pub use dynamic_load::{drop_dynamic, pack as pack_dynamic_load, DynamicLoad};
+pub use strings::StringId;
 
 /// Alias for [`ResolverFn`] (methoddb resolver).
 pub type Resolver = ResolverFn;
@@ -81,6 +83,8 @@ pub struct EngineApi {
     pub ui: ui::UiApi,
     pub cmd: cmd::CmdApi,
     pub cvar: cvar::CvarApi,
+    /// One host-lifetime name dictionary, shared with the simulation.
+    pub strings: strings::StringsApi,
     pub net: net::NetApi,
     pub host: host_access::HostAccessApi,
     pub resources: resources::ResourcesApi,
@@ -144,6 +148,7 @@ impl EngineApi {
             ui: ui::UiApi::new(ctx, resolver),
             cmd: cmd::CmdApi::new(ctx, resolver),
             cvar: cvar::CvarApi::new(ctx, resolver),
+            strings: strings::StringsApi::new(ctx, resolver),
             net: net::NetApi::new(ctx, resolver),
             host: host_access::HostAccessApi::new(ctx, resolver),
             resources: resources::ResourcesApi::new(ctx, resolver),

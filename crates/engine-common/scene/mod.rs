@@ -24,4 +24,5 @@ pub use load::{
 pub use mesh_attach::{attach_mesh3d, attach_skinned, release_mesh3d_at, release_skinned_at};
 pub use mesh_uri::{apply_mesh3d_uri, mesh3d_uri_of, resolve_mesh3d_uri, set_mesh3d_uri};
 pub use prefab_appliers::register_engine_prefab_appliers;
-pub use prefab_manager::PrefabManager;
+pub(crate) use prefab_manager::valid_prefab_classname;
+pub use prefab_manager::{normalize_prefab_classname, PrefabManager};

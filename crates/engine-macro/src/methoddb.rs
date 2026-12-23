@@ -455,6 +455,7 @@ enum ReturnMode {
     RawU64,
     RawUsize,
     RawMutVoid,
+    RawConstU8,
     RawBool,
     RawF32,
 }
@@ -483,6 +484,11 @@ fn classify_return(output: &ReturnType) -> syn::Result<ReturnMode> {
                 Ok(ReturnMode::RawF32)
             }
             Type::Ptr(ptr) => match &*ptr.elem {
+                Type::Path(syn::TypePath { qself: None, path, .. })
+                    if ptr.const_token.is_some() && path.is_ident("u8") =>
+                {
+                    Ok(ReturnMode::RawConstU8)
+                }
                 Type::Path(syn::TypePath { qself: None, path, .. })
                     if ptr.mutability.is_some() && is_c_void(path) =>
                 {
@@ -551,6 +557,7 @@ fn ret_tag(mode: ReturnMode) -> &'static str {
         ReturnMode::RawBool => "Bool",
         ReturnMode::RawF32 => "F32",
         ReturnMode::RawMutVoid => "PtrMutVoid",
+        ReturnMode::RawConstU8 => "PtrConstU8",
     }
 }
 
@@ -999,7 +1006,7 @@ fn generate_tramp(
         ReturnMode::RawU64 => quote! { #invoke },
         ReturnMode::RawU32 => quote! { #invoke },
         ReturnMode::RawUsize => quote! { #invoke },
-        ReturnMode::RawMutVoid => quote! { #invoke },
+        ReturnMode::RawMutVoid | ReturnMode::RawConstU8 => quote! { #invoke },
     };
 
     let ffi_ret = match return_mode {
@@ -1007,6 +1014,7 @@ fn generate_tramp(
         ReturnMode::RawU32 => quote! { u32 },
         ReturnMode::RawUsize => quote! { usize },
         ReturnMode::RawMutVoid => quote! { *mut std::ffi::c_void },
+        ReturnMode::RawConstU8 => quote! { *const u8 },
         ReturnMode::RawBool => quote! { bool },
         ReturnMode::RawF32 => quote! { f32 },
         _ => quote! { i32 },

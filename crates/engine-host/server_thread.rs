@@ -65,16 +65,19 @@ impl MapStart {
     }
 }
 
+/// The simulation shares these services with its host, never the Host itself.
+pub(crate) struct SharedServices {
+    pub loopback: Arc<NetLoopback>,
+    pub cvar: Arc<CvarSystem>,
+    pub strings: Arc<deerpunk_engine_common::string_pool::StringPool>,
+    pub enabled_flag: Arc<AtomicBool>,
+    pub inspect_share: Arc<ServerInspectShare>,
+    pub phys_stats: Arc<PhysStatsShare>,
+    pub phys_debug: Arc<PhysDebugShare>,
+}
+
 impl ServerThread {
-    pub fn spawn(
-        shared_loopback: Arc<NetLoopback>,
-        gamedir: PathBuf,
-        shared_cvar: Arc<CvarSystem>,
-        enabled_flag: Arc<AtomicBool>,
-        inspect_share: Arc<ServerInspectShare>,
-        phys_stats: Arc<PhysStatsShare>,
-        phys_debug: Arc<PhysDebugShare>,
-    ) -> Self {
+    pub(crate) fn spawn(gamedir: PathBuf, services: SharedServices) -> Self {
         let running = Arc::new(AtomicBool::new(true));
         let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
         let (to_main_tx, to_main_rx) = crossbeam_channel::unbounded();
@@ -82,20 +85,7 @@ impl ServerThread {
         let running_t = running.clone();
         let join = thread::Builder::new()
             .name("deerpunk-server".into())
-            .spawn(move || {
-                server_main(
-                    shared_loopback,
-                    gamedir,
-                    shared_cvar,
-                    enabled_flag,
-                    inspect_share,
-                    phys_stats,
-                    phys_debug,
-                    running_t,
-                    cmd_rx,
-                    to_main_tx,
-                );
-            })
+            .spawn(move || server_main(gamedir, services, running_t, cmd_rx, to_main_tx))
             .expect("spawn server thread");
 
         Self {
@@ -140,13 +130,8 @@ impl ServerThread {
 }
 
 fn server_main(
-    loopback: Arc<NetLoopback>,
     gamedir: PathBuf,
-    shared_cvar: Arc<CvarSystem>,
-    enabled_flag: Arc<AtomicBool>,
-    inspect_share: Arc<ServerInspectShare>,
-    phys_stats: Arc<PhysStatsShare>,
-    phys_debug: Arc<PhysDebugShare>,
+    services: SharedServices,
     running: Arc<AtomicBool>,
     cmd_rx: crossbeam_channel::Receiver<ServerThreadCmd>,
     server_to_host: crossbeam_channel::Sender<ServerToMain>,
@@ -154,7 +139,7 @@ fn server_main(
     deerpunk_engine_common::mem::set_thread_domain(deerpunk_engine_common::mem::Domain::Server);
     log::info!("[server-thread] simulation thread running");
     // Enable `server_systems` (`sv_showsystems`) recording on this thread.
-    crate::server_systems::mark_server_thread();
+    crate::server_systems::mark_server_thread(&services.strings);
     // Per-side registries (um ids match the client side by register order;
     // resources/mesh registry are RefCell-based, so the thread keeps its own).
     let mut resources = ResourceManager::new();
@@ -170,21 +155,22 @@ fn server_main(
     }));
 
     let mut ctx = ServerThreadCtx {
-        engine: ServerEngine::new(),
-        loopback,
-        cvar: shared_cvar,
-        gamedir: gamedir.clone(),
+        engine: ServerEngine::with_strings(Arc::clone(&services.strings)),
+        loopback: services.loopback,
+        cvar: services.cvar,
+        strings: Arc::clone(&services.strings),
+        gamedir,
         um: Default::default(),
         um_packet_scratch: Vec::new(),
         gamelib_schedule: Schedule::new(),
-        signal_bus: crate::signal_bus::SignalBus::new(),
+        signal_bus: crate::signal_bus::SignalBus::with_strings(services.strings),
         resources,
         mesh_registry: MeshRegistry::new(),
         server_to_host,
-        enabled_flag,
-        inspect_share,
-        phys_stats,
-        phys_debug,
+        enabled_flag: services.enabled_flag,
+        inspect_share: services.inspect_share,
+        phys_stats: services.phys_stats,
+        phys_debug: services.phys_debug,
         phys_debug_was_on: false,
         console_commands: Vec::new(),
         inspect_world_ready: false,

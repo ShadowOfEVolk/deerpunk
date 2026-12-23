@@ -11,6 +11,7 @@ use deerpunk_engine_common::network::sound_event::SoundPlayRpc;
 use deerpunk_engine_common::network::ClientSessionPhase;
 use deerpunk_engine_common::resource::mesh::Mesh;
 use deerpunk_engine_common::resource::{path_to_file_uri, ResourceManager, ShaderSource};
+use deerpunk_engine_common::string_pool::StringPool;
 use deerpunk_engine_common::world::{ComponentId, QueryId, World};
 use deerpunk_engine_renderer::debug_draw::DebugDraw;
 use deerpunk_engine_renderer::material_store::{MaterialReleaseOutcome, MaterialStore};
@@ -287,6 +288,16 @@ impl ClientEngine {
     }
 
     pub fn new(resources: &ResourceManager, startup: RendererStartup, audio_enabled: bool) -> Self {
+        Self::with_strings(resources, startup, audio_enabled, Arc::default())
+    }
+
+    /// Construct a live client using the host's string pool.
+    pub fn with_strings(
+        resources: &ResourceManager,
+        startup: RendererStartup,
+        audio_enabled: bool,
+        strings: Arc<StringPool>,
+    ) -> Self {
         let app = App::new("Deerpunk Engine", 1280, 720);
 
         // Override wgpu's build-dependent validation defaults before applying WGPU_*.
@@ -381,7 +392,7 @@ impl ClientEngine {
             console: Console::new(),
             fastpanel: crate::fastpanel::Fastpanel::default(),
             fps_counter: crate::infobox::FpsCounter::default(),
-            rep: ClientPrefabReplication::new(),
+            rep: ClientPrefabReplication::with_strings(strings),
             join_phase: ClientSessionPhase::Idle,
             low_tickrate: None,
             lan_browser: LanBrowser::default(),

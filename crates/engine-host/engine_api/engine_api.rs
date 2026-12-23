@@ -183,6 +183,7 @@ mod tests {
             let in_scope = name.starts_with("v1:world:")
                 || name.starts_with("v1:client_world:")
                 || name.starts_with("v1:auth:")
+                || name.starts_with("v1:strings:")
                 || *name == "v1:players:auth_id";
             if in_scope && !declared.contains_key(name) {
                 drift.push(format!("{name}: generated trampoline without declared ABI"));

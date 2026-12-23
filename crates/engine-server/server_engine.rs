@@ -89,11 +89,14 @@ deerpunk_engine_common::cvar_def!(
      length_unit 64). Too large wastes broad-phase pairs."
 );
 
+use std::sync::Arc;
+
 use deerpunk_engine_common::network::field_apply::read_field;
 use deerpunk_engine_common::network::field_path::FieldValue;
 use deerpunk_engine_common::network::SlotPlayGate;
 use deerpunk_engine_common::physics::{NullPhysics, PhysicsBackend, RapierPhysicsBackend};
 use deerpunk_engine_common::property::PropertyId;
+use deerpunk_engine_common::string_pool::StringPool;
 use deerpunk_engine_common::world::World;
 
 use crate::network::prefab_rep::{AoiSlot, ReplicationOutput};
@@ -148,6 +151,11 @@ pub struct ServerEngine {
 
 impl ServerEngine {
     pub fn new() -> Self {
+        Self::with_strings(Arc::default())
+    }
+
+    /// Construct a live server using the host's string pool.
+    pub fn with_strings(strings: Arc<StringPool>) -> Self {
         Self {
             world: World::new(),
             physics: Box::new(NullPhysics),
@@ -155,7 +163,7 @@ impl ServerEngine {
             enabled: false,
             players: PlayerConnections::default(),
             dll: None,
-            rep: ServerPrefabReplication::new(),
+            rep: ServerPrefabReplication::with_strings(strings),
             lan_map: String::new(),
             next_sound_id: 1,
             slots_play: SlotPlayGate::default(),

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use deerpunk_engine_common::components::NetworkEntity;
 use deerpunk_engine_common::layout_meta::FieldFlags;
@@ -17,6 +18,7 @@ use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
 use deerpunk_engine_common::resource::{MeshRegistry, ResourceManager};
 use deerpunk_engine_common::scene::spawn_prefab_filtered_with_component_overrides_cached;
 use deerpunk_engine_common::scene::{EntityDef, PrefabManager};
+use deerpunk_engine_common::string_pool::StringPool;
 use deerpunk_engine_common::world::{EntityId, World};
 
 use crate::client_engine::ClientEngine;
@@ -83,7 +85,6 @@ fn interp_capture(
     Some((path, val))
 }
 
-#[derive(Default)]
 pub struct ClientPrefabReplication {
     network_prefabs: PrefabManager,
     prefab_ids: PrefabNetRegistry,
@@ -94,9 +95,26 @@ pub struct ClientPrefabReplication {
     view_net_id: Option<u16>,
 }
 
+impl Default for ClientPrefabReplication {
+    fn default() -> Self {
+        Self::with_strings(Arc::default())
+    }
+}
+
 impl ClientPrefabReplication {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_strings(strings: Arc<StringPool>) -> Self {
+        Self {
+            network_prefabs: PrefabManager::with_strings(Arc::clone(&strings)),
+            prefab_ids: PrefabNetRegistry::with_strings(strings),
+            fields: None,
+            map: HashMap::new(),
+            static_entities: Vec::new(),
+            view_net_id: None,
+        }
     }
 
     pub fn reset_stream_state(&mut self) {
@@ -172,7 +190,6 @@ impl ClientPrefabReplication {
         resources: &ResourceManager,
         packet: &[u8],
     ) -> bool {
-        let world = &client.world;
         let Some((&cmd, payload)) = packet.split_first() else {
             return false;
         };
@@ -266,13 +283,10 @@ impl ClientPrefabReplication {
             }
         } else if cmd == SVC::PrefabDef as u8 {
             match PrefabDefRpc::decode(payload) {
-                Some(mut rpc) => {
-                    retain_local_paths(&mut rpc.def);
-                    if let Err(e) = self.prefab_ids.register(rpc.prefab_id, &rpc.name) {
-                        log::warn!("[stream] PrefabDef id: {e}");
+                Some(rpc) => {
+                    if let Err(e) = self.cache_prefab_definition(rpc) {
+                        log::warn!("[stream] PrefabDef: {e}");
                     }
-                    self.network_prefabs.insert_cached(&rpc.name, rpc.def);
-                    log::debug!("[stream] PrefabDef id={} '{}'", rpc.prefab_id.0, rpc.name);
                     true
                 }
                 None => {
@@ -285,6 +299,14 @@ impl ClientPrefabReplication {
         }
     }
 
+    fn cache_prefab_definition(&mut self, mut rpc: PrefabDefRpc<'_>) -> Result<(), String> {
+        retain_local_paths(&mut rpc.def);
+        let name_id = self.prefab_ids.register(rpc.prefab_id, rpc.name)?;
+        self.network_prefabs.insert_cached(name_id, rpc.def);
+        log::debug!("[stream] PrefabDef id={} '{}'", rpc.prefab_id.0, rpc.name);
+        Ok(())
+    }
+
     fn apply_stream_in(
         &mut self,
         client: &mut ClientEngine,
@@ -293,37 +315,32 @@ impl ClientPrefabReplication {
         resources: &ResourceManager,
         rpc: StreamInRpc,
     ) -> Result<(), String> {
+        if rpc.net_id != 0
+            && self
+                .map
+                .get(&rpc.net_id)
+                .is_some_and(|(_, generation)| *generation == rpc.generation)
+        {
+            return Ok(());
+        }
+        let name_id = self
+            .prefab_ids
+            .classname_id(rpc.prefab_id)
+            .ok_or_else(|| format!("unknown prefab_id {}", rpc.prefab_id.0))?;
         let prefab = self
             .prefab_ids
-            .name_of(rpc.prefab_id)
-            .ok_or_else(|| format!("unknown prefab_id {}", rpc.prefab_id.0))?
-            .to_string();
+            .strings()
+            .resolve(name_id)
+            .ok_or_else(|| format!("unknown classname for prefab_id {}", rpc.prefab_id.0))?;
+        let def = self
+            .network_prefabs
+            .get_cached_by_id(name_id)
+            .ok_or_else(|| format!("missing definition for prefab '{prefab}'"))?;
         if rpc.net_id != 0 {
-            if let Some((old, gen)) = self.map.get(&rpc.net_id) {
-                if gen == &rpc.generation {
-                    return Ok(());
-                }
+            if let Some((old, _)) = self.map.get(&rpc.net_id) {
                 Self::destroy_client_entity(client, meshes, *old);
             }
         }
-
-        let mut allow_keys: Vec<String> = vec!["TransformComponent".into()];
-        if rpc.net_id != 0 {
-            allow_keys.push("NetworkEntity".into());
-        }
-        if let Some(def) = self.network_prefabs.get_cached(&prefab) {
-            for name in def.components.keys() {
-                if !client_prefab_component_allowed(&client.world, name) {
-                    continue;
-                }
-                if !allow_keys.iter().any(|x| x == name) {
-                    allow_keys.push(name.clone());
-                }
-            }
-        }
-        allow_keys.retain(|k| client_prefab_component_allowed(&client.world, k));
-        let allow: Vec<&str> = allow_keys.iter().map(|s| s.as_str()).collect();
-        let empty_overrides = HashMap::new();
 
         let entity = spawn_prefab_filtered_with_component_overrides_cached(
             &client.world,
@@ -331,9 +348,9 @@ impl ClientPrefabReplication {
             gamedir,
             resources,
             &prefab,
-            Some(&allow),
-            &empty_overrides,
-            Some(&self.network_prefabs),
+            |name| client_prefab_component_allowed(&client.world, name),
+            &HashMap::new(),
+            def,
         )
         .map_err(|e| e.message)?;
 
@@ -344,7 +361,6 @@ impl ClientPrefabReplication {
                 if !ptr.is_null() {
                     unsafe {
                         (*ptr).net_id = rpc.net_id;
-                        (*ptr).set_prefab(&prefab);
                     }
                 }
             }
@@ -545,6 +561,45 @@ impl ClientPrefabReplication {
 mod tests {
     use super::*;
     use deerpunk_engine_common::world::World;
+
+    #[test]
+    fn rejected_prefab_definitions_do_not_poison_the_cache_or_pool() {
+        let strings = Arc::new(StringPool::default());
+        let mut rep = ClientPrefabReplication::with_strings(Arc::clone(&strings));
+        fn rpc<'a>(id: u16, name: &'a str, def: &str) -> PrefabDefRpc<'a> {
+            PrefabDefRpc {
+                prefab_id: deerpunk_engine_common::network::PrefabNetId(id),
+                name,
+                def: serde_json::from_str(def).unwrap(),
+            }
+        }
+        const DOOR_DEF: &str = r#"{"components":{"NetworkEntity":{"interpolate":false}}}"#;
+        rep.cache_prefab_definition(rpc(1, "door.prefab", DOOR_DEF))
+            .unwrap();
+        let name = strings.find("door").unwrap();
+
+        assert!(rep
+            .cache_prefab_definition(rpc(2, "door.jsonc", "{}"))
+            .is_err());
+        assert!(rep
+            .cache_prefab_definition(rpc(1, "impostor", "{}"))
+            .is_err());
+        assert!(rep
+            .cache_prefab_definition(rpc(0, "unassigned", "{}"))
+            .is_err());
+        assert!(strings.find("impostor").is_none());
+        assert!(strings.find("unassigned").is_none());
+        assert!(rep
+            .network_prefabs
+            .get_cached_by_id(name)
+            .unwrap()
+            .interp_opt_out());
+
+        rep.reset_stream_state();
+        assert!(rep.prefab_ids.id_of("door").is_none());
+        assert!(rep.network_prefabs.get_cached_by_id(name).is_none());
+        assert_eq!(strings.find("door"), Some(name));
+    }
 
     #[test]
     fn new_network_paths_do_not_abort_replica_spawn() {

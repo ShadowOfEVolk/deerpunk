@@ -25,9 +25,11 @@
 //! ([`tick_begin`]); while off the per-tick cost is one relaxed atomic
 //! store.
 
+use deerpunk_engine_common::string_pool::StringPool;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 // Cvar `sv_showsystems`: render the server ECS-systems section in the
@@ -62,9 +64,11 @@ struct OpenZone {
 
 #[derive(Default)]
 struct Aggregator {
-    /// Name interning: distinct string → row id. Insert only on first sight.
-    ids: HashMap<Box<str>, u32>,
-    names: Vec<Box<str>>,
+    // The profiler is process-wide, but must not keep the host's pool alive.
+    pool: Weak<StringPool>,
+    // Dense profiler rows, not host IDs: unrelated names must not size `acc`.
+    ids: HashMap<Arc<str>, u32>,
+    names: Vec<Arc<str>>,
     /// Current tick self sums (linear scan; a tick has ~10-20 names).
     cur: Vec<(u32, u64)>,
     cur_sys_self: u64,
@@ -98,6 +102,7 @@ static AGGREGATOR: std::sync::LazyLock<std::sync::Mutex<Aggregator>> =
 impl Aggregator {
     fn new() -> Self {
         Self {
+            pool: Weak::new(),
             ids: HashMap::new(),
             names: Vec::new(),
             cur: Vec::new(),
@@ -160,8 +165,15 @@ impl Aggregator {
             return id;
         }
         let id = self.names.len() as u32;
-        self.ids.insert(Box::from(name), id);
-        self.names.push(Box::from(name));
+        // Only the first occurrence enters the host dictionary. Profiling must
+        // still account for a zone whose debug label exceeds the name limit.
+        let name = self
+            .pool
+            .upgrade()
+            .and_then(|pool| pool.resolve(pool.intern(name)?))
+            .unwrap_or_else(|| Arc::from(name));
+        self.ids.insert(Arc::clone(&name), id);
+        self.names.push(name);
         id
     }
 
@@ -275,7 +287,11 @@ fn locked() -> std::sync::MutexGuard<'static, Aggregator> {
 }
 
 /// Called once at server-thread start: enables recording on this thread.
-pub fn mark_server_thread() {
+pub fn mark_server_thread(pool: &Arc<StringPool>) {
+    *locked() = Aggregator {
+        pool: Arc::downgrade(pool),
+        ..Aggregator::new()
+    };
     SERVER_THREAD.with(|t| t.set(true));
 }
 
@@ -653,7 +669,8 @@ mod tests {
             assert!(g.tick_start.is_none());
         }
         // On again: recording works (global state touched only here).
-        mark_server_thread();
+        let pool = Arc::new(StringPool::default());
+        mark_server_thread(&pool);
         tick_begin(true);
         zone_begin("dd.pawn_tick");
         zone_end();

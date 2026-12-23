@@ -19,6 +19,7 @@ pub use mesh_allocator::{
 pub use mesh_handle::MeshHandle;
 pub use mesh_registry::MeshRegistry;
 use std::any::Any;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,8 +93,8 @@ impl<T> Clone for ResourceHandle<T> {
 
 struct AssetRecord {
     id: AssetId,
-    uri: String,
-    aliases: Vec<String>,
+    uri: Arc<str>,
+    aliases: Vec<Arc<str>>,
     type_name: String,
     size: u64,
     state: Arc<Mutex<ResourceState>>,
@@ -113,11 +114,23 @@ pub struct AssetInfo {
 struct ResourceManagerInner {
     loaders: HashMap<String, Arc<dyn Loader>>,
     extensions: HashMap<String, String>,
-    keys: HashMap<String, AssetId>,
+    keys: HashMap<Arc<str>, AssetId>,
     assets: HashMap<AssetId, AssetRecord>,
     next_id: u64,
     base_dir: PathBuf,
     fallback_mesh: Option<Mesh>,
+}
+
+impl ResourceManagerInner {
+    fn bind_key(&mut self, key: &str, id: AssetId) -> Arc<str> {
+        let key = match self.keys.get_key_value(key) {
+            Some((key, &current_id)) if current_id == id => return Arc::clone(key),
+            Some((key, _)) => Arc::clone(key),
+            None => Arc::from(key),
+        };
+        self.keys.insert(Arc::clone(&key), id);
+        key
+    }
 }
 
 /// Allocations made while a loader runs are attributed to this scope when the
@@ -156,17 +169,19 @@ impl ResourceManager {
     pub fn set_base_dir(&self, dir: impl Into<PathBuf>) {
         let dir = dir.into();
         let mut inner = self.inner.borrow_mut();
-        inner.base_dir = dir;
-        let root = inner.base_dir.clone();
         if inner.loaders.contains_key("shader") {
             Self::register_loader_inner(
                 &mut inner,
-                Box::new(loaders::ShaderLoader { root: root.clone() }),
+                Box::new(loaders::ShaderLoader { root: dir.clone() }),
             );
         }
         if inner.loaders.contains_key("file") {
-            Self::register_loader_inner(&mut inner, Box::new(loaders::FileLoader { root }));
+            Self::register_loader_inner(
+                &mut inner,
+                Box::new(loaders::FileLoader { root: dir.clone() }),
+            );
         }
+        inner.base_dir = dir;
     }
 
     pub fn base_dir(&self) -> PathBuf {
@@ -217,49 +232,40 @@ impl ResourceManager {
         uri: &str,
         opts: LoadOpts,
     ) -> ResourceHandle<T> {
-        let key = uri.to_string();
-
-        if let Some(handle) = self.lookup_cached::<T>(&key, &opts) {
+        if let Some(handle) = self.lookup_cached::<T>(uri) {
+            if let Some(alias) = opts.alias.as_deref() {
+                self.bind_alias_str(handle.id(), alias);
+            }
             return handle;
         }
 
-        {
+        let (protocol, path, query) = parse_uri(uri);
+        let (id, state, loader, fallback_mesh) = {
             let mut inner = self.inner.borrow_mut();
-            if let Some(&id) = inner.keys.get(&key) {
-                let failed = inner
-                    .assets
-                    .get(&id)
-                    .map(|rec| matches!(*rec.state.lock().unwrap(), ResourceState::Failed(_)))
-                    .unwrap_or(false);
-                if failed {
-                    inner.keys.remove(&key);
-                    inner.assets.remove(&id);
-                }
+            if let Some(&id) = inner.keys.get(uri) {
+                // A cache miss for a live record means the previous load failed.
+                // Rebind the existing key below, keeping its bytes for the retry.
+                inner.assets.remove(&id);
             }
-        }
 
-        let (id, state, loader, path, query, fallback_mesh) = {
-            let mut inner = self.inner.borrow_mut();
             let id = AssetId(inner.next_id);
             inner.next_id += 1;
 
             let state = Arc::new(Mutex::new(ResourceState::Pending));
-            let (protocol, path, query) = parse_uri(uri);
-            let loader_id = Self::resolve_loader_id_inner(&inner, &opts, &protocol, &path, &query);
-            let loader = inner.loaders.get(&loader_id).cloned();
+            let loader_id = Self::resolve_loader_id_inner(&inner, &opts, protocol, path, &query);
+            let loader = inner.loaders.get(loader_id).cloned();
             let fallback_mesh = inner.fallback_mesh.clone();
 
             let mut aliases = Vec::new();
-            if let Some(alias) = opts.alias.clone() {
-                aliases.push(alias.clone());
-                inner.keys.insert(alias, id);
+            if let Some(alias) = opts.alias.as_deref() {
+                aliases.push(inner.bind_key(alias, id));
             }
-            inner.keys.insert(key.clone(), id);
+            let key = inner.bind_key(uri, id);
             inner.assets.insert(
                 id,
                 AssetRecord {
                     id,
-                    uri: key.clone(),
+                    uri: key,
                     aliases,
                     type_name: "pending".into(),
                     size: 0,
@@ -267,13 +273,13 @@ impl ResourceManager {
                 },
             );
 
-            (id, state, loader, path, query, fallback_mesh)
+            (id, state, loader, fallback_mesh)
         };
 
         // Attribute allocations the loader makes to the asset domain (no-op
         // when the binary did not install a scope).
         let load_scope = LOAD_SCOPE.get().map(|hook| hook());
-        let load_result = loader.as_ref().map(|l| l.load(&path, &query));
+        let load_result = loader.as_ref().map(|l| l.load(path, &query));
         drop(load_scope);
 
         let (type_name, size) = match load_result {
@@ -322,29 +328,13 @@ impl ResourceManager {
         }
     }
 
-    fn lookup_cached<T: Clone + Send + 'static>(
-        &self,
-        key: &str,
-        opts: &LoadOpts,
-    ) -> Option<ResourceHandle<T>> {
+    fn lookup_cached<T: Clone + Send + 'static>(&self, key: &str) -> Option<ResourceHandle<T>> {
         let inner = self.inner.borrow();
         let &id = inner.keys.get(key)?;
-        let failed = inner
-            .assets
-            .get(&id)
-            .map(|rec| matches!(*rec.state.lock().unwrap(), ResourceState::Failed(_)))
-            .unwrap_or(false);
-        if failed {
+        let rec = inner.assets.get(&id)?;
+        if matches!(*rec.state.lock().unwrap(), ResourceState::Failed(_)) {
             return None;
         }
-        if let Some(alias) = opts.alias.as_ref() {
-            drop(inner);
-            self.bind_alias(id, alias);
-        } else {
-            drop(inner);
-        }
-        let inner = self.inner.borrow();
-        let rec = inner.assets.get(&id)?;
         Some(ResourceHandle {
             id,
             inner: rec.state.clone(),
@@ -355,13 +345,17 @@ impl ResourceManager {
     /// Bind an extra key to an existing asset.
     pub fn bind_alias(&self, id: AssetId, alias: impl Into<String>) {
         let alias = alias.into();
+        self.bind_alias_str(id, &alias);
+    }
+
+    fn bind_alias_str(&self, id: AssetId, alias: &str) {
         let mut inner = self.inner.borrow_mut();
+        let key = inner.bind_key(alias, id);
         if let Some(rec) = inner.assets.get_mut(&id) {
-            if !rec.aliases.iter().any(|a| a == &alias) && rec.uri != alias {
-                rec.aliases.push(alias.clone());
+            if rec.uri.as_ref() != alias && !rec.aliases.iter().any(|a| a.as_ref() == alias) {
+                rec.aliases.push(key);
             }
         }
-        inner.keys.insert(alias, id);
     }
 
     /// Look up a previously loaded asset by id.
@@ -382,15 +376,14 @@ impl ResourceManager {
         value: T,
         type_name: &str,
     ) -> ResourceHandle<T> {
-        let key = uri.to_string();
-        if let Some(existing) = self.lookup_cached::<T>(&key, &LoadOpts::default()) {
+        if let Some(existing) = self.lookup_cached::<T>(uri) {
             return existing;
         }
         let mut inner = self.inner.borrow_mut();
         let id = AssetId(inner.next_id);
         inner.next_id += 1;
         let state = Arc::new(Mutex::new(ResourceState::Loaded(Box::new(value))));
-        inner.keys.insert(key.clone(), id);
+        let key = inner.bind_key(uri, id);
         inner.assets.insert(
             id,
             AssetRecord {
@@ -410,7 +403,7 @@ impl ResourceManager {
     }
 
     pub fn uri_for(&self, id: AssetId) -> Option<String> {
-        self.inner.borrow().assets.get(&id).map(|r| r.uri.clone())
+        self.inner.borrow().assets.get(&id).map(|r| r.uri.to_string())
     }
 
     pub fn is_loaded(&self, id: AssetId) -> bool {
@@ -431,8 +424,8 @@ impl ResourceManager {
                 let loaded = matches!(*r.state.lock().unwrap(), ResourceState::Loaded(_));
                 AssetInfo {
                     id: r.id,
-                    uri: r.uri.clone(),
-                    aliases: r.aliases.clone(),
+                    uri: r.uri.to_string(),
+                    aliases: r.aliases.iter().map(|alias| alias.to_string()).collect(),
                     type_name: r.type_name.clone(),
                     size: r.size,
                     loaded,
@@ -452,36 +445,35 @@ impl ResourceManager {
         (bytes, inner.assets.len() as u64)
     }
 
-    fn resolve_loader_id_inner(
-        inner: &ResourceManagerInner,
+    fn resolve_loader_id_inner<'a>(
+        inner: &'a ResourceManagerInner,
         opts: &LoadOpts,
-        protocol: &str,
+        protocol: &'a str,
         path: &str,
-        query: &str,
-    ) -> String {
+        query: &'a str,
+    ) -> &'a str {
         if let Some(id) = opts.loader {
-            return id.to_string();
+            return id;
         }
         // Non-file URI schemes with a registered loader win over extension
         // rules — e.g. `internal://…wgsl` must hit the internal loader, not
         // the gamedir shader loader picked by the `.wgsl` extension below.
         if protocol != "file" && inner.loaders.contains_key(protocol) {
-            return protocol.to_string();
+            return protocol;
         }
-        if file_extension(path).as_deref() == Some("wgsl") && inner.loaders.contains_key("shader") {
-            return "shader".to_string();
+        let extension = file_extension(path);
+        if extension.as_deref() == Some("wgsl") && inner.loaders.contains_key("shader") {
+            return "shader";
         }
         if let Some(kind) = query.split(':').next() {
             if !kind.is_empty() && inner.loaders.contains_key(kind) {
-                return kind.to_string();
+                return kind;
             }
         }
-        if let Some(ext) = file_extension(path) {
-            if let Some(id) = inner.extensions.get(&ext) {
-                return id.clone();
-            }
+        if let Some(id) = extension.as_deref().and_then(|ext| inner.extensions.get(ext)) {
+            return id;
         }
-        protocol.to_string()
+        protocol
     }
 }
 
@@ -503,36 +495,31 @@ pub fn resolve_content_path(base_dir: &Path, path: &str) -> PathBuf {
     base_dir.join(path)
 }
 
-fn file_extension(path: &str) -> Option<String> {
+fn file_extension(path: &str) -> Option<Cow<'_, str>> {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let (_, ext) = name.rsplit_once('.')?;
     if ext.is_empty() {
         None
+    } else if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(Cow::Owned(ext.to_ascii_lowercase()))
     } else {
-        Some(ext.to_ascii_lowercase())
+        Some(Cow::Borrowed(ext))
     }
 }
 
-fn parse_uri(uri: &str) -> (String, String, String) {
-    let (protocol, rest) = match uri.split_once("://") {
-        Some((p, r)) => (p.to_string(), r),
-        None => ("file".to_string(), uri),
-    };
+fn parse_uri(uri: &str) -> (&str, &str, Cow<'_, str>) {
+    let (protocol, rest) = uri.split_once("://").unwrap_or(("file", uri));
     let (path_and_query, fragment) = match rest.split_once('#') {
         Some((pq, frag)) => (pq, Some(frag)),
         None => (rest, None),
     };
-    let (path, query) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (path_and_query.to_string(), String::new()),
-    };
-    let path = path.trim_end_matches('/').to_string();
+    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
     let query = match fragment {
-        Some(f) if query.is_empty() => f.to_string(),
-        Some(f) => format!("{query}&{f}"),
-        None => query,
+        Some(f) if query.is_empty() => Cow::Borrowed(f),
+        Some(f) => Cow::Owned(format!("{query}&{f}")),
+        None => Cow::Borrowed(query),
     };
-    (protocol, path, query)
+    (protocol, path.trim_end_matches('/'), query)
 }
 
 /// Convert a filesystem path to a `file://` URI (slashes normalized).
@@ -542,5 +529,71 @@ pub fn path_to_file_uri(path: &Path) -> String {
         s
     } else {
         format!("file://{s}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_cache_aliases_dedupe_loads_and_are_evicted_together() {
+        let resources = ResourceManager::new();
+        let original = resources.register_loaded("virtual://test", 42, "integer");
+        let alias = "test-alias";
+        let opts = LoadOpts::new().alias(alias);
+        assert_eq!(
+            resources.load_with::<i32>("virtual://test", opts.clone()).id(),
+            original.id()
+        );
+        assert_eq!(
+            resources.load_with::<i32>("virtual://test", opts).id(),
+            original.id()
+        );
+
+        let cached = resources.register_loaded(alias, -1, "integer");
+        assert_eq!(cached.id(), original.id());
+        assert_eq!(cached.unwrap(), 42);
+        let rows = resources.list_assets();
+        assert_eq!(rows[0].uri, "virtual://test");
+        assert_eq!(rows[0].aliases, [alias.to_string()]);
+
+        resources.evict(alias);
+        let replacement = resources.register_loaded("virtual://test", 13, "integer");
+        assert_ne!(replacement.id(), original.id());
+        assert_eq!(replacement.unwrap(), 13);
+        assert!(resources.handle::<i32>(original.id()).is_none());
+    }
+
+    #[test]
+    fn resource_cache_retries_failed_load_with_original_uri_arguments() {
+        struct TestLoader;
+
+        impl Loader for TestLoader {
+            fn id(&self) -> &str {
+                "test"
+            }
+
+            fn load(&self, path: &str, query: &str) -> Result<LoadedAsset, String> {
+                Ok(LoadedAsset {
+                    data: Box::new(format!("{path}|{query}")),
+                    size: 0,
+                    type_name: "text",
+                })
+            }
+        }
+
+        let resources = ResourceManager::new();
+        let uri = "test://folder/item///?quality=high#frame";
+        let opts = LoadOpts::new().alias("item");
+        let failed = resources.load_with::<String>(uri, opts.clone());
+        assert!(failed.is_failed());
+
+        resources.register_loader(Box::new(TestLoader));
+        let retried = resources.load_with::<String>(uri, opts);
+        assert_ne!(retried.id(), failed.id());
+        assert_eq!(retried.unwrap(), "folder/item|quality=high&frame");
+        assert_eq!(resources.load::<String>("item").id(), retried.id());
+        assert!(failed.is_failed());
     }
 }

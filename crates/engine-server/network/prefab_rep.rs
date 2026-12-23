@@ -9,6 +9,7 @@
 //! dirty marks, `OnRemove` unbinds + destroy stream-outs). Relevance is
 //! AOI AND PVS ([`Visibility`]); the slot's own pawn bypasses the PVS.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
@@ -26,7 +27,8 @@ use deerpunk_engine_common::network::{
     StreamEntityUpdate, StreamInRpc, StreamOutRpc,
 };
 use deerpunk_engine_common::property::{PropertyId, PropertyRegistry};
-use deerpunk_engine_common::scene::PrefabManager;
+use deerpunk_engine_common::scene::{normalize_prefab_classname, PrefabManager};
+use deerpunk_engine_common::string_pool::StringPool;
 use deerpunk_engine_common::world::{
     ComponentId, EntityId, SystemId, SystemSchedule, WatchEvent, World,
 };
@@ -96,7 +98,6 @@ struct BoundEntity {
     layout_changed: bool,
 }
 
-#[derive(Default)]
 pub struct ServerPrefabReplication {
     /// Zone/PVS visibility filter (unconfigured = no restriction).
     pub visibility: Visibility,
@@ -120,7 +121,8 @@ pub struct ServerPrefabReplication {
     per_slot_spawned: HashMap<u32, HashSet<u16>>,
     prefab_ids: PrefabNetRegistry,
     fields: SendTable,
-    /// Extra classnames registered before connect (dynamic spawns).
+    /// Pending classname candidates for dynamic spawns. A spelling is interned
+    /// only after its definition is loaded and fits on the wire.
     catalog_prefabs: HashSet<String>,
     /// Staged input for the replication systems (written by [`Self::stage_aoi`]).
     staged_slots: Vec<AoiSlot>,
@@ -145,11 +147,38 @@ pub struct ServerPrefabReplication {
     sys_delta: SystemId,
 }
 
+impl Default for ServerPrefabReplication {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ServerPrefabReplication {
     pub fn new() -> Self {
+        Self::with_strings(Arc::default())
+    }
+
+    pub(crate) fn with_strings(strings: Arc<StringPool>) -> Self {
         Self {
+            visibility: Visibility::default(),
             next_net_id: 1,
-            ..Default::default()
+            bindings: HashMap::new(),
+            entity_net: HashMap::new(),
+            hot_plans: HashMap::new(),
+            pending_stream_out: Vec::new(),
+            per_slot_spawned: HashMap::new(),
+            prefab_ids: PrefabNetRegistry::with_strings(strings),
+            fields: SendTable::default(),
+            catalog_prefabs: HashSet::new(),
+            staged_slots: Vec::new(),
+            staged_radius: 0.0,
+            slot_anchor_cache: HashMap::new(),
+            moved_slots: Vec::new(),
+            output: ReplicationOutput::default(),
+            staged_stream_ins: HashSet::new(),
+            systems_registered: false,
+            sys_gate: 0,
+            sys_delta: 0,
         }
     }
 
@@ -158,7 +187,7 @@ impl ServerPrefabReplication {
     pub fn clear(&mut self) {
         let systems_registered = self.systems_registered;
         let (sys_gate, sys_delta) = (self.sys_gate, self.sys_delta);
-        *self = Self::new();
+        *self = Self::with_strings(Arc::clone(self.prefab_ids.strings()));
         self.systems_registered = systems_registered;
         self.sys_gate = sys_gate;
         self.sys_delta = sys_delta;
@@ -166,9 +195,9 @@ impl ServerPrefabReplication {
 
     /// Register a classname so its [`PrefabDefRpc`] is sent at connect even if no entity exists yet.
     pub fn catalog_prefab(&mut self, classname: &str) {
-        let name = classname.trim();
-        if !name.is_empty() {
-            self.catalog_prefabs.insert(name.to_string());
+        let name = normalize_prefab_classname(classname);
+        if !name.is_empty() && !self.catalog_prefabs.contains(name) {
+            self.catalog_prefabs.insert(name.to_owned());
         }
     }
 
@@ -202,43 +231,54 @@ impl ServerPrefabReplication {
     /// Prefab bodies for all classnames referenced in the current world (connect init).
     pub fn prefab_definition_packets(&mut self, gamedir: &Path, world: &World) -> Vec<Vec<u8>> {
         self.prefab_ids.clear();
-        let names = self.collect_prefab_catalog(gamedir, world);
-        let assigned = PrefabNetRegistry::assign_ids_sorted(&names);
-        let mut pm = PrefabManager::new();
-        let mut out = Vec::with_capacity(assigned.len());
-        for (prefab_id, name) in assigned {
+        let disk_names = PrefabManager::list_disk_classnames(gamedir);
+        let names = Self::collect_prefab_catalog(&disk_names, &self.catalog_prefabs, world);
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let Ok(next) = u16::try_from(out.len() + 1) else {
+                log::warn!("[prefab_rep] prefab id space exhausted");
+                break;
+            };
+            let def = match PrefabManager::read_from_disk(gamedir, &name) {
+                Ok(def) => def,
+                Err(e) => {
+                    log::warn!("[prefab_rep] skip def '{name}': {e}");
+                    continue;
+                }
+            };
+            let prefab_id = PrefabNetId(next);
+            let rpc = PrefabDefRpc {
+                prefab_id,
+                name: &name,
+                def,
+            };
+            let Some(packet) = rpc.to_packet() else {
+                log::warn!("[prefab_rep] skip def '{name}': definition does not fit on the wire");
+                continue;
+            };
             if let Err(e) = self.prefab_ids.register(prefab_id, &name) {
-                log::warn!("[prefab_rep] id map: {e}");
+                log::warn!("[prefab_rep] skip def '{name}': {e}");
                 continue;
             }
-            match pm.resolve(gamedir, &name) {
-                Ok(def) => out.push(
-                    PrefabDefRpc {
-                        prefab_id,
-                        name,
-                        def,
-                    }
-                    .to_packet(),
-                ),
-                Err(e) => log::warn!("[prefab_rep] skip def '{name}': {e}"),
-            }
+            out.push(packet);
         }
         out
     }
 
-    fn collect_prefab_catalog(&self, gamedir: &Path, world: &World) -> Vec<String> {
-        let mut set: HashSet<String> = self.collect_prefab_names(world).into_iter().collect();
-        set.extend(self.catalog_prefabs.iter().cloned());
-        for name in PrefabManager::list_disk_classnames(gamedir) {
-            set.insert(name);
-        }
-        let mut names: Vec<String> = set.into_iter().collect();
-        names.sort();
-        names
-    }
-
-    fn collect_prefab_names(&self, world: &World) -> Vec<String> {
-        let mut set = HashSet::new();
+    fn collect_prefab_catalog<'a>(
+        disk_names: &'a [String],
+        catalog_prefabs: &'a HashSet<String>,
+        world: &World,
+    ) -> Vec<Cow<'a, str>> {
+        let mut set: HashSet<Cow<'_, str>> = disk_names
+            .iter()
+            .map(|name| Cow::Borrowed(normalize_prefab_classname(name)))
+            .chain(
+                catalog_prefabs
+                    .iter()
+                    .map(|name| Cow::Borrowed(name.as_str())),
+            )
+            .collect();
         let ne_id = world.component_init::<NetworkEntity>();
         world.for_each_with_component(ne_id, |entity| {
             let ptr = world.get_raw(entity, ne_id) as *const NetworkEntity;
@@ -247,13 +287,13 @@ impl ServerPrefabReplication {
             }
             // SAFETY: `get_raw` returned non-null for this live entity, and the
             // pointer targets the registered `NetworkEntity` layout.
-            let prefab = unsafe { &*ptr }.prefab_str();
-            if !prefab.is_empty() {
-                set.insert(prefab.to_string());
+            let prefab = normalize_prefab_classname(unsafe { &*ptr }.prefab_str());
+            if !prefab.is_empty() && !set.contains(prefab) {
+                set.insert(Cow::Owned(prefab.to_owned()));
             }
         });
-        let mut names: Vec<String> = set.into_iter().collect();
-        names.sort();
+        let mut names: Vec<_> = set.into_iter().collect();
+        names.sort_unstable();
         names
     }
 
@@ -505,14 +545,14 @@ impl ServerPrefabReplication {
                 });
             }
         }
-        let prefab = net.prefab_str().to_string();
+        let prefab = net.prefab_str();
         if prefab.is_empty() {
             log::warn!("[prefab_rep] NetworkEntity {entity:#x} has empty prefab name — skip");
             return None;
         }
         let prefab_id = self
             .prefab_ids
-            .id_of(&prefab)
+            .id_of(prefab)
             .unwrap_or(PrefabNetId::INVALID);
         if !prefab_id.is_valid() {
             log::warn!(
@@ -1036,6 +1076,75 @@ extern "C-unwind" fn rep_hot_delta_system(
             net_id: net.net_id,
             fields: std::mem::take(&mut changed),
         });
+    }
+}
+
+#[cfg(test)]
+mod prefab_catalog_tests {
+    use super::*;
+
+    #[test]
+    fn prefab_wire_ids_are_sorted_after_validation_not_pool_insertion_order() {
+        let gamedir = tempfile::tempdir().unwrap();
+        let prefabs = gamedir.path().join("prefabs");
+        std::fs::create_dir(&prefabs).unwrap();
+        for name in ["zeta", "alpha"] {
+            std::fs::write(
+                prefabs.join(format!("{name}.prefab")),
+                r#"{"components":{"TransformComponent":{}}}"#,
+            )
+            .unwrap();
+        }
+        std::fs::write(prefabs.join("bad.prefab"), "{invalid json").unwrap();
+        std::fs::write(
+            prefabs.join("oversized.prefab"),
+            format!(r#"{{"meta":"{}"}}"#, "x".repeat(512 * 1024)),
+        )
+        .unwrap();
+
+        let world = World::new();
+        let component = world.component_init::<NetworkEntity>();
+        let entity = world.spawn();
+        let mut net = NetworkEntity::default();
+        net.set_prefab("missing");
+        world.set(entity, component, net);
+
+        let catalogs = [["zeta", "alpha"], ["alpha", "zeta"]].map(|order| {
+            let strings = Arc::new(StringPool::default());
+            for name in order {
+                strings.intern(name).unwrap();
+            }
+            let mut rep = ServerPrefabReplication::with_strings(Arc::clone(&strings));
+            rep.catalog_prefab(" alpha.prefab.jsonc ");
+            let packets = rep.prefab_definition_packets(gamedir.path(), &world);
+            let entries: Vec<_> = packets
+                .iter()
+                .map(|packet| {
+                    let rpc = PrefabDefRpc::decode(&packet[1..]).unwrap();
+                    (rpc.prefab_id, rpc.name.to_owned())
+                })
+                .collect();
+            assert_eq!(
+                rep.prefab_ids.id_of("alpha.jsonc.prefab"),
+                Some(PrefabNetId(1))
+            );
+            for rejected in ["bad", "oversized", "missing"] {
+                assert!(rep.prefab_ids.id_of(rejected).is_none());
+                assert!(strings.find(rejected).is_none());
+            }
+
+            let alpha = strings.find("alpha").unwrap();
+            rep.clear();
+            assert!(rep.prefab_ids.id_of("alpha").is_none());
+            assert_eq!(rep.prefab_ids.strings().find("alpha"), Some(alpha));
+            entries
+        });
+        let expected = [
+            (PrefabNetId(1), "alpha".to_owned()),
+            (PrefabNetId(2), "zeta".to_owned()),
+        ];
+        assert_eq!(catalogs[0], expected);
+        assert_eq!(catalogs[1], expected);
     }
 }
 

@@ -1,3 +1,4 @@
+use std::any::TypeId;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
@@ -447,6 +448,12 @@ pub struct WorldMemory {
     pub components: u64,
 }
 
+#[derive(Clone, Copy)]
+struct TypedComponent {
+    id: ComponentId,
+    name: &'static str,
+}
+
 pub struct World {
     inner: *mut sys::ecs_world_t,
     queries: Vec<PreparedQuery>,
@@ -454,6 +461,7 @@ pub struct World {
     /// Memoized [`Self::component_lookup`] results (flecs component ids are
     /// name-stable per world; the cache dies with the world).
     component_ids: Mutex<HashMap<String, ComponentId>>,
+    typed_components: Mutex<HashMap<TypeId, TypedComponent>>,
     inspect: ComponentInspectRegistry,
     layout_meta: LayoutMetaRegistry,
     /// Entities to [`Self::destroy`] after each [`Self::simulate`] (safe from Flecs OnUpdate).
@@ -496,6 +504,7 @@ impl World {
             queries: Vec::new(),
             prefab_appliers: Mutex::new(HashMap::new()),
             component_ids: Mutex::new(HashMap::new()),
+            typed_components: Mutex::new(HashMap::new()),
             inspect: ComponentInspectRegistry::new(),
             layout_meta: LayoutMetaRegistry::new(),
             deferred_destroy: Mutex::new(Vec::new()),
@@ -660,18 +669,73 @@ impl World {
     // ── Component registration ─────────────────────────────────
 
     pub fn component_init<T: 'static>(&self) -> ComponentId {
-        self.component_init_raw(&ComponentDescriptor {
-            name: short_type_name::<T>().to_string(),
-            size: std::mem::size_of::<T>(),
-            align: std::mem::align_of::<T>(),
-            prefab_apply_user: std::ptr::null_mut(),
-            prefab_apply: None,
-            inspect_schema_cbor: Vec::new(),
-            inspect_dump_user: std::ptr::null_mut(),
-            inspect_dump_native: None,
-            inspect_dump_ffi: None,
-            layout_meta: Vec::new(),
-        })
+        let size = std::mem::size_of::<T>();
+        let align = std::mem::align_of::<T>();
+        // SAFETY: `inner` owns the live Flecs world. Keep scoped, prefixed and
+        // staged registration on the original Flecs path.
+        let cacheable = unsafe {
+            !sys::ecs_stage_is_readonly(self.inner)
+                && !sys::ecs_is_deferred(self.inner)
+                && sys::ecs_get_scope(self.inner) == 0
+                && (*ecs_get_world_info(self.inner)).name_prefix.is_null()
+        };
+        if !cacheable {
+            return self.register_component_storage(short_type_name::<T>(), size, align);
+        }
+
+        let type_id = TypeId::of::<T>();
+        let cached = self
+            .typed_components
+            .lock()
+            .expect("typed component cache lock poisoned")
+            .get(&type_id)
+            .copied();
+        if let Some(entry) = cached {
+            if self.typed_component_matches(entry, size, align) {
+                return entry.id;
+            }
+        }
+
+        // Registration can invoke Flecs observers. Do not hold the cache lock
+        // across it; access to Flecs still follows the world's owning thread.
+        let name = short_type_name::<T>();
+        let id = self.register_component_storage(name, size, align);
+        if id != 0 {
+            self.typed_components
+                .lock()
+                .expect("typed component cache lock poisoned")
+                .insert(type_id, TypedComponent { id, name });
+        }
+        id
+    }
+
+    fn typed_component_matches(&self, entry: TypedComponent, size: usize, align: usize) -> bool {
+        // SAFETY: The world is live and accessed on its owning thread. Check
+        // the full entity ID before reading its metadata. The symbol is
+        // borrowed from Flecs only for these read-only calls.
+        unsafe {
+            if !sys::ecs_is_alive(self.inner, entry.id) {
+                return false;
+            }
+            let symbol = sys::ecs_get_symbol(self.inner, entry.id);
+            if symbol.is_null() || CStr::from_ptr(symbol).to_bytes() != entry.name.as_bytes() {
+                return false;
+            }
+            // Typed registrations use a single root name. Check it directly
+            // instead of hashing and resolving the same Flecs path again.
+            let name = sys::ecs_get_name(self.inner, entry.id);
+            if name.is_null()
+                || CStr::from_ptr(name).to_bytes() != entry.name.as_bytes()
+                || self.get_parent(entry.id).is_some()
+            {
+                return false;
+            }
+            let component = sys::ecs_get_id(self.inner, entry.id, sys::FLECS_IDEcsComponentID_)
+                .cast::<sys::EcsComponent>();
+            !component.is_null()
+                && usize::try_from((*component).size) == Ok(size)
+                && usize::try_from((*component).alignment) == Ok(align)
+        }
     }
 
     /// Apply a registered gamelib prefab applier. Returns `Ok(true)` if handled.
@@ -770,30 +834,25 @@ impl World {
         );
     }
 
-    pub fn component_init_raw(&self, desc: &ComponentDescriptor) -> ComponentId {
-        if desc.size == 0 {
+    fn register_component_storage(&self, name: &str, size: usize, align: usize) -> ComponentId {
+        if size == 0 {
             panic!(
-                "ECS component_init \"{}\": size must be > 0 \
-                 (Flecs cannot store zero-sized types; add e.g. `_tag: u8` like MeshDrawHidden)",
-                desc.name
+                "ECS component_init \"{name}\": size must be > 0 \
+                 (Flecs cannot store zero-sized types; add e.g. `_tag: u8` like MeshDrawHidden)"
             );
         }
-        log::debug!(
-            "component register: name={}, size={}, align={}",
-            desc.name,
-            desc.size,
-            desc.align
-        );
+        log::debug!("component register: name={name}, size={size}, align={align}");
 
-        let c_name = CString::new(desc.name.as_str()).expect("component name contains null byte");
-        let sep = c".";
-        let id = unsafe {
+        let c_name = CString::new(name).expect("component name contains null byte");
+        // SAFETY: The descriptors and NUL-terminated name live for both Flecs
+        // calls. Flecs owns the registered entity and copies its identifiers.
+        unsafe {
             let entity_desc = sys::ecs_entity_desc_t {
                 _canary: 0,
                 id: 0,
                 parent: 0,
                 name: c_name.as_ptr(),
-                sep: sep.as_ptr(),
+                sep: SEPARATOR.as_ptr(),
                 root_sep: core::ptr::null(),
                 symbol: c_name.as_ptr(),
                 use_low_id: true,
@@ -803,8 +862,8 @@ impl World {
             };
             let entity = sys::ecs_entity_init(self.inner, &entity_desc);
             let mut ti: sys::ecs_type_info_t = std::mem::zeroed();
-            ti.size = desc.size as i32;
-            ti.alignment = desc.align as i32;
+            ti.size = size as i32;
+            ti.alignment = align as i32;
             ti.name = c_name.as_ptr();
             sys::ecs_component_init(
                 self.inner,
@@ -814,7 +873,11 @@ impl World {
                     type_: ti,
                 },
             )
-        };
+        }
+    }
+
+    pub fn component_init_raw(&self, desc: &ComponentDescriptor) -> ComponentId {
+        let id = self.register_component_storage(&desc.name, desc.size, desc.align);
         if let Some(apply) = desc.prefab_apply {
             if apply as usize != 0 {
                 let mut map = self
@@ -2070,6 +2133,86 @@ pub fn set_layout_hook(hook: LayoutHook) {
 }
 
 #[cfg(test)]
+mod typed_component_tests {
+    use super::*;
+
+    #[repr(transparent)]
+    struct RegistrationProbe(u32);
+
+    #[test]
+    fn typed_components_are_local_to_the_world() {
+        let first = World::new();
+        let first_id = first.component_init::<RegistrationProbe>();
+        let entity = first.spawn();
+        first.set(entity, first_id, RegistrationProbe(7));
+
+        // Primitive names such as `u64` are already owned by Flecs meta.
+        #[repr(transparent)]
+        struct OtherRegistration(u64);
+        let second = World::new();
+        second.component_init::<OtherRegistration>();
+        let second_id = second.component_init::<RegistrationProbe>();
+        assert_ne!(first_id, second_id);
+        assert_eq!(second.component_lookup("RegistrationProbe"), Some(second_id));
+        assert_eq!(second.component_size(second_id), Some(4));
+
+        let first_again = first.component_init::<RegistrationProbe>();
+        assert_eq!(first_again, first_id);
+        assert_eq!(first.get::<u32>(entity, first_again), Some(7));
+    }
+
+    #[test]
+    fn typed_component_reregisters_after_delete() {
+        let world = World::new();
+        let old = world.component_init::<RegistrationProbe>();
+        world.destroy(old);
+
+        let current = world.component_init::<RegistrationProbe>();
+        assert_ne!(current, old);
+        let entity = world.spawn();
+        world.set(entity, current, RegistrationProbe(9));
+        assert_eq!(world.component_lookup("RegistrationProbe"), Some(current));
+        assert_eq!(world.get::<u32>(entity, current), Some(9));
+    }
+
+    #[test]
+    #[should_panic(expected = "size must be > 0")]
+    fn typed_component_with_same_short_name_still_validates_layout() {
+        mod empty {
+            pub struct RegistrationProbe;
+        }
+
+        let world = World::new();
+        world.component_init::<RegistrationProbe>();
+        world.component_init::<empty::RegistrationProbe>();
+    }
+
+    #[test]
+    fn typed_component_respects_flecs_scope_and_prefix() {
+        let world = World::new();
+        let root = world.component_init::<RegistrationProbe>();
+        let scope = world.spawn();
+        let scoped = world.spawn_child(scope);
+        world.set_entity_name(scoped, "Probe");
+
+        // SAFETY: The world is owned by this thread. Flecs copies entity
+        // names, but borrows the static prefix until it is restored.
+        let from_scope = unsafe {
+            // Symbols are globally unique even when names are scoped.
+            sys::ecs_set_symbol(world.inner, root, ptr::null());
+            let previous_scope = sys::ecs_set_scope(world.inner, scope);
+            let previous_prefix = sys::ecs_set_name_prefix(world.inner, c"Registration".as_ptr());
+            let result = world.component_init::<RegistrationProbe>();
+            sys::ecs_set_name_prefix(world.inner, previous_prefix);
+            sys::ecs_set_scope(world.inner, previous_scope);
+            result
+        };
+        assert_eq!(from_scope, scoped);
+        assert_eq!(world.component_size(scoped), Some(4));
+    }
+}
+
+#[cfg(test)]
 mod stage_tests {
     use super::*;
 
@@ -2695,6 +2838,7 @@ mod stage_tests {
         }
 
         let world = World::new();
+        let typed_id = world.component_init::<OrderProbe>();
         let ok_id = world.component_init_raw(&ComponentDescriptor {
             name: "OrderProbe".into(),
             size: std::mem::size_of::<OrderProbe>(),
@@ -2707,6 +2851,7 @@ mod stage_tests {
             inspect_dump_ffi: None,
             layout_meta: encode(&layout("OrderProbe")),
         });
+        assert_eq!(ok_id, typed_id);
         let reject_id = world.component_init_raw(&ComponentDescriptor {
             name: "RejectProbe".into(),
             size: std::mem::size_of::<OrderProbe>(),

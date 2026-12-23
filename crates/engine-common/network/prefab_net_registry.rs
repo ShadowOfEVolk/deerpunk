@@ -1,6 +1,10 @@
 //! Stable `prefab_id` ↔ classname mapping (assigned at join via [`super::PrefabDefRpc`]).
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use crate::scene::{normalize_prefab_classname, valid_prefab_classname};
+use crate::string_pool::{StringId, StringPool};
 
 /// Wire id for a registered prefab (`0` = invalid / unknown).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,63 +21,68 @@ impl PrefabNetId {
 /// Server + client: resolve prefab classnames without repeating UTF-8 on every `StreamIn`.
 #[derive(Default)]
 pub struct PrefabNetRegistry {
-    id_to_name: HashMap<u16, String>,
-    name_to_id: HashMap<String, u16>,
+    strings: Arc<StringPool>,
+    id_to_name: HashMap<PrefabNetId, StringId>,
+    name_to_id: HashMap<StringId, PrefabNetId>,
 }
 
 impl PrefabNetRegistry {
+    /// Use the same pool as the host and its prefab definition cache.
+    pub fn with_strings(strings: Arc<StringPool>) -> Self {
+        Self {
+            strings,
+            id_to_name: HashMap::new(),
+            name_to_id: HashMap::new(),
+        }
+    }
+
+    pub fn strings(&self) -> &Arc<StringPool> {
+        &self.strings
+    }
+
     pub fn clear(&mut self) {
         self.id_to_name.clear();
         self.name_to_id.clear();
     }
 
-    pub fn register(&mut self, id: PrefabNetId, classname: &str) -> Result<(), String> {
+    /// Register an accepted definition's wire id, returning its host-local name id.
+    pub fn register(&mut self, id: PrefabNetId, classname: &str) -> Result<StringId, String> {
         if !id.is_valid() {
             return Err("prefab_id 0 is reserved".into());
         }
-        let key = normalize_classname(classname);
-        if let Some(existing) = self.name_to_id.get(&key) {
-            if *existing != id.0 {
-                return Err(format!(
-                    "prefab '{key}' already registered as id {existing}, got {}",
-                    id.0
-                ));
-            }
-            return Ok(());
+        let name = normalize_prefab_classname(classname);
+        if !valid_prefab_classname(name) || name.len() > usize::from(u8::MAX) {
+            return Err(format!("invalid prefab classname '{name}'"));
         }
-        if self.id_to_name.contains_key(&id.0) {
+        let key = self.strings.find(name);
+        if let Some(key) = key {
+            if let Some(&existing) = self.name_to_id.get(&key) {
+                if existing != id {
+                    return Err(format!(
+                        "prefab '{name}' already registered as id {}, got {}",
+                        existing.0, id.0
+                    ));
+                }
+                return Ok(key);
+            }
+        }
+        if self.id_to_name.contains_key(&id) {
             return Err(format!("prefab_id {} already used", id.0));
         }
-        self.id_to_name.insert(id.0, key.clone());
-        self.name_to_id.insert(key, id.0);
-        Ok(())
+        let key = key
+            .or_else(|| self.strings.intern(name))
+            .ok_or_else(|| "host string pool is full".to_owned())?;
+        self.id_to_name.insert(id, key);
+        self.name_to_id.insert(key, id);
+        Ok(key)
     }
 
     pub fn id_of(&self, classname: &str) -> Option<PrefabNetId> {
-        let key = normalize_classname(classname);
-        self.name_to_id.get(&key).copied().map(PrefabNetId)
+        let key = self.strings.find(normalize_prefab_classname(classname))?;
+        self.name_to_id.get(&key).copied()
     }
 
-    pub fn name_of(&self, id: PrefabNetId) -> Option<&str> {
-        self.id_to_name.get(&id.0).map(|s| s.as_str())
+    pub fn classname_id(&self, id: PrefabNetId) -> Option<StringId> {
+        self.id_to_name.get(&id).copied()
     }
-
-    /// Deterministic ids for connect init (sorted unique classnames).
-    pub fn assign_ids_sorted(names: &[String]) -> Vec<(PrefabNetId, String)> {
-        let mut uniq: Vec<String> = names.iter().map(|n| normalize_classname(n)).collect();
-        uniq.sort();
-        uniq.dedup();
-        uniq.into_iter()
-            .enumerate()
-            .map(|(i, name)| (PrefabNetId((i as u16) + 1), name))
-            .collect()
-    }
-}
-
-fn normalize_classname(classname: &str) -> String {
-    classname
-        .trim()
-        .trim_end_matches(".prefab")
-        .trim_end_matches(".jsonc")
-        .to_string()
 }

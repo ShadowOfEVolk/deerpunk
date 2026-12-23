@@ -31,9 +31,9 @@ pub struct NetDestroyRpc {
 
 /// Server-authored prefab (`prefabs/{name}.prefab` body as JSON) + stable wire id.
 #[derive(Clone, Debug)]
-pub struct PrefabDefRpc {
+pub struct PrefabDefRpc<'a> {
     pub prefab_id: PrefabNetId,
-    pub name: String,
+    pub name: &'a str,
     pub def: EntityDef,
 }
 
@@ -99,31 +99,19 @@ impl NetDeltaRpc {
     }
 }
 
-impl PrefabDefRpc {
-    pub fn encode(&self) -> Vec<u8> {
-        let json = serde_json::to_vec(&self.def).unwrap_or_default();
-        let name = self.name.as_bytes();
-        let n = name.len().min(255);
-        let jlen = json.len().min(512 * 1024);
-        let mut out = Vec::with_capacity(10 + n + jlen);
-        out.extend_from_slice(&self.prefab_id.0.to_le_bytes());
-        out.push(n as u8);
-        out.extend_from_slice(&name[..n]);
-        out.extend_from_slice(&(jlen as u32).to_le_bytes());
-        out.extend_from_slice(&json[..jlen]);
-        out
-    }
+impl<'a> PrefabDefRpc<'a> {
+    const MAX_JSON_BYTES: usize = 512 * 1024;
 
-    pub fn decode(payload: &[u8]) -> Option<Self> {
+    pub fn decode(payload: &'a [u8]) -> Option<Self> {
         let mut c = Cursor::new(payload);
         let prefab_id = PrefabNetId(c.u16()?);
-        let name = c.string()?;
-        let jlen = {
-            let s = c.take(4)?;
-            u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize
-        };
-        let json = c.take(jlen)?;
-        let def: EntityDef = serde_json::from_slice(json).ok()?;
+        let n = usize::from(c.u8()?);
+        let name = std::str::from_utf8(c.take(n)?).ok()?;
+        let jlen = c.u32()? as usize;
+        if jlen > Self::MAX_JSON_BYTES || jlen != c.remaining() {
+            return None;
+        }
+        let def = serde_json::from_slice(c.take(jlen)?).ok()?;
         Some(Self {
             prefab_id,
             name,
@@ -131,11 +119,24 @@ impl PrefabDefRpc {
         })
     }
 
-    pub fn to_packet(&self) -> Vec<u8> {
-        let mut p = Vec::with_capacity(64);
-        p.push(SVC::PrefabDef as u8);
-        p.extend_from_slice(&self.encode());
-        p
+    /// Encode a complete definition, rejecting entries that do not fit on the wire.
+    pub fn to_packet(&self) -> Option<Vec<u8>> {
+        let n = u8::try_from(self.name.len()).ok()?;
+        let mut out = Vec::with_capacity(64 + usize::from(n));
+        out.push(SVC::PrefabDef as u8);
+        out.extend_from_slice(&self.prefab_id.0.to_le_bytes());
+        out.push(n);
+        out.extend_from_slice(self.name.as_bytes());
+        let length_offset = out.len();
+        out.extend_from_slice(&[0; 4]);
+        let json_offset = out.len();
+        serde_json::to_writer(&mut out, &self.def).ok()?;
+        let jlen = out.len() - json_offset;
+        if jlen > Self::MAX_JSON_BYTES {
+            return None;
+        }
+        out[length_offset..json_offset].copy_from_slice(&(jlen as u32).to_le_bytes());
+        Some(out)
     }
 }
 
@@ -161,6 +162,27 @@ impl NetDestroyRpc {
 mod tests {
     use super::*;
     use crate::network::prefab_net_registry::PrefabNetId;
+
+    #[test]
+    fn prefab_definition_packet_rejects_invalid_utf8_and_trailing_data() {
+        let rpc = PrefabDefRpc {
+            prefab_id: PrefabNetId(17),
+            name: "door",
+            def: serde_json::from_str(r#"{"components":{"NetworkEntity":{"interpolate":false}}}"#)
+                .unwrap(),
+        };
+        let mut packet = rpc.to_packet().unwrap();
+        let decoded = PrefabDefRpc::decode(&packet[1..]).unwrap();
+        assert_eq!(decoded.prefab_id, PrefabNetId(17));
+        assert_eq!(decoded.name, "door");
+        assert!(decoded.def.interp_opt_out());
+
+        packet.push(0);
+        assert!(PrefabDefRpc::decode(&packet[1..]).is_none());
+        packet.pop();
+        packet[4] = 0xff;
+        assert!(PrefabDefRpc::decode(&packet[1..]).is_none());
+    }
 
     #[test]
     fn stream_in_roundtrip() {

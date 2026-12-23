@@ -34,6 +34,7 @@ pub use deerpunk_engine_resource as resource;
 pub use deerpunk_physics as physics;
 pub mod scheduler;
 pub mod sound_event;
+pub mod string_pool;
 pub mod transform;
 pub mod transform_hierarchy;
 pub mod ui_draw;

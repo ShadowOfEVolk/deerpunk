@@ -41,14 +41,16 @@
 //! The bus holds no game logic, no networking and no client state. It is not
 //! thread-safe: every operation belongs to the simulation thread.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use deerpunk_engine_api::signal::{
     SignalBatchRaw, SignalError, SignalRecord, MAX_PHASE_BYTES, MAX_PHASE_RECORDS, MAX_PULL_BYTES,
     MAX_PULL_RECORDS, MAX_QUEUE_BYTES, MAX_QUEUE_RECORDS, MAX_SIGNAL_PAYLOAD_BYTES,
     MAX_TOPIC_METADATA_BYTES, MAX_TOPIC_NAME_BYTES, SIGNAL_TARGET_BROADCAST,
 };
+use deerpunk_engine_common::string_pool::{StringId, StringPool};
 
 /// Drain callback type registered through the FFI layer. The host notifies
 /// it at most once per phase, on the simulation thread; the callee pulls and
@@ -93,11 +95,11 @@ impl Default for Limits {
 /// metadata" value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignalTopicDef {
-    /// Stable topic id assigned at registration; ids are never reused and
-    /// `0` stays invalid so zero-initialized FFI records are rejectable.
+    /// Bus-local topic id assigned at registration, valid until the next
+    /// DLL reset. `0` stays invalid so zero-initialized FFI records are rejectable.
     pub id: u32,
-    /// Unique registration name.
-    pub name: String,
+    /// Unique registration name, sharing the host string pool's bytes.
+    pub name: Arc<str>,
     /// Canonicalized JSON metadata as registered.
     pub metadata: String,
 }
@@ -276,8 +278,9 @@ impl Drop for SignalBatch<'_> {
 /// Engine-owned signal queue and topic registry.
 pub struct SignalBus {
     limits: Limits,
+    strings: Arc<StringPool>,
     topics: Vec<TopicSlot>,
-    topic_ids: HashMap<Box<str>, u32>,
+    topic_ids: HashMap<StringId, u32>,
     /// Active FIFO; a loaned window is always its front prefix.
     main: QueueStorage,
     /// Publications staged while a loan is open, merged into `main` at release.
@@ -304,10 +307,16 @@ struct TopicSlot {
 }
 
 impl SignalBus {
-    /// Creates a bus with the shared delivery/queue caps as limits.
+    /// Creates a standalone bus with an isolated name pool.
     pub fn new() -> Self {
+        Self::with_strings(Arc::new(StringPool::default()))
+    }
+
+    /// Creates a bus that shares topic names with the running host.
+    pub fn with_strings(strings: Arc<StringPool>) -> Self {
         Self {
             limits: Limits::default(),
+            strings,
             topics: Vec::new(),
             topic_ids: HashMap::new(),
             main: QueueStorage::default(),
@@ -329,7 +338,8 @@ impl SignalBus {
     /// The game library was (re)loaded: everything the previous binary owned
     /// is void — registered topics, queued events, counters, the drain
     /// registration and any open loan. The new library starts from an empty
-    /// registry and re-registers its topics and drain.
+    /// registry and re-registers its topics and drain. Interned names belong
+    /// to the host, not the library, and survive the reset.
     pub fn reset_dll(&mut self) {
         if self.active_loan.is_some() {
             log::warn!("signal_bus: dll reset with an open loan; discarding it");
@@ -374,7 +384,10 @@ impl SignalBus {
     /// with identical canonical metadata is idempotent and returns the
     /// existing id; different metadata is [`SignalError::TopicConflict`].
     /// Registration is dynamic: topics may be created at any time, including
-    /// while a loan is open.
+    /// while a loan is open. Only register trusted names from the game's
+    /// bounded vocabulary: valid names remain interned for the host lifetime.
+    /// Returns [`SignalError::InvalidTopic`] for invalid names or metadata,
+    /// or if the host name pool is full and the name is not yet interned.
     pub fn register(&mut self, name: &str, metadata_json: &str) -> Result<u32, SignalError> {
         if name.is_empty() || name.len() > self.limits.name_max_bytes {
             log::debug!(
@@ -385,23 +398,34 @@ impl SignalBus {
             return Err(SignalError::InvalidTopic);
         }
         let canonical = canonical_metadata(metadata_json, self.limits.metadata_max_bytes)?;
-        if let Some(&id) = self.topic_ids.get(name) {
-            if self.topics[(id - 1) as usize].def.metadata == canonical {
-                return Ok(id);
+        let name_id = self.strings.intern(name).ok_or(SignalError::InvalidTopic)?;
+        match self.topic_ids.entry(name_id) {
+            Entry::Occupied(entry) => {
+                let id = *entry.get();
+                if self.topics[(id - 1) as usize].def.metadata == canonical {
+                    Ok(id)
+                } else {
+                    Err(SignalError::TopicConflict)
+                }
             }
-            return Err(SignalError::TopicConflict);
+            Entry::Vacant(entry) => {
+                let id = self.topics.len() as u32 + 1;
+                let name = self
+                    .strings
+                    .resolve(name_id)
+                    .expect("the host pool retains interned names");
+                self.topics.push(TopicSlot {
+                    def: SignalTopicDef {
+                        id,
+                        name,
+                        metadata: canonical,
+                    },
+                    stats: SignalTopicStats::default(),
+                });
+                entry.insert(id);
+                Ok(id)
+            }
         }
-        let id = self.topics.len() as u32 + 1;
-        self.topic_ids.insert(Box::from(name), id);
-        self.topics.push(TopicSlot {
-            def: SignalTopicDef {
-                id,
-                name: name.to_owned(),
-                metadata: canonical,
-            },
-            stats: SignalTopicStats::default(),
-        });
-        Ok(id)
     }
 
     /// Installs the drain callback. Re-installing the same pointer is
@@ -816,8 +840,8 @@ impl SignalBus {
         self.topics.get_mut(topic as usize - 1)
     }
 
-    /// Engine-internal constructor with explicit limits; production uses
-    /// `new`, which derives every cap from the shared constants.
+    /// Standalone test bus with selected limits overridden.
+    #[cfg(test)]
     fn with(limits: Limits) -> Self {
         let mut bus = Self::new();
         bus.limits = limits;
@@ -901,9 +925,21 @@ mod tests {
 
     #[test]
     fn register_assigns_ids_and_rejects_conflicts() {
-        let mut bus = SignalBus::new();
+        let strings = Arc::new(StringPool::default());
+        strings.intern("unrelated/prefab").unwrap();
+        let b_name_id = strings.intern("topic/b").unwrap();
+        let shared_b_name = strings.resolve(b_name_id).unwrap();
+        let mut bus = SignalBus::with_strings(Arc::clone(&strings));
+
         assert_eq!(bus.register("topic/a", "null").unwrap(), 1);
         assert_eq!(bus.register("topic/b", "{}").unwrap(), 2);
+        let snapshot = bus.snapshot();
+        assert_eq!(snapshot.topics[0].def.name.as_ref(), "topic/a");
+        assert!(Arc::ptr_eq(&snapshot.topics[1].def.name, &shared_b_name));
+
+        // A separate bus can use the same name with a different id and metadata.
+        let mut other = SignalBus::with_strings(strings);
+        assert_eq!(other.register("topic/b", "[]").unwrap(), 1);
         // Re-registering with equivalent metadata is idempotent.
         assert_eq!(bus.register("topic/a", " null ").unwrap(), 1);
         assert_eq!(bus.register("topic/b", "{}").unwrap(), 2);
@@ -912,18 +948,28 @@ mod tests {
             bus.register("topic/a", "{}"),
             Err(SignalError::TopicConflict)
         );
-        assert_eq!(bus.register("", "null"), Err(SignalError::InvalidTopic));
-        assert_eq!(
-            bus.register(&"x".repeat(MAX_TOPIC_NAME_BYTES + 1), "null"),
-            Err(SignalError::InvalidTopic)
-        );
-        assert_eq!(
-            bus.register("bad", "not json"),
-            Err(SignalError::InvalidTopic)
-        );
         // Empty metadata is the documented "no metadata" form.
         assert_eq!(bus.register("topic/empty", "").unwrap(), 3);
         assert_eq!(bus.register("topic/empty", "").unwrap(), 3);
+    }
+
+    #[test]
+    fn invalid_registration_does_not_intern_names() {
+        let strings = Arc::new(StringPool::default());
+        let mut bus = SignalBus::with_strings(Arc::clone(&strings));
+        let oversized_name = "é".repeat(MAX_TOPIC_NAME_BYTES / 2 + 1);
+        let oversized_metadata = format!("\"{}\"", "v".repeat(MAX_TOPIC_METADATA_BYTES));
+
+        for (name, metadata) in [
+            ("", "null"),
+            (oversized_name.as_str(), "null"),
+            ("topic/bad-json", "not json"),
+            ("topic/large-json", oversized_metadata.as_str()),
+        ] {
+            assert_eq!(bus.register(name, metadata), Err(SignalError::InvalidTopic));
+            assert_eq!(strings.find(name), None);
+        }
+        assert_eq!(bus.register("topic/valid", "").unwrap(), 1);
     }
 
     #[test]
@@ -935,12 +981,6 @@ mod tests {
         assert_eq!(snapshot.topics.len(), 1);
         assert_eq!(snapshot.topics[0].def.metadata, "{\"a\":[1,2],\"b\":2}");
         assert_eq!(snapshot.topics[0].def.id, 1);
-        // Metadata that only exceeds the cap after canonicalization.
-        let padded = format!("{{\"k\":\"{}\"}}", "v".repeat(MAX_TOPIC_METADATA_BYTES));
-        assert_eq!(
-            bus.register("meta/too-big", &padded),
-            Err(SignalError::InvalidTopic)
-        );
     }
 
     #[test]
@@ -1524,12 +1564,17 @@ mod tests {
 
     #[test]
     fn reset_dll_starts_fresh() {
-        let mut bus = SignalBus::new();
-        bus.register("dll/topic", "{\"v\":1}").unwrap();
+        let strings = Arc::new(StringPool::default());
+        let mut bus = SignalBus::with_strings(Arc::clone(&strings));
+        bus.register("dll/other", "null").unwrap();
+        let topic = bus.register("dll/topic", "{\"v\":1}").unwrap();
+        let name_id = strings.find("dll/topic").unwrap();
+        let old_snapshot = bus.snapshot();
         bus.set_drain(noop_drain).unwrap();
-        bus.publish(1, SIGNAL_TARGET_BROADCAST, b"event").unwrap();
+        bus.publish(topic, SIGNAL_TARGET_BROADCAST, b"event")
+            .unwrap();
         bus.reset_dll();
-        assert_eq!(bus.registered_drain(), None);
+        assert!(bus.registered_drain().is_none());
         assert!(!bus.has_pending());
         assert_eq!(bus.pending_records(), 0);
         let snapshot = bus.snapshot();
@@ -1538,8 +1583,17 @@ mod tests {
         assert_eq!(snapshot.loans_leased, 0);
         assert_eq!(snapshot.phases_run, 0);
         assert!(!snapshot.drain_installed);
-        // The new library registers from a clean id space.
+        // New DLL metadata and topic ids do not depend on the surviving pool.
+        assert_eq!(strings.find("dll/topic"), Some(name_id));
         assert_eq!(bus.register("dll/topic", "{\"v\":2}").unwrap(), 1);
+        assert_eq!(
+            bus.publish(topic, SIGNAL_TARGET_BROADCAST, b"stale-id"),
+            Err(SignalError::UnknownTopic)
+        );
+        assert!(Arc::ptr_eq(
+            &old_snapshot.topics[1].def.name,
+            &bus.snapshot().topics[0].def.name
+        ));
     }
 
     #[test]
@@ -1555,7 +1609,11 @@ mod tests {
             noop_drain as SignalDrainFn
         ));
         assert!(!bus.has_pending());
-        assert_eq!(bus.snapshot().topics[0].def.id, topic);
+        assert_eq!(bus.register("map/topic", " null ").unwrap(), topic);
+        assert_eq!(
+            bus.register("map/topic", "{}"),
+            Err(SignalError::TopicConflict)
+        );
         let stats = bus.snapshot().topics[0].stats;
         assert_eq!(stats.queued_records, 0, "nothing remains queued");
         assert_eq!(stats.published, 1, "cumulative counters survive");

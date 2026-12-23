@@ -69,12 +69,13 @@ impl AbiSignature {
     }
 }
 
-/// Declared ABI of the world, client world, auth and transmit tap SDK wrappers.
+/// Declared ABI of the SDK tables covered by the trampoline check.
 pub fn api_abi_signatures() -> impl Iterator<Item = (&'static str, AbiSignature)> {
     crate::world::WORLD_API_ABI
         .iter()
         .chain(crate::client_world::CLIENT_WORLD_API_ABI.iter())
         .chain(crate::auth::AUTH_API_ABI.iter())
+        .chain(crate::strings::STRINGS_API_ABI.iter())
         .chain(crate::voice::VOICE_TAP_API_ABI.iter())
         .copied()
 }
