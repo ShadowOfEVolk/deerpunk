@@ -195,11 +195,21 @@ packet. When more are pending, it cycles through the unacknowledged windows
 so new input can reach a stalled server while missing commands are retransmitted.
 The server still accepts only consecutive sequences.
 
-If the server drops simulation time beyond `sv_maxcatchupms`, it trims each
-timed queue to the newest whole commands fitting that window, always keeping
-the newest sample. Older taps are not replayed. The next consumed command's
-normal authoritative ack retires the discarded prefix; prediction replays only
-the commands after that ack. No movement credit is granted for discarded time.
+At `cl_cmdrate 1`, one packet can carry at most 16 samples per second. At
+60 input frames per second the ring will fill. Restoring the packet rate
+allows the server to catch up, even if the player keeps moving.
+
+The server trims stale input in two cases:
+
+- If it drops simulation time beyond `sv_maxcatchupms`, it keeps the newest
+  whole commands fitting that window.
+- If a player's queue stays backlogged for 200 ms after exhausting movement
+  credit, it keeps the newest whole commands fitting the available credit.
+
+Both paths keep at least the latest sample, even if it has to wait for credit.
+Older taps can be lost. The next consumed command's normal authoritative ack
+retires the discarded prefix; prediction replays only the commands after that
+ack. Discarded time grants no movement credit.
 
 ## Server: pop until empty, ack is automatic
 
@@ -429,8 +439,8 @@ What healthy output looks like:
 
 - `usercmd_ack` advances monotonically and `server_feet()` returns `Some` for
   the same sequence.
-- At `cl_cmdrate 5` the pawn still moves at full frame-rate smoothness —
-  commands are batched, not dropped.
+- At `cl_cmdrate 5`, up to 80 samples per second fit before retransmissions.
+  Above that rate, expect the ring to fill and prediction to stall.
 - With `cl_predict 0` the red ball and the pawn coincide; turn it back on and
   the pawn leads by roughly one round-trip.
 - Under artificial loss the red ball teleports on packet arrival, the blue one

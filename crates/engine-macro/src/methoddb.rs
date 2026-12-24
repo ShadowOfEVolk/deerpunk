@@ -296,11 +296,17 @@ fn classify_ty(ty: &Type) -> syn::Result<AbiType> {
                 "unsupported reference (use &str, &[u8], &[u64], &mut f32, or &mut PhysicsTraceResult)",
             )),
         },
-        Type::Ptr(ptr) => match &*ptr.elem {
-            Type::Path(syn::TypePath { qself: None, path, .. })
-                if ptr.mutability.is_none()
-                    && path_last_ident(path)
-                        .map(|i| i == "ComponentRegisterDesc")
+         Type::Ptr(ptr) => match &*ptr.elem {
+             Type::Path(syn::TypePath { qself: None, path, .. })
+                 if ptr.mutability.is_none()
+                     && path_last_ident(path).is_some_and(|i| i == "ResourceLoaderDesc") =>
+             {
+                 Ok(AbiType::ConstResourceLoaderDescPtr)
+             }
+             Type::Path(syn::TypePath { qself: None, path, .. })
+                 if ptr.mutability.is_none()
+                     && path_last_ident(path)
+                         .map(|i| i == "ComponentRegisterDesc")
                         .unwrap_or(false) =>
             {
                 Ok(AbiType::ConstComponentRegisterDescPtr)
@@ -481,11 +487,11 @@ fn classify_return(output: &ReturnType) -> syn::Result<ReturnMode> {
                 Ok(ReturnMode::RawBool)
             }
             Type::Path(syn::TypePath { qself: None, path, .. }) if path.is_ident("f32") => {
-                Ok(ReturnMode::RawF32)
-            }
-            Type::Ptr(ptr) => match &*ptr.elem {
-                Type::Path(syn::TypePath { qself: None, path, .. })
-                    if ptr.const_token.is_some() && path.is_ident("u8") =>
+                 Ok(ReturnMode::RawF32)
+             }
+             Type::Ptr(ptr) => match &*ptr.elem {
+                 Type::Path(syn::TypePath { qself: None, path, .. })
+                     if ptr.const_token.is_some() && path.is_ident("u8") =>
                 {
                     Ok(ReturnMode::RawConstU8)
                 }

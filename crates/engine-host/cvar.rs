@@ -13,6 +13,19 @@ deerpunk_engine_common::cvar_def!(
     "Maximum client frames per second, including headless and inspector steps (whole FPS; 0 = unlimited)."
 );
 
+deerpunk_engine_common::cvar_def!(
+    "ui_language",
+    "en",
+    "Client language pack, mounted at startup (en = base game).",
+    ARCHIVE
+);
+
+deerpunk_engine_common::cvar_def!(
+    "fs_mount_l10n",
+    "1",
+    "Mount the selected language pack at client startup."
+);
+
 const TIME_SCALE: &str = "sys_timescale";
 const PAUSED: &str = "sys_paused";
 pub(crate) const ECS_LOG_REGISTRATION: &str = "ecs_log_registration";

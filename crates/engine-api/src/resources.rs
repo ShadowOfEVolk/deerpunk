@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 
 use crate::Resolver;
+pub use deerpunk_engine_common::resource::locale::LocaleMount;
 
 fn resolve(r: Resolver, name: &str) -> *const () {
     let bytes = name.as_bytes();
@@ -34,10 +35,16 @@ pub struct ResourceLoaderDesc {
     pub drop_fn: DropFn,
 }
 
+#[deerpunk_engine_macro::api_table(RESOURCES_API_ABI)]
 pub struct ResourcesApi {
     ctx: *mut u8,
+    #[api("v1:resources:locale_root")]
+    locale_root_fn: Option<extern "C" fn(*mut u8, *mut u8, usize) -> i32>,
+    #[api("v1:resources:register")]
     register_fn: extern "C" fn(*mut u8, *const ResourceLoaderDesc) -> i32,
+    #[api("v1:resources:load_material")]
     load_material_fn: extern "C" fn(*mut u8, *const u8, usize) -> u64,
+    #[api("v1:resources:is_loaded")]
     is_loaded_fn: extern "C" fn(*mut u8, u64) -> i32,
 }
 
@@ -46,14 +53,37 @@ unsafe impl Sync for ResourcesApi {}
 
 impl ResourcesApi {
     pub fn new(ctx: *mut u8, r: Resolver) -> Self {
+        let name = b"v1:resources:locale_root";
+        let locale = r(name.as_ptr(), name.len());
         Self {
             ctx,
+            // SAFETY: The ABI table checks this signature. The server facade
+            // deliberately has no client presentation mount.
+            locale_root_fn: (!locale.is_null()).then(|| unsafe { crate::fn_from_erased(locale) }),
             register_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:resources:register")) },
             load_material_fn: unsafe {
                 crate::fn_from_erased(resolve(r, "v1:resources:load_material"))
             },
             is_loaded_fn: unsafe { crate::fn_from_erased(resolve(r, "v1:resources:is_loaded")) },
         }
+    }
+
+    /// Snapshot the startup mount. No host pointers are retained by the DLL.
+    pub fn locale(&self) -> LocaleMount {
+        let Some(read) = self.locale_root_fn else {
+            return LocaleMount::default();
+        };
+        let size = read(self.ctx, std::ptr::null_mut(), 0);
+        if size <= 0 {
+            return LocaleMount::default();
+        }
+        let mut bytes = vec![0; size as usize];
+        if read(self.ctx, bytes.as_mut_ptr(), bytes.len()) != size {
+            return LocaleMount::default();
+        }
+        String::from_utf8(bytes)
+            .map(|path| LocaleMount::from_root(path.into()))
+            .unwrap_or_default()
     }
 
     /// Register a loader on the host [`ResourceManager`].

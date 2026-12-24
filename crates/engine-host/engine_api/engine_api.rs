@@ -88,8 +88,9 @@ impl MethodDB {
         db.facade = true;
         // Unlike shared host methods, client auth uses the Host pointer
         // directly, which is not a valid context on the simulation thread.
-        db.hashmap
-            .retain(|name, _| !name.starts_with("v1:auth:client_"));
+        db.hashmap.retain(|name, _| {
+            !name.starts_with("v1:auth:client_") && *name != "v1:resources:locale_root"
+        });
         for method in inventory::iter::<EngineApiServerMethod> {
             db.hashmap.insert(method.name, method.callback);
         }
@@ -184,6 +185,7 @@ mod tests {
                 || name.starts_with("v1:client_world:")
                 || name.starts_with("v1:auth:")
                 || name.starts_with("v1:strings:")
+                || name.starts_with("v1:resources:")
                 || *name == "v1:players:auth_id";
             if in_scope && !declared.contains_key(name) {
                 drift.push(format!("{name}: generated trampoline without declared ABI"));

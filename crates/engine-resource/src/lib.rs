@@ -3,6 +3,7 @@
 pub mod internal_assets;
 pub mod loader;
 pub mod loaders;
+pub mod locale;
 pub mod mesh;
 pub mod mesh_allocator;
 pub mod mesh_content;
@@ -118,6 +119,7 @@ struct ResourceManagerInner {
     assets: HashMap<AssetId, AssetRecord>,
     next_id: u64,
     base_dir: PathBuf,
+    locale: locale::LocaleMount,
     fallback_mesh: Option<Mesh>,
 }
 
@@ -161,9 +163,15 @@ impl ResourceManager {
                 assets: HashMap::new(),
                 next_id: 1,
                 base_dir: PathBuf::new(),
+                locale: locale::LocaleMount::default(),
                 fallback_mesh: None,
             }),
         }
+    }
+
+    /// Configure before loading client content. Cached keys remain logical URIs.
+    pub fn set_locale(&self, locale: locale::LocaleMount) {
+        self.inner.borrow_mut().locale = locale;
     }
 
     pub fn set_base_dir(&self, dir: impl Into<PathBuf>) {
@@ -240,7 +248,7 @@ impl ResourceManager {
         }
 
         let (protocol, path, query) = parse_uri(uri);
-        let (id, state, loader, fallback_mesh) = {
+        let (id, state, loader, fallback_mesh, replacement) = {
             let mut inner = self.inner.borrow_mut();
             if let Some(&id) = inner.keys.get(uri) {
                 // A cache miss for a live record means the previous load failed.
@@ -253,6 +261,11 @@ impl ResourceManager {
 
             let state = Arc::new(Mutex::new(ResourceState::Pending));
             let loader_id = Self::resolve_loader_id_inner(&inner, &opts, protocol, path, &query);
+            let replacement = if loader_id == "file" {
+                inner.locale.replacement(Path::new(path))
+            } else {
+                None
+            };
             let loader = inner.loaders.get(loader_id).cloned();
             let fallback_mesh = inner.fallback_mesh.clone();
 
@@ -273,13 +286,17 @@ impl ResourceManager {
                 },
             );
 
-            (id, state, loader, fallback_mesh)
+            (id, state, loader, fallback_mesh, replacement)
         };
 
         // Attribute allocations the loader makes to the asset domain (no-op
         // when the binary did not install a scope).
         let load_scope = LOAD_SCOPE.get().map(|hook| hook());
-        let load_result = loader.as_ref().map(|l| l.load(path, &query));
+        let source = replacement
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or(path);
+        let load_result = loader.as_ref().map(|l| l.load(source, &query));
         drop(load_scope);
 
         let (type_name, size) = match load_result {
@@ -403,7 +420,11 @@ impl ResourceManager {
     }
 
     pub fn uri_for(&self, id: AssetId) -> Option<String> {
-        self.inner.borrow().assets.get(&id).map(|r| r.uri.to_string())
+        self.inner
+            .borrow()
+            .assets
+            .get(&id)
+            .map(|r| r.uri.to_string())
     }
 
     pub fn is_loaded(&self, id: AssetId) -> bool {
@@ -470,7 +491,10 @@ impl ResourceManager {
                 return kind;
             }
         }
-        if let Some(id) = extension.as_deref().and_then(|ext| inner.extensions.get(ext)) {
+        if let Some(id) = extension
+            .as_deref()
+            .and_then(|ext| inner.extensions.get(ext))
+        {
             return id;
         }
         protocol
@@ -513,7 +537,9 @@ fn parse_uri(uri: &str) -> (&str, &str, Cow<'_, str>) {
         Some((pq, frag)) => (pq, Some(frag)),
         None => (rest, None),
     };
-    let (path, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
     let query = match fragment {
         Some(f) if query.is_empty() => Cow::Borrowed(f),
         Some(f) => Cow::Owned(format!("{query}&{f}")),
@@ -543,7 +569,9 @@ mod tests {
         let alias = "test-alias";
         let opts = LoadOpts::new().alias(alias);
         assert_eq!(
-            resources.load_with::<i32>("virtual://test", opts.clone()).id(),
+            resources
+                .load_with::<i32>("virtual://test", opts.clone())
+                .id(),
             original.id()
         );
         assert_eq!(

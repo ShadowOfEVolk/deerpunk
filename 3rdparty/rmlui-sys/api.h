@@ -168,7 +168,7 @@ void rmlui_process_key_down(rmlui_handle_t ctx, int key);
 void rmlui_process_key_up(rmlui_handle_t ctx, int key);
 void rmlui_process_text_input(rmlui_handle_t ctx, unsigned int codepoint);
 
-int rmlui_load_font(const char* path);
+ int rmlui_load_font(const char* path, const char* family, int bold);
 
 /**
  * Dump the post-layout document tree as text (read-only depth-first walk).

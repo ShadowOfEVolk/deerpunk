@@ -76,6 +76,7 @@ pub fn api_abi_signatures() -> impl Iterator<Item = (&'static str, AbiSignature)
         .chain(crate::client_world::CLIENT_WORLD_API_ABI.iter())
         .chain(crate::auth::AUTH_API_ABI.iter())
         .chain(crate::strings::STRINGS_API_ABI.iter())
+        .chain(crate::resources::RESOURCES_API_ABI.iter())
         .chain(crate::voice::VOICE_TAP_API_ABI.iter())
         .copied()
 }

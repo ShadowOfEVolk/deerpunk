@@ -123,8 +123,8 @@ struct CharacterEntry {
     body: RigidBodyHandle,
     collider: ColliderHandle,
     shape: SharedShape,
-    /// Half-height + radius (debug / telemetry). Shape is feet-origin (see upsert).
-    center_offset: f32,
+    radius: f32,
+    half_height: f32,
     step_height: f32,
     max_slope_deg: f32,
     grounded: bool,
@@ -579,11 +579,22 @@ impl RapierPhysicsBackend {
     }
 
     fn upsert_character(&mut self, entity: u64, position: [f32; 3], cc: &CharacterController) {
-        self.remove_character(entity);
-
         let radius = cc.radius.max(0.1);
         let half_height = cc.half_height.max(0.1);
         let center_offset = half_height + radius;
+        if let Some(entry) = self.characters.get_mut(&entity) {
+            // Velocity and grounded updates must not disturb ongoing contacts.
+            if entry.radius != radius || entry.half_height != half_height {
+                let shape = SharedShape::capsule_z(half_height, radius);
+                let collider = &mut self.world.inner.colliders[entry.collider];
+                collider.set_shape(shape.clone());
+                collider.set_translation_wrt_parent(Vec3::Z * center_offset);
+                entry.shape = shape;
+                entry.radius = radius;
+                entry.half_height = half_height;
+            }
+            return;
+        }
         // Centered capsule (KCC-stable). Body/ECS = feet; collider + move_shape use +Z offset.
         let shape = SharedShape::capsule_z(half_height, radius);
         let feet = Vec3::from_array(position);
@@ -609,7 +620,8 @@ impl RapierPhysicsBackend {
                 body,
                 collider,
                 shape,
-                center_offset,
+                radius,
+                half_height,
                 step_height: cc.step_height.max(0.0),
                 max_slope_deg: cc.max_slope_deg.max(1.0),
                 grounded: false,
@@ -624,7 +636,6 @@ impl RapierPhysicsBackend {
             self.body_entity.remove(&entry.body);
             self.contact_pairs
                 .retain(|(a, b), _| *a != entity && *b != entity);
-            let _ = entry.collider;
         }
     }
 
@@ -733,21 +744,23 @@ impl RapierPhysicsBackend {
 
     /// Per-entity sync (Flecs system `PhysicsSyncIn`).
     pub(crate) fn integrate_character(&mut self, world: &World, entity: u64, dt: f32) {
-        let Some(entry) = self.characters.get(&entity) else {
+        let Some(cc) = world.get::<CharacterController>(entity, self.char_id) else {
             return;
         };
-        let cc_id = world.component_init::<CharacterController>();
-        let t_ptr = world.get_raw(entity, self.transform_id);
-        if t_ptr.is_null() {
-            return;
-        }
-        let Some(cc) = world.get::<CharacterController>(entity, cc_id) else {
+        let Some(t) = world.get::<TransformView>(entity, self.transform_id) else {
             return;
         };
-        let t = unsafe { &*(t_ptr as *const TransformView) };
+        // A prefab may set its controller before the transform exists.
+        let entry = match self.characters.get(&entity) {
+            Some(entry) => entry,
+            None => {
+                self.upsert_character(entity, t.position.to_array(), &cc);
+                &self.characters[&entity]
+            }
+        };
         let body = entry.body;
         let shape = entry.shape.clone();
-        let center_offset = entry.center_offset.max(cc.center_offset());
+        let center_offset = cc.center_offset();
         let controller = Self::kcc_for(entry);
         let noclip = cc.noclip();
         let manual = cc.manual_move();
@@ -762,7 +775,6 @@ impl RapierPhysicsBackend {
         if manual {
             if let Some(entry) = self.characters.get_mut(&entity) {
                 entry.grounded = cc.grounded != 0;
-                entry.center_offset = center_offset;
                 entry.step_height = cc.step_height.max(0.0);
                 entry.max_slope_deg = cc.max_slope_deg.max(1.0);
             }
@@ -794,7 +806,6 @@ impl RapierPhysicsBackend {
         }
         if let Some(entry) = self.characters.get_mut(&entity) {
             entry.grounded = grounded;
-            entry.center_offset = center_offset;
             entry.step_height = cc.step_height.max(0.0);
             entry.max_slope_deg = cc.max_slope_deg.max(1.0);
         }
@@ -2065,6 +2076,24 @@ impl PhysicsBackend for RapierPhysicsBackend {
 
     fn step(&mut self, dt: f32) {
         self.world.step(dt);
+        let quarantine = self.world.inner.quarantine();
+        for handle in quarantine.bodies() {
+            let body = &self.world.inner.bodies[*handle];
+            let entity = self.body_entity.get(handle);
+            log::error!(
+                target: "physics",
+                "non-finite body quarantined: entity={entity:?} handle={handle:?} \
+                 type={:?} dt={dt} last_pose={:?} input={:?}",
+                body.body_type(),
+                body.position(),
+                entity
+                    .and_then(|id| self.applied_velocity.get(id))
+                    .map(|v| (v.linear, v.angular)),
+            );
+        }
+        for handle in quarantine.colliders() {
+            log::error!(target: "physics", "non-finite collider quarantined: {handle:?}");
+        }
     }
 
     fn writeback(&mut self, world: &World) {
@@ -2185,17 +2214,18 @@ impl PhysicsBackend for RapierPhysicsBackend {
         {
             log::error!("[physics] OnRemove PhysCollider observer failed");
         }
-        // OnAdd only — writeback must not recreate the kinematic capsule every tick.
+        // OnAdd runs before Flecs copies the value into the new component slot.
+        // Only OnSet may read the authored radius and half-height.
         if world
             .register_observer(
                 "CharacterController",
-                &[deerpunk_engine_world::WatchEvent::OnAdd],
+                &[deerpunk_engine_world::WatchEvent::OnSet],
                 self_ptr,
                 on_char_set,
             )
             .is_err()
         {
-            log::error!("[physics] OnAdd CharacterController observer failed");
+            log::error!("[physics] OnSet CharacterController observer failed");
         }
         if world
             .register_observer(
@@ -2334,13 +2364,9 @@ extern "C-unwind" fn observer_character_set(
         let Some(c) = world.get::<CharacterController>(e, backend.char_id) else {
             continue;
         };
-        let t_ptr = world.get_raw(e, backend.transform_id);
-        if t_ptr.is_null() {
-            log::warn!("[physics] CharacterController OnAdd entity={e:#x}: no Transform");
-            continue;
+        if let Some(t) = world.get::<TransformView>(e, backend.transform_id) {
+            backend.upsert_character(e, t.position.to_array(), &c);
         }
-        let t = unsafe { &*(t_ptr as *const TransformView) };
-        backend.upsert_character(e, t.position.to_array(), &c);
     }
 }
 
@@ -2779,6 +2805,49 @@ mod tests {
                 ArenaCollider::default(),
             ],
             count: 1,
+        }
+    }
+
+    #[test]
+    fn character_capsule_uses_authored_dimensions_and_follows_stance() {
+        for controller_first in [false, true] {
+            let (mut backend, world) = attached_backend();
+            let player = world.spawn();
+            let mut cc = CharacterController::hl_standing();
+            cc.set_manual_move(true);
+            let feet = [100.0, 200.0, -108.0];
+            if controller_first {
+                world.set(player, backend.char_id, cc);
+            }
+            world.set(player, backend.transform_id, transform_at(feet));
+            if !controller_first {
+                world.set(player, backend.char_id, cc);
+            }
+            let dt = 1.0 / 60.0;
+            backend.advance(&world, dt);
+            let body = backend.characters[&player].body;
+            let collider = backend.characters[&player].collider;
+            for (radius, half_height) in [(16., 20.), (16., 2.), (12., 6.), (16., 20.)] {
+                if (cc.radius, cc.half_height) != (radius, half_height) {
+                    cc.radius = radius;
+                    cc.half_height = half_height;
+                    world.set(player, backend.char_id, cc);
+                    backend.advance(&world, dt);
+                }
+                let physics = &backend.world.inner;
+                let bounds = physics.colliders[collider].compute_aabb();
+                assert_eq!(bounds.mins.z, feet[2]);
+                assert_eq!(bounds.maxs.z, feet[2] + 2.0 * (radius + half_height));
+                assert_eq!(bounds.maxs.x, feet[0] + radius);
+                assert!(physics.bodies[body].is_enabled());
+                assert!(physics.quarantine().is_empty());
+                cc.velocity[0] += 1.;
+                world.set(player, backend.char_id, cc);
+                assert_eq!(backend.characters[&player].body, body);
+                assert_eq!(backend.characters[&player].collider, collider);
+            }
+            world.remove(player, backend.char_id);
+            assert!(!backend.world.inner.bodies.contains(body));
         }
     }
 

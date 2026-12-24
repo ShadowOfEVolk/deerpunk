@@ -334,10 +334,14 @@ pub struct Host {
 /// The engine's built-in backend: kira under `audio-kira`, `NullAudio`
 /// otherwise. A gamelib replaces it at runtime through `v1:audio:set_provider`.
 #[cfg(feature = "client")]
-fn default_audio_backend() -> Box<dyn deerpunk_engine_client::AudioBackend> {
+fn default_audio_backend(
+    _locale: &deerpunk_engine_common::resource::locale::LocaleMount,
+) -> Box<dyn deerpunk_engine_client::AudioBackend> {
     #[cfg(feature = "audio-kira")]
     {
-        Box::new(deerpunk_engine_client_kira::KiraBackend::default())
+        Box::new(deerpunk_engine_client_kira::KiraBackend::with_locale(
+            _locale.clone(),
+        ))
     }
     #[cfg(not(feature = "audio-kira"))]
     {
@@ -701,6 +705,26 @@ impl Host {
         if self.client_engine.is_some() {
             return;
         }
+        // +map and the rest of stuffcmds need a running client. The language
+        // must be known earlier, before the first font, texture or DLL loads.
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "+ui_language" {
+                if let Some(value) = args.next() {
+                    self.cvar.set("ui_language", &value);
+                }
+            }
+        }
+        if self.cvar.get_bool_or("fs_mount_l10n", true) {
+            let language = self.cvar.get_string("ui_language").unwrap_or_default();
+            self.fs.locale = deerpunk_engine_common::resource::locale::LocaleMount::for_game(
+                self.fs.gamedir(),
+                &language,
+            );
+        }
+        self.resources.set_locale(self.fs.locale.clone());
+        deerpunk_ui::set_locale(self.fs.locale.clone());
+
         let startup = deerpunk_engine_client::client_engine::RendererStartup {
             hal_labels: self.cvar.get_bool_or("r_wgpu_hal_labels", true),
             validation: self.cvar.get_bool_or("r_wgpu_validation", false),
@@ -739,7 +763,11 @@ impl Host {
             let client = self.client_engine.as_mut().unwrap();
             client.init_ui(gamedir_ui);
             if self.audio_enabled {
-                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+                client.set_audio_backend(
+                    default_audio_backend(&self.fs.locale),
+                    &gamedir,
+                    &self.resources,
+                );
             }
         }
         self.rebind_cmd_refs();
@@ -979,7 +1007,11 @@ impl Host {
         let gamedir = self.fs.gamedir().to_path_buf();
         if provider.is_null() {
             if let Some(client) = self.client_engine.as_mut() {
-                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+                client.set_audio_backend(
+                    default_audio_backend(&self.fs.locale),
+                    &gamedir,
+                    &self.resources,
+                );
             }
             return true;
         }
@@ -998,7 +1030,11 @@ impl Host {
         if !ready {
             log::warn!("[host] audio provider init failed — restoring the default backend");
             if let Some(client) = self.client_engine.as_mut() {
-                client.set_audio_backend(default_audio_backend(), &gamedir, &self.resources);
+                client.set_audio_backend(
+                    default_audio_backend(&self.fs.locale),
+                    &gamedir,
+                    &self.resources,
+                );
             }
         }
         ready

@@ -711,23 +711,25 @@ impl Drop for UiRuntime {
 }
 
 fn load_default_fonts() -> bool {
-    let base = assets::ui_base_path();
     let mut ok = false;
-    for name in [
-        "LatoLatin-Regular.ttf",
-        "LatoLatin-Bold.ttf",
-        "VT323-Regular.ttf",
-        "font.ttf",
+    for (name, family, bold) in [
+        ("LatoLatin-Regular.ttf", c"LatoLatin", false),
+        ("LatoLatin-Bold.ttf", c"LatoLatin", true),
+        ("VT323-Regular.ttf", c"VT323", false),
+        ("font.ttf", c"", false),
     ] {
         let rel = format!("{}{name}", paths::FONTS);
-        let abs = base.join(&rel);
+        let abs = assets::ui_file(&rel);
         if !abs.is_file() {
             continue;
         }
         let Ok(c) = CString::new(rel.clone()) else {
             continue;
         };
-        if unsafe { ffi::rmlui_load_font(c.as_ptr()) } != 0 {
+        // Keep stylesheet family names stable when a language pack supplies
+        // a different typeface. The unassigned extra face is a glyph fallback.
+        // SAFETY: Both NUL-terminated strings outlive this synchronous load.
+        if unsafe { ffi::rmlui_load_font(c.as_ptr(), family.as_ptr(), bold.into()) } != 0 {
             log::debug!(target: "ui", "font loaded: {rel}");
             ok = true;
         }
@@ -1137,7 +1139,7 @@ pub unsafe extern "C" fn rust_file_open(path: *const c_char) -> *mut std::ffi::c
         return ptr::null_mut();
     }
     let rel = CStr::from_ptr(path).to_string_lossy();
-    let full = assets::ui_base_path().join(rel.as_ref());
+    let full = assets::ui_file(&rel);
     match std::fs::read(&full) {
         Ok(data) => Box::into_raw(Box::new(FileState { data, pos: 0 })) as *mut _,
         Err(e) => {

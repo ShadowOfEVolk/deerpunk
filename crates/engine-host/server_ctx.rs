@@ -3150,6 +3150,70 @@ pub(super) mod tests {
 
     #[cfg(feature = "client")]
     #[test]
+    fn restoring_cmdrate_from_one_to_thirty_drains_prediction_history() {
+        use deerpunk_engine_client::usercmd_channel::UsercmdChannel;
+        use deerpunk_engine_common::components::TransformComponent;
+
+        let mut ctx = test_ctx();
+        ctx.engine.set_enabled(true);
+        ctx.engine.players.connect_local("local");
+        ctx.engine.slots_play.mark_ready(0);
+        let pawn = ctx.engine.world.spawn();
+        let tid = ctx.engine.world.component_init::<TransformComponent>();
+        ctx.engine.players.set_entity(0, pawn);
+        let mut client = UsercmdChannel::default();
+        let mut packet = [0; 1 + UserCmd::MAX_BATCH * USERCMD_SIZE];
+        let mut bytes = [0; USERCMD_SIZE];
+        let mut refused = false;
+
+        // 60 input frames/s, 30 server ticks/s. Keep moving throughout:
+        // recovery must not depend on idling or a missed server deadline.
+        for tick in 1..=120 {
+            let cmdrate = if tick <= 60 { 1 } else { 30 };
+            for _ in 0..2 {
+                let cmd = UserCmd {
+                    duration_us: 16_667,
+                    axes: [1.0, 0.0, 0.0, 0.0],
+                    ..Default::default()
+                };
+                if client.queue_timed(cmd).is_none() {
+                    assert!(tick < 90, "input still refused at tick {tick}");
+                    refused = true;
+                }
+            }
+            if tick % (30 / cmdrate) == 0 {
+                let n = client.flush_packet(tick as f32 / 30.0, &mut packet);
+                ctx.parse_client_message(0, &packet[..n]);
+            }
+            ctx.engine.players.replenish_cmd_budget(1.0 / 30.0);
+            while ctx.api_players_pop_usercmd(0, bytes.as_mut_ptr(), bytes.len()) == 0 {
+                let cmd = UserCmd::decode(&bytes).unwrap();
+                ctx.engine.world.set(
+                    pawn,
+                    tid,
+                    TransformComponent {
+                        position: glam::Vec3::X * cmd.sequence as f32,
+                        ..Default::default()
+                    },
+                );
+            }
+            ctx.finish_sim_step();
+            ctx.deliver_usercmd_acks();
+            for packet in ctx.loopback.receive_server_packets() {
+                let ack = UserCmdAckRpc::decode_packet(&packet).unwrap();
+                client.set_ack(ack.ack_sequence, ack.position);
+            }
+            if tick >= 90 {
+                assert!(client.pending_sequences().count() <= 1, "tick {tick}");
+                let seq = client.incoming_acknowledged;
+                assert_eq!(client.ack_position, Some([seq as f32, 0.0, 0.0]));
+            }
+        }
+        assert!(refused, "the low packet rate must saturate the ring");
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
     fn stalled_input_retires_stale_prefix_and_replays_only_newer_samples() {
         use deerpunk_engine_client::usercmd_channel::UsercmdChannel;
         use deerpunk_engine_common::components::TransformComponent;

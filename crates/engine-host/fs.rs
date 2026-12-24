@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 pub struct FileSystem {
     initialized: bool,
     gamedir: PathBuf,
+    pub(crate) locale: deerpunk_engine_common::resource::locale::LocaleMount,
 }
 
 impl FileSystem {
@@ -12,6 +13,7 @@ impl FileSystem {
         Self {
             initialized: false,
             gamedir: PathBuf::new(),
+            locale: Default::default(),
         }
     }
 
@@ -33,6 +35,12 @@ impl FileSystem {
         } else {
             self.gamedir.join(path)
         }
+    }
+
+    /// Only client presentation reads opt into language packs. Commands, game
+    /// scripts, the server and all writes use the original `resolve_path`.
+    pub(crate) fn resolve_asset(&self, path: &str) -> PathBuf {
+        self.locale.resolve(&self.gamedir, Path::new(path))
     }
 
     pub fn shutdown(&mut self) {

@@ -883,10 +883,13 @@ void rmlui_process_text_input(rmlui_handle_t ctx, unsigned int codepoint)
     }
 }
 
-int rmlui_load_font(const char* path)
-{
-    return Rml::LoadFontFace(path) ? 1 : 0;
-}
+ int rmlui_load_font(const char* path, const char* family, int bold)
+ {
+     if (!family || !*family)
+         return Rml::LoadFontFace(path, true) ? 1 : 0;
+     auto weight = bold ? Rml::Style::FontWeight::Bold : Rml::Style::FontWeight::Normal;
+     return Rml::LoadFontFace(path, family, Rml::Style::FontStyle::Normal, weight) ? 1 : 0;
+ }
 
 // ---- document tree dump (read-only; agent tooling) -----------------------
 

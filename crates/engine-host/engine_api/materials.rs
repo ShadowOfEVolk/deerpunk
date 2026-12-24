@@ -30,7 +30,7 @@ pub(crate) fn materials_load_asset_with_defines(
     if path.contains('#') || path.contains("://") {
         return host.resources.load::<MaterialAsset>(path).id().0;
     }
-    let resolved = host.fs.resolve_path(path);
+    let resolved = host.fs.resolve_asset(path);
     let source = match std::fs::read_to_string(&resolved) {
         Ok(s) => s,
         Err(e) => {

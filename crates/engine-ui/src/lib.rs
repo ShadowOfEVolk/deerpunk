@@ -11,7 +11,7 @@ mod ffi;
 mod runtime;
 mod surface;
 
-pub use assets::{register_ui_loaders, UiAssetSource, UiDirAssets};
+pub use assets::{register_ui_loaders, set_locale, UiAssetSource, UiDirAssets};
 pub use deerpunk_engine_common::ui_draw::{UiFrame, UiVertex};
 pub use runtime::{
     alloc_texture_id, drain_commands, lua_eval, set_client_in_game, set_content_root,

@@ -5,7 +5,7 @@ use deerpunk_engine_common::cvar_def::ARCHIVE;
 deerpunk_engine_common::cvar_def!(
     "cl_cmdrate",
     "30",
-    "Max UserCmd sends per second from client (0 = every frame). Does not affect server replication tick.",
+    "Max movement packets per second (0 = every frame). Each packet can carry up to 16 timed UserCmds.",
     ARCHIVE
 );
 
@@ -1061,6 +1061,21 @@ impl crate::Host {
 
 #[methoddb::namespace(name = "v1:resources", on_host, scope = ["server", "client"])]
 impl crate::Host {
+    /// Length of the mounted package path in UTF-8 bytes; zero for the base game.
+    /// # Safety
+    /// A non-null `out` must be writable for `capacity` bytes during this call.
+    #[methoddb::bind(name = "locale_root")]
+    pub unsafe fn api_resources_locale_root(&self, out: *mut u8, capacity: usize) -> i32 {
+        let Some(root) = self.fs.locale.root() else {
+            return 0;
+        };
+        let Some(path) = root.to_str() else {
+            return -1;
+        };
+        // SAFETY: The caller owns the output buffer, separate from the mount.
+        unsafe { crate::cvar::write_cvar_string(path, out, capacity) }
+    }
+
     #[methoddb::bind(name = "register")]
     pub fn api_resources_register(&mut self, desc: &ResourceLoaderDesc) -> i32 {
         crate::engine_api::resources::register_loader_desc(self, desc)
@@ -2442,7 +2457,7 @@ impl crate::Host {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
-        match self.fs.read_file(path) {
+        match std::fs::read(self.fs.resolve_asset(path)) {
             Ok(bytes) => {
                 let handle = ce.anim_skeleton_load(&bytes);
                 if handle == 0 {
@@ -2463,7 +2478,7 @@ impl crate::Host {
         let Some(ce) = self.client_engine.as_mut() else {
             return 0;
         };
-        match self.fs.read_file(path) {
+        match std::fs::read(self.fs.resolve_asset(path)) {
             Ok(bytes) => {
                 let handle = ce.anim_animation_load(&bytes);
                 if handle == 0 {

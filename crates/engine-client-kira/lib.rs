@@ -4,7 +4,9 @@ use deerpunk_engine_client::audio::{
     AudioBackend, AudioEventInfo, AudioInitContext, AudioListener,
 };
 use deerpunk_engine_client::audio_output::{AudioOutputHandle, SampleSource};
-use deerpunk_engine_common::resource::{path_to_file_uri, AudioClip, ResourceManager};
+use deerpunk_engine_common::resource::{
+    locale::LocaleMount, path_to_file_uri, AudioClip, ResourceManager,
+};
 use deerpunk_engine_common::sound_event::{
     normalize_event_id, ParamLerp, SoundEventBank, SoundEventDef, SoundEventRegistry,
 };
@@ -111,6 +113,7 @@ pub struct KiraBackend {
     manager: Option<AudioManager<SdlBackend>>,
     events: SoundEventRegistry,
     gamedir: PathBuf,
+    locale: LocaleMount,
     clip_cache: HashMap<String, StaticSoundData>,
     warm: Option<SfxWarmWorker>,
     attached: HashMap<u64, kira::sound::static_sound::StaticSoundHandle>,
@@ -126,6 +129,7 @@ impl Default for KiraBackend {
             manager: None,
             events: SoundEventRegistry::default(),
             gamedir: PathBuf::new(),
+            locale: LocaleMount::default(),
             clip_cache: HashMap::new(),
             warm: None,
             attached: HashMap::new(),
@@ -137,6 +141,13 @@ impl Default for KiraBackend {
 }
 
 impl KiraBackend {
+    pub fn with_locale(locale: LocaleMount) -> Self {
+        Self {
+            locale,
+            ..Self::default()
+        }
+    }
+
     fn spatial_gain_pan(
         listener_pos: [f32; 3],
         listener_fwd: [f32; 3],
@@ -254,24 +265,13 @@ impl KiraBackend {
     }
 
     fn resolve_clip_path(&self, clip: &str) -> PathBuf {
-        if clip.starts_with("file://") {
-            let rest = clip
-                .strip_prefix("file://")
-                .unwrap_or(clip)
-                .trim_start_matches('/');
-            return PathBuf::from(rest);
-        }
-        let rel = clip.trim_start_matches('/');
-        self.gamedir.join(rel)
+        let path = Path::new(clip.strip_prefix("file://").unwrap_or(clip));
+        let relative = path.strip_prefix(&self.gamedir).unwrap_or(path);
+        self.locale.resolve(&self.gamedir, relative)
     }
 
     fn resolve_clip_uri(&self, clip: &str) -> String {
-        if clip.starts_with("file://") {
-            return clip.to_string();
-        }
-        let rel = clip.trim_start_matches('/');
-        let path = self.gamedir.join(rel);
-        path_to_file_uri(&path)
+        path_to_file_uri(&self.resolve_clip_path(clip))
     }
 
     fn load_sound_data(&mut self, assets: &ResourceManager, uri: &str) -> Option<StaticSoundData> {
@@ -462,7 +462,7 @@ fn lerp_param(l: ParamLerp, t: f32) -> f32 {
     l.min + (l.max - l.min) * t
 }
 
-fn discover_datapack_events(gamedir: &Path) -> SoundEventRegistry {
+fn discover_datapack_events(gamedir: &Path, locale: &LocaleMount) -> SoundEventRegistry {
     let mut out = SoundEventRegistry::default();
     let datapacks = gamedir.join("datapacks");
     if !datapacks.is_dir() {
@@ -485,6 +485,11 @@ fn discover_datapack_events(gamedir: &Path) -> SoundEventRegistry {
         if !fname.ends_with(".json") {
             continue;
         }
+        let localized = path
+            .strip_prefix(gamedir)
+            .ok()
+            .and_then(|p| locale.replacement(p));
+        let path = localized.as_deref().unwrap_or(path);
         let data = match std::fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
@@ -538,7 +543,7 @@ impl AudioBackend for KiraBackend {
             }
         };
         self.manager = Some(manager);
-        self.events = discover_datapack_events(ctx.gamedir);
+        self.events = discover_datapack_events(ctx.gamedir, &self.locale);
         let queued = self.enqueue_sfx_warm();
         log::info!(
             "[kira] ready — {} event(s), {} clip(s) queued for background decode, gamedir={}",

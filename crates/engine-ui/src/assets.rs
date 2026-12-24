@@ -1,35 +1,54 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
-use deerpunk_engine_common::resource::{loader::Loader, ResourceManager};
+use deerpunk_engine_common::resource::{loader::Loader, locale::LocaleMount, ResourceManager};
 
-static UI_BASE: OnceLock<Mutex<PathBuf>> = OnceLock::new();
-static CONTENT_ROOT: OnceLock<Mutex<PathBuf>> = OnceLock::new();
-
-fn base_lock() -> &'static Mutex<PathBuf> {
-    UI_BASE.get_or_init(|| Mutex::new(PathBuf::new()))
+static UI_BASE: LazyLock<Mutex<PathBuf>> = LazyLock::new(Mutex::default);
+#[derive(Default)]
+struct Content {
+    base: PathBuf,
+    locale: LocaleMount,
 }
 
-fn content_lock() -> &'static Mutex<PathBuf> {
-    CONTENT_ROOT.get_or_init(|| Mutex::new(PathBuf::new()))
+static CONTENT_ROOT: LazyLock<Mutex<Content>> = LazyLock::new(Mutex::default);
+
+/// Mount before booting RmlUi. All RmlUi file callbacks share this context.
+pub fn set_locale(locale: LocaleMount) {
+    CONTENT_ROOT.lock().unwrap().locale = locale;
+}
+
+/// RmlUi may have resolved an image or stylesheet against the absolute
+/// document URL already. Only rebase paths beneath the content root.
+fn localized(path: PathBuf) -> PathBuf {
+    let content = CONTENT_ROOT.lock().unwrap();
+    if let Ok(relative) = path.strip_prefix(&content.base) {
+        if let Some(file) = content.locale.replacement(relative) {
+            return file;
+        }
+    }
+    path
+}
+
+pub(crate) fn ui_file(path: &str) -> PathBuf {
+    localized(ui_base_path().join(path))
 }
 
 /// Set the root directory for RmlUi file resolves (usually `{gamedir}/ui`).
 pub fn set_ui_base_path(path: impl Into<PathBuf>) {
-    *base_lock().lock().unwrap() = path.into();
+    *UI_BASE.lock().unwrap() = path.into();
 }
 
 pub fn ui_base_path() -> PathBuf {
-    base_lock().lock().unwrap().clone()
+    UI_BASE.lock().unwrap().clone()
 }
 
 /// Game content root (`gamedir`) for `file://textures/…` in RmlUi images.
 pub fn set_content_root(path: impl Into<PathBuf>) {
-    *content_lock().lock().unwrap() = path.into();
+    CONTENT_ROOT.lock().unwrap().base = path.into();
 }
 
 pub fn content_root() -> PathBuf {
-    content_lock().lock().unwrap().clone()
+    CONTENT_ROOT.lock().unwrap().base.clone()
 }
 
 /// Resolve RmlUi image `src` / decorator path to a filesystem path.
@@ -44,20 +63,21 @@ pub fn resolve_texture_path(source: &str) -> Option<PathBuf> {
         if root.as_os_str().is_empty() {
             return None;
         }
-        let p = root.join(rest);
+        let p = localized(root.join(rest));
         return p.is_file().then_some(p);
     }
     let path = Path::new(s);
     if path.is_absolute() {
-        return path.is_file().then_some(path.to_path_buf());
+        let p = localized(path.to_path_buf());
+        return p.is_file().then_some(p);
     }
-    let ui = ui_base_path().join(s);
+    let ui = ui_file(s);
     if ui.is_file() {
         return Some(ui);
     }
     let root = content_root();
     if !root.as_os_str().is_empty() {
-        let p = root.join(s);
+        let p = localized(root.join(s));
         if p.is_file() {
             return Some(p);
         }
@@ -99,7 +119,7 @@ impl UiDirAssets {
 
 impl UiAssetSource for UiDirAssets {
     fn read(&self, relative: &str) -> Result<Vec<u8>, String> {
-        let path = self.base.join(relative);
+        let path = localized(self.base.join(relative));
         std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
     }
 
@@ -126,7 +146,7 @@ impl Loader for UiProtocolLoader {
         if base.as_os_str().is_empty() {
             return Err("ui base path not set (call UiDirAssets::new / set_ui_base_path)".into());
         }
-        let full = base.join(path);
+        let full = localized(base.join(path));
         let data = std::fs::read(&full).map_err(|e| format!("{}: {e}", full.display()))?;
         let size = data.len() as u64;
         if path.ends_with(".rml") || path.ends_with(".rcss") || path.ends_with(".lua") {

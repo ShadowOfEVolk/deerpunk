@@ -101,7 +101,7 @@ Anything invalid — unknown cvar, unknown kind token, empty enum list, inverted
 | `cl_console_prefill` | *(empty)* | Dev helper: seeds the in-game console input with this text every time the console opens — for screenshots and tests (`cl_console_prefill "r_"` before a `shot_ui` exercises the suggestion block). No effect in normal play. | `engine-client/console.rs` |
 | `fp_show` | `0` | Shows the fastpanel (items via `fp_clear` / `fp_add`). ARCHIVE. | `engine-client/fastpanel.rs` |
 | `fp_pos` | `rt` | fastpanel anchor: `lt\|ct\|rt\|lb\|cb\|rb`. ARCHIVE. | `engine-client/fastpanel.rs` |
-| `cl_cmdrate` | `30` | Max UserCmd sends per second from the client (0 = every frame). ARCHIVE. | `engine-host/engine_methoddb.rs` |
+| `cl_cmdrate` | `30` | Maximum movement packets per second (0 = every frame), up to 16 timed commands per packet. ARCHIVE. | `engine-host/engine_methoddb.rs` |
 | `cl_predict` | `1` | Client-side prediction on/off (read with a fallback; no static definition). | `engine-host/client_sync.rs` |
 | `cl_interp` | `0.1` | Snapshot interpolation delay in seconds; 0 applies remote poses directly. ARCHIVE. | `engine-host/net_tick.rs` |
 | `cl_smoothtime` | `0.1` | Pose smoothing window in seconds (read with a fallback). | `engine-host/engine_methoddb.rs` |

@@ -47,6 +47,9 @@ pub struct PlayerConnection {
     /// Remaining sim-time credit (seconds) for consuming timed commands,
     /// clamped to [`USERCMD_MAX_BURST_SECS`], replenished per server tick.
     cmd_budget: f32,
+    /// Sim time since a budget-limited drain last left a persistent backlog.
+    /// An empty queue ends the stall, even if the next packet arrives before the next tick.
+    cmd_blocked_secs: Option<f32>,
     /// Last consumed-but-not-yet-acked timed sequence (`None` = nothing
     /// pending). A missing pawn transform defers the ACK until available.
     pub cmd_pending_ack: Option<u32>,
@@ -190,25 +193,7 @@ impl PlayerConnections {
     pub fn trim_stale_usercmds(&mut self, keep_ms: u32) {
         let window_us = u64::from(keep_ms) * 1000;
         for player in &mut self.players {
-            let queue = &mut player.cmd_queue;
-            let mut remaining = window_us;
-            let mut keep = 0;
-            for cmd in queue.iter().rev() {
-                let Some(rest) = remaining.checked_sub(u64::from(cmd.duration_us)) else {
-                    break;
-                };
-                remaining = rest;
-                keep += 1;
-            }
-            let stale = queue.len().saturating_sub(keep.max(1));
-            if stale != 0 {
-                queue.drain(..stale);
-                log::warn!(
-                    "[players] slot={} resync: discarded {stale} stale commands, keeping {}",
-                    player.slot,
-                    queue.len()
-                );
-            }
+            player.trim_input(window_us);
         }
     }
 
@@ -220,18 +205,32 @@ impl PlayerConnections {
         let cmd = *p.cmd_queue.front()?;
         let secs = cmd.duration_secs();
         if p.cmd_budget < secs {
+            p.cmd_blocked_secs.get_or_insert(0.0);
             return None;
         }
         p.cmd_budget -= secs;
         p.cmd_queue.pop_front();
+        if p.cmd_queue.is_empty() {
+            p.cmd_blocked_secs = None;
+        }
         Some(cmd)
     }
 
     /// Replenish per-tick sim-time credit, clamped to the burst cap. Called
     /// once per server tick before the gamelib consumes commands.
     pub fn replenish_cmd_budget(&mut self, dt: f32) {
+        let dt = dt.max(0.0);
         for p in &mut self.players {
-            p.cmd_budget = (p.cmd_budget + dt.max(0.0)).min(USERCMD_MAX_BURST_SECS);
+            p.cmd_budget = (p.cmd_budget + dt).min(USERCMD_MAX_BURST_SECS);
+            if let Some(blocked) = &mut p.cmd_blocked_secs {
+                *blocked += dt;
+                // After a packet stall, new input can cost the entire tick forever.
+                // Allow a burst window for jitter, then use the existing credit
+                // on recent input instead of granting extra movement time.
+                if *blocked >= USERCMD_MAX_BURST_SECS {
+                    p.trim_input((p.cmd_budget * 1_000_000.0).round() as u64);
+                }
+            }
         }
     }
 
@@ -305,10 +304,34 @@ impl PlayerConnection {
             cmd_mode: CmdMode::Legacy,
             cmd_next_seq: 1,
             cmd_budget: USERCMD_MAX_BURST_SECS,
+            cmd_blocked_secs: None,
             cmd_pending_ack: None,
             cmd_ack_sample: None,
             cmd_ack_payload_seq: None,
             cmd_ack_payload: Vec::new(),
+        }
+    }
+
+    /// Keep the newest whole samples that fit, always retaining the latest
+    /// one. Only a normal pop can spend credit and advance the ACK.
+    fn trim_input(&mut self, mut remaining_us: u64) {
+        self.cmd_blocked_secs = None;
+        let mut keep = 0;
+        for cmd in self.cmd_queue.iter().rev() {
+            let Some(rest) = remaining_us.checked_sub(u64::from(cmd.duration_us)) else {
+                break;
+            };
+            remaining_us = rest;
+            keep += 1;
+        }
+        let stale = self.cmd_queue.len().saturating_sub(keep.max(1));
+        if stale != 0 {
+            self.cmd_queue.drain(..stale);
+            log::warn!(
+                "slot={} resync: discarded {stale} stale commands, keeping {}",
+                self.slot,
+                self.cmd_queue.len()
+            );
         }
     }
 
@@ -458,6 +481,32 @@ mod tests {
         // Credit never banks past the burst cap.
         pcs.replenish_cmd_budget(10.0);
         assert_eq!(pcs.get(1).unwrap().cmd_budget, USERCMD_MAX_BURST_SECS);
+    }
+
+    #[test]
+    fn sustained_backlog_keeps_latest_input_without_advancing_ack_or_credit() {
+        let mut pcs = pc();
+        for seq in 1..=6 {
+            pcs.push_timed_usercmd(1, timed(seq, 100_000));
+        }
+        assert_eq!(consume(&mut pcs, 1), Some(1));
+        assert_eq!(consume(&mut pcs, 1), Some(2));
+        assert_eq!(consume(&mut pcs, 1), None);
+        pcs.replenish_cmd_budget(0.1);
+        assert_eq!(consume(&mut pcs, 1), Some(3));
+        assert_eq!(consume(&mut pcs, 1), None);
+
+        // Even the newest sample cannot run until its full duration is earned.
+        pcs.push_timed_usercmd(1, timed(7, 100_000));
+        pcs.replenish_cmd_budget(0.05);
+        assert_eq!(consume(&mut pcs, 1), None);
+        pcs.replenish_cmd_budget(0.05);
+        assert_eq!(pcs.get(1).unwrap().cmd_pending_ack, Some(3));
+        assert_eq!(consume(&mut pcs, 1), Some(7));
+        pcs.push_timed_usercmd(1, timed(8, 5_000));
+        assert_eq!(consume(&mut pcs, 1), None);
+        pcs.replenish_cmd_budget(0.005);
+        assert_eq!(consume(&mut pcs, 1), Some(8));
     }
 
     #[test]
