@@ -54,14 +54,16 @@ fn vs_main(in: VsIn, @builtin(instance_index) draw_slot: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let mat = materials[mesh_uniform_slots[in.draw_slot].material_data.x];
-    let tex = sample_albedo_with(u_sampler, mat.albedo_idx, in.uv);
+    let mu = mesh_mu_slot(in.draw_slot);
+    let mat = materials[mu.material_data.x];
+    let tex = sample_albedo(mat.albedo_idx, in.uv);
     // Unlit: linear HDR into the tonemap, like the rest of the mesh pipeline.
-    let rgb = mat.color.rgb * tex.rgb;
+    let tint = mesh_apply_draw_fx(mu, mat.color.rgb, mat.color.a);
+    let rgb = tint.rgb * tex.rgb;
     if SPRITE_ADDITIVE {
         // One + One blending needs tint opacity in RGB, without reweighting
         // the texture by its alpha or changing the destination alpha.
-        return vec4<f32>(rgb * mat.color.a, 0.0);
+        return vec4<f32>(rgb * tint.a, 0.0);
     }
-    return vec4<f32>(rgb, mat.color.a * tex.a);
+    return vec4<f32>(rgb, tint.a * tex.a);
 }

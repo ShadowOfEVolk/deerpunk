@@ -448,6 +448,13 @@ impl Renderer {
             let upload = std::mem::take(&mut self.ui_upload);
             let device = &self.gpu.device;
             let queue = &self.gpu.queue;
+            // Offscreen cameras update their pixels independently of RmlUi.
+            let live_texture = !upload
+                && !self.linked_camera_handles.is_empty()
+                && ui
+                    .draws
+                    .iter()
+                    .any(|draw| self.linked_camera_handles.contains(&draw.texture_id));
             let ui_pass = &mut self.ui_pass;
             ui_pass.encode(
                 device,
@@ -457,6 +464,7 @@ impl Renderer {
                 ctx.surface_format,
                 ui,
                 upload,
+                live_texture,
                 Some(ctx.prof),
             );
         }

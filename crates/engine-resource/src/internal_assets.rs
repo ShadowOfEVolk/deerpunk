@@ -70,6 +70,10 @@ const FILES: &[(&str, &str)] = &[
         include_str!("../assets/internal/shaders/sprite3d.wgsl"),
     ),
     (
+        "shaders/sprite3d_linear.wgsl",
+        include_str!("../assets/internal/shaders/sprite3d_linear.wgsl"),
+    ),
+    (
         "shaders/sprite3d_nodepth.wgsl",
         include_str!("../assets/internal/shaders/sprite3d_nodepth.wgsl"),
     ),

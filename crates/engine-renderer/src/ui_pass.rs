@@ -760,6 +760,7 @@ impl UiPass {
         format: wgpu::TextureFormat,
         frame: &UiFrame,
         upload: bool,
+        live_texture: bool,
         mut prof: Option<&mut RenderFrameProfile>,
     ) {
         if frame.is_empty() && self.hud.is_none() {
@@ -810,9 +811,10 @@ impl UiPass {
                 p.tonemap_ui.ui_sync_ms = lap_ms(&mut lap);
             }
         }
-        // Draw cached geometry into a new HUD target even without a producer delta.
-        if upload || self.hud.as_ref().is_none_or(|hud| hud.size != output) {
-            render_scope!("tonemap_ui/ui_draw");
+        // A live texture invalidates the composite, not its cached geometry
+        // or translations. Never replay a consumed producer delta.
+        let rebuild = upload || self.hud.as_ref().is_none_or(|hud| hud.size != output);
+        if rebuild {
             self.ensure_geom_pipeline(device);
             self.ensure_hud(device, output.0, output.1);
             // Per-draw translations only: geometry lives in per-mesh GPU
@@ -839,6 +841,10 @@ impl UiPass {
                     _pad: [0.0, 0.0],
                 }),
             );
+            self.write_blit(queue, w, h);
+        }
+        if rebuild || live_texture {
+            render_scope!("tonemap_ui/ui_draw");
             let view = self.hud.as_ref().unwrap().view.clone();
             let geom = self.geom_pipeline.as_ref().unwrap();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -869,8 +875,6 @@ impl UiPass {
                 output,
                 1,
             );
-            drop(pass);
-            self.write_blit(queue, w, h);
         }
         if let Some(p) = prof.as_mut() {
             p.tonemap_ui.ui_draw_ms = lap_ms(&mut lap);
